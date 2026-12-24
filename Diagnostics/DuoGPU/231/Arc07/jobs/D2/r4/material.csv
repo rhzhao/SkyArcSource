@@ -1,0 +1,10 @@
+candidate_group,pixel_exposures,exposure_pct,points,events_touching,other_events
+no facade,1950385363,57.1878,1,1,9
+generic0,609209417,17.8628,7,5,5
+ground,355493177,10.4235,1,1,9
+glass,175529860,5.1468,24,8,2
+wall,169966353,4.9836,0,0,10
+metal,98391102,2.885,1,1,9
+road,37631507,1.1034,0,0,10
+other,13168639,0.3861,0,0,10
+special,719046,0.0211,0,0,10

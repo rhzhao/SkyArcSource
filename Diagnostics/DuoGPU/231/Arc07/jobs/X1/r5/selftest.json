@@ -1,0 +1,27 @@
+{
+  "cases": 633,
+  "controls": {
+    "adopt_farther_terrain": true,
+    "all_zero_accepted": true,
+    "control_has_unsupported_flag": true,
+    "duplicate_command": true,
+    "false_non_glass": true,
+    "invalid_mat127": true,
+    "lost_page_bit4": true,
+    "lost_tri_bit18": true,
+    "miss_has_hit_depth": true,
+    "miss_keeps_wrong_cap": true,
+    "missing_command": true,
+    "page0": true,
+    "reverse_equal_depth_order": true,
+    "wrong_clamp_65_to_glass": true,
+    "zero_receiver_leaks_payload": true
+  },
+  "grade": {
+    "coincident": 32,
+    "max_steps": 2,
+    "rays": 148
+  },
+  "old_gate": true,
+  "record_rows": 404
+}

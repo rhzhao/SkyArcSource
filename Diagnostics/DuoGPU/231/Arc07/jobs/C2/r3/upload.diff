@@ -1,0 +1,39 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/C2/upload.py	2026-12-21 01:55:55
++++ upload.py	2026-12-21 03:11:52
+@@ -183,8 +183,16 @@
+     warn = []
+     if meta.get('interrupted') is not False: warn.append('interrupted')
+     if len(heat) > 1: warn.append('thermal change')
+-    if max(r['heat'] for r in rows) >= 2: warn.append('thermal >= 2')
+-    if any(r['low'] for r in rows): warn.append('low power')
++    # Final readings are taken after the last row (rows are refreshed about every 0.5 s).
++    end = {k: meta.get('end_' + k) for k in ('thermal', 'battery_state', 'low_power')}
++    for k, v in end.items():
++        if type(v) is not int or v < 0:
++            warn.append(f'end {k} unknown')
++            end[k] = None
++    if end['thermal'] is not None and end['thermal'] != rows[-1]['heat']: warn.append('end thermal change')
++    if end['battery_state'] is not None and end['battery_state'] != rows[-1]['battery']: warn.append('end battery change')
++    if max([r['heat'] for r in rows] + [end['thermal'] or 0]) >= 2: warn.append('thermal >= 2')
++    if any(r['low'] for r in rows) or end['low_power']: warn.append('low power')
+     if {r['aircraft'] for r in rows} != {'Arc07'}: warn.append('aircraft')
+     if meta.get('mode') != 'nora': warn.append('fixed replay, not flight timing')
+     elif any(r['shot'] != '0' for r in rows): warn.append('capture in flight')
+@@ -193,7 +201,7 @@
+         ok=True, path=str(folder.resolve()), run=meta.get('run'), mode=meta.get('mode'), build=str(meta.get('build')),
+         arm=lab.get('actual'), period=meta.get('period'), quality=meta.get('quality'),
+         world=[lab.get('content'), lab.get('resources')], rows=len(rows), crc=crc,
+-        heat=heat, battery=sorted({r['battery'] for r in rows}), before=side(folder, 'before.json'),
++        heat=heat, end=end, battery=sorted({r['battery'] for r in rows}), before=side(folder, 'before.json'),
+         after=side(folder, 'after.json'), warnings=warn, total=whole,
+         first60=dict(uploads=sum(r['up'] for r in first), bytes=sum(r['size'] for r in first)) if len(first) == 60 else None,
+         lost_drawables=[dict(before_t=r['t'] / HZ, n=r['skips']) for r in rows if r['skips']],
+@@ -277,7 +285,7 @@
+         if not r['ok']:
+             print('REJECTED', r['path'], r['error'])
+             continue
+-        print(f"\n{r['run']}  build={r['build']} arm={r['arm']} heat={'>'.join(str(h['state']) for h in r['heat'])}"
++        print(f"\n{r['run']}  build={r['build']} arm={r['arm']} heat={'>'.join(str(h['state']) for h in r['heat'])} end={show(r['end']['thermal'])}"
+               f" total={r['total']['uploads']}/{r['total']['bytes']}B warnings={r['warnings'] or '-'}")
+         for k in names:
+             w = r['windows'][k]

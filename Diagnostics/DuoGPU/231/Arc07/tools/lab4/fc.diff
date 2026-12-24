@@ -1,0 +1,111 @@
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -2515,6 +2515,7 @@
+     capture: bool,
+     pub uses: usize,
+     pub switches: usize,
++    pub drawn_switches: usize,
+     pub pages: usize,
+     pub frames: usize,
+     pub trace: Vec<(usize,u32,u32,u32,bool)>,
+@@ -2530,7 +2531,7 @@
+     assert!(matches!(mode,"F"|"P1B"));
+     LAB.with(|a|{
+         assert!(a.borrow().is_none());
+-        *a.borrow_mut()=Some(Lab231{mode:mode.to_string(),capture,uses:0,switches:0,pages:0,
++        *a.borrow_mut()=Some(Lab231{mode:mode.to_string(),capture,uses:0,switches:0,drawn_switches:0,pages:0,
+             frames:0,trace:Vec::with_capacity(1024),source:"",profile:0});
+     });
+ }
+@@ -2553,6 +2554,7 @@
+             r.source=src;r.profile=*lib;
+         }
+         let mut prev=None;
++        let mut last_draw:Option<bool>=None;
+         for (page,m) in city.iter().enumerate() {
+             assert_eq!(m.facade,page!=0);
+             if page==0 {
+@@ -2575,6 +2577,8 @@
+                 if ix.is_empty(){return}
+                 assert!(ix.start%3==0 && ix.end%3==0 && ix.end<=m.len);
+                 m.draw(e,ix.clone());
++                if last_draw.is_some_and(|v|v!=alt){r.drawn_switches+=1;}
++                last_draw=Some(alt);
+                 if alt {r.uses+=1}
+                 if measured && r.capture { r.trace.push((page,ix.start,ix.end,m.main_index_bytes219(),alt)); }
+             };
+@@ -2589,7 +2593,8 @@
+         }
+         assert_eq!(r.pages,22);
+         assert!(r.switches<=2);
+-        if !measured {r.uses=0;r.switches=0;r.pages=0;}
++        assert!(r.drawn_switches<=r.switches);
++        if !measured {r.uses=0;r.switches=0;r.drawn_switches=0;r.pages=0;r.profile=0;r.source="";}
+         true
+     })
+ }
+--- a/graphics/src/apple/pipeline.rs
++++ b/graphics/src/apple/pipeline.rs
+@@ -465,7 +465,7 @@
+ type Extra231=(&'static str,u8,&'static str,Pipe);
+ #[cfg(all(test,target_os="macos"))]
+ fn extra231(d:&DeviceRef,base:&LibraryRef,src:&str,rt:bool)->Result<Option<Extra231>,String>{
+-    let mode=std::env::var("SKYARC_LAB_GATE").unwrap_or_default();
++    let mode=std::env::var("SKYARC_LAB_GATE").expect("explicit offline route");
+     if !rt || src!=include_str!("bench219/F/daylight.metal") || mode=="F" {return Ok(None)}
+     assert_eq!(mode,"P1B");
+     let choice=std::env::var("SKYARC_CONTROL").unwrap();
+--- a/graphics/src/apple/review.rs
++++ b/graphics/src/apple/review.rs
+@@ -829,11 +829,15 @@
+     assert!((1..=32).contains(&reps) && warm<=8 && period<=1);
+     let mut log=fs::File::create(dir.join("observed.csv")).unwrap();
+     writeln!(log,"serial,t,rep,role,library,origin,sha,rt,planar,uploads,charged,eye_x,eye_y,eye_z,px,py,pz,cpu_ms,gpu_start,gpu_end,gpu_ms").unwrap();
+-    let mode=env::var("SKYARC_LAB_GATE").unwrap_or_else(|_|String::from("F"));
++    let mode=env::var("SKYARC_LAB_GATE").expect("explicit host route");
++    let control=env::var("SKYARC_CONTROL").expect("explicit experiment name");
++    assert!(valid_pair4(&mode,&control));
++    assert!(capture && period==0 && env::var("SKYARC_MOBILE_BUDGET").as_deref()==Ok("1"));
++    fs::write(dir.join("EXPERIMENT.txt"),format!("macOS daytime only; host library F, route {mode}/{control}. Read routes.csv, draws.csv and log together.")).unwrap();
+     let mut enc=std::io::BufWriter::new(fs::File::create(dir.join("draws.csv")).unwrap());
+     writeln!(enc,"serial,rep,page,first_index,end_index,index_bytes,alternate").unwrap();
+     let mut active=fs::File::create(dir.join("routes.csv")).unwrap();
+-    writeln!(active,"serial,rep,role,mode,library,shader,pages,active_draws,switches").unwrap();
++    writeln!(active,"serial,rep,role,mode,library,shader,pages,active_draws,page_switches,drawn_switches,control").unwrap();
+     let args=vec!["--experiment219".to_string(),"F".to_string()];
+     lab::init(&args,true);
+     assert_eq!(lab::arm(),lab::Arm::F);
+@@ -868,9 +872,14 @@
+                     let id=s.experiment218.library;
+                     let state=super::scene::retire231();
+                     assert_eq!(state.frames,1);
++                    assert_eq!(state.profile!=0,control!="F");
+                     if state.profile!=0 {assert_eq!(state.profile,id);}
++                    if rep>=warm {
++                        assert_eq!(state.drawn_switches,state.trace.windows(2).filter(|w|w[0].4!=w[1].4).count());
++                        assert_eq!(state.uses,state.trace.iter().filter(|row|row.4).count());
++                    }
+                     let key=if state.profile==0 {lab::lib_sha(id)} else {state.source};
+-                    writeln!(active,"{serial},{rep},{role},{mode},{id},{key},{},{},{}",state.pages,state.uses,state.switches).unwrap();
++                    writeln!(active,"{serial},{rep},{role},{mode},{id},{key},{},{},{},{},{control}",state.pages,state.uses,state.switches,state.drawn_switches).unwrap();
+                     for (page,lo,hi,bytes,alt) in state.trace{
+                         writeln!(enc,"{serial},{rep},{page},{lo},{hi},{bytes},{}",u8::from(alt)).unwrap();
+                     }
+@@ -886,3 +895,17 @@
+         }
+     });
+ }
++
++fn valid_pair4(mode:&str,control:&str)->bool {
++    matches!((mode,control),("F","F")|("P1B","TRUE"|"COPY"|"FC"))
++}
++#[test]
++fn strict_labels_4(){
++    assert!(valid_pair4("F","F"));
++    for p in ["F","P1B","","missing","x"] {
++        for c in ["","A","F","TRUE","FC","COPY","HLP","none","f"] {
++            let expected=(p=="F" && c=="F") || (p=="P1B" && ["TRUE","COPY","FC"].contains(&c));
++            assert_eq!(valid_pair4(p,c),expected);
++        }
++    }
++}

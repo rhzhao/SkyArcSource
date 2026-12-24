@@ -1,0 +1,268 @@
+@@DECODE@@
+use std::{cell::UnsafeCell,env,rc::Rc,ops::Deref,panic::{catch_unwind,AssertUnwindSafe}};
+type RenderPipelineStateRef=u8;
+struct Programs {facade:u8,option231:Option<(&'static str,u8,&'static str,u8)>}
+#[derive(PartialEq,Eq,Debug,Copy,Clone)]
+enum MTLStorageMode{Shared,Other}
+#[derive(PartialEq,Eq,Debug,Copy,Clone)]
+enum MTLIndexType{UInt16,UInt32}
+#[derive(PartialEq,Eq,Debug)]
+enum MTLPrimitiveType{Triangle}
+struct DeviceRef;
+struct Memory{page:usize, kind:char, bytes:UnsafeCell<Vec<u8>>, mode:MTLStorageMode}
+#[derive(Clone)]
+struct Buffer(Rc<Memory>);
+impl Deref for Buffer {type Target=Memory;fn deref(&self)->&Memory{self.0.as_ref()}}
+fn buf(page:usize,kind:char,bytes:Vec<u8>)->Buffer{
+    Buffer(Rc::new(Memory{page,kind,bytes:UnsafeCell::new(bytes),mode:MTLStorageMode::Shared}))
+}
+impl Memory{
+    fn length(&self)->u64{unsafe{(*self.bytes.get()).len() as u64}}
+    fn contents(&self)->*mut std::ffi::c_void{unsafe{(*self.bytes.get()).as_mut_ptr().cast()}}
+    fn storage_mode(&self)->MTLStorageMode{self.mode}
+}
+mod gp219 {
+    pub(super) fn crc(data:&[u8])->u32{
+        let mut c=flate2::Crc::new();c.update(data);c.sum()
+    }
+}
+mod render{
+    use super::*;
+    pub(super) fn shared(_: &DeviceRef,n:u64)->Result<Buffer,String>{
+        Ok(buf(7,'s',vec![0xa5;n as usize]))
+    }
+}
+type Row=(usize,u32,u32,u32,bool);
+type RenderCommandEncoderRef=Encoder;
+thread_local!{static SEEN:RefCell<Vec<Row>>=const{RefCell::new(Vec::new())};}
+mod v3{
+    use super::*;
+    pub(super) fn observe_draw(m:&Geometry,width:u64,r:&Range<u32>){
+        SEEN.with(|p|p.borrow_mut().push((m.page,r.start,r.end,width as u32,false)));
+    }
+}
+struct Encoder {
+    psos:RefCell<Vec<u8>>, vb:Cell<Option<usize>>, calls:RefCell<Vec<(usize,char,u64,u64)>>,
+    ib:Buffer, vb7:Buffer,
+}
+impl Encoder{
+    fn new(city:&[Geometry])->Self{
+        SEEN.with(|p|p.borrow_mut().clear());
+        Self{psos:RefCell::new(vec![]),vb:Cell::new(None),calls:RefCell::new(vec![]),ib:city[7].i.clone(),vb7:city[7].v.clone()}
+    }
+    fn set_render_pipeline_state(&self,p:&u8){self.psos.borrow_mut().push(*p)}
+    fn set_vertex_buffer(&self,n:u64,v:Option<&Memory>,off:u64){
+        assert_eq!((n,off),(0,0));let v=v.unwrap();
+        assert_eq!(v.kind,'v');assert!(self.vb.replace(Some(v.page)).is_none());
+        if v.page==7 {assert!(std::ptr::eq(v,&*self.vb7))}
+    }
+    fn draw_indexed_primitives(&self,kind:MTLPrimitiveType,count:u64,ty:MTLIndexType,index:&Memory,off:u64){
+        assert_eq!(kind,MTLPrimitiveType::Triangle);
+        assert_eq!(ty,MTLIndexType::UInt32);
+        assert!(off%4==0 && count%3==0 && count>0);
+        assert_eq!(Some(index.page),self.vb.take());
+        assert_eq!(*self.psos.borrow().last().unwrap(),u8::from(index.page>0));
+        if index.page==7 {
+            assert!(off+4*count<=index.length());
+            if index.kind=='i' { assert!(std::ptr::eq(index,&*self.ib)); }
+            if index.kind=='s' {
+                assert_eq!(count,1117725);
+                let original=unsafe{std::slice::from_raw_parts(self.ib.contents().cast::<u8>().add(1517604),4470900)};
+                let actual=unsafe{std::slice::from_raw_parts(index.contents().cast::<u8>().add(off as usize),4470900)};
+                assert!(original==actual,"wrong physical bytes");
+            }
+        }
+        self.calls.borrow_mut().push((index.page,index.kind,off,count));
+    }
+}
+struct Geometry {
+    page:usize,facade:bool,len:u32,index_type:MTLIndexType,i:Buffer,v:Buffer,
+    witness219:Option<Buffer>,cuts219:Option<()>,generation219:u64,scenery:Vec<Tile>,
+}
+mod geometry{
+    use super::*;
+    impl Geometry{
+        @@GETTER@@
+        @@WIDTH@@
+        @@DRAW@@
+    }
+}
+fn subset(m:&Geometry,e:&Encoder,t:&[Tile],select:impl Fn(&Tile)->bool){
+    assert_eq!(m.page,0);
+    for v in t.iter().filter(|v| select(v)){m.draw(e,v.far.clone())}
+}
+mod scene{
+    use super::*;
+    @@ENCODER@@
+    pub(super) fn invoke(c:&[Geometry],e:&Encoder,p:&Programs,measured:bool)->bool{
+        lab231(c,e,p,&0,|t|t.radius>0.,true,measured)
+    }
+    pub(super) fn reset(){LAB.with(|s|*s.borrow_mut()=None)}
+    pub(super) fn fault(case:&str){
+        LAB.with(|s|{
+            let mut b=s.borrow_mut();let state=b.as_mut().unwrap();let z=state.index231.as_mut().unwrap();
+            match case {
+                "same_allocation"=>{z.scratch=z.original.clone();z.stage(&crate::shadow(z),2)},
+                "corrupt_padding"=>unsafe{*z.scratch.contents().cast::<u8>() ^= 1},
+                "corrupt_bound"=>unsafe{*z.scratch.contents().cast::<u8>().add(1517604)^=1},
+                "wrong_off"=>z.issued=Some((false,0)),
+                "missing"=>z.issued=None,
+                "duplicate"=>z.issued=Some((false,1517604)),
+                "owner"=>z.original=z.scratch.clone(),
+                _=>{}
+            }
+        });
+    }
+    pub(super) fn shadow_parts(z:&D3Index231)->(Buffer,Buffer){(z.original.clone(),z.vertex.clone())}
+}
+fn shadow(z:&scene::D3Index231)->Geometry{
+    let (i,v)=scene::shadow_parts(z);
+    Geometry {page:7,facade:true,len:1497126,index_type:MTLIndexType::UInt32,i,v,
+        witness219:None,cuts219:None,generation219:0,scenery:vec![]}
+}
+struct Scene{city:Vec<Geometry>,planar_encoded:bool,upload:(u32,u64)}
+impl Scene{fn v3_city(&self)->&[Geometry]{&self.city}
+ fn uploaded(&self)->(u32,u64){self.upload}}
+fn input(path:&str)->Vec<Vec<u32>>{
+    std::fs::read_to_string(path).unwrap().lines().skip(1)
+    .map(|s|s.split(',').take(5).map(|v|v.parse::<u32>().unwrap_or(0)).collect()).collect()
+}
+fn draws(path:&str)->Vec<Row>{
+    input(path).into_iter().filter(|r|r[0]==490).map(|r|(r[1] as usize,r[2],r[3],r[4],false)).collect()
+}
+fn setup(case:&str, vb:&Buffer, ib:&Buffer)->Scene{
+    let t=draws("../../r2/expected_tile.csv");
+    let mut city:Vec<Geometry>=(0..23).map(|p| Geometry{
+        page:p,facade:p!=0,len:0,scenery:vec![],witness219:None,cuts219:None,generation219:0,
+        index_type:if p==3 {MTLIndexType::UInt16}else{MTLIndexType::UInt32},
+        v:if p==7{vb.clone()}else{buf(p,'v',vec![])}, i:if p==7{ib.clone()}else{buf(p,'i',vec![])},
+    }).collect();
+    city[0].len=6;city[0].scenery.push(Tile{center:Vec3::ZERO,radius:1.,reach:0.,id:0,far:0..6});
+    for r in input("../../r2/replay1/decoded_tiles.csv"){
+        let p=r[0] as usize;let active=t.contains(&(p,r[2],r[3],4,false));
+        city[p].len=r[3];
+        city[p].scenery.push(Tile{center:Vec3::ZERO,radius:if active{1.}else{0.},reach:0.,id:r[1]as usize,far:r[2]..r[3]})
+    }
+    let a=&mut city[7];
+    match case {
+        "width"=>a.index_type=MTLIndexType::UInt16,
+        "bounds"=>a.scenery[1].far.end+=3,
+        "hidden"=>a.scenery[4].radius=0.,
+        "generation"=>a.generation219=1,
+        "witness"=>a.witness219=Some(ib.clone()),
+        "short"=> a.i=buf(7,'i',vec![0;5988500]),
+        "changed_source"=>a.i=buf(7,'i',vec![0;5988504]),
+        "changed_vertex"=>a.v=buf(7,'v',vec![0;24000048]),
+        "other_storage"=>a.i=Buffer(Rc::new(Memory{page:7,kind:'i',bytes:UnsafeCell::new(vec![0;5988504]),mode:MTLStorageMode::Other})),
+        "draw_order"=>city[6].scenery[1].radius=0.,
+        _=>{}
+    }
+    Scene{city,planar_encoded:case!="planar",upload:if case=="upload"{(1,123)}else{(0,0)}}
+}
+fn check_frame(e:&Encoder,want:&[Row],arm:char){
+    let calls=e.calls.borrow();
+    assert_eq!(calls.len(),want.len()+1);
+    assert_eq!(calls[0],(0,'i',0,6));
+    assert_eq!(*e.psos.borrow(),(0..23).map(|j|u8::from(j!=0)).collect::<Vec<_>>());
+    for (n,&(p,a,b,w,alt)) in want.iter().enumerate(){
+        assert!(!alt&&w==4);
+        let k=if n==8 && (arm=='S'||arm=='Z') {'s'} else {'i'};
+        let off=if n==8 && arm=='Z'{0}else{a as u64 * 4};
+        assert_eq!(calls[n+1],(p,k,off,(b-a) as u64));
+    }
+    SEEN.with(|p|assert_eq!(p.borrow()[1..],*want));
+}
+mod review{
+    use super::*;
+    pub(super) fn one(case:&str, vb:&Buffer, ib:&Buffer) {
+        let s=setup(case,vb,ib);
+        let d=DeviceRef;
+        let pipes=Programs{facade:1,option231:if case=="extra"{Some(("P1",2,"",2))}else{None}};
+        let warm:usize=if case=="nowarm"{0}else{1};
+        let reps:usize=if matches!(case,"legacy"|"F"|"one"){1}else{6};
+        let capture=case!="time";let period=if case=="period"{1}else{0};
+        let pts=vec![if case=="camera"{325}else{490}];
+        @@GUARD@@
+        let mut bindings=relocate.then(Vec::<u8>::new);
+        @@DECL@@
+        let cut=draws("../../r3/D3CUT.csv");let full=draws("../../r2/expected_f.csv");
+        for rep in 0..(warm+reps){
+            if rep==0 && !matches!(case,"run"|"legacy"|"F"){continue}
+            let mut block=||{
+                @@STAGE@@
+                if rep==0 {
+                    for _ in 0..2 {
+                        let e=Encoder::new(&s.city);assert!(scene::invoke(&s.city,&e,&pipes,false));
+                        check_frame(&e,&full,'F');
+                    }
+                }
+                if rep==1 && relocate && matches!(case,"duplicate"|"owner"|"same_allocation"){scene::fault(case)}
+                let e=Encoder::new(&s.city);assert!(scene::invoke(&s.city,&e,&pipes,true));
+                if rep==1 && relocate && matches!(case,"corrupt_padding"|"corrupt_bound"|"wrong_off"|"missing"){scene::fault(case)}
+                @@DONE@@
+                let expected=if mode=="F"{&full}else{&cut};
+                let k=if relocate && rep>0{['O','S','Z','Z','S','O'][rep-1]}else{'O'};
+                check_frame(&e,expected,k);
+                if rep>0{assert_eq!(state.trace,*expected)}else{assert!(state.trace.is_empty());}
+                assert_eq!((state.switches,state.uses,state.pages),(0,0,22));
+            };block();
+        }
+        if let Some(receipts)=bindings {
+            let data=std::fs::read_to_string("../expected_binding.csv").unwrap();
+            assert_eq!(std::str::from_utf8(&receipts).unwrap(),data.split_once('\n').unwrap().1);
+            println!("Binding receipts and physical calls match all 132 requested draws, plus separate warm and two initialization snapshots.");
+        }
+    }
+}
+fn main(){
+    let mut buf7=None;
+    let mut page=5;
+    let raw=std::fs::read("../../../../work/labcut/graphics/assets/atlas152/04.z").unwrap();
+    append_city(&mut Mesh::default(),true,&raw,Some(&mut |m|{
+        if page==7{
+            assert_eq!(m.scenery.len(),15);
+            assert_eq!(m.scenery[1].far,170763..379401);
+            assert_eq!(m.scenery[2].far,379401..565695);
+            let vertices:Vec<_>=m.vertices.iter().map(FacadeVertex::encode).collect();
+            let v=bytemuck::cast_slice(&vertices);let i=bytemuck::cast_slice(&m.indices);
+            assert_eq!((v.len(),gp219::crc(v)),(24000048,4167147352));
+            assert_eq!((i.len(),gp219::crc(i)),(5988504,749304532));
+            buf7=Some((buf(7,'v',v.to_vec()),buf(7,'i',i.to_vec())));
+        }
+        page+=1;
+    }));
+    let (vb,ib)=buf7.unwrap();
+    let tests=[
+        ("run",""),("legacy",""),("F",""),
+        ("mode","key =="),("option","key =="),("one","pts =="),("period","pts =="),("time","pts =="),
+        ("camera","pts =="),("nowarm","pts =="),("budget","SKYARC_MOBILE_BUDGET"),("atlas","ATLAS_REFERENCE"),
+        ("width","self.facade"),("bounds","assertion"),("hidden","source.scenery.iter()"),
+        ("generation","self.witness219"),("witness","self.witness219"),("short","assertion"),
+        ("changed_source","assertion"),("changed_vertex","assertion"),("other_storage","assertion"),
+        ("draw_order","assertion"),("extra","assertion"),("same_allocation","outside(src"),
+        ("owner","ptr::eq"),("duplicate","self.issued.is_none()"),("missing","missing D3 binding"),
+        ("wrong_off","assertion"),("corrupt_padding","copy[h"),("corrupt_bound","copy[t"),
+        ("upload","s.planar_encoded"),("planar","s.planar_encoded"),
+    ];
+    for (case,want) in tests {
+        for k in ["SKYARC_D3_RELOC","ATLAS_REFERENCE","ATLAS_DISTRICTS","ATLAS_CLAY"]{env::remove_var(k)}
+        env::set_var("SKYARC_LAB_GATE",if case=="F"||case=="mode"{"F"}else{"D3CUT"});
+        if case!="legacy" && case!="F"{env::set_var("SKYARC_D3_RELOC",if case=="option"{"bad"}else{"1"})}
+        env::set_var("SKYARC_MOBILE_BUDGET",if case=="budget"{"0"}else{"1"});
+        if case=="atlas"{env::set_var("ATLAS_REFERENCE","yes")}
+        let prev=std::panic::take_hook();
+        if !want.is_empty(){std::panic::set_hook(Box::new(|_|{}))}
+        let out=catch_unwind(AssertUnwindSafe(||review::one(case,&vb,&ib)));
+        std::panic::set_hook(prev);
+        scene::reset();
+        match out {
+            Ok(())=>{assert!(want.is_empty(),"accepted {case}");println!("{case} accepted")},
+            Err(msg)=>{
+                let error=msg.downcast_ref::<String>().map(String::as_str).or_else(||msg.downcast_ref::<&str>().copied()).unwrap_or("");
+                assert!(!want.is_empty() && error.contains(want),"wrong failure {case} {error}");
+                println!("{case} rejected");
+            }
+        }
+        assert_eq!(gp219::crc(unsafe{std::slice::from_raw_parts(ib.contents().cast::<u8>(),5988504)}),749304532);
+    }
+}

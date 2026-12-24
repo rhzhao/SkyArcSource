@@ -1,0 +1,11 @@
+--- F/clear_dusk.metal
++++ FTW/clear_dusk.metal
+@@ -5015,7 +5015,7 @@
+         if (((s_22.paint.w >= 38.0) && (s_22.paint.w <= 45.0)) || (material_1 == 64.0)) {
+             metal::float3 _e2387 = c_23;
+             metal::float3 _e2388 = n_27;
+-            metal::float3 _e2389 = wall_finish((material_1 == 64.0) ? 39.0 : s_22.paint.w, _e2387, p_72, _e2388, footprint_1, noise_tex, repeat_samp);
++            metal::float3 _e2389 = metal::float3(0.36, 0.36, 0.36);
+             metal::float3 _e2390 = n_27;
+             float _e2391 = vis_3;
+             metal::float3 _e2394 = c_23;

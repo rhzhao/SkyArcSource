@@ -1,0 +1,8 @@
+region,cut,tile,same_signed,different_signed,cut_only,tile_only,inside_same_signed,inside_different_signed,inside_cut_only,inside_tile_only,cut_peak,tile_peak,between_peak
+all,614,1123,591,0,23,532,191,0,19,280,64,64,27
+head,3,252,2,0,1,250,0,0,0,80,1,16,16
+focus,516,516,516,0,0,0,163,0,0,0,64,64,0
+tail,95,86,73,0,22,13,28,0,19,0,16,16,5
+before_page,0,5,0,0,0,5,0,0,0,0,0,1,1
+after_page,0,263,0,0,0,263,0,0,0,200,0,27,27
+none,0,1,0,0,0,1,0,0,0,0,0,1,1

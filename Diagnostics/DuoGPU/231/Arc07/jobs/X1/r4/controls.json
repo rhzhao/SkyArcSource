@@ -1,0 +1,40 @@
+{
+  "R3_control_depth_gap_ULP": {
+    "ndc_once": -8,
+    "ndc_steps": 71,
+    "raw64": 36,
+    "screen32": -8,
+    "snap64": 71
+  },
+  "i02": {
+    "cases": 216,
+    "mismatch": 0,
+    "points": 24,
+    "raw_coverage_rows": 213
+  },
+  "negative_controls": {
+    "CPU_branch_change_unchanged_neighbour_550_1460_509": [
+      "paving-other",
+      "metal-exact-33"
+    ],
+    "CPU_shifted_neighbour_558_242_708": [
+      "0701367a",
+      "07013679"
+    ],
+    "isolated_N_changes_550": 20,
+    "omit_front_550_1470_506": [
+      "0902826a",
+      "09028b4d"
+    ],
+    "same_foreground_different_runner_530_1333_431": [
+      "07022023",
+      "0702201d"
+    ]
+  },
+  "x550": {
+    "cases": 504,
+    "mismatch": 0,
+    "points": 56,
+    "raw_coverage_rows": 317
+  }
+}

@@ -1,0 +1,226 @@
+--- a/graphics/src/apple/geometry.rs
++++ b/graphics/src/apple/geometry.rs
+@@ -194,6 +194,13 @@
+         if self.witness219.is_some() { 4 } else { self.main_index_bytes219() }
+     }
+ 
++    #[cfg(all(test, target_os="macos"))]
++    pub(super) fn d3_main231(&self) -> &Buffer {
++        assert!(self.facade && self.len == 1497126 && self.index_type == MTLIndexType::UInt32);
++        assert!(self.witness219.is_none() && self.cuts219.is_none() && self.generation219 == 0);
++        &self.i
++    }
++
+     pub(super) fn main_index_bytes219(&self) -> u32 {
+         match self.index_type {
+             MTLIndexType::UInt16 => 2,
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -2511,6 +2511,7 @@
+ // Entire file is confined to a non-shipping, offline, unit-test copy.
+ #[cfg(all(test, target_os="macos"))]
+ pub(super) struct Lab231 {
++    pub index231: Option<D3Index231>,
+     mode: String,
+     capture: bool,
+     pub uses: usize,
+@@ -2526,11 +2527,12 @@
+     static LAB: std::cell::RefCell<Option<Lab231>> = const { std::cell::RefCell::new(None) };
+ }
+ #[cfg(all(test, target_os="macos"))]
+-pub(super) fn arm231(mode:&str,capture:bool) {
++pub(super) fn arm231(mode:&str,capture:bool,index231:Option<D3Index231>) {
++    assert!(index231.is_none() || (mode == "D3CUT" && capture));
+     assert!(matches!(mode,"F"|"D3CUT"|"TILE"|"HLP"|"P1A"|"P1B"));
+     LAB.with(|a|{
+         assert!(a.borrow().is_none());
+-        *a.borrow_mut()=Some(Lab231{mode:mode.to_string(),capture,uses:0,switches:0,pages:0,
++        *a.borrow_mut()=Some(Lab231{index231,mode:mode.to_string(),capture,uses:0,switches:0,pages:0,
+             frames:0,trace:Vec::with_capacity(1024),source:"",profile:0});
+     });
+ }
+@@ -2584,7 +2586,13 @@
+             let mut emit=|ix:Range<u32>| {
+                 if ix.is_empty(){return}
+                 assert!(ix.start%3==0 && ix.end%3==0 && ix.end<=m.len);
+-                m.draw(e,ix.clone());
++                if d3cut && page == 7 && ix.start == 379401 && r.index231.is_some() {
++                    assert!(r.capture && !alt);
++                    let ordinal = r.trace.len();
++                    r.index231.as_mut().unwrap().issue(m,e,&ix,ordinal);
++                } else {
++                    m.draw(e,ix.clone());
++                }
+                 if alt {r.uses+=1}
+                 if measured && r.capture { r.trace.push((page,ix.start,ix.end,m.main_index_bytes219(),alt)); }
+             };
+@@ -2614,3 +2622,105 @@
+         true
+     })
+ }
++
++// D3/R4. Reuse one dedicated shared allocation after every preceding command completed.
++// The original upload, all vertex data and all non-target draws remain untouched.
++#[cfg(all(test, target_os="macos"))]
++pub(super) struct D3Index231 {
++    original: Buffer,
++    vertex: Buffer,
++    scratch: Buffer,
++    rep: usize,
++    issued: Option<(bool, u64)>,
++}
++#[cfg(all(test, target_os="macos"))]
++impl D3Index231 {
++    const OFF: usize = 379401 * 4;
++    const SIZE: usize = 1497126 * 4;
++    const VERT: usize = 1000002 * 24;
++    const SEQ: [char; 6] = ['O','S','Z','Z','S','O'];
++
++    pub(super) fn new(d: &DeviceRef, m: &Geometry) -> Self {
++        Self {
++            original: m.d3_main231().clone(),
++            vertex: m.v.clone(),
++            scratch: super::render::shared(d, Self::SIZE as u64).expect("D3 shared scratch"),
++            rep: 0,
++            issued: None,
++        }
++    }
++    fn ptr(buf: &Buffer, n: usize) -> *mut u8 {
++        assert_eq!(buf.storage_mode(), MTLStorageMode::Shared);
++        assert_eq!(buf.length(), n as u64);
++        let p = buf.contents().cast::<u8>();
++        assert!(!p.is_null());
++        p
++    }
++    fn owner(&self, m: &Geometry) {
++        assert!(std::ptr::eq(&*self.original, &**m.d3_main231()));
++        assert!(std::ptr::eq(&*self.vertex, &*m.v));
++    }
++    fn arm(&self) -> char { Self::SEQ[self.rep - 1] }
++    pub(super) fn stage(&mut self, m: &Geometry, rep: usize) {
++        assert!(rep == self.rep + 1 && rep <= 6 && self.issued.is_none());
++        self.owner(m);
++        self.rep = rep;
++        let src = Self::ptr(&self.original, Self::SIZE);
++        let dst = Self::ptr(&self.scratch, Self::SIZE);
++        let vb = Self::ptr(&self.vertex, Self::VERT);
++        let outside = |p: *mut u8, n: usize| {
++            (p as usize).checked_add(n).unwrap() <= dst as usize
++                || (dst as usize).checked_add(Self::SIZE).unwrap() <= p as usize
++        };
++        assert!(outside(src, Self::SIZE) && outside(vb, Self::VERT));
++        let z = self.arm() == 'Z';
++        let (head, tail) = if z { (Self::SIZE-Self::OFF, 0) } else { (0, Self::OFF) };
++        // SAFETY: shared immutable source, fresh nonaliasing destination, exact sizes
++        // checked above. Prior user waited for completion. Both parts are initialized.
++        unsafe {
++            std::ptr::copy_nonoverlapping(src, dst.add(head), Self::OFF);
++            std::ptr::copy_nonoverlapping(src.add(Self::OFF), dst.add(tail), Self::SIZE-Self::OFF);
++        }
++        self.check_bytes();
++    }
++    fn check_bytes(&self) -> [u32; 4] {
++        use super::gp219::crc;
++        let n = Self::SIZE - Self::OFF;
++        // SAFETY: only called after full initialization and outside in-flight work.
++        let (src, copy, v) = unsafe {
++            (std::slice::from_raw_parts(Self::ptr(&self.original, Self::SIZE), Self::SIZE),
++             std::slice::from_raw_parts(Self::ptr(&self.scratch, Self::SIZE), Self::SIZE),
++             std::slice::from_raw_parts(Self::ptr(&self.vertex, Self::VERT), Self::VERT))
++        };
++        let z = self.arm() == 'Z';
++        let (h, t) = if z { (n, 0) } else { (0, Self::OFF) };
++        assert!(copy[h..h+Self::OFF] == src[..Self::OFF]);
++        assert!(copy[t..t+n] == src[Self::OFF..]);
++        let sums = [crc(src), crc(&src[Self::OFF..]), crc(copy), crc(v)];
++        assert_eq!(sums, [749304532, 1680489433, if z { 3502568216 } else { 749304532 }, 4167147352]);
++        sums
++    }
++    fn issue(&mut self, m: &Geometry, e: &Encoder, ix: &Range<u32>, ordinal: usize) {
++        assert!(self.issued.is_none() && ordinal == 8 && *ix == (379401..1497126));
++        self.owner(m);
++        let use_copy = self.arm() != 'O';
++        let index = if use_copy { &self.scratch } else { m.d3_main231() };
++        let offset = if self.arm() == 'Z' { 0 } else { Self::OFF as u64 };
++        assert_eq!(ix.len(), 1117725);
++        assert!(offset + ix.len() as u64 * 4 <= index.length() && offset % 4 == 0);
++        e.set_vertex_buffer(0, Some(&m.v), 0);
++        e.draw_indexed_primitives(MTLPrimitiveType::Triangle, ix.len() as u64,
++            MTLIndexType::UInt32, index, offset);
++        super::v3::observe_draw(m, 4, ix);
++        self.issued = Some((std::ptr::eq(&**index, &*self.scratch), offset));
++    }
++    pub(super) fn finish(&mut self, m: &Geometry, rep: usize, out: &mut impl std::io::Write) {
++        self.owner(m);
++        assert_eq!(self.rep, rep);
++        let arm = self.arm();
++        let (copy, off) = self.issued.take().expect("missing D3 binding");
++        assert_eq!((copy,off), (arm!='O', if arm=='Z' {0} else {1517604}));
++        let [src, suffix, scratch, vb] = self.check_bytes();
++        writeln!(out,"490,{rep},{arm},7,8,379401,1497126,1117725,4,{},0,{off},5988504,{src},{suffix},{scratch},{vb}",u8::from(copy)).unwrap();
++    }
++}
+--- a/graphics/src/apple/review.rs
++++ b/graphics/src/apple/review.rs
+@@ -830,12 +830,25 @@
+     let mut log=fs::File::create(dir.join("observed.csv")).unwrap();
+     writeln!(log,"serial,t,rep,role,library,origin,sha,rt,planar,uploads,charged,eye_x,eye_y,eye_z,px,py,pz,cpu_ms,gpu_start,gpu_end,gpu_ms").unwrap();
+     let mode=env::var("SKYARC_LAB_GATE").unwrap_or_else(|_|String::from("F"));
++    let relocate = match env::var_os("SKYARC_D3_RELOC") {
++        None => false,
++        Some(key) => {
++            assert!(key == "1" && mode == "D3CUT");
++            assert!(env::var("SKYARC_MOBILE_BUDGET").as_deref() == Ok("1"));
++            true
++        }
++    };
+     if mode == "D3CUT" {
+-        assert!(pts == [490] && period == 0 && warm == 1 && reps == 1 && capture);
++        assert!(pts == [490] && period == 0 && warm == 1 && reps == (if relocate {6} else {1}) && capture);
+         assert!(env::var_os("SKYARC_MOBILE_BUDGET").is_some());
+         assert!(["ATLAS_REFERENCE", "ATLAS_DISTRICTS", "ATLAS_CLAY"]
+             .iter().all(|k| env::var_os(k).is_none()));
+     }
++    let mut bindings = relocate.then(|| {
++        let mut f = fs::File::create_new(dir.join("d3binding.csv")).unwrap();
++        writeln!(f,"serial,rep,arm,page,draw0,first_index,end_index,index_count,index_bytes,copy,vb_offset,ib_offset,staged_bytes,ib_crc32,rear_crc32,scratch_crc32,vb_crc32").unwrap();
++        f
++    });
+     let mut enc=std::io::BufWriter::new(fs::File::create(dir.join("draws.csv")).unwrap());
+     writeln!(enc,"serial,rep,page,first_index,end_index,index_bytes,alternate").unwrap();
+     let mut active=fs::File::create(dir.join("routes.csv")).unwrap();
+@@ -859,9 +872,15 @@
+             let pose=nora::fly(&mut flight,t);
+             let (eye,vp)=nora::camera(pose,2853./2007.);
+             let v=View{eye,vp,pose:flight.sample(),camera:0,period,quality:1,preview:false,map:false,rays:true};
++            let mut job: Option<super::scene::D3Index231> = None;
+             for rep in 0..(warm+reps) {
+                 objc::rc::autoreleasepool(||{
+-                    super::scene::arm231(&mode,capture && rep>=warm);
++                    if relocate && rep >= warm {
++                        let page = &s.v3_city()[7];
++                        if rep == warm { job = Some(super::scene::D3Index231::new(&d, page)); }
++                        job.as_mut().unwrap().stage(page, rep);
++                    }
++                    super::scene::arm231(&mode,capture && rep>=warm,job.take());
+                     let begin=Instant::now();
+                     let cmd=q.new_command_buffer();
+                     s.encode(&d,cmd,&targets,&v,Some(&flight),true);
+@@ -876,7 +895,16 @@
+                         assert_eq!(id, 2);
+                         assert_eq!(lab::lib_sha(id), "d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378");
+                     }
+-                    let state=super::scene::retire231();
++                    let mut state=super::scene::retire231();
++                    if relocate && rep >= warm {
++                        assert!(state.trace.len()==22 && state.pages==22 && state.uses==0 && state.switches==0);
++                        assert!(s.planar_encoded && s.uploaded() == (0,0));
++                        let mut done = state.index231.take().unwrap();
++                        done.finish(&s.v3_city()[7], rep, bindings.as_mut().unwrap());
++                        job = Some(done);
++                    } else {
++                        assert!(state.index231.is_none());
++                    }
+                     assert_eq!(state.frames,1);
+                     if state.profile!=0 {assert_eq!(state.profile,id);}
+                     let key=if state.profile==0 {lab::lib_sha(id)} else {state.source};

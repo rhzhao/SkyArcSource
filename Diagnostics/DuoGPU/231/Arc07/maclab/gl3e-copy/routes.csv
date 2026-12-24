@@ -1,0 +1,11 @@
+serial,rep,role,mode,library,shader,pages,active_draws,switches
+211,0,warm,GLASS,2,eb2e30ffa04cbe3bec0096cbfd7e132941e75dad4e48cff28e636e99e5c48ee1,22,51,0
+211,1,read,GLASS,2,eb2e30ffa04cbe3bec0096cbfd7e132941e75dad4e48cff28e636e99e5c48ee1,22,51,0
+325,0,warm,GLASS,2,eb2e30ffa04cbe3bec0096cbfd7e132941e75dad4e48cff28e636e99e5c48ee1,22,36,0
+325,1,read,GLASS,2,eb2e30ffa04cbe3bec0096cbfd7e132941e75dad4e48cff28e636e99e5c48ee1,22,36,0
+490,0,warm,GLASS,2,eb2e30ffa04cbe3bec0096cbfd7e132941e75dad4e48cff28e636e99e5c48ee1,22,21,0
+490,1,read,GLASS,2,eb2e30ffa04cbe3bec0096cbfd7e132941e75dad4e48cff28e636e99e5c48ee1,22,21,0
+565,0,warm,GLASS,2,eb2e30ffa04cbe3bec0096cbfd7e132941e75dad4e48cff28e636e99e5c48ee1,22,21,0
+565,1,read,GLASS,2,eb2e30ffa04cbe3bec0096cbfd7e132941e75dad4e48cff28e636e99e5c48ee1,22,21,0
+610,0,warm,GLASS,2,eb2e30ffa04cbe3bec0096cbfd7e132941e75dad4e48cff28e636e99e5c48ee1,22,24,0
+610,1,read,GLASS,2,eb2e30ffa04cbe3bec0096cbfd7e132941e75dad4e48cff28e636e99e5c48ee1,22,24,0

@@ -1,0 +1,263 @@
+{
+  "status": "PASS",
+  "emit": {
+    "inputs": {
+      "daylight": "d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378",
+      "clear_dusk": "01fbce1ec3ab591e1ca28dbb06c6e46411f6638687c8a4c2bae5d0ae5bff2fdc"
+    },
+    "outputs": {
+      "n02_null-daylight": {
+        "metal_sha256": "791244544665d7e51a6bc0e7bc0297ed5e3f39a9d92f39b2c0bd4cb1a92eeb3f",
+        "diff_file": "n02_null-daylight.diff",
+        "diff_sha256": "306dea59ac10d66454b7269506df1de221e12f7e7ec1cb0de857966d62e71855",
+        "added_lines": 75,
+        "removed_lines": 1
+      },
+      "n02-daylight": {
+        "metal_sha256": "15c6ab822163a52415913089b38a3466ad6ae74f7056ea95c6d6a02a1f1cc490",
+        "diff_file": "n02-daylight.diff",
+        "diff_sha256": "7d5ba69399a8a466164ed8ba337a9b8d967fb60c6de1229e8ab80fc746a406cf",
+        "added_lines": 75,
+        "removed_lines": 1
+      },
+      "n02_null-clear_dusk": {
+        "metal_sha256": "5858d2b76fb41f74a5330992fb5440ac716656dcb7bb2c461677f9597669a92c",
+        "diff_file": "n02_null-clear_dusk.diff",
+        "diff_sha256": "77bcea4b96cd7c55730513bb13d782b3413cf10e0338ecf7dead82def2804b4d",
+        "added_lines": 75,
+        "removed_lines": 1
+      },
+      "n02-clear_dusk": {
+        "metal_sha256": "0367a79d4d5192fc8adc484288ec1ba897c1f3670d3211a6d615d048d0f65505",
+        "diff_file": "n02-clear_dusk.diff",
+        "diff_sha256": "f4927478ed686220f158a680e614525f3a11b775221e2aca23c1e09898eabca7",
+        "added_lines": 75,
+        "removed_lines": 1
+      }
+    }
+  },
+  "wall_27_case_audit": {
+    "core_27_cases": 27,
+    "regimes_per_case": 3,
+    "total_f_vs_n02_checks": 81,
+    "exact_0ulp_matches": 81,
+    "rint_corrupt_diverging_cases_out_of_27": 16,
+    "ulp_branch_flips": [
+      {
+        "nominal": 38,
+        "ulp_offset": -1,
+        "actual": "37.999996185302734",
+        "bits": "4217ffff",
+        "nom_branch": "WallFinish:Masonry38",
+        "actual_branch": "DistrictPaving:None"
+      },
+      {
+        "nominal": 38,
+        "ulp_offset": 1,
+        "actual": "38.000003814697266",
+        "bits": "42180001",
+        "nom_branch": "WallFinish:Masonry38",
+        "actual_branch": "WallFinish:MasonryDefault"
+      },
+      {
+        "nominal": 39,
+        "ulp_offset": -1,
+        "actual": "38.999996185302734",
+        "bits": "421bffff",
+        "nom_branch": "WallFinish:Masonry39",
+        "actual_branch": "WallFinish:MasonryDefault"
+      },
+      {
+        "nominal": 39,
+        "ulp_offset": 1,
+        "actual": "39.000003814697266",
+        "bits": "421c0001",
+        "nom_branch": "WallFinish:Masonry39",
+        "actual_branch": "WallFinish:MasonryDefault"
+      },
+      {
+        "nominal": 40,
+        "ulp_offset": -1,
+        "actual": "39.999996185302734",
+        "bits": "421fffff",
+        "nom_branch": "WallFinish:Masonry40",
+        "actual_branch": "WallFinish:MasonryDefault"
+      },
+      {
+        "nominal": 40,
+        "ulp_offset": 1,
+        "actual": "40.000003814697266",
+        "bits": "42200001",
+        "nom_branch": "WallFinish:Masonry40",
+        "actual_branch": "WallFinish:MasonryDefault"
+      },
+      {
+        "nominal": 41,
+        "ulp_offset": -1,
+        "actual": "40.999996185302734",
+        "bits": "4223ffff",
+        "nom_branch": "WallFinish:Masonry41",
+        "actual_branch": "WallFinish:MasonryDefault"
+      },
+      {
+        "nominal": 41,
+        "ulp_offset": 1,
+        "actual": "41.000003814697266",
+        "bits": "42240001",
+        "nom_branch": "WallFinish:Masonry41",
+        "actual_branch": "WallFinish:MasonryDefault"
+      },
+      {
+        "nominal": 42,
+        "ulp_offset": -1,
+        "actual": "41.999996185302734",
+        "bits": "4227ffff",
+        "nom_branch": "WallFinish:Fins42",
+        "actual_branch": "WallFinish:MasonryDefault"
+      },
+      {
+        "nominal": 42,
+        "ulp_offset": 1,
+        "actual": "42.000003814697266",
+        "bits": "42280001",
+        "nom_branch": "WallFinish:Fins42",
+        "actual_branch": "WallFinish:MasonryDefault"
+      },
+      {
+        "nominal": 43,
+        "ulp_offset": -1,
+        "actual": "42.999996185302734",
+        "bits": "422bffff",
+        "nom_branch": "WallFinish:Wood43",
+        "actual_branch": "WallFinish:MasonryDefault"
+      },
+      {
+        "nominal": 43,
+        "ulp_offset": 1,
+        "actual": "43.000003814697266",
+        "bits": "422c0001",
+        "nom_branch": "WallFinish:Wood43",
+        "actual_branch": "WallFinish:MasonryDefault"
+      },
+      {
+        "nominal": 44,
+        "ulp_offset": -1,
+        "actual": "43.999996185302734",
+        "bits": "422fffff",
+        "nom_branch": "WallFinish:Wood44",
+        "actual_branch": "WallFinish:MasonryDefault"
+      },
+      {
+        "nominal": 44,
+        "ulp_offset": 1,
+        "actual": "44.000003814697266",
+        "bits": "42300001",
+        "nom_branch": "WallFinish:Wood44",
+        "actual_branch": "WallFinish:MasonryDefault"
+      },
+      {
+        "nominal": 45,
+        "ulp_offset": -1,
+        "actual": "44.999996185302734",
+        "bits": "4233ffff",
+        "nom_branch": "WallFinish:Metal45",
+        "actual_branch": "WallFinish:MasonryDefault"
+      },
+      {
+        "nominal": 45,
+        "ulp_offset": 1,
+        "actual": "45.000003814697266",
+        "bits": "42340001",
+        "nom_branch": "WallFinish:Metal45",
+        "actual_branch": "DistrictPaving:None"
+      }
+    ],
+    "extended_boundary_cases": [
+      {
+        "label": "below_38_half",
+        "val": "37.5",
+        "bits": "42160000",
+        "rint": 38.0,
+        "entered_wall": false,
+        "outer_branch": "DistrictPaving",
+        "sub_branch": "None",
+        "n02_bit_exact": true
+      },
+      {
+        "label": "above_45_half",
+        "val": "45.5",
+        "bits": "42360000",
+        "rint": 46.0,
+        "entered_wall": false,
+        "outer_branch": "DistrictPaving",
+        "sub_branch": "None",
+        "n02_bit_exact": true
+      },
+      {
+        "label": "rint_even_63.5",
+        "val": "63.5",
+        "bits": "427e0000",
+        "rint": 64.0,
+        "entered_wall": true,
+        "outer_branch": "WallFinish",
+        "sub_branch": "Masonry39",
+        "n02_bit_exact": true
+      },
+      {
+        "label": "rint_even_64.5",
+        "val": "64.5",
+        "bits": "42810000",
+        "rint": 64.0,
+        "entered_wall": true,
+        "outer_branch": "WallFinish",
+        "sub_branch": "Masonry39",
+        "n02_bit_exact": true
+      },
+      {
+        "label": "neg_zero",
+        "val": "-0.0",
+        "bits": "80000000",
+        "rint": 0.0,
+        "entered_wall": false,
+        "outer_branch": "DistrictPaving",
+        "sub_branch": "None",
+        "n02_bit_exact": true
+      },
+      {
+        "label": "mid_39.5",
+        "val": "39.5",
+        "bits": "421e0000",
+        "rint": 40.0,
+        "entered_wall": true,
+        "outer_branch": "WallFinish",
+        "sub_branch": "MasonryDefault",
+        "n02_bit_exact": true
+      }
+    ]
+  },
+  "negative_controls": {
+    "empty_src": "REJECTED: src must be a non-empty string",
+    "non_str_src": "REJECTED: src must be a non-empty string",
+    "empty_lib": "REJECTED: invalid library name (must be bare name without extension): ''",
+    "dot_metal_suffix": "REJECTED: invalid library name (must be bare name without extension): 'daylight.metal'",
+    "unknown_lib": "REJECTED: unsupported library: 'apple'",
+    "unknown_arm": "REJECTED: unknown arm: 'E4'; expected one of ['N02', 'N02_NULL']",
+    "cross_lib_day_to_dusk": "REJECTED: SHA-256 mismatch for lib='clear_dusk': got d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378, expected frozen B F 01fbce1ec3ab591e1ca28dbb06c6e46411f6638687c8a4c2bae5d0ae5bff2fdc",
+    "cross_lib_dusk_to_day": "REJECTED: SHA-256 mismatch for lib='daylight': got 01fbce1ec3ab591e1ca28dbb06c6e46411f6638687c8a4c2bae5d0ae5bff2fdc, expected frozen B F d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378",
+    "truncated_daylight": "REJECTED: SHA-256 mismatch for lib='daylight': got 549a5bd2909a22526c4a6b3eb3696e5baa8a55cd0221098dd3b2105af5e35387, expected frozen B F d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378",
+    "truncated_clear_dusk": "REJECTED: SHA-256 mismatch for lib='clear_dusk': got b18a5f01b9f53d9e74038bc939d6a04c556f1b5d600914d41409ff11b4c80c40, expected frozen B F 01fbce1ec3ab591e1ca28dbb06c6e46411f6638687c8a4c2bae5d0ae5bff2fdc",
+    "mutated_e290_src": "REJECTED: SHA-256 mismatch for lib='daylight': got a2512bc193faf0203347427152aa7740f823db6d8b98e603506cb752c0a3c2bc, expected frozen B F d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378",
+    "double_apply_daylight": "REJECTED: SHA-256 mismatch for lib='daylight': got 15c6ab822163a52415913089b38a3466ad6ae74f7056ea95c6d6a02a1f1cc490, expected frozen B F d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378",
+    "passthrough_hardware_nocturnal_night": "BYTE_IDENTICAL",
+    "invariants_daylight_N02_NULL": "PASS",
+    "invariants_daylight_N02": "PASS",
+    "invariants_clear_dusk_N02_NULL": "PASS",
+    "invariants_clear_dusk_N02": "PASS",
+    "forbid_mix_S12_clarity_skip": "CAUGHT: S12 clarity zero-weight gate mixed into wall_finish_n02",
+    "forbid_mix_hoist_e287": "CAUGHT: _e287 moved ahead of _e275 (violates single-variable rule)",
+    "forbid_mix_rint_inside_wall": "CAUGHT: rint() introduced inside wall_finish_n02",
+    "forbid_touch_landscape_6296": "CAUGHT: landscape:6296 wall_finish call altered",
+    "forbid_mix_FC_bed": "CAUGHT: forbidden edit detected in float bed(",
+    "forbid_mix_S11_facade_glass": "CAUGHT: forbidden edit detected in metal::float3 facade_glass("
+  }
+}

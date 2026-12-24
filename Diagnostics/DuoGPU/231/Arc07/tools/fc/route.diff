@@ -1,0 +1,130 @@
+--- a/graphics/src/apple/pipeline.rs
++++ b/graphics/src/apple/pipeline.rs
+@@ -465,29 +465,26 @@
+ type Extra231=(&'static str,u8,&'static str,Pipe);
+ #[cfg(all(test,target_os="macos"))]
+ fn extra231(d:&DeviceRef,base:&LibraryRef,src:&str,rt:bool)->Result<Option<Extra231>,String>{
+-    if !rt {return Ok(None)}
+-    let mode = std::env::var("SKYARC_LAB_GATE").unwrap_or_default();
+-    if !matches!(mode.as_str(),"HLP"|"P1A"|"P1B"){return Ok(None)}
+-    let hlp=mode=="HLP";
+-    let (text,hex,profile) = match (src,hlp) {
+-        (include_str!("bench219/F/daylight.metal"),true)=>(include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/tools/hlp/r1/daylight-HLP.metal"),"8930effa3139f5f19d2264b027fdac6067609f941b74162e9f79d376d38220cd",2),
+-        (include_str!("bench219/F/daylight.metal"),false)=>(include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/B2/constants/out/daylight-FC.metal"),"914437cd3538e7bb5aee2cc26c630b0fbe52f625ae43b7a99eaebb14aa9f671b",2),
+-        (include_str!("bench219/F/clear_dusk.metal"),true)=>(include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/tools/hlp/r1/clear_dusk-HLP.metal"),"a855916db1230c67624ef4bb60809a3a1b58c1a171fb5257118693e53c6e736a",3),
+-        (include_str!("bench219/F/clear_dusk.metal"),false)=>(include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/B2/constants/out/clear_dusk-FC.metal"),"647bd0316c6222b1cc05c248db60f87a2807369c4f15a4b055c42692e0fa8122",3),
+-
+-        _=>return Ok(None)
++    let mode=std::env::var("SKYARC_LAB_GATE").unwrap_or_default();
++    if !rt || src!=include_str!("bench219/F/daylight.metal") || mode=="F" {return Ok(None)}
++    assert_eq!(mode,"P1B");
++    let choice=std::env::var("SKYARC_CONTROL").unwrap();
++    let (text,hex)=match choice.as_str(){
++        "COPY"=>(include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/B2/constants/out/daylight-COPY.metal"),"c7936985311d93a2e7b0225182dc19ceb8e8a92fd40e2dd53787f05858368120"),
++        "TRUE"=>(include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/B2/constants/out/daylight-TRUE.metal"),"cf33e9040ab6cea00651b1dd6be87f52008e363b8b34e84679cd2173ce4543ac"),
++        "FC"=>(include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/B2/constants/out/daylight-FC.metal"),"914437cd3538e7bb5aee2cc26c630b0fbe52f625ae43b7a99eaebb14aa9f671b"),
++        _=>panic!("unexpected route")
+     };
+-    let now=std::time::Instant::now();
+-    let lib=d.new_library_with_source(text,&CompileOptions::new())?;
+-    let keeper=(!hlp).then(||{
++    let fc=choice=="FC";
++    let keeper=fc.then(||{
+         let values=FunctionConstantValues::new();
+         let keep=true;
+         values.set_constant_value_at_index((&keep as *const bool).cast(), MTLDataType::Bool,231);
+         values
+     });
+-    let name=if hlp{"facade_fs"}else{"n01_facade_fs"};
++    let name="n01_facade_fs";
++    let lib=d.new_library_with_source(text,&CompileOptions::new())?;
+     let ps=make231(&lib,keeper,d,base,"facade_vs",name,false,false)?;
+-    let tag=if hlp{"HLP"}else{"FC"};
+-    eprintln!("LAB_LINK,{mode},{profile},{hex},{name},{}",now.elapsed().as_micros());
+-    Ok(Some((tag,profile,hex,ps)))
+-}
++    eprintln!("LAB_LINK,{mode},2,{hex},{name},{choice},{}",if fc {"231:bool:true"}else{"none"});
++    Ok(Some(("NEUTRAL",2,hex,ps)))
++}
+--- a/graphics/src/apple/geometry.rs
++++ b/graphics/src/apple/geometry.rs
+@@ -88,6 +88,8 @@
+     pub scenery: Vec<Tile>,
+     pub above_water: MirrorFlags,
+     pub facade: bool,
++    #[cfg(all(test,target_os="macos"))]
++    pub(super) packed231: (usize,usize,u32,u32),
+     // Owned by the same immutable GPU upload. No detached or reusable cache.
+     generation219: u64,
+     witness219: Option<Buffer>,
+@@ -141,6 +143,19 @@
+             Box::new(([v.contents() as usize, i.contents() as usize, witness.contents() as usize], table))
+         });
+         Ok(Self {
++            #[cfg(all(test,target_os="macos"))]
++            packed231: if facade {
++                // Read the immutable initialized upload, including its actual packed index width.
++                let nb=if index_type==MTLIndexType::UInt16 {2}else{4};
++                assert_eq!(v.length() as usize,24*count);
++                assert!(count>0 && !m.indices.is_empty());
++                assert_eq!(i.length() as usize,nb*m.indices.len());
++                assert!(!v.contents().is_null() && !i.contents().is_null());
++                let vert=unsafe { std::slice::from_raw_parts(v.contents().cast::<u8>(),count*24) };
++                let idx=unsafe {std::slice::from_raw_parts(i.contents().cast::<u8>(),nb*m.indices.len())};
++                (count,vert.chunks_exact(24).filter(|row|row[15]==31).count(),
++                    super::gp219::crc(vert),super::gp219::crc(idx))
++            }else{(0,0,0,0)},
+             gp219_input,
+             gp219_packed: [v.length(),gp_v as u64,i.length(),gp_i as u64,
+                 if index_type==MTLIndexType::UInt16 {2} else {4},facade as u64],
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -2527,7 +2527,7 @@
+ }
+ #[cfg(all(test, target_os="macos"))]
+ pub(super) fn arm231(mode:&str,capture:bool) {
+-    assert!(matches!(mode,"F"|"TILE"|"HLP"|"P1A"|"P1B"));
++    assert!(matches!(mode,"F"|"P1B"));
+     LAB.with(|a|{
+         assert!(a.borrow().is_none());
+         *a.borrow_mut()=Some(Lab231{mode:mode.to_string(),capture,uses:0,switches:0,pages:0,
+@@ -2546,10 +2546,10 @@
+         if measured {assert_eq!(r.frames,0); r.frames+=1;}
+         // First-use initialization uses the same PSO, but no initialization sample enters the trace.
+         if !measured {assert_eq!(r.frames,0);}
+-        let extra=matches!(r.mode.as_str(),"HLP"|"P1A"|"P1B");
++        let extra=r.mode=="P1B";
+         assert_eq!(extra,pipes.option231.is_some());
+         if let Some((tag,lib,src,_))=pipes.option231.as_ref(){
+-            assert_eq!(*tag, if r.mode=="HLP" {"HLP"} else {"FC"});
++            assert_eq!(*tag, "NEUTRAL");
+             r.source=src;r.profile=*lib;
+         }
+         let mut prev=None;
+@@ -2559,19 +2559,18 @@
+                 e.set_render_pipeline_state(town);
+                 subset(m,e,&m.scenery,&select);continue
+             }
+-            let alt=match r.mode.as_str() {
+-                "P1A"=>(13..=17).contains(&page),
+-                "P1B"=>page!=19,
+-                "HLP"=>true,
+-                "F"|"TILE"=>false,
+-                _=>unreachable!(),
+-            };
++            let (nv,n31,vc,ic)=m.packed231;
++            assert!(nv>0);
++            let alt=extra && n31==0;
++            if measured && r.capture {
++                eprintln!("LAB_ROUTE,{page},{nv},{n31},{vc},{ic},{},{},{}",m.len,m.main_index_bytes219(),u8::from(alt));
++            }
+             r.pages+=1;
+             if prev.is_some_and(|v|v!=alt){r.switches+=1;}
+             prev=Some(alt);
+             let chosen=if alt {&pipes.option231.as_ref().unwrap().3} else {&pipes.facade};
+             e.set_render_pipeline_state(chosen);
+-            let split=r.mode=="TILE";
++            let split=false;
+             let mut emit=|ix:Range<u32>| {
+                 if ix.is_empty(){return}
+                 assert!(ix.start%3==0 && ix.end%3==0 && ix.end<=m.len);

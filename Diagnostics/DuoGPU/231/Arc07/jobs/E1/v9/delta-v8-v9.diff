@@ -1,0 +1,406 @@
+--- a/chronology232.py
++++ b/chronology232.py
+@@ -8,13 +8,15 @@
+ US=1_000_000
+ COOLDOWN=180*US
+ CLOCKS=('submit','gpu_start','gpu_end')
+-SIMILAR_TICKS=100   # 1 microsecond
++SIMILAR_TICKS=10000 # 100 microseconds at 10 ns per tick
++SPEC_LAG_US=US      # bounded spec-to-debit delay, independent of 180 s cooldown
+ REPEAT_PERCENT=90   # exclusion screen, never an authentication test
+ 
+ def require(value, message):
+     if not value:raise ValueError(message)
+ 
+ def stamp(row):
++    require(type(row) is dict,'Missing controller timestamp record')
+     text=row.get('at')
+     require(type(text) is str and re.fullmatch(
+         r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'
+@@ -26,7 +28,7 @@
+ 
+ def end_time(ended):
+     marker=stamp(ended)
+-    ep=ended['epoch']
++    ep=ended.get('epoch')
+     require(type(ep) in (int,float) and math.isfinite(ep) and ep>0,'Missing end marker')
+     exact=Decimal(str(ep))*US
+     # Controller records the truncated millisecond marker before time.time().
+@@ -40,7 +42,7 @@
+     return dict(before_us=b,launch_us=s,ended_us=end,marker_us=e,after_us=a)
+ 
+ def ticks(text):
+-    require(re.fullmatch(r'-?\d{1,12}\.\d{8}',text),'Noncanonical device timestamp')
++    require(type(text) is str and re.fullmatch(r'-?\d{1,12}\.\d{8}',text),'Noncanonical device timestamp')
+     return int(Decimal(text)*TICKS)
+ 
+ def signature(xs):
+@@ -49,17 +51,37 @@
+ def telemetry(rows,selected,wall):
+     submit=[]; start=[]; finish=[]; displayed=[]
+     drops={scope:dict(skips=0,retried_serials=[],undisplayed_serials=[]) for scope in ('all','lead','formal','captured')}
+-    for row in rows:
++    previous_t=None
++    previous_display=0
++    require(type(rows) in (list,tuple) and len(rows)>0,'Missing frame records')
++    for expected,row in enumerate(rows,1):
++        require(type(row) is dict and row.get('serial')==str(expected),'Missing or reordered frame serial')
++        require(all(type(row.get(key)) is str and row[key] for key in
++                    ('submit_s','gpu_start_s','gpu_end_s','present_s','skips','t','displayed','present_seen')),
++                'Missing frame timestamp or drawable field')
++        require(re.fullmatch(r'-?[0-9]{1,12}\.[0-9]{1,12}',row['t']),'Missing or malformed frame time')
++        frame_time=Decimal(row['t'])
++        require(previous_t is None or frame_time>previous_t,'Reordered frame time')
++        previous_t=frame_time
+         serial=int(row['serial'])
+         submit.append(ticks(row['submit_s']))
+         start.append(ticks(row['gpu_start_s']))
+         finish.append(ticks(row['gpu_end_s']))
+         displayed.append(ticks(row['present_s']))
++        require(0<submit[-1]<=start[-1]<finish[-1] and
++                (expected==1 or (submit[-2]<submit[-1] and start[-2]<start[-1] and finish[-2]<finish[-1])),
++                'Reordered submit or GPU time')
++        show=displayed[-1]
++        require(show in (-TICKS,0) or (show>=finish[-1] and show>previous_display),
++                'Reordered presentation time')
++        require(row['displayed']==str(int(show>0)) and row['present_seen']==str(int(show!=-TICKS)),
++                'Missing or inconsistent display marker')
++        if show>0:previous_display=show
+         require(re.fullmatch(r'0|[1-9][0-9]{0,9}',row['skips']),'Invalid drawable counter')
+         skip=int(row['skips'])
+         require(0<=skip<=0xffffffff,'Invalid drawable counter')
+         failed=displayed[-1]<=0 or row['displayed']!='1' or row['present_seen']!='1'
+-        groups=['all','lead' if Decimal(row['t'])<0 else 'formal']
++        groups=['all','lead' if frame_time<0 else 'formal']
+         if serial in selected:groups.append('captured')
+         for group in groups:
+             summary=drops[group]
+@@ -85,6 +107,7 @@
+     results=[]
+     for i,j in combinations(range(len(clocks)),2):
+         matches={}
++        fine={}
+         for clock in CLOCKS:
+             left,right=(clocks[k]['device'][clock]['intervals_ticks'] for k in (i,j))
+             require(min(len(left),len(right))>0 and all(type(t) is int for t in left+right),
+@@ -92,9 +115,25 @@
+             count=sum(abs(a-b)<=SIMILAR_TICKS for a,b in zip(left,right))
+             n=min(len(left),len(right))
+             matches[clock]=[count,n]
++            fine[clock]=[sum(abs(a-b)<=100 for a,b in zip(left,right)),n]
+             require(count*100<REPEAT_PERCENT*n,
+                     f'Near-repeated {clock} intervals at {i},{j}: {count}/{n}')
+-        results.append(dict(left=i,right=j,within_1us=matches))
++        # A row-local shift applied to all three streams keeps the duration
++        # unchanged. Check this invariant separately from interval similarity.
++        def durations(device):
++            start,end=device['gpu_start'],device['gpu_end']
++            a,b=start['intervals_ticks'],end['intervals_ticks']
++            require(len(a)==len(b),'Missing GPU intervals')
++            out=[end['first_tick']-start['first_tick']]
++            for x,y in zip(a,b):out.append(out[-1]+y-x)
++            return out
++        a,b=(durations(clocks[k]['device']) for k in (i,j))
++        length=min(len(a),len(b))
++        exact=sum(x==y for x,y in zip(a,b))
++        require(exact*100<REPEAT_PERCENT*length,
++                f'Reused GPU durations at {i},{j}: {exact}/{length}')
++        results.append(dict(left=i,right=j,within_1us=fine,within_100us=matches,
++                            gpu_duration_equal=[exact,length]))
+     return results
+ 
+ def ordered(runs):
+@@ -107,6 +146,8 @@
+                     'Reused '+clock+' '+key)
+     # Also reject detached interval summaries if ordered() is invoked directly.
+     for item in clocks:
++        sizes={len(item['device'][name]['intervals_ticks']) for name in CLOCKS}
++        require(len(sizes)==1 and 0 not in sizes,'Incomplete three-clock vectors')
+         for name in CLOCKS:
+             stream=item['device'][name]
+             times=[stream['first_tick']]
+@@ -206,5 +247,15 @@
+     require(wall['launch_us']<=window['at_us']<wall['marker_us'] and
+             wall['marker_us']==window['marker_us'] and wall['ended_us']==window['ended_us'],
+             'Debit outside controller window or different end')
++    # Compare against every immediately adjacent ledger item even when it is
++    # excluded from the pair, aborted, or reserved for some other purpose.
++    if index:
++        prior=summary['windows'][index-1]
++        require(wall['before_us']>prior['ended_us'] and wall['launch_us']>prior['ended_us'],
++                'Controller preflight overlaps previous launch')
++    if index+1<len(entries):
++        following=summary['windows'][index+1]
++        require(wall['after_us']<following['at_us'],'Controller readback overlaps next launch')
++    require(0<=window['at_us']-wall['launch_us']<=SPEC_LAG_US,'Stale spec relative to launch debit')
+     return dict(**window,spec_sha256=item['spec'],snapshot_sha256=item['snapshot_sha256'],
+                 prefix_sha256=seal(entries[:index+1]))
+--- a/collect232.py
++++ b/collect232.py
+@@ -12,8 +12,8 @@
+ 
+ VALIDATOR_SHA='c5192ff0a387569a406ba26932d2c44ac8cd0d98c583c7b49634b3f590dbb834'
+ TEST_BUNDLE_SHA='a85259afedc1f53db81e8a8c975a1ba44b0200476adaf5c907ac32bf134e15e4'
+-CLOCK_SHA='17ed2202a54014cf2630902ebeffe61e56d15f1d4a1ccd7e06c29a78af6b9160'
+-UNIFORM_SHA='1bee0c2d7c35cfcf3d62383caa1d0bff8e917562c5c88b96200026929c2bf6b7'
++CLOCK_SHA='d8aa958f4cd01376b2f6167e3123a1941eef08a5927b8ae62a43ad50d81e34a0'
++UNIFORM_SHA='a9cf302fbee3da1b0ae1d5c1734d0b3dac73963f78da8f5f6692e4beed35ab09'
+ 
+ 
+ class Excluded232(ValueError):
+@@ -54,10 +54,10 @@
+ 
+ def sibling(name,sha):
+     path=Path(__file__).resolve().with_name(name)
+-    require(regular(path),'Missing or linked v8 module')
++    require(regular(path),'Missing or linked v9 module')
+     raw=path.read_bytes()
+-    require(digest(raw)==sha,'Changed v8 module '+name)
+-    module={'__file__':str(path),'__name__':'_arc07_offline_v8'}
++    require(digest(raw)==sha,'Changed v9 module '+name)
++    module={'__file__':str(path),'__name__':'_arc07_offline_v9'}
+     exec(compile(raw,str(path),'exec'),module)
+     return module
+ 
+@@ -170,6 +170,9 @@
+ 
+ 
+ def app_schema(app,fixture):
++    require(type(app) is dict and {'lab','schema','startup_ms','process_peak_bytes','end_footprint_bytes'}<=set(app)
++            and type(app['lab']) is dict and type(app['lab'].get('libs')) is dict
++            and all(type(item) is dict for item in app['lab']['libs'].values()),'Missing app fields')
+     lab=app['lab']
+     require(('synthetic' in app) is fixture and type(app['schema']) is int and
+             type(app['startup_ms']) in (int,float) and
+@@ -195,12 +198,16 @@
+     require((not receipt or has_record) and contents==required|({'record.json'} if has_record else set())
+             and all(regular(folder/k) for k in contents-{'data'}), 'Missing or unexpected run entries')
+     ended=load(folder/'ended.json')
++    require(type(ended) is dict and {'at','epoch'}<=set(ended),'Missing end marker')
+     require(type(ended['epoch']) in (float,int) and math.isfinite(ended['epoch']) and
+             ended['epoch']>0 and isinstance(ended['at'],str) and ended['at'], 'Missing end marker')
+     spec=load(folder/'spec.json')
++    require(type(spec) is dict and {'at','args','arm','build','kind','label','period'}<=set(spec),
++            'Missing controller specification')
+     label,kind,arm,period=(spec[k] for k in ('label','kind','arm','period'))
+     require(type(spec['build']) is int and spec['build']==232 and spec['args']==capture(label,kind,arm,period,candidate),'Wrong spec or argv')
+     before,after=[load(folder/p) for p in ('before.json','after.json')]
++    require(type(before) is dict and type(after) is dict,'Missing controller readback')
+     controller_schema(spec,before,after,ended,fixture)
+     require(all(x['build']==232 and x['matched'] is True and x['bundle']=='org.skyarc.flightlab'
+                 and x['version']==bundle['version'] for x in (before,after))
+@@ -215,6 +222,70 @@
+             'Changed launch end value')
+     lib=('daylight','clear_dusk')[period]
+     sig=bundle['libs'][lib][arm]
++    # Integrity precedes all interpretation of heat or drawable loss.
++    data=folder/'data'
++    require(data.is_dir() and not data.is_symlink(),'Linked or missing data')
++    # Retain the pinned parser's size and tree limits before reading data.
++    names={'nora.csv','flight.csv','route218.csv','nora219.json'}
++    if kind=='nora-photos':
++        names.add('capture232.jsonl')
++        names.update(path for *_,files in n['expected232'](period) for path in files)
++    def frozen_inputs():
++        top={name.split('/')[0] for name in names}
++        require(data.is_dir() and not data.is_symlink() and {p.name for p in data.iterdir()}==top,
++                'Unexpected 232 file or directory')
++        if 'Motion' in top:
++            motion=data/'Motion'
++            require(motion.is_dir() and not motion.is_symlink() and
++                    {'Motion/'+p.name for p in motion.iterdir()}=={name for name in names if '/' in name},
++                    'Missing, linked or unexpected Motion entries')
++        for name in names:
++            path=data/name
++            require(regular(path) and 0<path.stat().st_size<=(128 if name=='capture232.jsonl' else 32)*1024**2,
++                    'Missing or invalid 232 file '+name)
++        return hashes(folder)
++    inputs=frozen_inputs()
++    require(CLOCK['seal'](inputs)==wall['debit']['snapshot_sha256'],
++            'Original transcript or external export snapshot changed')
++    record=load(folder/'record.json') if has_record else None
++    if has_record:
++        require(type(record) is dict and record.get('hashes')==inputs,
++                'Incomplete, stale or damaged receipt')
++
++    def finish(result):
++        # A failed run may never bypass an existing receipt or use a file
++        # that changed between initial seal verification and interpretation.
++        require({p.name for p in folder.iterdir()}==contents and frozen_inputs()==inputs,
++                'Export changed during verification')
++        if has_record:
++            require(regular(folder/'record.json'),'Changed receipt file')
++            exact_record(record,result,inputs)
++            exact_record(load(folder/'record.json'),result,inputs)
++
++    app=load(folder/'data/nora219.json')
++    app_schema(app,fixture)
++    require(type(fixture) is bool and all(x.get('synthetic',False) is fixture
++            for x in (before,after,app,spec,ended)), 'Mixed test and real receipts')
++    lines=(folder/'launch.log').read_text().splitlines()
++    require(any(x.startswith('SYNTHETIC OFFLINE FIXTURE.') for x in lines) is fixture,
++            'Mixed test and real launch logs')
++    marker='Duo232 manifest run='+label+' sha256='+digest((folder/'data/nora219.json').read_bytes())
++    stamps=[line for line in lines if line.startswith('Duo232')]
++    if kind=='nora-photos':
++        require(stamps==[marker] and lines.index(marker)<next((j for j,x in enumerate(lines) if x.startswith('Duo done ')),-1),
++                'Unbound or stale launch manifest')
++    else:
++        require(not stamps,'Photo evidence during timing')
++    lab=app['lab']
++    require({'hardware',lib}<=set(lab['libs']),'Missing period or hardware library')
++    require(lab['libs']['hardware']['loaded'] is True and lab['libs'][lib]['loaded'] is True,
++            'Required hardware or period library inactive')
++    for key,item in lab['libs'].items():
++        if key=='apple':
++            continue
++        if item['loaded']:
++            require(key in bundle['libs'] and item['origin']==arm and item['sha256']==bundle['libs'][key][arm]
++                    and not item['note'] and not item['error'], 'Wrong companion library '+key)
+     def telemetry(selected):
+         with (folder/'data/flight.csv').open() as first,(folder/'data/nora.csv').open() as second:
+             rows=[dict(f,**nora) for f,nora in zip(csv.DictReader(first,strict=True),csv.DictReader(second,strict=True))]
+@@ -226,34 +297,16 @@
+     except n['CapturedDrop232'] as drop:
+         rows,chronology=telemetry({s for i,s,*_ in n['expected232'](period)})
+         heat=sorted({int(x['thermal']) for x in rows}|{load(folder/'data/nora219.json')['end_thermal']})
+-        raise Excluded232(dict(exclude=[str(drop)],chronology=chronology,critical=max(heat)>=3,
++        result=dict(exclude=[str(drop)],chronology=chronology,critical=max(heat)>=3,
+                                heat=heat,skipped_drawables=chronology['drawables']['all']['skips'],
+                                identity_verified=False,grant_timing=False,assessment='indeterminate',
+                                install_permitted=False,source_authenticated=False,
+-                               device_repeat_authenticated=False)) from drop
+-    app=load(folder/'data/nora219.json')
+-    app_schema(app,fixture)
+-    require(type(fixture) is bool and all(x.get('synthetic',False) is fixture
+-            for x in (before,after,app,spec,ended)), 'Mixed test and real receipts')
+-    lines=(folder/'launch.log').read_text().splitlines()
+-    require(any(x.startswith('SYNTHETIC OFFLINE FIXTURE.') for x in lines) is fixture,
+-            'Mixed test and real launch logs')
+-    marker='Duo232 manifest run='+label+' sha256='+digest((folder/'data/nora219.json').read_bytes())
+-    stamps=[line for line in lines if line.startswith('Duo232')]
+-    if kind=='nora-photos':
+-        require(stamps==[marker] and lines.index(marker)<next(j for j,x in enumerate(lines) if x.startswith('Duo done ')),
+-                'Unbound or stale launch manifest')
+-    else:
+-        require(not stamps,'Photo evidence during timing')
+-    lab=app['lab']
+-    require(lab['libs']['hardware']['loaded'] is True and lab['libs'][lib]['loaded'] is True,
+-            'Required hardware or period library inactive')
+-    for key,item in lab['libs'].items():
+-        if key=='apple':
+-            continue
+-        if item['loaded']:
+-            require(item['origin']==arm and item['sha256']==bundle['libs'][key][arm]
+-                    and not item['note'] and not item['error'], 'Wrong companion library '+key)
++                               device_repeat_authenticated=False,contract='E1-v9-offline',
++                               original_snapshot_matched=True,synthetic=fixture,run=label,
++                               diagnostic_only=True,complete_capture_verified=False,
++                               clock_module=CLOCK_SHA,uniform_module=UNIFORM_SHA)
++        finish(result)
++        raise Excluded232(result) from drop
+     selected={r['serial'] for r in v.get('capture232',{}).get('frames',[])}
+     rows,chronology=telemetry(selected)
+     formal=chronology['drawables']['formal']
+@@ -278,20 +331,15 @@
+                 identity_verified=False,synthetic=fixture,run=label,os=v['os'],pin=before['pin'])
+     if kind=='nora-photos':
+         result['capture232']=v['capture232']
+-    result.update(contract='E1-v8-offline',clock_module=CLOCK_SHA,uniform_module=UNIFORM_SHA,
++    result.update(contract='E1-v9-offline',clock_module=CLOCK_SHA,uniform_module=UNIFORM_SHA,
+                   manifest_in_launch=kind=='nora-photos',device_repeat_authenticated=False,
+                   source_authenticated=False,install_permitted=False)
++    if kind=='nora-photos':
++        result['uniforms_v9']=UNIFORM['packet'](folder,n,period,rows)
++    result['original_snapshot_matched']=True
++    finish(result)
+     if exclusions:
+         raise Excluded232(result)
+-    if kind=='nora-photos':
+-        result['uniforms_v8']=UNIFORM['packet'](folder,n,period,rows)
+-    # External controller snapshot must cover the original transcript, timing
+-    # metadata, device output and all file contents, including motion subpaths.
+-    inputs=hashes(folder)
+-    require(CLOCK['seal'](inputs)==wall['debit']['snapshot_sha256'],
+-            'Original transcript or external export snapshot changed')
+-    if has_record:
+-        exact_record(load(folder/'record.json'),result,inputs)
+     return result
+ 
+ 
+--- a/compare232.py
++++ b/compare232.py
+@@ -7,16 +7,16 @@
+ import numpy as np
+ from PIL import Image
+ 
+-COLLECT_SHA='7ea035f4d4afff3f93ca154f609c96c558771aca4caa1a081ac8503a47c966bc'
++COLLECT_SHA='6d9ef66d9bb5e4ee6291f87399042126f272e2d09b22e75360c072aa8c55e50d'
+ 
+ def frozen_collect():
+     path=Path(__file__).resolve().with_name('collect232.py')
+     if not path.is_file() or path.is_symlink() or path.stat().st_nlink!=1:
+-        raise ValueError('Missing or linked v8 collector')
++        raise ValueError('Missing or linked v9 collector')
+     raw=path.read_bytes()
+     if hashlib.sha256(raw).hexdigest()!=COLLECT_SHA:
+-        raise ValueError('Changed v8 collector')
+-    module={'__file__':str(path),'__name__':'_arc07_collect_v8'}
++        raise ValueError('Changed v9 collector')
++    module={'__file__':str(path),'__name__':'_arc07_collect_v9'}
+     exec(compile(raw,str(path),'exec'),module)
+     return module
+ 
+@@ -187,6 +187,8 @@
+         'independent authenticated launch, source and repeated-F evidence',
+         'same-build integrated simulation reference for 14 Uniforms words',
+         'dynamic epoch changes after first capture and in-place resource edits']
++    result['fan_warnings']=[dict(run=r['run'],alerts=r['uniforms_v9']['fan_warnings']) for r in runs]
++    result['fan_trend_calibrated']=False
+     for j in ([2,1,0] if period==0 else [1]):
+         left,right=(0,j) if j else (2,1)
+         details=[]
+--- a/uniforms232.py
++++ b/uniforms232.py
+@@ -96,31 +96,36 @@
+             f'Wrong tank or fuel fraction {index}')
+     return u[155],u[140]
+ 
+-def step(prior,index,current):
++def step(prior,index,current,alerts):
+     # Empirical outlier screen, not an exact engine reference. GP221's 34
+     # sampled positions show a decreasing fan signal, below 0.12 points/s.
+-    # Keep a 0.16 points/s stop threshold and report the unresolved state.
++    # v9 records this uncalibrated trend without treating it as evidence.
+     if prior is not None:
+         j,(old_fuel,old_fan)=prior
+         fuel,fan=current
+         require(index>j and fuel<old_fuel,f'Fuel failed to decrease at {index}')
+-        require(0.<old_fan-fan<=.16*(index-j)/30.,f'Fan outlier at {index}')
++        if not 0.<old_fan-fan<=.16*(index-j)/30.:
++            alerts.append(dict(code='unverified_fan_trend',previous=j,index=index,
++                               previous_n1=old_fan,current_n1=fan,
++                               change_per_s=(fan-old_fan)*30./(index-j)))
+     return index,current
+ 
+ def packet(folder,n,period,rows):
+     expected=[i for i,*rest in n['expected232'](period)]
+     seen=[]
+     prior=None
++    alerts=[]
+     with (folder/'data/capture232.jsonl').open() as stream:
+         for line in stream:
+             entry=n['strict232'](line)
+             i=entry['index']
+             require(len(seen)<len(expected) and i==expected[len(seen)],'Changed Uniforms sequence')
+             current=check_words(n,i,entry['binding'],rows[i+60])
+-            prior=step(prior,i,current)
++            prior=step(prior,i,current,alerts)
+             seen.append(i)
+     require(seen==expected,'Missing Uniforms frames')
+     return dict(frames=len(seen),route_sha256=ROUTE_SHA,common_words_screened=len(SLOTS),
+                 static_words=len(STATIC),route_words=list(ROUTE_WORDS),
+                 simulation_words_without_independent_reference=list(DYNAMIC),
+-                fan_outlier_limit_per_s=.16,complete_simulation_verified=False,world_generation_authenticated=False)
++                fan_trend_calibrated=False,fan_warning_threshold_per_s=.16,fan_warnings=alerts,
++                complete_simulation_verified=False,world_generation_authenticated=False)

@@ -1,0 +1,85 @@
+{
+  "alerts": [],
+  "assessment": "indeterminate",
+  "declared_interval_us": null,
+  "device_repeat_authenticated": false,
+  "edges": [
+    {
+      "debit_idle_us": 392641000,
+      "left": 1,
+      "readback_gap_us": 392393000,
+      "right": 2
+    }
+  ],
+  "final_idle_observed": false,
+  "freshness_authenticated": false,
+  "gate": false,
+  "grant_timing": false,
+  "group": "dusk",
+  "identity_verified": false,
+  "install_permitted": false,
+  "intervening": [],
+  "ledger_sha256": "3b6164007c2d555e60aac9127e13ce31997e3fc8a728963df53c7a6fecf3fec4",
+  "selected": [
+    1,
+    2
+  ],
+  "selected_names": [
+    "TEST-DUSK-F",
+    "TEST-DUSK-FN"
+  ],
+  "session_sha256": null,
+  "source_authenticated": false,
+  "spent": 2,
+  "synthetic": true,
+  "unresolved": [
+    {
+      "code": "session_extent_unknown"
+    },
+    {
+      "code": "intended_group_unknown"
+    }
+  ],
+  "windows": [
+    {
+      "debit_us": 1797834843452000,
+      "ended_us": 1797834864714000,
+      "name": "TEST-DUSK-F",
+      "observation": {
+        "after_us": 1797834864814000,
+        "arm": "F",
+        "before_to_spec_us": 1797834842452000,
+        "before_us": 1000000,
+        "end_to_after_us": 100000,
+        "label": "ArcF232-F-TEST-DUSK-F",
+        "mode": "nora-photos",
+        "period": 1,
+        "spec_to_debit_us": 0,
+        "spec_us": 1797834843452000
+      },
+      "ordinal": 1,
+      "outcome": "exported",
+      "selected": true
+    },
+    {
+      "debit_us": 1797835257355000,
+      "ended_us": 1797835278576000,
+      "name": "TEST-DUSK-FN",
+      "observation": {
+        "after_us": 4102444799000000,
+        "arm": "FN",
+        "before_to_spec_us": 148000,
+        "before_us": 1797835257207000,
+        "end_to_after_us": 2304609520424000,
+        "label": "ArcF232-FN-TEST-DUSK-FN",
+        "mode": "nora-photos",
+        "period": 1,
+        "spec_to_debit_us": 0,
+        "spec_us": 1797835257355000
+      },
+      "ordinal": 2,
+      "outcome": "exported",
+      "selected": true
+    }
+  ]
+}

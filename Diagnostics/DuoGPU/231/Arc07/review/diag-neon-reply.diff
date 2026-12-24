@@ -1,0 +1,103 @@
+--- archive/v1/work/f231/graphics/src/apple/lab218.rs	2026-12-21 01:59:12
++++ work/f231/graphics/src/apple/lab218.rs	2026-12-21 02:07:05
+@@ -64,7 +64,17 @@
+ 
+ static ABLATE231: OnceLock<u8> = OnceLock::new();
+ // No preference, map, menu or photo entry. Invalid or unknown combinations are inactive.
+-fn select231(args: &[String], valid: bool) -> u8 {
++static LINK231: OnceLock<(&'static str,String)> = OnceLock::new();
++pub(super) fn pin231(h:&'static str,msg:String) {
++    let old=LINK231.get_or_init(||(h,msg.clone()));
++    if old.0!=h || old.1!=msg {eprintln!("Duo231 declined=conflicting links");}
++}
++pub(super) fn receipt231() -> serde_json::Value {
++    let n=ablate231();
++    let (sha256,error)=LINK231.get().cloned().unwrap_or_default();
++    serde_json::json!({"selected":n, "sha256":sha256, "error":error})
++}
++pub(super) fn select231(args: &[String], valid: bool) -> u8 {
+     if !valid { return 0; }
+     let raw: Vec<_> = args.iter().filter(|s|s.starts_with("--")).collect();
+     if raw.len()!=6 {return 0;}
+@@ -74,7 +84,7 @@
+         || !value("--run").is_some_and(|r|r.starts_with("ArcF231-")) { return 0; }
+     match value("--ablate") {
+         Some("f")=>1,Some("facade-color")=>2,Some("half-blocks")=>3,
+-        Some("wall-constant")=>4,Some("facade-no-rt")=>5,Some("no-planar")=>6,
++        Some("wall-constant")=>4,Some("facade-no-rt")=>5,Some("no-planar")=>6,Some("color-half")=>7,
+         _=>0,
+     }
+ }
+@@ -129,7 +139,7 @@
+     fn nora_231_only() {
+         let s="--run ArcF231-F-test --duo nora --only-period 0 --quality 1 --experiment219 F --ablate ";
+         let pick=|a:&str, ok|select231(&a.split_whitespace().map(str::to_string).collect::<Vec<_>>(),ok);
+-        for (i,key) in ["f","facade-color","half-blocks","wall-constant","facade-no-rt","no-planar"].iter().enumerate() {
++        for (i,key) in ["f","facade-color","half-blocks","wall-constant","facade-no-rt","no-planar","color-half"].iter().enumerate() {
+             let ok=format!("{s}{key}");
+             assert_eq!(pick(&ok,true), (i+1) as u8);
+             assert_eq!(pick(&ok,false),0);
+--- archive/v1/work/f231/graphics/src/apple/pipeline.rs	2026-12-21 01:59:12
++++ work/f231/graphics/src/apple/pipeline.rs	2026-12-21 02:07:05
+@@ -313,15 +313,15 @@
+             diag231: {
+                 let n=super::lab218::ablate231();
+                 let code=match n {
+-                2 => Some((include_str!("diag231/FK.metal"), "fbd6d5637eac7ef3926cfee0a43b3c059571f99c6e9f51942470670de604098e")),
++                2|7 => Some((include_str!("diag231/FK.metal"), "fbd6d5637eac7ef3926cfee0a43b3c059571f99c6e9f51942470670de604098e")),
+                 4 => Some((include_str!("diag231/FTW.metal"), "d1cdc45df9dd288d56e84d69b7d328ba38e5ecce32d61c8561ed717e3027dbf5")),
+                 5 => Some((include_str!("diag231/FRQ.metal"), "dc6a64068c342d438bc3233ab410f6bc44341371f73172645bfac9f8558f2f02")),
+                     _=>None
+                 };
+                 code.filter(|_|rt && src==include_str!("bench219/F/daylight.metal")).and_then(|(code,sha)| {
+                     match d.new_library_with_source(code,&opt).and_then(|s|make(d,&s,"facade_vs","facade_fs",false)) {
+-                        Ok(p) => {eprintln!("Duo231 linked={n} sha256={sha}"); Some(p)},
+-                        Err(err) => {eprintln!("Duo231 declined={err}"); None}
++                        Ok(p) => {super::lab218::pin231(sha,String::new()); eprintln!("Duo231 linked={n} sha256={sha}"); Some(p)},
++                        Err(err) => {super::lab218::pin231(sha,err.clone()); eprintln!("Duo231 declined={err}"); None}
+                     }
+                 })
+             },
+--- archive/v1/work/f231/graphics/src/apple/scene.rs	2026-12-21 01:59:12
++++ work/f231/graphics/src/apple/scene.rs	2026-12-21 02:07:05
+@@ -1371,7 +1371,7 @@
+         let act231=if ablate231!=0 && measured && !map && !v.map && !v.preview && !quad && !arc49
+             && v.period==0 && time==TimeOfDay::Day && v.quality==1 && hardware.is_some() && u.origin[3]==0.
+             && self.experiment218.library==2 && super::lab218::actual_for(2)=="F" && !self.v3_active
+-            && (!matches!(ablate231,2|4|5) || pipes.diag231.is_some()) {
++            && (!matches!(ablate231,2|4|5|7) || pipes.diag231.is_some()) {
+             ablate231
+         } else {0};
+         // Overwrite the exact same mirror surface even on an otherwise skipped frame.
+@@ -1780,8 +1780,8 @@
+             }
+         } else {
+             if act231!=0 && mode219.is_none() {
+-            let main231=if matches!(act231,2|4|5) {pipes.diag231.as_ref().unwrap_or(&pipes.facade)} else {&pipes.facade};
+-            let half231=act231==3;
++            let main231=if matches!(act231,2|4|5|7) {pipes.diag231.as_ref().unwrap_or(&pipes.facade)} else {&pipes.facade};
++            let half231=matches!(act231,3|7);
+             // Caller supplies the diagnostic flight selector (H or KH only).
+             let applied231 = half231 && measured && !map && !v.map && !v.preview
+                 && !quad && !arc49 && v.period == 0 && v.quality == 1
+--- archive/v1/work/f231/graphics/src/apple/trial.rs	2026-12-21 01:59:12
++++ work/f231/graphics/src/apple/trial.rs	2026-12-21 02:07:05
+@@ -110,6 +110,10 @@
+                 .find(|p| p[0] == flag)
+                 .map(|p| p[1].as_str())
+         };
++        if args.iter().any(|x|x=="--ablate" || x.starts_with("--ablate="))
++            && super::lab218::select231(args,true)==0 {
++            eprintln!("Duo save error invalid --ablate"); return None;
++        }
+         let mode = arg("--duo")?;
+         let Ok(motion219) = parse_motion219(args, mode) else {
+             eprintln!("Duo save error --motion219 requires non-GP nora-photos and 0..629 LO-HI (1..32 frames)");
+@@ -1040,6 +1044,7 @@
+         let mut meta = self.meta.clone();
+         meta["lab"] =
+             serde_json::from_str(&super::lab218::meta_json()).map_err(io::Error::other)?;
++        if super::lab218::ablate231()!=0 {meta["diag231"]=super::lab218::receipt231();}
+         meta["interrupted"] = interrupted.into();
+         if meta["recovery"] == true {
+             meta["meter_handoff"] = self.handoff(path).unwrap_or_default();

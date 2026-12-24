@@ -1,0 +1,1140 @@
+--- a/graphics/src/apple/trial.rs
++++ b/graphics/src/apple/trial.rs
+@@ -40,6 +40,72 @@
+     sample218: (super::lab218::Stats, (u32,u64,bool)),
+     stamp: Arc<Mutex<Stamp>>,
+ }
++// Arc07 Build 232. The route uses committed, zero-based formal frames only.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum Capture232 {
++    Two60,
++    Fixed,
++}
++
++impl Capture232 {
++    fn parse(args: &[String]) -> Result<Option<Self>, ()> {
++        // Client::new passes std::env::args(), including the executable.
++        let tail = args.get(1..).ok_or(())?;
++        let has = |p: &str| tail.iter().any(|s| s.starts_with(p));
++        if has("--motion") {
++            return Err(()); // This package never emits a legacy one-window recording.
++        }
++        let flag = |k: &str| tail.windows(2).find(|p| p[0] == k).map(|p| p[1].as_str());
++        let candidate = flag("--experiment219") == Some("FN");
++        let photos = flag("--duo") == Some("nora-photos");
++        if !has("--capture232") && !candidate && !photos {
++            return Ok(None);
++        }
++        let values = tail.iter().map(String::as_str).collect::<Vec<_>>();
++        match values.as_slice() {
++            ["--quality", "1", "--duo", "nora-photos", "--run", label,
++             "--only-period", period, "--experiment219", "F" | "FN",
++             "--settle-photos225", "--capture232", profile] if Self::label(label) => {
++                match (*period, *profile) {
++                    ("0", "two60") => Ok(Some(Self::Two60)),
++                    ("1", "fixed") => Ok(Some(Self::Fixed)),
++                    _ => Err(()),
++                }
++            }
++            ["--quality", "1", "--duo", "nora", "--run", label,
++             "--only-period", "0", "--experiment219", "FN"]
++                if Self::label(label) => Ok(None),
++            _ => Err(()),
++        }
++    }
++
++    fn label(s: &str) -> bool {
++        !s.is_empty() && s.len() <= 48 && !s.starts_with('-')
++            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
++    }
++
++    fn name(self) -> &'static str {
++        match self { Self::Two60 => "two60", Self::Fixed => "fixed" }
++    }
++
++    fn motion(self, i: usize) -> bool {
++        self == Self::Two60 && matches!(i, 228..=287 | 459..=518)
++    }
++
++    fn count(self) -> usize {
++        match self { Self::Two60 => 123, Self::Fixed => 5 }
++    }
++
++    fn names(self, i: usize) -> Vec<String> {
++        let mut out = Vec::new();
++        if let Some(k) = nora::PHOTOS.iter().position(|&j| i == j) {
++            out.push(format!("Nora-{:02}.png", k + 1));
++        }
++        if self.motion(i) { out.push(format!("Motion/frame-{i:04}.png")); }
++        out
++    }
++}
++
+ // I2 motion219: inclusive, zero-based, excluding the fixed lead.
+ fn parse_motion219(args: &[String], mode: &str) -> Result<Option<(usize, usize)>, ()> {
+     let mut flags = args.iter().enumerate().filter(|(_, a)|
+@@ -64,6 +130,7 @@
+ }
+ 
+ pub(super) struct Trial {
++    capture232: Option<Box<Run232>>,
+     motion219: Option<(usize, usize)>,
+     pub photos: bool,
+     settled_photos225: bool,
+@@ -111,6 +178,10 @@
+                 .map(|p| p[1].as_str())
+         };
+         let mode = arg("--duo")?;
++        let Ok(capture232) = Capture232::parse(args) else {
++            eprintln!("Duo save error capture232 arguments");
++            return None;
++        };
+         let Ok(motion219) = parse_motion219(args, mode) else {
+             eprintln!("Duo save error --motion219 requires non-GP nora-photos and 0..629 LO-HI (1..32 frames)");
+             return None;
+@@ -214,6 +285,15 @@
+             }
+             label
+         };
++        let mut probe219 = nora.map(|_| Probe219::new(args, label, mode));
++        if let Some(profile) = capture232 {
++            let probe = probe219.as_mut()?;
++            if !cfg!(target_os = "ios") || probe.meta["build"] != "232" || probe.meta["recovery"] != false {
++                eprintln!("Duo save error capture232 requires iOS 232");
++                return None;
++            }
++            probe.meta["capture232"] = profile.name().into();
++        }
+         let path = PathBuf::from(std::env::var_os("HOME")?)
+             .join("Documents/SkyTrials")
+             .join(label);
+@@ -227,7 +307,7 @@
+             eprintln!("Duo directory: {e}");
+             return None;
+         }
+-        if motion219.is_some() {
++        if motion219.is_some() || capture232 == Some(Capture232::Two60) {
+             if let Err(e) = fs::create_dir(path.join("Motion")) {
+                 eprintln!("Duo save error Motion directory: {e}");
+                 return None;
+@@ -245,7 +325,8 @@
+             nora_stats: (0, 0, false),
+             sample218: Default::default(),
+             telemetry: vec![],
+-            probe219: nora.map(|_| Probe219::new(args,label,mode)),
++            probe219,
++            capture232: capture232.map(|m| Box::new(Run232::new(m))),
+             expected_quality219: arg("--quality").and_then(|q| q.parse().ok()).unwrap_or(1),
+             diagnostic: matches!(mode, "stages" | "nora-stages"),
+             full_mirror: args.iter().any(|a| a == "--full-mirror"),
+@@ -312,10 +393,13 @@
+     pub fn settle(&self) -> bool {
+         self.settled_photos225 || (self.nora.is_none() && (self.photos || self.diagnostic))
+     }
+-    pub(super) fn record_tiles225(&self, scene: &super::scene::Scene) {
++    pub(super) fn record_tiles225(&mut self, scene: &super::scene::Scene) {
+         if self.photos && (self.capture() || self.motion_index219(self.frames.len()).is_some()) {
+             let cold=self.nora.is_none() && self.cursor==0 && self.cold_photo.is_none();
+             let (n,b)=scene.uploaded();
++            if let Some(p) = self.capture232.as_mut().and_then(|r| r.pending.as_mut()) {
++                p.active = scene.photo_tiles225();
++            }
+             eprintln!("S07Tiles shot={:02} cold={cold} t={:.5} settled={} pending={} uploads={n} charged={b} active={:?}",
+                 self.id, self.local, self.settle(), scene.streaming(), scene.photo_tiles225());
+         }
+@@ -325,6 +409,10 @@
+             (self.gp219_east && (550..580).contains(&(self.frames.len()+1))))
+     }
+     fn motion_index219(&self, frame: usize) -> Option<usize> {
++        if let Some(run) = &self.capture232 {
++            let index = frame.checked_sub(60)?;
++            return run.mode.motion(index).then_some(index);
++        }
+         let (lo, hi) = self.motion219?;
+         let index = frame.checked_sub((nora::LEAD * 30.) as usize)?;
+         (lo..=hi).contains(&index).then_some(index)
+@@ -651,7 +739,10 @@
+         } else {
+             dir.join(format!("{:02}.png",self.id))
+         };
+-        let mut buffer219 = io::BufWriter::new(fs::File::create(&dest)?);
++        let file = if self.capture232.is_some() {
++            fs::File::create_new(&dest)?
++        } else { fs::File::create(&dest)? };
++        let mut buffer219 = io::BufWriter::new(file);
+         let mut png = png::Encoder::new(
+             &mut buffer219,
+             w as u32,
+@@ -666,8 +757,15 @@
+         buffer219.flush()?;
+         if let Some(i) = motion.filter(|i| nora::PHOTOS.contains(i)) {
+             // The numbered PNG is final. Copy encoded bytes, never the texture again.
+-            fs::copy(&dest, motion_path(i))?;
+-        }
++            if self.capture232.is_some() {
++                let mut from = fs::File::open(&dest)?;
++                let mut to = fs::File::create_new(motion_path(i))?;
++                if io::copy(&mut from, &mut to)? != from.metadata()?.len() {
++                    return Err(io::Error::other("capture232 overlap copy"));
++                }
++            } else { fs::copy(&dest, motion_path(i))?; }
++        }
++        if self.capture232.is_some() { self.record232(&dest, &bytes, cmd)?; }
+         if let Some(targets) = gp219 {
+             if self.interrupted {
+                 return Err(io::Error::other("GP219 interrupted capture"));
+@@ -766,7 +864,11 @@
+                 s.hidden_sea as u8,s.batches,s.rejected,s.selected,s.triangles)?;
+         }
+         ext.flush()?;
++        ext.flush()?;
+         self.write_rows(self.path.join("flight.csv"), &self.frames, &stamps)?;
++        if let Some(run) = &self.capture232 {
++            run.write(&self.path, self.interrupted)?;
++        }
+         if let Some(probe)=&self.probe219 {
+             probe.save(&self.path, self.interrupted)?;
+         }
+@@ -1058,17 +1160,31 @@
+         if meta["mode"] == "nora-photos" {
+             files.extend((1..=nora::PHOTOS.len()).map(|i| format!("Nora-{i:02}.png")));
+         }
++        let recording = meta.get("capture232").is_some();
++        if recording {
++            files.push("capture232.jsonl".into());
++            if meta["capture232"] == "two60" {
++                for i in (228..=287).chain(459..=518) {
++                    files.push(format!("Motion/frame-{i:04}.png"));
++                }
++            }
++        }
++        let mut hashes = serde_json::Map::new();
+         let mut sums = serde_json::Map::new();
+         for name in files {
+             let mut crc = flate2::Crc::new();
+             match fs::read(path.join(&name)) {
+-                Ok(bytes) => crc.update(&bytes),
++                Ok(bytes) => {
++                    crc.update(&bytes);
++                    if recording { hashes.insert(name.clone(), sha232::sha256_hex(&bytes).into()); }
++                }
+                 Err(e) if interrupted && e.kind() == io::ErrorKind::NotFound => continue,
+                 Err(e) => return Err(e),
+             }
+             sums.insert(name, format!("{:08x}", crc.sum()).into());
+         }
+         meta["files_crc32"] = sums.into();
++        if recording { meta["files_sha256"] = hashes.into(); }
+         let bytes = serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?;
+         let tmp = path.join("nora219.json.part");
+         fs::File::create_new(&tmp)?.write_all(&bytes)?;
+@@ -1094,3 +1210,184 @@
+         }
+     }
+ }
++
++// Observations of existing CPU submissions only. Neither object nor hit IDs.
++#[derive(Default, serde::Serialize)]
++pub(super) struct Bindings232 {
++    serial: usize,
++    main: Option<serde_json::Value>,
++    mirror: Option<serde_json::Value>,
++    draws_main: Vec<(usize, String, u32, u32, u32, u32)>,
++    draws_mirror: Vec<(usize, String, u32, u32, u32, u32)>,
++    pub(super) vehicles: Option<Vec<[u32; 11]>>,
++    pub(super) fine: Vec<usize>,
++    active: Vec<usize>,
++}
++
++impl Bindings232 {
++    pub(super) fn bind(
++        &mut self, mirror: bool, epoch: u64, u: &super::frame::Uniforms, v: &View,
++        dimensions: [u32; 2], library: u8, sizes20: [u32; 3], hardware: bool,
++    ) {
++        let globals: &[u32] = bytemuck::cast_slice(std::slice::from_ref(u));
++        let slot = if mirror { &mut self.mirror } else { &mut self.main };
++        // Duplicate encodes are not silently replaced.
++        if slot.is_some() || globals.len() != 192 || epoch == 0 {
++            *slot = Some(serde_json::Value::Null);
++            return;
++        }
++        *slot = Some(serde_json::json!({
++            "epoch":epoch, "lib":library, "origin":super::lab218::lib_origin(library),
++            "sha":super::lab218::lib_sha(library), "sizes20":sizes20, "hw":hardware,
++            "view":if mirror { "mirror" } else { "main" }, "size":dimensions,
++            "camera":v.camera, "map":v.map, "preview":v.preview,
++            "period":v.period, "quality":v.quality, "arc49":v.pose.arc49,
++            "globals":globals
++        }));
++    }
++
++    pub(super) fn draw(
++        &mut self, mirror: bool, page: usize, pipe: &RenderPipelineStateRef,
++        m: &super::geometry::Geometry, start: u32, end: u32,
++    ) {
++        if start >= end { return; }
++        let draws = if mirror { &mut self.draws_mirror } else { &mut self.draws_main };
++        draws.push((page, pipe.label().to_owned(), m.main_index_bytes219(), start, end, m.len));
++    }
++}
++
++struct Run232 {
++    mode: Capture232,
++    pending: Option<Box<Bindings232>>,
++    records: Vec<serde_json::Value>,
++}
++
++impl Run232 {
++    fn new(mode: Capture232) -> Self {
++        Self { mode, pending: None, records: Vec::with_capacity(mode.count()) }
++    }
++
++    fn write(&self, path: &std::path::Path, interrupted: bool) -> io::Result<()> {
++        let mut f = io::BufWriter::new(fs::File::create_new(path.join("capture232.jsonl"))?);
++        for row in &self.records {
++            serde_json::to_writer(&mut f, row).map_err(io::Error::other)?;
++            f.write_all(b"\n")?;
++        }
++        f.flush()?;
++        if !interrupted && (self.records.len() != self.mode.count() || self.pending.is_some()) {
++            return Err(io::Error::other("capture232 record count"));
++        }
++        Ok(())
++    }
++}
++
++impl Trial {
++    pub(super) fn snapshot232(&self) -> Option<Box<Bindings232>> {
++        self.capture232.as_ref()?;
++        if self.interrupted || !self.photos || (!self.capture()
++            && self.motion_index219(self.frames.len()).is_none()) { return None; }
++        Some(Box::new(Bindings232 { serial: self.frames.len()+1, ..Default::default() }))
++    }
++
++    pub(super) fn encoded232(&mut self, frame: Box<Bindings232>) {
++        if let Some(run) = self.capture232.as_mut() {
++            // A failed drawable has no row. Retrying the same index starts fresh.
++            run.pending = Some(frame);
++        }
++    }
++
++    fn record232(&mut self, dest: &std::path::Path, rgba: &[u8],
++                 cmd: &CommandBufferRef) -> io::Result<()> {
++        let Some(run) = self.capture232.as_mut() else { return Ok(()) };
++        let fail = || io::Error::other("capture232 missing or inconsistent proof");
++        let frame = run.pending.take().ok_or_else(fail)?;
++        let serial = self.frames.len();
++        let i = serial.checked_sub(61).ok_or_else(fail)?;
++        let names = run.mode.names(i);
++        let label = self.path.file_name().and_then(|s| s.to_str()).ok_or_else(fail)?;
++        let scope = self.frames.last().ok_or_else(fail)?.sample218;
++        if self.interrupted || frame.serial != serial || i >= 630 || names.is_empty()
++            || self.path.join(&names[0]) != dest || self.id != nora::marker(nora::frame_time(serial-1))
++            || self.local.to_bits() != nora::frame_time(serial-1).to_bits()
++            || frame.main.as_ref().is_none_or(|v| v.is_null())
++            || frame.mirror.is_some() != scope.1.2 || frame.mirror.as_ref().is_some_and(|v| v.is_null())
++            || frame.vehicles.is_none() || rgba.len() != 2853*2007*4
++            || cmd.status() != MTLCommandBufferStatus::Completed
++        { return Err(fail()); }
++        let checksum = super::gp219::crc(rgba);
++        run.records.push(serde_json::json!({
++            "run":label, "index":i, "id":self.id, "clock_bits":self.local.to_bits(),
++            "files":names, "rgba_crc32":format!("{checksum:08x}"), "gpu":cmd.status() as u64,
++            "content":super::lab218::content(), "resources":super::lab218::resources(),
++            "seal":super::lab218::seal(), "arm":super::lab218::actual(), "binding":frame
++        }));
++        Ok(())
++    }
++}
++
++// Frozen graphics/lab219_build.rs SHA helper, unchanged. Photo receipts only.
++mod sha232 {
++// --- SHA-256 (FIPS 180-4), no dependency --------------------------------
++const K: [u32; 64] = [
++    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
++    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
++    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
++    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
++    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
++    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
++    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
++    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
++];
++
++pub fn sha256_hex(data: &[u8]) -> String {
++    let mut h: [u32; 8] = [
++        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
++    ];
++    let mut msg = data.to_vec();
++    let bits = (data.len() as u64).wrapping_mul(8);
++    msg.push(0x80);
++    while msg.len() % 64 != 56 {
++        msg.push(0);
++    }
++    msg.extend_from_slice(&bits.to_be_bytes());
++    let mut w = [0u32; 64];
++    for block in msg.chunks_exact(64) {
++        for (i, c) in block.chunks_exact(4).enumerate() {
++            w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
++        }
++        for i in 16..64 {
++            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
++            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
++            w[i] = w[i - 16]
++                .wrapping_add(s0)
++                .wrapping_add(w[i - 7])
++                .wrapping_add(s1);
++        }
++        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
++        for i in 0..64 {
++            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
++            let ch = (e & f) ^ (!e & g);
++            let t1 = hh
++                .wrapping_add(s1)
++                .wrapping_add(ch)
++                .wrapping_add(K[i])
++                .wrapping_add(w[i]);
++            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
++            let maj = (a & b) ^ (a & c) ^ (b & c);
++            let t2 = s0.wrapping_add(maj);
++            hh = g;
++            g = f;
++            f = e;
++            e = d.wrapping_add(t1);
++            d = c;
++            c = b;
++            b = a;
++            a = t1.wrapping_add(t2);
++        }
++        for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
++            *x = x.wrapping_add(y);
++        }
++    }
++    h.iter().map(|x| format!("{x:08x}")).collect()
++}
++}
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -161,6 +161,8 @@
+     }
+ }
+ pub(super) struct Scene {
++    pub(super) capture232: Option<Box<super::trial::Bindings232>>,
++    epoch232: u64,
+     pub(super) mist_test: MistTest,
+     pub(super) full_mirror: bool,
+     proof218: Option<sea_proof::Relief>,
+@@ -326,18 +328,25 @@
+     m: &Geometry,
+     e: &Encoder,
+     tiles: &'a [Tile],
++    visible: impl FnMut(&'a Tile) -> bool,
++) {
++    subset_ranges232(tiles, visible, |ix| m.draw(e, ix));
++}
++fn subset_ranges232<'a>(
++    tiles: &'a [Tile],
+     mut visible: impl FnMut(&'a Tile) -> bool,
++    mut emit: impl FnMut(Range<u32>),
+ ) {
+     let mut ix: Range<u32> = 0..0;
+     for t in tiles.iter().filter(|t| visible(t)) {
+         if ix.end != t.far.start {
+-            m.draw(e, ix);
++            emit(ix);
+             ix = t.far.clone()
+         } else {
+             ix.end = t.far.end;
+         }
+     }
+-    m.draw(e, ix);
++    emit(ix);
+ }
+ // Same uniforms, material functions, depth state and triangle order as
+ // the clipped pass. Only use the no-discard entry when every primitive
+@@ -350,6 +359,7 @@
+     opaque: &RenderPipelineStateRef,
+     clipped: &RenderPipelineStateRef,
+     visible: impl FnMut(&Tile) -> bool,
++    mut watch: Option<(usize, &mut super::trial::Bindings232)>,
+ ) {
+     let mut mode = None;
+     crate::world::survey::mirror_runs(tiles, flags, visible, |dry, ix| {
+@@ -357,7 +367,11 @@
+             e.set_render_pipeline_state(if dry { opaque } else { clipped });
+             mode = Some(dry);
+         }
++        let (a, b) = (ix.start, ix.end);
+         m.draw(e, ix);
++        if let Some((page, proof)) = watch.as_mut() {
++            proof.draw(true, *page, if dry {opaque} else {clipped}, m, a, b);
++        }
+     });
+ }
+ 
+@@ -720,6 +734,8 @@
+             rt.is_some() as u64,
+         ]);
+         Ok(Self {
++            capture232: None,
++            epoch232: 0,
+             mist_test: MistTest::Normal,
+             full_mirror: false,
+             proof218: super::lab218::arm().sea().then(||sea_proof::Relief::new(heights)),
+@@ -861,7 +877,7 @@
+         }
+         &self.shadow
+     }
+-    fn bind(&self, e: &Encoder, u: &Uniforms, targets: &Targets) {
++    fn bind(&self, e: &Encoder, u: &Uniforms, targets: &Targets) -> [u32; 3] {
+         send(e, u);
+         let gp=targets.gp219.as_ref().filter(|x| x.requested.get());
+         let samples=self.inputs.gp219_bind(e,gp.is_some());
+@@ -879,6 +895,7 @@
+                 .and_then(|(_,r)|r.gp219_binding(u.flap[3]>0.5,u.seat[2]< -5.0,sizes));
+             gp.bind(u,samples,&textures,rays);
+         }
++        sizes
+     }
+     fn bind_rays(&self, e: &Encoder, u: &Uniforms) -> [u32;3] {
+         let mut sizes = [self.block_count as u32 * 16, 0, 0];
+@@ -1367,6 +1384,9 @@
+             && sea.peek().is_some()
+             && self.proof218.as_ref().is_some_and(|r|r.hidden(v.vp, eye, absolute, cutoff));
+         self.planar_encoded = u.atmosphere[3] > 0. && sea.peek().is_some() && !self.experiment218.hidden_sea;
++        if measured && self.capture232.is_some() && self.epoch232 == 0 {
++            self.epoch232 = super::gp219::generation();
++        }
+         if self.planar_encoded {
+             let rev = u.mirror();
+             let sides = planes(Mat4::from_cols_array(&rev.vp));
+@@ -1375,7 +1395,11 @@
+                 Some(&t.mirror),
+                 Some(&t.mirror_depth),
+             );
+-            self.bind(e, &rev, t);
++            let bound232 = self.bind(e, &rev, t);
++            if let Some(proof) = self.capture232.as_deref_mut().filter(|_| measured) {
++                proof.bind(true, self.epoch232, &rev, v, mirror_size(t.size),
++                    self.experiment218.library, bound232, hardware.is_some() && !map && !quad && !arc49);
++            }
+             if let (Some(gp), Some((_, trace))) = (gp219_pass, hardware) {
+                 gp.produced(cmd,8,&t.mirror);
+                 gp.observe_pass(cmd, trace, &rev, true);
+@@ -1406,7 +1430,7 @@
+                 proxy.draw(e, 0..end);
+             }
+ 
+-            for m in &self.city {
++            for (page232, m) in self.city.iter().enumerate() {
+                 let (opaque, clipped) = if m.facade {
+                     (&pipes.facade, &pipes.facade_mirror)
+                 } else {
+@@ -1420,6 +1444,7 @@
+                     opaque,
+                     clipped,
+                     |t| visible(&sides, t) && range(t, 0.18),
++                    self.capture232.as_deref_mut().filter(|_| measured).map(|p| (page232, p)),
+                 );
+             }
+ 
+@@ -1435,6 +1460,7 @@
+                     &pipes.ridge,
+                     &pipes.mirror_ridge,
+                     |t| visible(&sides, t),
++                    None,
+                 );
+             }
+             e.set_depth_stencil_state(&self.alpha);
+@@ -1646,7 +1672,11 @@
+             }
+         }
+         let e = pass("Survey and flight", Some(&t.image), Some(&t.depth));
+-        self.bind(e, &u, t);
++        let bound232 = self.bind(e, &u, t);
++        if let Some(proof) = self.capture232.as_deref_mut().filter(|_| measured) {
++            proof.bind(false, self.epoch232, &u, v, t.size,
++                self.experiment218.library, bound232, hardware.is_some() && !map && !quad && !arc49);
++        }
+         e.set_fragment_texture(8, Some(&t.mirror));
+         if let Some(gp)=&t.gp219 {gp.mirror_reader(&t.mirror);}
+         e.set_depth_stencil_state(&self.opaque);
+@@ -1766,9 +1796,16 @@
+                 for ix in draws { m.draw(e, ix.clone()); }
+             }
+         } else {
+-            for m in &self.city {
+-                e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
+-                subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
++            for (page, m) in self.city.iter().enumerate() {
++                let pipe = if m.facade { &pipes.facade } else { town };
++                e.set_render_pipeline_state(pipe);
++                subset_ranges232(&m.scenery, |t| visible(&clip, t) && range(t, detail), |ix| {
++                    let (a, b) = (ix.start, ix.end);
++                    m.draw(e, ix);
++                    if let Some(proof) = self.capture232.as_deref_mut().filter(|_| measured) {
++                        proof.draw(false, page, pipe, m, a, b);
++                    }
++                });
+             }
+         }
+         if v3_tap {
+@@ -1812,6 +1849,13 @@
+             true
+         });
+         e.set_render_pipeline_state(&pipes.land);
++        if let Some(proof) = self.capture232.as_deref_mut().filter(|_| measured) {
++            proof.fine = fine.iter().map(|(tile, _)| tile.id).collect();
++            if traffic.as_ref().map_or(0, |(_, n)| *n) == self.poses.len() as u64 {
++                proof.vehicles = Some(self.poses.iter().map(|p| p.map(f32::to_bits)).collect());
++            }
++        }
++
+         if let Some(gp)=t.gp219.as_ref().filter(|gp|gp.requested.get()) {
+             gp.fine(serde_json::json!(fine.iter().map(|(tile,m)|
+                 (tile.id,m.gp219_input,m.gp219_packed,m.cut)).collect::<Vec<_>>()), self.grid.length());
+--- a/graphics/src/apple/render.rs
++++ b/graphics/src/apple/render.rs
+@@ -569,6 +569,9 @@
+             if scene.v3_active && scene.v3_probe.is_none() {
+                 scene.v3_probe = super::v3::Probe::open(&self.d).map(Box::new);
+             }
++            if let Some(t) = trial.as_ref().filter(|t| t.photos) {
++                scene.capture232 = t.snapshot232();
++            }
+             scene.encode(
+                 &self.d,
+                 cmd,
+@@ -584,6 +587,9 @@
+                 t.nora_stats.1 += bytes;
+                 t.nora_stats.2 = scene.planar_encoded;
+                 t.sample218=scene.experiment218;
++                if t.photos {
++                    if let Some(frame) = scene.capture232.take() { t.encoded232(frame); }
++                }
+             }
+             if map_start.is_some() { map_encode_ms=before.elapsed().as_secs_f64()*1000.; }
+         } else {
+--- a/platform/Apple/duo-nora.py
++++ b/platform/Apple/duo-nora.py
+@@ -83,7 +83,7 @@
+                 rejected=sum(int(r['skips']) for r in rows))
+ 
+ 
+-ARMS = ('A','VS','VO','V','G','GS','FS','F','F2','GP','FW','FC')
++ARMS = ('A','VS','VO','V','G','GS','FS','F','F2','GP','FW','FC','FN')
+ SIZES = {1:(1536,1081,2853,2007), 2:(2853,2007,2853,2007)}
+ BUNDLE = 'org.skyarc.flightlab'
+ # Official 218 A1 generated Metal sources. V arms use the same shaders.
+@@ -365,24 +365,476 @@
+     return dict(window=window,full_nora_checked=True,receipt_checked=receipt is not None,frames=ordered)
+ 
+ 
++# Frozen D1 CPU route, advisory draw correspondence only.
++# parent.csv 487df615ffb8325f0319de6c548534b0c6e0a158b0641925ab12da3eba0d580b
++# pages.csv 5fe20ae70513a7d65f61edda38daf13e2beadb222c71adef9246b66a577cb473
++WIDTHS232 = [4, 4, 4, 2, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4]
++LENGTHS232 = [12878334, 594294, 1492548, 59772, 372507, 1499892, 1493970, 1497126, 1497288, 1497768, 429333, 454611, 1496943, 1497147, 1497219, 1496796, 1497534, 1498164, 1428537, 1492560, 1489896, 412869, 401946]
++PARENTS232 = {
++    150: "09756e61c8b11077d02b00bf09e6a76f1c1a711d781b5fe447006efb39547c61",
++    228: "604f3c1c082847b8d0f63763ea5ed441b250554d48bb63f2a80ae1e678ce3ae2",
++    229: "a70a35675f4af44ac51525e7868fd13b6b18e1a9aba11e1618569bc50e7c4ddf",
++    230: "a70a35675f4af44ac51525e7868fd13b6b18e1a9aba11e1618569bc50e7c4ddf",
++    231: "a70a35675f4af44ac51525e7868fd13b6b18e1a9aba11e1618569bc50e7c4ddf",
++    232: "a70a35675f4af44ac51525e7868fd13b6b18e1a9aba11e1618569bc50e7c4ddf",
++    233: "a70a35675f4af44ac51525e7868fd13b6b18e1a9aba11e1618569bc50e7c4ddf",
++    234: "05c879f478705926f21e187818b3bbbcb0c23d9c2fbce66558a8a9e31a3cdccd",
++    235: "5e67e6373c2cfb69d5316542bb68dd81ba4b75ecf9788ce9b6d6b1e54b37b5e5",
++    236: "70180b29e39729d2d54d8d1e950a357282a8ebe7ed6c8466d6de1720de7a215c",
++    237: "d862061a029a1da1756bc4a634623fb5a02ea67bf85684646c1b865411df9ad6",
++    238: "d862061a029a1da1756bc4a634623fb5a02ea67bf85684646c1b865411df9ad6",
++    239: "36052445c6a5175c7a6d0105b35e6754e83a68e471dd2a0367c26ddfc0891f1d",
++    240: "d4b25b80ef952c13e91e6e6d546f26d255a0b2ee0ef0543fda8145909d5dadcd",
++    241: "d4b25b80ef952c13e91e6e6d546f26d255a0b2ee0ef0543fda8145909d5dadcd",
++    242: "d4b25b80ef952c13e91e6e6d546f26d255a0b2ee0ef0543fda8145909d5dadcd",
++    243: "d4b25b80ef952c13e91e6e6d546f26d255a0b2ee0ef0543fda8145909d5dadcd",
++    244: "d4b25b80ef952c13e91e6e6d546f26d255a0b2ee0ef0543fda8145909d5dadcd",
++    245: "d4b25b80ef952c13e91e6e6d546f26d255a0b2ee0ef0543fda8145909d5dadcd",
++    246: "3cd8532225d5ad4ccf1a7c6165fdfd806ee71f9155773753e76f72f964f5b9c3",
++    247: "3cd8532225d5ad4ccf1a7c6165fdfd806ee71f9155773753e76f72f964f5b9c3",
++    248: "81a076eb8658cda46d1d68b482a85a9b2141371b16eae2aa450551d9090d636a",
++    249: "c9a06207e9adace8658e26abab28115c0c957d1d0bd1fd84fe2e6d3fc0c9a579",
++    250: "60278e800ee6c37528bcfa83b47d626bfa425299aae7b84c506abcc8bbcf8297",
++    251: "f25810be365c356e8caf9591c56976f6a2ea9f5c10bb6de0925ae4f78a4981d7",
++    252: "f25810be365c356e8caf9591c56976f6a2ea9f5c10bb6de0925ae4f78a4981d7",
++    253: "2cdd4913a127aca415fa95e14055aa5d1d56868d3438bc623420c97470ea491e",
++    254: "2cdd4913a127aca415fa95e14055aa5d1d56868d3438bc623420c97470ea491e",
++    255: "2cdd4913a127aca415fa95e14055aa5d1d56868d3438bc623420c97470ea491e",
++    256: "2cdd4913a127aca415fa95e14055aa5d1d56868d3438bc623420c97470ea491e",
++    257: "2cdd4913a127aca415fa95e14055aa5d1d56868d3438bc623420c97470ea491e",
++    258: "2cdd4913a127aca415fa95e14055aa5d1d56868d3438bc623420c97470ea491e",
++    259: "83615f5fce1b34f39829f3afd91421013f8b08897a599974e1d6ee133eac4569",
++    260: "6b35918031b823c406a0ae283a84e6fb73cab6e8181507bac0757aca85372c13",
++    261: "8515997d69e5a3ff79e030ee27800f0229b9637f8dacddb0cb1a83699d52b8fc",
++    262: "ea89a44d3c0715c402b973c3da4f6a1e50c5c6ba3e8c70476bcc828d36f0119a",
++    263: "7fa3223b2b183d8a25a530e9e5a70c987ddb2c9c8fbfec72cbf271b8ee357014",
++    264: "33ad21a1a158d05ed437db1907fb50f4c383b901836f1385e587387be02ce092",
++    265: "33ad21a1a158d05ed437db1907fb50f4c383b901836f1385e587387be02ce092",
++    266: "fa417a800f0e3b958c61e604b9668ac8c6775d30767a73aa65c2ce8911d07b4b",
++    267: "fa417a800f0e3b958c61e604b9668ac8c6775d30767a73aa65c2ce8911d07b4b",
++    268: "fa417a800f0e3b958c61e604b9668ac8c6775d30767a73aa65c2ce8911d07b4b",
++    269: "c7025601b8e09e2e8bd0d9a0ed327e13b49587aad10dd22c979ff395e3bf3a49",
++    270: "fc643aeb9764b458344d2e193e56f4a2ce059f8759ce295dfaedb1b4410166f7",
++    271: "fc643aeb9764b458344d2e193e56f4a2ce059f8759ce295dfaedb1b4410166f7",
++    272: "8fb31f2f78a024620d27aba408cedda25617363bb60d81806872615859e11cbf",
++    273: "1b90de4dff2f9bb225bb516b187892a98d65fef4e45355ce6bd94469d2e826da",
++    274: "6f353012f0935d569764b4ce45e3ae898995a87bf97097616bc12b5c02d6f469",
++    275: "04aec5f5e6a28345b4aa058ff37ffefc5a69ea4822c066e22c7873366ee32dfd",
++    276: "5fbbb0b46acef4dacadb4c3e82082258715df4891a0e85132ecda319595b483a",
++    277: "39c04b6e4af8eb08d0be4f9343f8cac9e6483427964005fb553d6849463f4713",
++    278: "39c04b6e4af8eb08d0be4f9343f8cac9e6483427964005fb553d6849463f4713",
++    279: "b8d6fb4e4fac8c8ecdb68e13faf5b0ffea2a7fd381dc1a5183ed5869c77ef2b6",
++    280: "c6f6e47fdd630e4d589757e514d38f34a54c826e80c4aeed63da4671f829863e",
++    281: "9903191e33e367a19f870d057c1582666738aa3c9ebc95ed1854d149e8d18e81",
++    282: "c0b3b73d3e8dc37072b3566c9701aa86bb327b841cd6f10dbf3d4a4cc40997b9",
++    283: "c0b3b73d3e8dc37072b3566c9701aa86bb327b841cd6f10dbf3d4a4cc40997b9",
++    284: "c0b3b73d3e8dc37072b3566c9701aa86bb327b841cd6f10dbf3d4a4cc40997b9",
++    285: "c0b3b73d3e8dc37072b3566c9701aa86bb327b841cd6f10dbf3d4a4cc40997b9",
++    286: "c0b3b73d3e8dc37072b3566c9701aa86bb327b841cd6f10dbf3d4a4cc40997b9",
++    287: "c0b3b73d3e8dc37072b3566c9701aa86bb327b841cd6f10dbf3d4a4cc40997b9",
++    429: "be31118084327a0e8c19edd94b0776a77eac39a82aec4b24dec02678008cd7d0",
++    459: "2274fdf2435725be46ec7c59d2606dd4fb19725a9b9315a38f65ecf2716f7478",
++    460: "2274fdf2435725be46ec7c59d2606dd4fb19725a9b9315a38f65ecf2716f7478",
++    461: "2274fdf2435725be46ec7c59d2606dd4fb19725a9b9315a38f65ecf2716f7478",
++    462: "2274fdf2435725be46ec7c59d2606dd4fb19725a9b9315a38f65ecf2716f7478",
++    463: "2274fdf2435725be46ec7c59d2606dd4fb19725a9b9315a38f65ecf2716f7478",
++    464: "2274fdf2435725be46ec7c59d2606dd4fb19725a9b9315a38f65ecf2716f7478",
++    465: "2274fdf2435725be46ec7c59d2606dd4fb19725a9b9315a38f65ecf2716f7478",
++    466: "2274fdf2435725be46ec7c59d2606dd4fb19725a9b9315a38f65ecf2716f7478",
++    467: "2274fdf2435725be46ec7c59d2606dd4fb19725a9b9315a38f65ecf2716f7478",
++    468: "2274fdf2435725be46ec7c59d2606dd4fb19725a9b9315a38f65ecf2716f7478",
++    469: "2274fdf2435725be46ec7c59d2606dd4fb19725a9b9315a38f65ecf2716f7478",
++    470: "2274fdf2435725be46ec7c59d2606dd4fb19725a9b9315a38f65ecf2716f7478",
++    471: "2274fdf2435725be46ec7c59d2606dd4fb19725a9b9315a38f65ecf2716f7478",
++    472: "2274fdf2435725be46ec7c59d2606dd4fb19725a9b9315a38f65ecf2716f7478",
++    473: "2274fdf2435725be46ec7c59d2606dd4fb19725a9b9315a38f65ecf2716f7478",
++    474: "c4c46b35846f7f79bbe9adc031be5dc454d5c37650d54287206c1cdb43f7eff0",
++    475: "c4c46b35846f7f79bbe9adc031be5dc454d5c37650d54287206c1cdb43f7eff0",
++    476: "c4c46b35846f7f79bbe9adc031be5dc454d5c37650d54287206c1cdb43f7eff0",
++    477: "51200deaf45f9721e1d05badbc75d679c2d7e7e06c4d99a098b178518940b2e8",
++    478: "51200deaf45f9721e1d05badbc75d679c2d7e7e06c4d99a098b178518940b2e8",
++    479: "51200deaf45f9721e1d05badbc75d679c2d7e7e06c4d99a098b178518940b2e8",
++    480: "51200deaf45f9721e1d05badbc75d679c2d7e7e06c4d99a098b178518940b2e8",
++    481: "51200deaf45f9721e1d05badbc75d679c2d7e7e06c4d99a098b178518940b2e8",
++    482: "51200deaf45f9721e1d05badbc75d679c2d7e7e06c4d99a098b178518940b2e8",
++    483: "51200deaf45f9721e1d05badbc75d679c2d7e7e06c4d99a098b178518940b2e8",
++    484: "51200deaf45f9721e1d05badbc75d679c2d7e7e06c4d99a098b178518940b2e8",
++    485: "51200deaf45f9721e1d05badbc75d679c2d7e7e06c4d99a098b178518940b2e8",
++    486: "22f868916f143ff8c8d72755fe151e3caa865f5a36655981287e08063bcc16ca",
++    487: "22f868916f143ff8c8d72755fe151e3caa865f5a36655981287e08063bcc16ca",
++    488: "c1ae3caacac4ca8f5fd6098e87582668e4e3f63d958650f9e37d1deb8cadeaa1",
++    489: "c1ae3caacac4ca8f5fd6098e87582668e4e3f63d958650f9e37d1deb8cadeaa1",
++    490: "c1ae3caacac4ca8f5fd6098e87582668e4e3f63d958650f9e37d1deb8cadeaa1",
++    491: "8200896ac9c72023b13353f53b35232f7c51f34df661df4eecbe6462805d3008",
++    492: "8200896ac9c72023b13353f53b35232f7c51f34df661df4eecbe6462805d3008",
++    493: "fab0066c49abef7fecdeee430836062d6a86cb0a1d5a6e1cdc352d1bfbf243b4",
++    494: "6473252aaac74564f45fdb5a1c867022762a79aad790234c9916b7176b4109dd",
++    495: "6473252aaac74564f45fdb5a1c867022762a79aad790234c9916b7176b4109dd",
++    496: "6473252aaac74564f45fdb5a1c867022762a79aad790234c9916b7176b4109dd",
++    497: "36d20f9aceacede4b55b7df2c96341adab8e0647dcc99edaebf54769bf4990fb",
++    498: "94db0e3a4cbe0ba7c860b0d4c911fec21d2602b25f22070e835eac8ecb6bb7ff",
++    499: "48a1b70e830c764af4547f52a0079617bf617721b2a52c75f844e6281ea04e83",
++    500: "fe3e46119abf0aaa1d6ff0835f4bd3d8e18d948d63536678347eeab528d1107c",
++    501: "66e297737453cc65bf67eb1db880a1ced08f46c295e918440856f2551583f34b",
++    502: "66e297737453cc65bf67eb1db880a1ced08f46c295e918440856f2551583f34b",
++    503: "66e297737453cc65bf67eb1db880a1ced08f46c295e918440856f2551583f34b",
++    504: "66e297737453cc65bf67eb1db880a1ced08f46c295e918440856f2551583f34b",
++    505: "66e297737453cc65bf67eb1db880a1ced08f46c295e918440856f2551583f34b",
++    506: "66e297737453cc65bf67eb1db880a1ced08f46c295e918440856f2551583f34b",
++    507: "66e297737453cc65bf67eb1db880a1ced08f46c295e918440856f2551583f34b",
++    508: "dfb05c33177cb4cb9a1d4c94b08cf459a10f485de2314579d3154548529ae72b",
++    509: "994bfea682f7abb5130549fd8f9a2ad662eb9657983f218f801b5672bb35f90e",
++    510: "cd76e820c24e608367641c98a6a03dc2ce269c70e62eb912949953796d338732",
++    511: "fe12a164dde37692328b45b6984386722f4c38112e8d52de138db9cbe926130c",
++    512: "fe12a164dde37692328b45b6984386722f4c38112e8d52de138db9cbe926130c",
++    513: "fe12a164dde37692328b45b6984386722f4c38112e8d52de138db9cbe926130c",
++    514: "2eb012fd3ba3e320c885efff06fec1466519ef4bda196c6ecc87c6004f3dfade",
++    515: "6d7fa0780579a4870bc83d5c0b7d2138a4b863af31e195db3a4aee404bff3195",
++    516: "741d7ee6ae7919858a04664589b62e461240a38513a9063cb607a0c0d01b16b4",
++    517: "705e646331ebe030eb5c792b1a43a934707f43144051d121347b9dda4882b73e",
++    518: "3729ee3672b9e6498d944cec25c59d88356919297e40a7f50fdd166600d2b2a1",
++    549: "93dd3c7909dd494844a08e890d1c27fd1b43e2ac27c1a739a08b4b05652e15c0",
++}
++
++# Arc07 build 232 extension inserted before duo-nora.validate. It is offline
++# only. A caller must also verify package/installation receipts and source pins.
++CANDIDATE232 = "FN"
++TWO232 = tuple(range(228, 288)) + tuple(range(459, 519))
++BLOCKED232 = (
++    "internal per-sample object, surface, material sub-branch, coverage and depth",
++    "valid hardware ray intersections and reflected source identities",
++    "independent BLAS, material, instance and dynamic-object generations",
++    "bidirectional reprojection, disocclusions and signed temporal residuals",
++    "proof of unchanged pipeline and scheduling, blind reviews",
++)
++
++
++def strict232(text):
++    def unique(pairs):
++        out = {}
++        for key, value in pairs:
++            require(key not in out, 'Duplicate JSON key ' + key)
++            out[key] = value
++        return out
++    def reject(token):
++        raise ValueError('Non-finite JSON ' + token)
++    return json.loads(text, object_pairs_hook=unique, parse_constant=reject)
++
++
++def int232(v, lower=0, upper=0xffffffff):
++    return type(v) is int and lower <= v <= upper
++
++
++def f32bits232(x):
++    return struct.unpack('<I', struct.pack('<f', x))[0]
++
++
++def floats232(bits, n):
++    require(type(bits) is list and len(bits)==n and all(int232(b) for b in bits), 'Malformed f32 field')
++    result=struct.unpack('<%df' % n, struct.pack('<%dI' % n, *bits))
++    require(all(map(math.isfinite, result)), 'Non-finite f32 field')
++    return result
++
++
++def f32232(x):
++    return struct.unpack('<f', struct.pack('<f', x))[0]
++
++
++def digest232(value):
++    data=json.dumps(value, sort_keys=True, separators=(',',':'), allow_nan=False).encode()
++    return hashlib.sha256(data).hexdigest()
++
++
++def expected232(period):
++    for i in sorted(set(SHOTS) | (set(TWO232) if period == 0 else set())):
++        marker = 1 + sum(2*i>=a+b for a,b in zip(SHOTS,SHOTS[1:]))
++        files=[]
++        if i in SHOTS:
++            files.append(f'Nora-{SHOTS.index(i)+1:02}.png')
++        if i not in SHOTS or (period==0 and i in TWO232):
++            files.append(f'Motion/frame-{i:04}.png')
++        yield i, i+61, marker, files
++
++
++def spec232(run_dir):
++    manifest=run_dir/'spec.json'
++    require(manifest.is_file() and not manifest.is_symlink(), 'Missing 232 spec')
++    spec=strict232(manifest.read_text())
++    arm,kind,period,label=(spec[k] for k in ('arm','kind','period','label'))
++    require(int232(spec['build'],232,232) and int232(period,0,1) and
++            arm in ('F', CANDIDATE232) and kind in ('nora','nora-photos') and
++            (kind=='nora-photos' or period==0) and
++            re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9-]{0,47}',label),'Bad 232 arm, period or run label')
++    args=['--quality','1','--duo',kind,'--run',label,'--only-period',str(period),'--experiment219',arm]
++    meta=dict(build=232,arm=arm,mode=kind,period=period,quality=1,ids=LABELS,
++              model='Arc07',weather=0,run=label)
++    if kind=='nora-photos':
++        meta['capture232']=('two60','fixed')[period]
++        args+=['--settle-photos225','--capture232',meta['capture232']]
++    require(spec['args']==args and not ({'motion219','capture232','recovery'}&set(spec)),
++            'Unapproved or conflicting 232 arguments')
++    return meta
++
++
++def regular232(path):
++    return path.is_file() and not path.is_symlink() and path.stat().st_nlink==1
++
++
++def layout232(run_dir,meta):
++    # Inspect the path tree before opening the app metadata or computing hashes.
++    path=run_dir/'data'
++    require(path.is_dir() and not path.is_symlink(), 'Linked or missing data')
++    capture=meta.get('capture232')
++    names={'nora.csv','route218.csv','flight.csv'}
++    if capture:
++        names.add('capture232.jsonl')
++        names.update(f for _,_,_,files in expected232(meta['period']) for f in files)
++    top={n.split('/')[0] for n in names}|{'nora219.json'}
++    require({p.name for p in path.iterdir()}==top,'Unexpected 232 file or directory')
++    if 'Motion' in top:
++        motion=path/'Motion'
++        require(motion.is_dir() and not motion.is_symlink() and
++                {'Motion/'+x.name for x in motion.iterdir()}=={f for f in names if '/' in f},
++                'Missing, linked or unexpected Motion entries')
++    items=[path/f for f in names|{'nora219.json'}]
++    require(all(regular232(p) for p in items), 'Linked or missing 232 files')
++    require(all(0<p.stat().st_size<=32*1024*1024 for p in items), 'Invalid 232 file size')
++    app=strict232((path/'nora219.json').read_text())
++    lab=app['lab']
++    require(app.get('capture232')==capture and ('capture232' in app)==bool(capture)
++            and ('files_sha256' in app)==bool(capture) and app.get('recovery') is False
++            and app['gpu']=='Apple A20 Pro GPU' and app['quality']==1 and app['selectors']==1
++            and app['interrupted'] is False and lab['content']=='9000037dfb342b05'
++            and lab['resources']=='b7223c8befd5f07a' and lab['table']=='on'
++            and lab['actual']==lab['requested']==meta['arm'] and not lab['partial']
++            and lab['seal']==generation(lab), 'Unapproved 232 profile, stale generation or fallback')
++    require(set(app['files_crc32'])==names, 'Incomplete 232 CRC list')
++    if capture:
++        require(set(app['files_sha256'])==names, 'Incomplete 232 SHA list')
++        for name in sorted(names):
++            require(hashlib.sha256((path/name).read_bytes()).hexdigest()==app['files_sha256'][name],
++                    'Device SHA mismatch '+name)
++    log=run_dir/'launch.log'
++    require(regular232(log), 'Missing launch evidence')
++    lines=log.read_text().splitlines()
++    forbidden=('Duo save error','Duo photo error','Metal submission error','Duo219 stale',
++               'panicked at','S07Library','S07GPU','Duo meter rejected','GP219 error',
++               'Duo capture allocation failed','Duo Nora mismatch','initialization failed',
++               'SkyArc A1 RT OFF','Arc49')
++    require(not any(word in line for word in forbidden for line in lines),'Runtime error in launch log')
++    run=meta['run']
++    mode=meta['mode']
++    arm=meta['arm']
++    for prefix,expected in [
++        ('Duo start ',f'Duo start mode={mode} run={run} legs=1'),
++        ('Duo219 arm=',f'Duo219 arm={arm} requested={arm} libraries={arm} table=on'),
++        ('Duo done ',f"Duo done rows={app['rows']} interrupted=false"),
++        ('SkyArc selected aircraft=','SkyArc selected aircraft=Arc07'),
++        ('Duo aircraft=','Duo aircraft=Arc07'),
++        ('SkyArc219 device ','SkyArc219 device '+lab['rt']),
++    ]:
++        require([x for x in lines if x.startswith(prefix)]==[expected], 'Bad 232 launch evidence '+prefix)
++    summary=[x for x in lines if x.startswith('Duo219 requested=')]
++    require(len(summary)==1 and summary[0].startswith(f'Duo219 requested={arm} actual={arm} ') and
++            all(f" {k}={v['origin']}:{v['sha256'] or '-'} " in summary[0]
++                for k,v in lab['libs'].items() if k!='apple') and
++            f"apple={lab['libs']['apple']['sha256']} post={lab['post']} res={lab['resources']} table=on" in summary[0],
++            'Wrong runtime library summary')
++    tiles=[x for x in lines if x.startswith('S07Tiles')]
++    require(len(tiles)==({'two60':123,'fixed':5,None:0}[capture]),'S07Tiles count')
++    return app, tiles
++
++
++def camera232(u,rev,i,row):
++    # Columns as uploaded. Recover the view independently from the route.
++    p=pose((i+LEAD)*4)
++    pos=tuple(p[k] for k in ('x','y','z'))
++    eye=tuple(p[c]-p[k] for c,k in zip(('cx','cy','cz'),('x','y','z')))
++    require(all(abs(a-b)<.002 for a,b in zip(pos,u[84:87])) and
++            all(abs(a-b)<.0001 for a,b in zip(eye,u[80:83])), f'Wrong bound pose {i}')
++    require(all(abs(number(row[k])-(u[84+j]+u[80+j]))<.001 for j,k in enumerate(('cx','cy','cz'))),
++            f'Camera and telemetry differ {i}')
++    require(u[83]==f32232(((i+60)*4+2)/120), f'Wrong simulation tick {i}')
++    z=tuple(x/30.5 for x in eye)
++    l=math.hypot(z[0],z[2])
++    right=(z[2]/l,0.,-z[0]/l)
++    up=(z[1]*right[2], z[2]*right[0]-z[0]*right[2],-z[1]*right[0])
++    fy=1/math.tan(math.radians(39)/2)
++    fx=fy*2007/2853
++    expected=[k for j in range(3) for k in (fx*right[j],fy*up[j],0.,-z[j])]+[0.,0.,.55,30.5]
++    require(max(abs(a-b) for a,b in zip(expected,u[:16]))<.0001, f'Wrong bound VP {i}')
++    reflected=list(u[:16])
++    reflected[4:8]=[-x for x in u[4:8]]
++    reflected[12:16]=[a-2*u[85]*b for a,b in zip(u[12:16],u[4:8])]
++    require(max(abs(a-b) for a,b in zip(reflected,rev[:16]))<.0004 and
++            abs(rev[81]+2*u[85]+u[81])<.0001 and rev[87]==1 and u[87]==0,
++            f'Wrong planar transform {i}')
++    require(all(u[j]==rev[j] for j in range(32,len(u)) if j not in (81,87)), f'Main/mirror globals {i}')
++    for g in (u,rev):
++        for r in range(4):
++            for c in range(4):
++                value=sum(g[k*4+r]*g[16+c*4+k] for k in range(4))
++                # Float32 inverse of a translated mirror can involve cancellation.
++                require(abs(value-int(r==c))<.003, f'Inconsistent inverse VP {i}')
++
++
++def draws232(draws, mirror, i):
++    require(isinstance(draws,list), f'Missing city submission list {i}')
++    pages=[]
++    for page,label,width,a,b,limit in draws:
++        require(all(int232(x) for x in (page,width,a,b,limit)) and page<len(WIDTHS232)
++                and width==WIDTHS232[page] and limit==LENGTHS232[page]
++                and a<b<=limit and a%3==b%3==0 and a*width%4==0, f'Invalid city draw {i}')
++        valid=['facade_vs + facade_fs'] if page else ['settlement_vs + land_fs']
++        if mirror:
++            valid+=['facade_vs + facade_clip_fs' if page else 'settlement_vs + mirror_land_fs']
++        require(label in valid, f'Wrong city pipeline {i}')
++        if pages:
++            p,_,end=pages[-1]
++            require(page>p or (page==p and a>=end), f'Reordered city draws {i}')
++        pages.append([page,a,b])
++    if not mirror:
++        require(digest232([d for d in pages if d[0]])==PARENTS232[i],f'Off L0 facade schedule {i}')
++    return {'draws':len(pages),'triangles':sum((b-a)//3 for _,a,b in pages),'sha256':digest232(draws)}
++
++
++def binding232(binding,meta,app,i,serial,row,tiles,baseline):
++    arm=meta['arm']
++    period=meta['period']
++    lib=period+2
++    sha=app['lab']['libs'][LIBS[lib]]['sha256']
++    require(set(binding)=={'serial','main','mirror','draws_main','draws_mirror','vehicles','fine','active'}
++            and int232(binding['serial'],serial,serial),f'Wrong bound serial {i}')
++    g=[]
++    for name,size in [('main',[1536,1081]),('mirror',[768,541])]:
++        v=binding[name]
++        require(isinstance(v,dict) and v['origin']==arm and v['sha']==sha and v['lib']==lib
++                and int232(v['epoch'],1,2**64-1) and v['hw'] is True and v['view']==name
++                and v['camera']==0 and v['map'] is v['preview'] is v['arc49'] is False
++                and v['period']==period and v['quality']==1 and v['size']==size, f'Wrong bound view {i} {name}')
++        u=floats232(v['globals'],192)
++        require(u[112:114]==(1536.,1081.) and u[115]==u[119]==u[103]==u[168]==u[176]==u[182]==0
++                and u[146]>-5.0 and u[147]==0 and u[172]==1 and u[91]==f32232((1.,.24)[period]),
++                f'Bound quality, model, time or weather {i}')
++        sizes=v['sizes20']
++        require(len(sizes)==3 and all(int232(k,16) and k%16==0 for k in sizes)
++                and sizes[0]==16*u[180] and sizes[1]==16*(3486334+142482+91342), f'RT sizes {i}')
++        stable=(v['epoch'],sizes)
++        require(stable==baseline.setdefault('stable',stable),f'Scene or RT binding changed {i}')
++        g.append(u)
++    camera232(g[0],g[1],i,row)
++    require(row['planar']=='1' and row['streaming']=='0' and row['present_seen']=='1',f'Invalid captured frame {i}')
++    active=binding['active']
++    fine=binding['fine']
++    require(isinstance(active,list) and 0<len(active)<=168 and all(int232(k) for k in active)
++            and sorted(set(active))==active and isinstance(fine,list) and all(int232(k) for k in fine)
++            and len(set(fine))==len(fine) and set(fine)<=set(active), f'Wrong terrain tiles {i}')
++    expected=(f"S07Tiles shot={row['id']} cold=false t={row['t']} settled=true pending=false "
++              f"uploads={row['uploads']} charged={row['charged_bytes']} active={active}")
++    require(expected==tiles, f'Wrong tile log or order {i}')
++    vehicles=binding['vehicles']
++    require(isinstance(vehicles,list),f'Unknown vehicle poses {i}')
++    for bits in vehicles:
++        values=floats232(bits,11)
++        require(abs(sum(x*x for x in values[3:7])-1)<.002,f'Bad vehicle transform {i}')
++    scope={k:v for k,v in binding.items() if k not in ('main','mirror')}
++    for name in ('main','mirror'):
++        # Process-local epochs and the arm change between launches.
++        scope[name]={k:v for k,v in binding[name].items() if k not in ('epoch','origin','sha')}
++    return dict(binding_sha256=digest232(scope), main=draws232(binding['draws_main'],False,i),
++                mirror=draws232(binding['draws_mirror'],True,i), epoch=baseline['stable'][0],
++                sizes20=baseline['stable'][1],vehicles=len(vehicles),active=len(active),fine=len(fine))
++
++
++def image232(path, app, rec, names, raw_seen, i):
++    from PIL import Image
++    file=path/names[0]
++    digest=verify_photo(file,(2853,2007))
++    require(digest==app['files_sha256'][names[0]], f'Stale image SHA {i}')
++    # The original 0.17 RGBA writer emits no palette, colour profile or animation.
++    blob=file.read_bytes()
++    offset=8
++    kinds=[]
++    while offset<len(blob):
++        n,kind=struct.unpack_from('>I4s',blob,offset)
++        kinds.append(kind)
++        offset+=12+n
++    require(kinds[:1]==[b'IHDR'] and kinds[-1:]==[b'IEND'] and set(kinds[1:-1])=={b'IDAT'},
++            f'Unexpected PNG profile {i}')
++    if len(names)==2:
++        require(blob==(path/names[1]).read_bytes(),f'Overlapping image differs {i}')
++    with Image.open(file) as image:
++        require(image.mode=='RGBA' and image.size==(2853,2007) and image.format=='PNG',f'Wrong RGBA profile {i}')
++        raw=image.tobytes()
++    crc=f'{zlib.crc32(raw):08x}'
++    require(rec['rgba_crc32']==crc and len(raw)==2853*2007*4,f'Wrong raw capture CRC {i}')
++    sha=hashlib.sha256(raw).hexdigest()
++    require(sha not in raw_seen, f'Repeated image at another index {i}')
++    raw_seen.add(sha)
++    return dict(encoded_sha256=digest,decoded_sha256=sha,rgba_crc32=crc,bytes=len(blob))
++
++
++def capture_check232(path,meta,app,rows,tiles):
++    require(len(rows)==690 and len(tiles)==(123 if meta['period']==0 else 5),'Bad 232 telemetry count')
++    for k,row in enumerate(rows):
++        i=k-60
++        require(row['t']==f'{f32232(i/30):.5f}' and
++                row['id']==f'{1+sum(2*i>=a+b for a,b in zip(SHOTS,SHOTS[1:])):02}',
++                f'FP32 clock or marker mismatch {i}')
++    raw=(path/'capture232.jsonl').read_text()
++    records=[strict232(x) for x in raw.splitlines()]
++    require(raw.endswith('\n') and len(records)==len(tiles),'Missing or incomplete capture232 records')
++    expected=list(expected232(meta['period']))
++    frames=[]
++    baseline={}
++    for rec,(i,serial,marker,files),line in zip(records,expected,tiles):
++        row=rows[serial-1]
++        require(rec['run']==meta['run'] and int232(rec['index'],i,i) and int232(rec['id'],marker,marker)
++                and rec['clock_bits']==f32bits232(i/30) and rec['files']==files and rec['gpu']==4
++                and row['serial']==str(serial) and row['id']==f'{marker:02}'
++                and rec['arm']==meta['arm'] and all(rec[k]==app['lab'][k] for k in ('seal','resources','content')),
++                f'Stale, foreign or unordered capture232 row {i}')
++        evidence=binding232(rec['binding'],meta,app,i,serial,row,line,baseline)
++        frames.append(dict(index=i,serial=serial,marker=marker,files=files,**evidence))
++    raw_seen=set()
++    for rec,frame in zip(records,frames):
++        frame.update(image232(path,app,rec,frame['files'],raw_seen,frame['index']))
++    return dict(profile=meta['capture232'],readbacks=len(frames),image_files=sum(len(f['files']) for f in frames),
++                windows=[[228,287],[459,518]] if meta['period']==0 else [],
++                files_sha256=app['files_sha256'],ordered_sha256=digest232(frames),frames=frames,
++                source="MetalFX color before HUD, BGRA8Unorm_sRGB converted to RGBA8",
++                identity_verified=False,grant_timing=False,blocked=list(BLOCKED232))
++
++
+ def validate(run_dir, **expected):
+     run_dir = Path(run_dir)
+     manifest=run_dir/'run.json'
+-    require(manifest.is_file() and not manifest.is_symlink(),'Missing or linked run.json')
+-    meta = json.loads(manifest.read_text())
++    is232=(run_dir/'spec.json').exists() and not manifest.exists()
++    if is232:
++        require(not run_dir.is_symlink() and not manifest.is_symlink(), 'Linked run')
++        meta=spec232(run_dir)
++        app232,tiles232=layout232(run_dir,meta)
++    else:
++        require(manifest.is_file() and not manifest.is_symlink(),'Missing or linked run.json')
++        meta = json.loads(manifest.read_text())
++        require(meta.get('build')!=232 and meta.get('arm')!=CANDIDATE232
++                and 'capture232' not in meta, 'Use the 232 frozen collector spec')
++    profile232=meta.get('capture232')
+     motion_window=expected.pop('motion219',None)
+     if 'motion219' in meta:
+         require(motion_window in (None,meta['motion219']) and type(meta['motion219']) is str,'Wrong motion window')
+         motion_window=meta['motion219']
+     path = run_dir/'data'
+     require(not path.is_symlink(),'Linked run data')
+-    if motion_window is not None:
++    if is232:
++        require(motion_window is None, 'No legacy motion on 232')
++    elif motion_window is not None:
+         motion_indices(motion_window)
+         require(meta['build']>=220 and meta['mode']=='nora-photos' and meta['arm']!='GP' and not meta.get('recovery'),
+                 'Motion restricted to non-GP Nora photos')
+     else:
+         require(not (path/'Motion').exists() and not (path/'Motion').is_symlink(),'Undeclared Motion window')
+-    app = json.loads((path/'nora219.json').read_text())
++    app = app232 if is232 else json.loads((path/'nora219.json').read_text())
+     frozen = check_identity(meta,app)
+     for k,v in expected.items():
+         if v is not None:
+@@ -400,6 +852,9 @@
+     photos = ['Nora-'+n+'.png' for n in LABELS] if mode=='nora-photos' else []
+     require(sorted(f.name for f in path.glob('*.png'))==photos, 'Unexpected photo set')
+     names = ['flight.csv','route218.csv','nora.csv']+photos
++    if profile232:
++        names.append('capture232.jsonl')
++        names.extend(name for _,_,_,files in expected232(p) for name in files if '/' in name)
+     if mode=='nora-stages':
+         names.append('stages.csv')
+     require(all((path/k).is_file() and not (path/k).is_symlink() for k in names+['nora219.json']),
+@@ -530,7 +985,11 @@
+             require(r['id']==LABELS[k] and abs(float(r['agl'])-(371,241,148,133,185)[k])<=1,
+                     'Wrong capture location')
+         if mode=='nora-photos':
+-            result['photos'] = {name:verify_photo(path/name,SIZES[q][2:]) for name in photos}
++            if profile232:
++                result['capture232']=capture_check232(path,meta,app,flight,tiles232)
++                result['photos']={name:app['files_sha256'][name] for name in photos}
++            else:
++                result['photos'] = {name:verify_photo(path/name,SIZES[q][2:]) for name in photos}
+             if motion_window is not None:
+                 require(app['interrupted'] is False,'Interrupted motion')
+                 result['motion219']=check_motion(path,motion_window,rows,result['photos'],receipt)
+@@ -582,6 +1041,7 @@
+                         resources=opts.resources,motion219=opts.motion219)
+         print(json.dumps(result,indent=2,ensure_ascii=False,allow_nan=False))
+         return
++    parser.error('This diagnostic parser accepts --offline only')
+     opts.mode=opts.mode or 'nora'
+     opts.period=1 if opts.period is None else opts.period
+     opts.quality=opts.quality or 1

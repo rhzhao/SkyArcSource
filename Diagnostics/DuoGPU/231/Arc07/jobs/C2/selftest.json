@@ -1,0 +1,25 @@
+{
+ "passed": 20,
+ "tests": [
+  "union with triple overlap",
+  "rewritten copy unchanged",
+  "7.37 included, 8.60 only in dome",
+  "nested windows billed once in partition",
+  "skip inside voids zero proof",
+  "skip inside blocks pair",
+  "skip before next row voids zero proof",
+  "skip before next row blocks pair",
+  "truncated route gives null, not zero",
+  "thermal change blocks pair",
+  "failed GPU command drops timing, keeps uploads",
+  "one side uploaded",
+  "CRC",
+  "tables disagree",
+  "count without bytes",
+  "serial",
+  "missing table",
+  "same take twice refused",
+  "exit codes",
+  "never overwrites output"
+ ]
+}

@@ -1,0 +1,179 @@
+--- a/graphics/src/apple/pipeline.rs
++++ b/graphics/src/apple/pipeline.rs
+@@ -465,10 +465,9 @@
+ type Extra231=(&'static str,u8,&'static str,Pipe);
+ #[cfg(all(test,target_os="macos"))]
+ fn extra231(d:&DeviceRef,base:&LibraryRef,src:&str,rt:bool)->Result<Option<Extra231>,String>{
+-    let mode=std::env::var("SKYARC_LAB_GATE").expect("explicit offline route");
++    use std::env::var_os;
++    let Some((mode,choice))=request5(var_os("SKYARC_LAB_GATE"), var_os("SKYARC_CONTROL"))? else{return Ok(None)};
+     if !rt || src!=include_str!("bench219/F/daylight.metal") || mode=="F" {return Ok(None)}
+-    assert_eq!(mode,"GLASS");
+-    let choice=std::env::var("SKYARC_CONTROL").unwrap();
+     let (text,hex)=match choice.as_str(){
+         "COPY"=>(include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/A2/fix/out/daylight-COPY.metal"),"eb2e30ffa04cbe3bec0096cbfd7e132941e75dad4e48cff28e636e99e5c48ee1"),
+         "HLP"=>(include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/A2/fix/out/daylight-HLP.metal"),"f5a936a0795873bfd721412e896fe5f25c8ff23b44111316afec6a86c469c92d"),
+@@ -480,3 +479,13 @@
+     eprintln!("LAB_LINK,{mode},2,{hex},{name},{choice},none");
+     Ok(Some(("ISOLATED",2,hex,ps)))
+ }
++
++#[cfg(all(test,target_os="macos"))]
++pub(super) fn request5(m:Option<std::ffi::OsString>,c:Option<std::ffi::OsString>)
++    ->Result<Option<(String,String)>,String>{
++    if m.is_none() && c.is_none(){return Ok(None)}
++    let decode=|s:Option<std::ffi::OsString>|s.and_then(|v|v.into_string().ok()).ok_or("invalid label");
++    let mode=decode(m)?; let ctl=decode(c)?;
++    if !super::review::valid_pair4(&mode,&ctl){return Err("mismatched control".into())}
++    Ok(Some((mode,ctl)))
++}
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -2516,6 +2516,7 @@
+     pub uses: usize,
+     pub switches: usize,
+     pub drawn_switches: usize,
++    pub bindings: usize,
+     pub pages: usize,
+     pub frames: usize,
+     pub trace: Vec<(usize,u32,u32,u32,bool)>,
+@@ -2531,7 +2532,7 @@
+     assert!(matches!(mode,"F"|"GLASS"));
+     LAB.with(|a|{
+         assert!(a.borrow().is_none());
+-        *a.borrow_mut()=Some(Lab231{mode:mode.to_string(),capture,uses:0,switches:0,drawn_switches:0,pages:0,
++        *a.borrow_mut()=Some(Lab231{mode:mode.to_string(),capture,uses:0,bindings:0,switches:0,drawn_switches:0,pages:0,
+             frames:0,trace:Vec::with_capacity(1024),source:"",profile:0});
+     });
+ }
+@@ -2568,18 +2569,15 @@
+                 eprintln!("LAB_ROUTE,{page},{nv},{n31},{vc},{ic},{},{},{}",m.len,m.main_index_bytes219(),u8::from(alt));
+             }
+             r.pages+=1;
+-            if prev.is_some_and(|v|v!=alt){r.switches+=1;}
+-            prev=Some(alt);
+             let chosen=if alt {&pipes.option231.as_ref().unwrap().3} else {&pipes.facade};
+             e.set_render_pipeline_state(chosen);
++            r.binding5(&mut prev,alt);
+             let split=false;
+             let mut emit=|ix:Range<u32>| {
+                 if ix.is_empty(){return}
+                 assert!(ix.start%3==0 && ix.end%3==0 && ix.end<=m.len);
+                 m.draw(e,ix.clone());
+-                if last_draw.is_some_and(|v|v!=alt){r.drawn_switches+=1;}
+-                last_draw=Some(alt);
+-                if alt {r.uses+=1}
++                r.draw5(&mut last_draw,alt);
+                 if measured && r.capture { r.trace.push((page,ix.start,ix.end,m.main_index_bytes219(),alt)); }
+             };
+             let mut ix=0..0;
+@@ -2594,7 +2592,23 @@
+         assert_eq!(r.pages,22);
+         assert!(r.switches<=2);
+         assert!(r.drawn_switches<=r.switches);
+-        if !measured {r.uses=0;r.switches=0;r.drawn_switches=0;r.pages=0;r.profile=0;r.source="";}
++        if !measured {r.reset5();}
+         true
+     })
+ }
++
++#[cfg(all(test,target_os="macos"))]
++impl Lab231 {
++    pub(super) fn reset5(&mut self){
++        self.uses=0; self.bindings=0; self.switches=0; self.drawn_switches=0;
++        self.pages=0; self.profile=0; self.source=""; self.trace.clear();
++    }
++    pub(super) fn binding5(&mut self,prev:&mut Option<bool>,alt:bool){
++        self.bindings+=1;
++        if prev.replace(alt).is_some_and(|p| p!=alt){self.switches+=1;}
++    }
++    pub(super) fn draw5(&mut self,prev:&mut Option<bool>,alt:bool){
++        if prev.replace(alt).is_some_and(|p| p!=alt){self.drawn_switches+=1;}
++        self.uses+=usize::from(alt);
++    }
++}
+--- a/graphics/src/apple/review.rs
++++ b/graphics/src/apple/review.rs
+@@ -837,7 +837,7 @@
+     let mut enc=std::io::BufWriter::new(fs::File::create(dir.join("draws.csv")).unwrap());
+     writeln!(enc,"serial,rep,page,first_index,end_index,index_bytes,alternate").unwrap();
+     let mut active=fs::File::create(dir.join("routes.csv")).unwrap();
+-    writeln!(active,"serial,rep,role,mode,library,shader,pages,active_draws,page_switches,drawn_switches,control").unwrap();
++    writeln!(active,"serial,rep,role,mode,library,shader,pages,active_draws,page_switches,drawn_switches,control,facade_binds").unwrap();
+     let args=vec!["--experiment219".to_string(),"F".to_string()];
+     lab::init(&args,true);
+     assert_eq!(lab::arm(),lab::Arm::F);
+@@ -872,6 +872,7 @@
+                     let id=s.experiment218.library;
+                     let state=super::scene::retire231();
+                     assert_eq!(state.frames,1);
++                    assert_eq!((state.pages,state.bindings),(22,22));
+                     assert_eq!(state.profile!=0,control!="F");
+                     if state.profile!=0 {assert_eq!(state.profile,id);}
+                     if rep>=warm {
+@@ -879,7 +880,7 @@
+                         assert_eq!(state.uses,state.trace.iter().filter(|row|row.4).count());
+                     }
+                     let key=if state.profile==0 {lab::lib_sha(id)} else {state.source};
+-                    writeln!(active,"{serial},{rep},{role},{mode},{id},{key},{},{},{},{},{control}",state.pages,state.uses,state.switches,state.drawn_switches).unwrap();
++                    writeln!(active,"{serial},{rep},{role},{mode},{id},{key},{},{},{},{},{control},{}",state.pages,state.uses,state.switches,state.drawn_switches,state.bindings).unwrap();
+                     for (page,lo,hi,bytes,alt) in state.trace{
+                         writeln!(enc,"{serial},{rep},{page},{lo},{hi},{bytes},{}",u8::from(alt)).unwrap();
+                     }
+@@ -896,16 +897,53 @@
+     });
+ }
+ 
+-fn valid_pair4(mode:&str,control:&str)->bool {
++pub(super) fn valid_pair4(mode:&str,control:&str)->bool {
+     matches!((mode,control),("F","F")|("GLASS","HLP"|"COPY"))
+ }
+ #[test]
+-fn strict_labels_4(){
++fn strict_labels_5(){
+     assert!(valid_pair4("F","F"));
+     for p in ["F","GLASS","","missing","x"] {
+         for c in ["","A","F","TRUE","FC","COPY","HLP","none","f"] {
+             let expected=(p=="F" && c=="F") || (p=="GLASS" && ["HLP","COPY"].contains(&c));
+             assert_eq!(valid_pair4(p,c),expected);
++            let req=super::pipeline::request5(Some(p.into()),Some(c.into()));
++            if expected {assert_eq!(req.unwrap().unwrap(),(p.to_owned(),c.to_owned()));}else{assert!(req.is_err());}
+         }
+     }
+-}
++
++    use super::{pipeline::request5,scene::{arm231,retire231}};
++    assert_eq!(request5(None,None).unwrap(),None);
++    assert!(request5(None,Some("F".into())).is_err());
++    assert!(request5(Some("F".into()),None).is_err());
++    use std::os::unix::ffi::OsStringExt;
++    assert!(request5(Some("F".into()),Some(std::ffi::OsString::from_vec(vec![255]))).is_err());
++    let csv=include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/gl3a-hlp/draws.csv");
++    for (s,n)in [(211,51),(325,36),(490,21),(565,21),(610,24)] {
++        for extra in [false,true]{
++            arm231(if extra{"GLASS"}else{"F"},true);
++            let mut state=retire231();
++            let mut binds=None;let mut draws=None;let mut total=0;let mut hits19=0;
++            for page in 1..=22 {
++                let route=extra && ("GLASS"=="GLASS" || page!=19);
++                state.binding5(&mut binds,route);
++                for line in csv.lines().skip(1){
++                    let cols:Vec<_>=line.split(',').collect();
++                    if cols[0].parse::<i32>().unwrap()!=s || cols[2].parse::<i32>().unwrap()!=page{continue}
++                    if extra{assert_eq!(cols[6],if route{"1"}else{"0"})}
++                    if page==19{hits19+=1;}
++                    state.draw5(&mut draws,route);total+=1;
++                }
++            }
++            assert_eq!(total,n);
++            assert_eq!(hits19,if s==211{7}else{0});
++            let mixed=extra && "GLASS"=="P1B";
++            assert_eq!(state.bindings,22);
++            assert_eq!(state.switches,if mixed{2}else{0});
++            assert_eq!(state.drawn_switches,if mixed&&s==211{2}else{0});
++            assert_eq!(state.uses,if mixed{n-hits19}else if extra{n}else{0});
++            state.reset5();
++            assert_eq!((state.pages,state.bindings,state.switches,state.drawn_switches,state.uses),(0,0,0,0,0));
++        }
++    }
++}

@@ -1,0 +1,1024 @@
+--- /dev/null
++++ b/fixture-scope.json
+@@ -0,0 +1,10 @@
++{
++  "description": "Predeclared exercise only. These are synthetic cases, not actual session boundaries.",
++  "synthetic": true,
++  "opens": "2026-12-20T20:00:00-08:00",
++  "closes": "2026-12-21T00:00:00-08:00",
++  "groups": {
++    "day": ["TEST-DAY", "TEST-DAY-FN", "TEST-DAY-F2"],
++    "dusk": ["TEST-DUSK-F", "TEST-DUSK-FN"]
++  }
++}
+--- /dev/null
++++ b/timechain.py
+@@ -0,0 +1,174 @@
++"""Read-only observations for synthetic Arc07 cases. Never a receipt or admission decision.
++
++This companion checks the order of available controller readbacks across the
++*whole* declared ledger. It reports gaps in the selected group separately.
++It cannot establish completeness, real-world freshness or device identity.
++"""
++from pathlib import Path
++import hashlib,json,sys
++
++HERE=Path(__file__).resolve().parent
++CLOCK_SHA='d8aa958f4cd01376b2f6167e3123a1941eef08a5927b8ae62a43ad50d81e34a0'
++def require(ok,message):
++    if not ok:raise ValueError(message)
++def regular(path):
++    return path.resolve()==path and path.is_file() and path.stat().st_nlink==1
++def file_sha(path):
++    require(regular(path),'Missing or linked test input '+path.name)
++    return hashlib.sha256(path.read_bytes()).hexdigest()
++def unique(pairs):
++    values={}
++    for key,value in pairs:
++        require(key not in values,'Duplicate key '+key)
++        values[key]=value
++    return values
++def nonfinite(value):raise ValueError('Nonfinite test value')
++def load(p):
++    require(regular(p),'Not a regular file '+p.name)
++    return json.loads(p.read_text(),object_pairs_hook=unique,parse_constant=nonfinite)
++def clock():
++    # Only reuse the actual v9 representation and ledger arithmetic. No copy
++    # of the collection program is edited, wrapped, replaced or monkey-patched.
++    path=HERE.parent/'v9/chronology232.py'
++    require(regular(path),'Missing frozen chronology')
++    raw=path.read_bytes()
++    require(hashlib.sha256(raw).hexdigest()==CLOCK_SHA,'Wrong v9 chronology')
++    module={'__file__':str(path),'__name__':'_closed_sample_arithmetic'}
++    exec(compile(raw,str(path),'exec'),module)
++    return module
++K=clock()
++
++def check_files(folder,item):
++    require(folder.resolve()==folder and folder.is_dir() and HERE in folder.parents,
++            'Only closed local examples may be read')
++    files={}
++    for p in folder.rglob('*'):
++        require(not p.is_symlink(),'Linked source')
++        if p.is_dir() or p==folder/'record.json':continue
++        files[p.relative_to(folder).as_posix()]=file_sha(p)
++    require(K['seal'](files)==item['snapshot_sha256'],'Source snapshot differs from ledger')
++    return files
++
++def observe(folder,item,ledger,pin):
++    files=check_files(folder,item)
++    before,spec,ended,after=[load(folder/(k+'.json')) for k in ('before','spec','ended','after')]
++    require(all(type(v) is dict and v.get('synthetic') is True for v in (before,spec,ended,after)),
++            'Synthetic controller examples only')
++    require(K['canonical']({k:ended[k] for k in ('at','epoch')})==K['canonical'](item['ended']),
++            'End marker differs from ledger')
++    wall=K['bounds'](before,spec,ended,after)
++    wall['debit']=K['debit'](folder,wall,ledger,pin)
++    receipt=load(folder/'record.json')
++    require(receipt.get('synthetic') is True and receipt.get('contract')=='E1-v9-offline' and
++            receipt.get('run')==spec['label'] and receipt.get('hashes')==files and
++            K['canonical'](receipt['chronology']['controller'])==K['canonical'](wall),
++            'Receipt controller window does not match source')
++    require(check_files(folder,item)==files,'Source changed during check')
++    # The receipt is used only for equality with the raw controller times.
++    # Other receipt contents are the responsibility of the unmodified v9 extra().
++    return dict(before_us=wall['before_us'],spec_us=wall['launch_us'],after_us=wall['after_us'],
++                before_to_spec_us=wall['launch_us']-wall['before_us'],
++                spec_to_debit_us=wall['debit']['at_us']-wall['launch_us'],
++                end_to_after_us=wall['after_us']-wall['ended_us'],
++                label=spec['label'],arm=spec['arm'],period=spec['period'],mode=spec['kind'])
++
++def session(scope,pin):
++    if scope is None:
++        require(pin is None,'Missing declared session')
++        return None
++    require(K['is_sha'](pin) and K['seal'](scope)==pin,'Session declaration changed')
++    require(scope.get('synthetic') is True,'No production authorization')
++    start=K['stamp']({'at':scope['opens']})
++    end=K['stamp']({'at':scope['closes']})
++    require(0<start<end,'Reversed session')
++    return (start,end)
++
++def analyse(ledger,pin,folders,pick,group,scope=None,scope_pin=None):
++    """Report only. Ordinals start at one. No measured lag cap is inferred."""
++    summary=K['audit_ledger'](ledger,pin)
++    interval=session(scope,scope_pin)
++    require(group in ('day','dusk'),'Unknown example group')
++    roles=['F','FN','F'] if group=='day' else ['F','FN']
++    period=0 if group=='day' else 1
++    require(type(pick) is list and len(pick)==len(roles) and
++            all(type(i) is int and 1<=i<=len(ledger) for i in pick) and
++            pick==sorted(set(pick)),'Selected ordinals must be unique and strictly increasing')
++    known={item['name'] for item in ledger if item['outcome']=='exported'}
++    by_name={}
++    for path in folders:
++        f=Path(path)
++        require(f.name in known and f.name not in by_name,'Unknown or duplicate export')
++        by_name[f.name]=f
++    alerts=[];unresolved=[];windows=[];edges=[];between=[]
++    if interval is None:unresolved.append(dict(code='session_extent_unknown'))
++    for item,w in zip(ledger,summary['windows']):
++        index=item['ordinal']
++        name=item['name']
++        observation=observe(by_name[name],item,ledger,pin) if name in by_name else None
++        if observation is None:
++            unresolved.append(dict(code='missing_export' if item['outcome']=='exported' else 'ledger_times_only',
++                                   ordinal=index,outcome=item['outcome']))
++        win=dict(ordinal=index,name=name,outcome=item['outcome'],selected=index in pick,
++                 debit_us=w['at_us'],ended_us=w['ended_us'],observation=observation)
++        if interval is not None:
++            # Inclusive session edges. No inferred upper bound on the age of
++            # an observation within those edges. Clock resolution is 1 us.
++            left=observation['before_us'] if observation else w['at_us']
++            right=observation['after_us'] if observation else w['ended_us']
++            if left<interval[0]:
++                alerts.append(dict(code='before_session',ordinal=index,difference_us=interval[0]-left))
++            if right>interval[1]:
++                alerts.append(dict(code='after_session',ordinal=index,difference_us=right-interval[1]))
++        windows.append(win)
++    for left,right in zip(windows,windows[1:]):
++        lo,hi=left['observation'],right['observation']
++        edge=dict(left=left['ordinal'],right=right['ordinal'],
++                  debit_idle_us=right['debit_us']-left['ended_us'],readback_gap_us=None)
++        if lo is not None and hi is not None:
++            difference=hi['before_us']-lo['after_us']
++            edge['readback_gap_us']=difference
++            if difference<=0:
++                alerts.append(dict(code='readback_overlap' if difference<0 else 'readbacks_equal',
++                                   left=edge['left'],right=edge['right'],overlap_us=-difference))
++        else:
++            unresolved.append(dict(code='readback_pair_unknown',left=edge['left'],right=edge['right']))
++        edges.append(edge)
++    for a,b in zip(pick,pick[1:]):
++        for i in range(a+1,b):
++            w=windows[i-1]
++            skipped=dict(ordinal=i,name=w['name'],outcome=w['outcome'],between=[a,b],
++                         readbacks_available=w['observation'] is not None)
++            between.append(skipped)
++            if w['outcome']=='exported':
++                alerts.append(dict(code='skipped_export',**skipped))
++    selected=[windows[i-1] for i in pick]
++    for role,w in zip(roles,selected):
++        r=w['observation']
++        if r is None:unresolved.append(dict(code='missing_selected_readback',ordinal=w['ordinal']))
++        elif (r['arm'],r['period'],r['mode'])!=(role,period,'nora-photos'):
++            alerts.append(dict(code='group_role_mismatch',ordinal=w['ordinal']))
++    actual_names=[v['name'] for v in selected]
++    if scope is None:unresolved.append(dict(code='intended_group_unknown'))
++    elif scope['groups'][group]!=actual_names:
++        alerts.append(dict(code='selection_differs_from_declaration',expected=scope['groups'][group],
++                           observed=actual_names))
++    return dict(group=group,selected=pick,selected_names=actual_names,spent=summary['spent'],
++                ledger_sha256=pin,session_sha256=scope_pin,declared_interval_us=interval,
++                windows=windows,edges=edges,intervening=between,alerts=alerts,unresolved=unresolved,
++                synthetic=True,gate=False,assessment='indeterminate',identity_verified=False,
++                final_idle_observed=False,source_authenticated=False,device_repeat_authenticated=False,
++                freshness_authenticated=False,install_permitted=False,grant_timing=False)
++
++def replay(index_file,expected_sha):
++    path=Path(index_file).absolute()
++    require(HERE in path.parents and file_sha(path)==expected_sha,'Wrong example descriptor')
++    job=load(path)
++    base=path.parent
++    folders=[base/name for name in job['folders']]
++    plan=(load(HERE/'fixture-scope.json') if job['scope_sha256'] is not None else None)
++    return analyse(load(base/'ledger.json'),job['ledger_sha256'],folders,job['pick'],job['group'],
++                   plan,job['scope_sha256'])
++
++if __name__=='__main__':
++    if len(sys.argv)!=3:raise SystemExit('Usage: python3 -I -B timechain.py scenario.json scenario-sha256')
++    print(json.dumps(replay(*sys.argv[1:]),sort_keys=True,ensure_ascii=False,allow_nan=False))
+--- /dev/null
++++ b/fixture_support.py
+@@ -0,0 +1,160 @@
++"""Read frozen fixtures. Write isolated synthetic examples only, never an existing receipt."""
++from pathlib import Path
++import csv,hashlib,json,re,runpy,shutil,zlib
++
++HERE=Path(__file__).resolve().parent
++ROOT=HERE.parents[2]
++V7,V8,V9=(HERE.parent/v for v in ('v7','v8','v9'))
++S7=V7/'samples/v7'
++S9=V9/'samples'
++NE=ROOT/'review/e1-v9-neon'
++E2=ROOT/'jobs/E2/final'
++ARCHIVE=ROOT.parents[1]/'228/F406'
++SEALS={V7:'0ff7db081170d2c5fc169447995eb0c20ea05a5cfb5d300c1957b99ff2ae8065',
++       V8:'b63816be34209b85245ce4a66977aa79e499f832cb4900835804c0ca0545f21b',
++       V9:'6e05a21b4cf466f17edd8ca2d1966a57b83c4bc7633db11e0f4e889d4442dc3c',
++       E2:'6ed9622abe7fff15cc029cac13a1e5507283ddef1582467f663eceef26811a5c'}
++NE_PINS={'report.md':'bd613225b697d62615b09bfceec5c823631adaf42d4776ae3cf03b67f34251c6',
++         'verify_v9_results.json':'b5f884be141f803248534144bf2e09055ba7b48e88e3de19cdbde2e909e3e888',
++         'verify_v9_extra_results.json':'89601ede96ee4aecd1846a6c8180707a4323749209292352e301e54daef9253c',
++         'verify_v9_neon.py':'671c50b03de7ca47ec319ca08e2073ecf42de055f12fc7278d547bacb534d958',
++         'verify_v9_extra.py':'69a4d591d7b039252b260bbe7fa9e98c01819488374f85d574167e2b6ed504d3'}
++SCOPE_SHA='bae1a4eba2f53f64a0d24f1b67c31e4d51e7a7f307a37d73bb6f23dec2e0a2a2'
++HISTORY_SHA='efdd857e1ef868fb1a4ad3a08995912100ae682fde519665641c516d8a76d656'
++def need(value,msg):
++    if not value:raise ValueError(msg)
++def sha(p):
++    need(p.resolve()==p and p.is_file() and p.stat().st_nlink==1,'Invalid file '+str(p))
++    return hashlib.sha256(p.read_bytes()).hexdigest()
++def match(path,digest):
++    need(sha(path)==digest,'Input changed '+str(path))
++    return path
++def listing(path,digest):
++    pairs=[x.split('  ',1) for x in match(path,digest).read_text().splitlines()]
++    data={k:v for v,k in pairs}
++    need(len(data)==len(pairs) and data,'Incomplete manifest')
++    return data
++PINS={p:listing(p/'handoff.sha256',d) for p,d in SEALS.items()}
++def pinned(p):
++    root=next(root for root in PINS if root in p.parents)
++    return match(p,PINS[root][p.relative_to(root).as_posix()])
++for k,d in NE_PINS.items():match(NE/k,d)
++for k in ('report.md','v9.py','v9.json'):pinned(E2/k)
++for k in ('compare232.py','collect232.py','chronology232.py','uniforms232.py','route230.json'):pinned(V9/k)
++pinned(S7/'duo-nora.py');pinned(S7/'SYNTHETIC-ONLY-BUNDLE.json')
++M=runpy.run_path(str(V9/'compare232.py'))
++C=M['COLLECT']
++K=C['CLOCK']
++N=C['pinned'](S7/'duo-nora.py',C['VALIDATOR_SHA'],'FN')
++def read(p):return N['strict232'](p.read_text())
++def read_lines(p):return [N['strict232'](x) for x in p.read_text().splitlines()]
++def table(p):
++    with p.open() as stream:return list(csv.DictReader(stream,strict=True))
++def walls(p):return K['bounds'](*(read(p/(s+'.json')) for s in ('before','spec','ended','after')))
++SCOPE=read(match(HERE/'fixture-scope.json',SCOPE_SHA))
++DAY=SCOPE['groups']['day']
++DUSK=SCOPE['groups']['dusk']
++TIMING='TEST-TIMING-OFF'
++BUNDLE=read(pinned(S7/'SYNTHETIC-ONLY-BUNDLE.json'))
++need(SCOPE['synthetic'] is True and K['seal'](BUNDLE)==C['TEST_BUNDLE_SHA'] and
++     (K['SIMILAR_TICKS'],K['REPEAT_PERCENT'],K['SPEC_LAG_US'],K['COOLDOWN'])==(10000,90,1000000,180000000),
++     'Unexpected v9 profile')
++def inputs():
++    return dict(prior_manifests={str(p.relative_to(ROOT)):d for p,d in SEALS.items()},
++                neon=NE_PINS,fixture_scope_sha256=SCOPE_SHA,history_table_sha256=HISTORY_SHA,
++                validator_sha256=C['VALIDATOR_SHA'],v9_collector_sha256=M['COLLECT_SHA'],
++                modules={k:PINS[V9][k] for k in ('compare232.py','collect232.py','chronology232.py','uniforms232.py','route230.json')})
++def historical_inputs():
++    need(M['HISTORY_ROOT']==ARCHIVE,'Unexpected history path')
++    path=ARCHIVE/'results/r5-day-F_r5-day-FT.json'
++    data=read(match(path,HISTORY_SHA))['shots']
++    archived=listing(V8/'photos228-230.sha256',PINS[V8]['photos228-230.sha256'])
++    check={}
++    for name in ('r4-day-F','r5-day-F','r5-day-FT'):
++        run=ARCHIVE/'runs'/name
++        record=match(run/'record.json',archived[name+'/record.json'])
++        elements=read(record)['hashes']
++        files=['flight.csv','nora.csv'] if name=='r4-day-F' else [row[0] for row in data]
++        for key in files:match(run/'data'/key,elements['data/'+key])
++        check[name]=dict(record_sha256=sha(record),payload={k:elements['data/'+k] for k in files})
++    for name,f,ft,count in data:
++        need(f==check['r5-day-F']['payload'][name] and ft==check['r5-day-FT']['payload'][name],'History differs')
++    return check
++
++def source(name):
++    need(name in [*DAY,*DUSK,TIMING,'TEST-DAY-ONE-PIXEL-F','TEST-DAY-ONE-PIXEL-FN'],'Unsupported synthetic source')
++    folder=(S9 if name in [*DUSK,TIMING] else S7)/name
++    doc=read(pinned(folder/'record.json'))
++    need(doc['synthetic'] is True and C['hashes'](folder)==doc['hashes'] and
++         read(folder/'spec.json')['synthetic'] is True,'Not the frozen synthetic folder')
++    return folder
++def options(ledger):
++    return dict(bundle=BUNDLE,approved_bundle_sha256=C['TEST_BUNDLE_SHA'],validator=S7/'duo-nora.py',
++                validator_sha256=C['VALIDATOR_SHA'],expected_pin='0'*64,debits=ledger,ledger_sha256=K['seal'](ledger))
++def blocked(r):
++    need(r.get('synthetic') is True and r.get('assessment')=='indeterminate' and
++         all(r.get(k) is False for k in ('grant_timing','identity_verified','source_authenticated',
++                 'device_repeat_authenticated','install_permitted')),'Unexpected status')
++    if 'pairs' in r:need(r['repeat_F_checked'] is False,'Unexpected repeat assertion')
++def metadata(folder,ordinal):
++    spec=read(folder/'spec.json');end=read(folder/'ended.json')
++    need(spec.get('synthetic') is True and end.get('synthetic') is True,'Only test data may form an example')
++    return dict(name=folder.name,ordinal=ordinal,spec=sha(folder/'spec.json'),at=spec['at'],
++                ended={k:end[k] for k in ('at','epoch')},outcome='exported',snapshot_sha256=K['seal'](C['hashes'](folder)))
++def ledger_for(folders):return [metadata(p,i) for i,p in enumerate(folders,1)]
++
++class Output:
++    """Confine every creation to one new, private subdirectory of close/."""
++    def __init__(self,name):
++        need(re.fullmatch(r'day|chain|tmp/[a-z][a-z0-9_-]{0,45}',name),'New test folder required')
++        self.root=HERE/name
++        need(self.root.resolve()==self.root,'Linked output')
++        self.root.mkdir()
++    def owned(self,path):
++        need(self.root in path.parents and path.resolve()==path,'Output escaped private directory')
++        if path.exists():need(path.is_file() and path.stat().st_nlink==1,'Unexpected output type')
++        return path
++    def put(self,p,doc):
++        self.owned(p).write_text(json.dumps(doc,sort_keys=True,indent=2,allow_nan=False)+'\n')
++    def lines(self,p,items):
++        self.owned(p).write_text(''.join(json.dumps(x,separators=(',',':'),allow_nan=False)+'\n' for x in items))
++    def csv(self,p,rows):
++        with self.owned(p).open('w',newline='') as stream:
++            w=csv.DictWriter(stream,rows[0],lineterminator='\n')
++            w.writeheader();w.writerows(rows)
++    def change(self,p,**fields):
++        doc=read(p);doc.update(fields);self.put(p,doc)
++    def copy(self,tag,name,original=None,renamed=None):
++        folder=source(name) if original is None else original
++        if original is not None:need(self.root in folder.parents and folder.resolve()==folder,'Foreign sample')
++        new=self.owned(self.root/tag/(renamed or name))
++        shutil.copytree(folder,new,ignore=shutil.ignore_patterns('record.json'))
++        need(read(new/'spec.json').get('synthetic') is True,'Unexpected source')
++        return new
++    def inner(self,f):
++        data=f/'data';p=data/'nora219.json';doc=read(p)
++        need(doc.get('synthetic') is True and '-TEST-' in doc['run'] and
++             read(f/'spec.json').get('synthetic') is True,'Synthetic copies only')
++        for key in doc['files_crc32']:
++            path=self.owned(data/key)
++            doc['files_crc32'][key]=f'{zlib.crc32(path.read_bytes()):08x}'
++            if 'files_sha256' in doc:doc['files_sha256'][key]=sha(path)
++        self.put(p,doc)
++        if doc['mode']=='nora-photos':
++            log=self.owned(f/'launch.log')
++            lines=log.read_text().splitlines()
++            need(lines[0].startswith('SYNTHETIC OFFLINE FIXTURE.') and
++                 sum(v.startswith('Duo232 manifest ') for v in lines)==1,'Not an isolated copy')
++            updated='Duo232 manifest run='+doc['run']+' sha256='+sha(p)
++            log.write_text('\n'.join(updated if x.startswith('Duo232 manifest ') else x for x in lines)+'\n')
++    def receipt(self,f,ledger):
++        need(self.root in f.parents and not (f/'record.json').exists(),'Do not replace a receipt')
++        result=C['check'](f,**options(ledger))
++        blocked(result)
++        self.put(f/'record.json',dict(result,hashes=C['hashes'](f)))
++        return result
++    def comparison(self,folders,ledger):
++        need(all(self.root in f.parents for f in folders),'Use private samples only')
++        result=M['compare'](folders,**options(ledger))
++        blocked(result)
++        return result
+--- /dev/null
++++ b/day_check.py
+@@ -0,0 +1,140 @@
++"""Run unchanged v9 on CPU-only synthetic day packages. No natural-scene claims."""
++import json,sys
++from fixture_support import (C,M,K,N,DAY,S9,NE,E2,Output,historical_inputs,inputs,
++                             ledger_for,metadata,need,options,pinned,read,read_lines,sha,source)
++
++ONE_PIXEL='8ac4d81b3a4f5e7afa6bea6678ae92ad2f05c0620d95a934ac2d4122c6e10289'
++EXPECTED=list(N['expected232'](0))
++ORDER=[(0,2),(0,1),(2,1)]
++def check_case(out,tag,folders,ledger,indices,expected):
++    parent=out.root/tag
++    out.put(parent/'ledger.json',ledger)
++    for i in indices:
++        r=out.receipt(folders[i],ledger)
++        cap=r['capture232']
++        need(r['period']==0 and r['rows']==690 and r['uniforms_v9']['frames']==123 and
++             cap['readbacks']==123 and cap['image_files']==125 and
++             cap['windows']==[[228,287],[459,518]],'Day receipt incomplete')
++        need([(v['index'],v['serial'],v['marker'],v['files']) for v in cap['frames']]==EXPECTED,
++             'Wrong capture positions')
++    for f in folders:
++        for i,_,_,names in EXPECTED:
++            if len(names)==2:
++                a,b=[(f/'data'/name).read_bytes() for name in names]
++                need(i in (264,504) and a==b,'02/04 overlap bytes differ')
++    # The frozen compare implementation calls extra for every folder. No
++    # substitution, decoding shortcut, or monkey-patching of image functions.
++    result=out.comparison(folders,ledger)
++    out.put(parent/'comparison.json',result)
++    pairs=result['pairs']
++    need(result['F_pair_compared'] and len(result['separation']['pairwise'])==3 and
++         [(p['left'],p['right']) for p in pairs]==ORDER[:len(expected)] and
++         [p['decoded_equal'] for p in pairs]==expected,'Day branch order')
++    changes=[]
++    for p in pairs:
++        need([(r['index'],r['serial'],r['files']) for r in p['frames']]==
++             [(i,s,files) for i,s,_,files in EXPECTED],'Day pair coverage')
++        changed=[r for r in p['frames'] if r['nonzero_pixels']]
++        need(len(changed)==int(not p['decoded_equal']),'Unexpected changed frame count')
++        if changed:
++            row=changed[0]
++            need((row['index'],row['serial'],row['nonzero_pixels'],row['signed_sha256'])==
++                 (459,520,1,ONE_PIXEL) and row['maximum']==91 and row['alpha_pixels']==0,
++                 'Wrong signed one-pixel fixture')
++            changes.append(dict(left=p['left'],right=p['right'],frame=row))
++    response=dict(folders=[f.relative_to(out.root).as_posix() for f in folders],
++                  ledger_sha256=K['seal'](ledger),comparison=result['comparison'],
++                  pair_order=[[p['left'],p['right'],p['decoded_equal'],len(p['frames'])] for p in pairs],
++                  images_per_run=125,readbacks_per_run=123,overlap_bytes_equal=[264,504],
++                  day_clock_pairs=result['separation']['pairwise'],changes=changes,
++                  F_pair_compared=result['F_pair_compared'],repeat_F_checked=False,
++                  assessment=result['assessment'],grant_timing=False,comparison_sha256=sha(parent/'comparison.json'))
++    out.put(parent/'case.json',response)
++    print(tag,response['comparison'],len(pairs),flush=True)
++    return response
++
++def altered(out,tag,index,donor,base):
++    folder=out.copy(tag,DAY[index],original=base[index])
++    src=source(donor)
++    rel='data/Motion/frame-0459.png'
++    out.owned(folder/rel).write_bytes((src/rel).read_bytes())
++    rows=read_lines(folder/'data/capture232.jsonl')
++    old=next(row for row in read_lines(src/'data/capture232.jsonl') if row['index']==459)
++    current=next(row for row in rows if row['index']==459)
++    need(current['files']==old['files'] and current['rgba_crc32']!=old['rgba_crc32'],'Wrong donor fixture')
++    current['rgba_crc32']=old['rgba_crc32']
++    out.lines(folder/'data/capture232.jsonl',rows)
++    out.inner(folder)
++    return folder
++
++def refuse(out,tag,folder,ledger,expected):
++    out.put(folder.parent/'ledger.json',ledger)
++    try:C['check'](folder,**options(ledger))
++    except ValueError as exc:
++        need(type(exc) is ValueError and expected in str(exc),'Unexpected error '+str(exc))
++        r=dict(reason=str(exc),classification='structural rejection',synthetic=True,grant_timing=False)
++        out.put(folder.parent/'case.json',r)
++        print(tag,str(exc),flush=True)
++        return r
++    raise ValueError('Negative case unexpectedly accepted '+tag)
++
++def main(destination):
++    out=Output(destination)
++    initial=historical_inputs()
++    out.put(out.root/'sources.json',dict(**inputs(),archive=initial))
++    need(len(EXPECTED)==123 and sum(len(v[3]) for v in EXPECTED)==125 and
++         [i for i,*_,names in EXPECTED if len(names)==2]==[264,504],'Wrong day set')
++    primary=[]
++    for name in DAY:
++        f=out.copy('all-equal',name)
++        # Use v9's already sealed 67-word synthetic series, with v7 PNGs.
++        meta=pinned(S9/'day-metadata'/name/'data/capture232.jsonl')
++        out.owned(f/'data/capture232.jsonl').write_bytes(meta.read_bytes())
++        out.inner(f)
++        primary.append(f)
++    ledger=ledger_for(primary)
++    same=check_case(out,'all-equal',primary,ledger,range(3),[True,True,True])
++    need(same['comparison']=='identical decoded RGBA only','Unexpected primary outcome')
++    external=read(NE/'verify_v9_results.json')['6_day_period0_and_pixels']
++    external2=read(pinned(E2/'v9.json'))['day_60_60']
++    need(same['pair_order']==external['D1_day_identical_triplet']['pair_order'] and
++         [p['within_100us'] for p in same['day_clock_pairs']]==external2['within_100us'],
++         'Independent archive comparisons differ')
++    f2=altered(out,'reference-drift',2,'TEST-DAY-ONE-PIXEL-F',primary)
++    mixed=[primary[0],primary[1],f2]
++    drift=check_case(out,'reference-drift',mixed,ledger_for(mixed),[2],[False])
++    need(drift['comparison']=='indeterminate, repeated F output changed','Drift did not stop comparison')
++    fn=altered(out,'candidate-difference',1,'TEST-DAY-ONE-PIXEL-FN',primary)
++    # FN changes the third receipt's ledger prefix, so reissue F2 only in
++    # this separate synthetic example. The first receipt remains identical.
++    tail=out.copy('candidate-difference',DAY[2],original=primary[2])
++    right=[primary[0],fn,tail]
++    candidate=check_case(out,'candidate-difference',right,ledger_for(right),[1,2],[True,False,False])
++    need(candidate['comparison']=='different decoded RGBA','Missed candidate difference')
++    extra=out.copy('motion-extra',DAY[0],original=primary[0])
++    out.owned(extra/'data/Motion/unexpected.bin').write_bytes(b'synthetic extra file')
++    negative={'extra':refuse(out,'motion-extra',extra,ledger,'Missing, linked or unexpected Motion entries')}
++    for idx in (264,504):
++        tag='motion-mismatch-'+str(idx)
++        changed=out.copy(tag,DAY[0],original=primary[0])
++        target=changed/'data/Motion'/f'frame-{idx:04}.png'
++        out.owned(target).write_bytes((changed/'data/Motion'/f'frame-{idx+1:04}.png').read_bytes())
++        out.inner(changed)
++        mismatch_ledger=[metadata(changed,1),*ledger[1:]]
++        negative[str(idx)]=refuse(out,tag,changed,mismatch_ledger,'Overlapping image differs '+str(idx))
++    history=M['replay'](M['HISTORY_ROOT'])
++    out.put(out.root/'historical-229.json',history)
++    historical=dict(nonzero_pixels=[v['nonzero_pixels'] for v in history],
++                    maximum=[v['maximum'] for v in history],
++                    same_sign_ratios=[v['historical_overlap']['same_sign_ratio'] for v in history])
++    need(historical==external['D5_replay_229_FT_F'] and historical_inputs()==initial,'History control changed')
++    result=dict(offline_only=True,synthetic=True,grant_timing=False,install_permitted=False,gate=False,
++                source_authenticated=False,identity_verified=False,repeat_F_checked=False,assessment='indeterminate',
++                all_equal=same,reference_drift=drift,candidate_difference=candidate,negative=negative,
++                historical_229=historical,actual_device_runs=0)
++    out.put(out.root/'summary.json',result)
++    print(json.dumps(dict(summary_sha256=sha(out.root/'summary.json'),controls=historical,
++                          assessment='indeterminate',grant_timing=False),sort_keys=True),flush=True)
++if __name__=='__main__':
++    if len(sys.argv)!=2:raise SystemExit('Usage: python3 -B day_check.py day | tmp/new-name')
++    main(sys.argv[1])
+--- /dev/null
++++ b/chain_check.py
+@@ -0,0 +1,408 @@
++"""Run synthetic examples against untouched v9, then report separate timing observations."""
++from copy import deepcopy
++from datetime import datetime,timedelta,timezone
++import json,sys
++from fixture_support import (ARCHIVE,C,DAY,DUSK,E2,HERE,K,NE,Output,S7,S9,SCOPE,TIMING,blocked,
++                             historical_inputs,inputs,ledger_for,metadata,need,options,pinned,read,
++                             read_lines,sha,source,table,walls)
++import timechain
++
++US=K['US']
++T=K['TICKS']
++UTC=datetime(1970,1,1,tzinfo=timezone.utc)
++PST=timezone(timedelta(hours=-8))
++SCOPE_PIN=K['seal'](SCOPE)
++DAYSHA='c436b23b5e52951b48ec8b7e002b977e5ff4fb08613dd2c012f83f600d754a38'
++def iso(us):
++    return (UTC+timedelta(microseconds=us)).astimezone(PST).isoformat(timespec='microseconds')
++def encode(ticks):
++    whole,part=divmod(ticks,T)
++    return f'{whole}.{part:08d}'
++def codes(result):
++    return [a['code'] for a in result['alerts']]
++def unknown(result):
++    return [a['code'] for a in result['unresolved']]
++def report_assertion(result):
++    need(all(result.get(k) is False for k in ('gate','install_permitted','grant_timing','identity_verified',
++         'source_authenticated','device_repeat_authenticated','freshness_authenticated','final_idle_observed'))
++         and result['assessment']=='indeterminate','Companion cannot grant admission')
++def refusal(name,fn,reason):
++    try:fn()
++    except ValueError as exc:
++        need(reason in str(exc),name+' produced a different error '+str(exc))
++        result=dict(reason=str(exc),type=type(exc).__name__,grant_timing=False)
++        if hasattr(exc,'reported_starts'):
++            result.update(starts=exc.reported_starts,remaining_verified=exc.remaining_verified)
++        return result
++    raise ValueError(name+' unexpectedly accepted')
++
++def middle_item(first_end,outcome):
++    a=first_end+185*US
++    b=a+21*US
++    return dict(ordinal=2,name='TEST-DUSK-FN-BAD' if outcome=='exported' else 'TEST-MIDDLE-'+outcome.upper(),
++                spec='b'*64,at=iso(a),ended=dict(at=iso(b),epoch=b/US),outcome=outcome,
++                snapshot_sha256='c'*64 if outcome=='exported' else None)
++
++def retime(out,folder,before,at,end,after):
++    out.change(folder/'before.json',at=iso(before))
++    out.change(folder/'spec.json',at=iso(at))
++    out.change(folder/'ended.json',at=iso(end),epoch=end/US)
++    out.change(folder/'after.json',at=iso(after))
++
++def copy_clock(out,donor,recipient,kind):
++    # Use this only to create local data-quality fixtures, never an external run.
++    offset=(walls(recipient)['launch_us']-walls(donor)['launch_us'])*100
++    for name,keys in [('flight.csv',('gpu_start_s','gpu_end_s','present_s')),('nora.csv',('submit_s',))]:
++        src=table(donor/'data'/name);dst=table(recipient/'data'/name)
++        need(len(src)==len(dst),'Clock source length')
++        for j,(a,b) in enumerate(zip(src,dst)):
++            for key in keys:
++                t=K['ticks'](a[key])
++                if t<=0:
++                    b[key]=a[key];continue
++                delta=0
++                if kind in ('neon-full','neon-sparse'):
++                    active=kind=='neon-full' or j<70
++                    if active:
++                        delta=(j%2)*10001+int(key in ('gpu_end_s','present_s'))
++                elif kind=='e2-uneven':
++                    delta=(j%2)*dict(submit_s=12000,gpu_start_s=15000,gpu_end_s=32000,present_s=32000)[key]
++                elif kind!='constant':raise ValueError('Unknown synthetic series')
++                b[key]=encode(t+offset+delta)
++            if name=='nora.csv':
++                b['displayed']=a['displayed'];b['present_seen']=a['present_seen']
++        out.csv(recipient/'data'/name,dst)
++    out.inner(recipient)
++
++def mid_candidate(out,tag,first):
++    original=S7/'TEST-DUSK'
++    donor=read(pinned(original/'record.json'))
++    need(donor['synthetic'] is True and donor['hashes']==C['hashes'](original),'Dusk timing source changed')
++    folder=out.copy(tag,DUSK[1],renamed='TEST-DUSK-FN-MID')
++    old=read(folder/'spec.json')['label'];new='ArcF232-FN-'+folder.name
++    # A separate v7 dusk series gives this artificial middle export a
++    # distinct clock pattern. All labels and file changes stay in the copy.
++    for name in ('spec.json','launch.log','data/nora219.json','data/capture232.jsonl'):
++        p=out.owned(folder/name);raw=p.read_text();need(old in raw,'Missing fixture label')
++        p.write_text(raw.replace(old,new))
++    t=walls(first)['ended_us']+185*US;w=walls(original)
++    end=t+w['ended_us']-w['launch_us']
++    retime(out,folder,t-150000,t,end,end+100000)
++    # A one-pixel marker from an existing synthetic test input gives the
++    # skipped export a visible difference. This makes no real-frame claim.
++    fixture=source('TEST-DAY-ONE-PIXEL-FN')
++    donor_frame=next(x for x in read_lines(fixture/'data/capture232.jsonl') if x['index']==459)
++    data=folder/'data'
++    records=read_lines(data/'capture232.jsonl')
++    changed=next(x for x in records if x['index']==429)
++    need(changed['files']==['Nora-03.png'],'Wrong fixed-frame fixture')
++    out.owned(data/'Nora-03.png').write_bytes((fixture/'data'/donor_frame['files'][0]).read_bytes())
++    changed['rgba_crc32']=donor_frame['rgba_crc32']
++    out.lines(data/'capture232.jsonl',records)
++    copy_clock(out,original,folder,'constant')
++    return folder
++
++def inspect_case(out,tag,folders,ledger,pick,expected_flags,extra_compare=False):
++    where=out.root/tag
++    grouped={f.name:f for f in folders}
++    destinations=[grouped[ledger[i-1]['name']] for i in pick]
++    out.put(where/'ledger.json',ledger)
++    for f in folders:
++        out.receipt(f,ledger)
++        if f not in destinations:
++            r=C['extra'](f,**options(ledger));blocked(r)
++    original=out.comparison(destinations,ledger) # repeats extra on both selected v9 receipts
++    need(original['comparison']=='identical decoded RGBA only','Unexpected synthetic dusk outcome')
++    details=dict(selected=pick,checked_and_reopened=[f.name for f in folders],
++                 v9_comparison=original['comparison'],synthetic=True,grant_timing=False,
++                 v9_pairwise=original['separation']['pairwise'],assessment=original['assessment'],
++                 v9_ledger=original['ledger'])
++    if extra_compare:
++        early=out.comparison(folders[:2],ledger)
++        details['comparison_with_middle']=early['comparison']
++        changed=[x for x in early['pairs'][0]['frames'] if x['nonzero_pixels']]
++        need(early['comparison']=='different decoded RGBA' and len(changed)==1 and
++             changed[0]['index']==429 and changed[0]['nonzero_pixels']==1,
++             'Intervening negative not detected')
++        details['middle_marker']=changed[0]
++        details['all_three_clocks']=K['ordered']([read(f/'record.json') for f in folders])
++        need(len(details['all_three_clocks']['pairwise'])==3,'Distinct time series required')
++        out.put(where/'compare-1-2.json',early)
++        out.put(where/'compare-1-3.json',original)
++    out.put(where/'v9-comparison.json',details)
++    descriptor=dict(group='dusk',pick=pick,folders=[f.name for f in folders],ledger_sha256=K['seal'](ledger),
++                    scope_sha256=SCOPE_PIN)
++    job=where/'scenario.json'
++    out.put(job,descriptor)
++    observation=timechain.replay(job,sha(job))
++    report_assertion(observation)
++    need(codes(observation)==expected_flags,tag+' wrong alerts '+str(codes(observation)))
++    out.put(where/'observations.json',observation)
++    print(tag,pick,codes(observation),unknown(observation),flush=True)
++    return dict(scenario_sha256=sha(job),observations_sha256=sha(where/'observations.json'),
++                windows=[v['observation'] for v in observation['windows']],edges=observation['edges'],
++                alerts=observation['alerts'],unresolved=observation['unresolved'],
++                intervening=observation['intervening'],spent=observation['spent'],**details)
++
++def dusk(out,tag):
++    return [out.copy(tag,name) for name in DUSK]
++
++def chronology_examples(out):
++    results={}
++    normal=dusk(out,'control')
++    base=ledger_for(normal)
++    results['control']=inspect_case(out,'control',normal,base,[1,2],[])
++    for tag,first,last,wanted in [
++            ('b1-outside','1970-01-01T00:00:01.000Z','2099-12-31T23:59:59.000Z',
++             ['before_session','after_session']),
++            ('b1-equality',SCOPE['opens'],SCOPE['closes'],[])]:
++        fs=dusk(out,tag)
++        out.change(fs[0]/'before.json',at=first);out.change(fs[1]/'after.json',at=last)
++        entries=ledger_for(fs)
++        r=inspect_case(out,tag,fs,entries,[1,2],wanted)
++        missing=timechain.analyse(entries,K['seal'](entries),fs,[1,2],'dusk')
++        report_assertion(missing)
++        need(not codes(missing) and 'session_extent_unknown' in unknown(missing),'Invented lag limit')
++        r['without_session']=missing['unresolved']
++        out.put(out.root/tag/'unbounded.json',missing)
++        if tag=='b1-outside':
++            need(r['windows'][0]['before_to_spec_us']==1797834842452000 and
++                 r['windows'][1]['end_to_after_us']==2304609520424000,'Wrong 1970/2099 example')
++        results[tag]=r
++    for tag,gap,flag in [('b2-prior-overlap',-29*US,'readback_overlap'),('b2-equality',0,'readbacks_equal'),
++                         ('b2-positive-us',1,None)]:
++        timing=out.copy(tag,TIMING)
++        a,b=dusk(out,tag)
++        e=walls(a)['launch_us']-205*US;t=e-25*US
++        retime(out,timing,t-US,t,e,e+30*US)
++        # Same wall times as the reviewed example, with the synthetic device
++        # clock shifted as well so an unrelated cross-run order is not implied.
++        copy_clock(out,source(TIMING),timing,'constant')
++        out.change(a/'before.json',at=iso(e+30*US+gap))
++        group=[timing,a,b]
++        r=inspect_case(out,tag,group,ledger_for(group),[2,3],[] if flag is None else [flag])
++        need(r['edges'][0]['readback_gap_us']==gap and r['edges'][0]['debit_idle_us']==205*US,
++             'Incorrect pre-pair edge')
++        if gap<0:need(r['windows'][1]['before_to_spec_us']==204*US,'Wrong preflight lag')
++        results[tag]=r
++    tag='b2-following-overlap'
++    a,b=dusk(out,tag);timing=out.copy(tag,TIMING)
++    end=walls(b)['ended_us']
++    out.change(b/'after.json',at=iso(end+30*US));out.change(timing/'before.json',at=iso(end+US))
++    group=[a,b,timing]
++    r=inspect_case(out,tag,group,ledger_for(group),[1,2],['readback_overlap'])
++    need(r['edges'][1]['readback_gap_us']==-29*US,'Incorrect post-pair edge')
++    results[tag]=r
++    for outcome in ('exported','failed','aborted','other'):
++        tag='b3-ledger-'+outcome
++        group=dusk(out,tag)
++        entries=[metadata(group[0],1),middle_item(walls(group[0])['ended_us'],outcome),metadata(group[1],3)]
++        flags=['skipped_export'] if outcome=='exported' else []
++        r=inspect_case(out,tag,group,entries,[1,3],flags)
++        need(r['spent']==3 and len(r['intervening'])==1 and
++             r['intervening'][0]['outcome']==outcome and
++             not r['intervening'][0]['readbacks_available'] and
++             all(e['readback_gap_us'] is None for e in r['edges']),'Missing terms counted as known')
++        results[tag]=r
++    tag='b3-complete-middle'
++    a,b=dusk(out,tag);mid=mid_candidate(out,tag,a)
++    group=[a,mid,b]
++    ledger=ledger_for(group)
++    r=inspect_case(out,tag,group,ledger,[1,3],['skipped_export'],True)
++    need(r['intervening'][0]['readbacks_available'] and not r['unresolved'],'Middle receipt absent')
++    alternate=timechain.analyse(ledger,K['seal'](ledger),group,[1,2],'dusk',SCOPE,SCOPE_PIN)
++    need(codes(alternate)==['selection_differs_from_declaration'],'Unexpected selection not marked')
++    out.put(out.root/tag/'alternate-pair.json',alternate)
++    results[tag]=r
++    # With the same reported ledger and one omitted folder, the skipped entry
++    # stays visible but its missing readback must be explicit.
++    absent=timechain.analyse(ledger,K['seal'](ledger),[a,b],[1,3],'dusk',SCOPE,SCOPE_PIN)
++    need(codes(absent)==['skipped_export'] and 'missing_export' in unknown(absent),'Missing item suppressed')
++    out.put(out.root/tag/'missing-middle.json',absent)
++    return results
++
++def clocks(folder):
++    flight,nora=[table(folder/'data'/k) for k in ('flight.csv','nora.csv')]
++    result={name:[K['ticks'](row[name+'_s']) for row in table_in] for name,table_in in
++            [('submit',nora),('gpu_start',flight),('gpu_end',flight)]}
++    need(all(len(series)==690 for series in result.values()),'Incomplete clock stream')
++    return result
++
++def raw_metrics(left,right):
++    def differences(data):return [b-a for a,b in zip(data,data[1:])]
++    intervals={key:[sum(abs(a-b)<=K['SIMILAR_TICKS'] for a,b in
++                    zip(differences(left[key]),differences(right[key]))),689] for key in left}
++    d=lambda series:[a-b for a,b in zip(series['gpu_end'],series['gpu_start'])]
++    du,dv=d(left),d(right)
++    equal=sum(a==b for a,b in zip(du,dv))
++    return dict(within_100us=intervals,gpu_duration_equal=[equal,690],
++                even_row_duration_equal=sum(du[i]==dv[i] for i in range(0,690,2)),
++                odd_row_duration_equal=sum(du[i]==dv[i] for i in range(1,690,2)))
++
++def raw_v9_metrics(a,b):
++    def synthesise(data):
++        result={}
++        for name,v in data.items():
++            result[name]=dict(first_tick=v[0],last_tick=v[-1],intervals_ticks=[y-x for x,y in zip(v,v[1:])])
++        return dict(device=result)
++    return K['similarities']([synthesise(a),synthesise(b)])[0]
++
++def repeat_examples(out):
++    result={}
++    sources=historical_inputs()
++    base=clocks(ARCHIVE/'runs/r4-day-F')
++    need(clocks(source('TEST-DAY'))==base,'r4-day-F source values differ from day fixture')
++    weights={'submit':12000,'gpu_start':15000,'gpu_end':32000}
++    alternate={k:[value+weights[k]*(i%2) for i,value in enumerate(v)] for k,v in base.items()}
++    direct=raw_metrics(base,alternate)
++    via_v9=raw_v9_metrics(base,alternate)
++    review=read(pinned(E2/'v9.json'))['light']
++    recorded=review['screen_copy_uneven_120_150_320us']
++    need(recorded['accepted'] and 'gpu_duration_equal' not in recorded and
++         direct['within_100us']==via_v9['within_100us']==recorded['within_100us'] and
++         direct['gpu_duration_equal']==via_v9['gpu_duration_equal']==[345,690] and
++         direct['even_row_duration_equal']==345 and direct['odd_row_duration_equal']==0,
++         'E2 arithmetic mismatch')
++    result['e2-r4-exact-formula']=dict(archived_record=sources['r4-day-F'],source_clocks_identical_to_v7_day=True,
++            increments_10ns_ticks_for_odd_rows=weights,e2_saved_fields=recorded,independent=direct,actual_v9=via_v9,
++            note='345 unchanged even rows, 345 changed odd rows. Both counts remain below the v9 stop line.')
++    for tag,offset in [('one-10ns',lambda i:int(i==400)),('alternate-2us',lambda i:200*(i%2))]:
++        altered={k:[v+offset(j) for j,v in enumerate(row)] for k,row in base.items()}
++        result[tag]=refusal(tag,lambda:raw_v9_metrics(base,altered),'689/689')
++    expected_neon=read(NE/'verify_v9_results.json')['4_order_misgroup_replay']
++    for tag,n,m,key in [('neon-full',0,0,'tight_100_01us_plus_10ns_all'),
++                        ('neon-sparse',619,620,'sparse_35_plus_70_10ns'),
++                        ('e2-uneven',0,345,None)]:
++        folders=dusk(out,tag)
++        copy_clock(out,*folders,tag)
++        observations=inspect_case(out,tag,folders,ledger_for(folders),[1,2],[])
++        pairwise=observations['v9_pairwise'][0]
++        metric=raw_metrics(*(clocks(f) for f in folders))
++        need(all(count==[n,689] for count in pairwise['within_100us'].values()) and
++             metric['within_100us']==pairwise['within_100us'] and
++             metric['gpu_duration_equal']==pairwise['gpu_duration_equal']==[m,690],
++             'Difference from time count '+tag)
++        if key:need(pairwise==expected_neon[key]['pairwise'],'Different Neon replay')
++        observations['independent_arithmetic']=metric
++        observations['case_meaning']='Known heuristic limit. No proof of an independent run.'
++        result[tag]=observations
++    return result
++
++def retained_controls(out):
++    # Only closed local copies enter the existing collector. The inputs come
++    # from the unchanged v9 regression and are not modified in place.
++    folder=out.root/'retained'
++    folder.mkdir()
++    original=read(pinned(S9/'synthetic-ledger.json'))
++    def copy_closed(src,dst):
++        import shutil
++        for file in src.rglob('*'):
++            if file.is_file():pinned(file)
++        shutil.copytree(src,out.owned(dst))
++    results={}
++    for case in ('CE-V8-1A','CE-V8-1B'):
++        bad=folder/case/DUSK[0]
++        copy_closed(S9/case/DUSK[0],bad)
++        results[case]=refusal(case,lambda:C['check'](bad,**options(original)),'Original transcript')
++        need(results[case]['type']=='ValueError','Old stale file classified as diagnostic')
++        diagnosis=case+'-diagnostic'
++        proper=folder/diagnosis/DUSK[0]
++        copy_closed(S9/diagnosis/DUSK[0],proper)
++        lg=read(pinned(S9/diagnosis/'synthetic-ledger.json'))
++        out.put(proper.parent/'ledger.json',lg)
++        try:C['extra'](proper,**options(lg))
++        except C['Excluded232'] as error:
++            r=error.result;blocked(r)
++            need(r['critical']==(case=='CE-V8-1A') and r['original_snapshot_matched'],'Unexpected diagnostic')
++            if case=='CE-V8-1B':need(r['diagnostic_only'] and not r['complete_capture_verified'],'Full verification claimed')
++            results[diagnosis]={k:r[k] for k in ('exclude','heat','critical','grant_timing','diagnostic_only',
++                                                'complete_capture_verified') if k in r}
++        else:raise ValueError('Accepted an excluded case')
++    for case,index,reason in [('CE-V8-2A',1,'preflight overlaps'),('CE-V8-2B',0,'readback overlaps')]:
++        bad=folder/case/DUSK[index]
++        copy_closed(S9/case/DUSK[index],bad)
++        lg=read(pinned(S9/case/'synthetic-ledger.json'))
++        out.put(bad.parent/'ledger.json',lg)
++        results[case]=refusal(case,lambda:C['extra'](bad,**options(lg)),reason)
++    return results
++
++def guards(out):
++    cases={}
++    base=out.root/'control'
++    items=read(base/'ledger.json');pin=K['seal'](items)
++    files=[base/tag for tag in DUSK]
++    def inspect(ledger=items,ledger_pin=pin,folders=files,pick=None,scope=SCOPE,scope_pin=SCOPE_PIN):
++        return timechain.analyse(ledger,ledger_pin,folders,[1,2] if pick is None else pick,'dusk',scope,scope_pin)
++    def reject(key,fn,why):
++        cases[key]=refusal(key,fn,why)
++    for key,pick in [('equal-ids',[1,1]),('reversed',[2,1]),('out-of-range',[1,3]),
++                     ('too-short',[1]),('wrong-type',[True,2])]:
++        reject(key,lambda:inspect(pick=pick),'Selected ordinals')
++    reject('repeated-directory',lambda:inspect(folders=files+files[:1]),'duplicate export')
++    reject('wrong-scope',lambda:inspect(scope=dict(SCOPE,opens=SCOPE['closes'])),'Session declaration changed')
++    bad_scope=dict(SCOPE,opens=SCOPE['closes'])
++    reject('empty-scope',lambda:inspect(scope=bad_scope,scope_pin=K['seal'](bad_scope)),'Reversed session')
++    bad=deepcopy(items);bad[1]['at']=bad[0]['at']
++    reject('wrong-ledger',lambda:inspect(ledger=bad),'changed launch ledger')
++    reject('short-cooldown',lambda:inspect(ledger=bad,ledger_pin=K['seal'](bad)),'cooldown shorter')
++    failed=deepcopy(items)
++    failed.insert(1,middle_item(walls(files[0])['ended_us'],'failed'));failed[-1]['ordinal']=3
++    failed[1]['ended']=None
++    reject('missing-failed-end',lambda:inspect(ledger=failed,ledger_pin=K['seal'](failed),pick=[1,3]),'missing end')
++    missing=inspect(folders=files[:1])
++    need('missing_selected_readback' in unknown(missing) and missing['edges'][0]['readback_gap_us'] is None,
++         'Missing readback not reported')
++    cases['missing-selected']=missing['unresolved']
++    modified=out.root/'untrusted'/DUSK[0]
++    import shutil
++    shutil.copytree(files[0],out.owned(modified))
++    receipt=read(modified/'record.json')
++    receipt['chronology']['controller']['before_us']+=1
++    out.put(modified/'record.json',receipt)
++    reject('altered-controller-field',lambda:inspect(folders=[modified,files[1]]),'Receipt controller window')
++    stale=out.root/'stale'/DUSK[0]
++    shutil.copytree(files[0],out.owned(stale))
++    out.change(stale/'before.json',at='1970-01-01T00:00:01Z')
++    reject('altered-source',lambda:inspect(folders=[stale,files[1]]),'Source snapshot differs')
++    reject('unbound-label',lambda:timechain.replay(base/'scenario.json','c'*64),'Wrong example descriptor')
++    # Like E2's trace observation, a readback earlier than an end is not
++    # a v9 receipt. This local test does not replay a device trace.
++    wall=[read(files[0]/(k+'.json')) for k in ('before','spec','ended','after')]
++    wall[-1]['at']=iso(K['stamp'](wall[2])-1)
++    reject('readback-before-end',lambda:K['bounds'](*wall),'Invalid before, launch, end or after chronology')
++    return cases
++
++def day_observation():
++    base=HERE/'day'
++    need(sha(base/'summary.json')==DAYSHA,'Missing or changed prior day exercise')
++    captures=base/'all-equal'
++    ledger=read(captures/'ledger.json')
++    data=timechain.analyse(ledger,read(base/'summary.json')['all_equal']['ledger_sha256'],
++            [captures/k for k in DAY],[1,2,3],'day',SCOPE,SCOPE_PIN)
++    report_assertion(data)
++    need(not data['alerts'] and not data['unresolved'] and all(e['readback_gap_us']>0 for e in data['edges']),
++         'Unexpected day chronology')
++    return data
++
++def main(destination):
++    out=Output(destination)
++    out.put(out.root/'inputs.json',dict(**inputs(),prior_day_summary_sha256=DAYSHA,scope_canonical=SCOPE_PIN))
++    windows=chronology_examples(out)
++    clocks=repeat_examples(out)
++    day=day_observation()
++    negatives=guards(out)
++    previous=retained_controls(out)
++    result=dict(offline_only=True,synthetic=True,gate=False,assessment='indeterminate',grant_timing=False,
++                install_permitted=False,source_authenticated=False,device_repeat_authenticated=False,
++                fixture_declaration_sha256=SCOPE_PIN,readback_cases=windows,day=day,clock_cases=clocks,
++                malformed_or_incomplete=negatives,retained_controls=previous,
++                unchanged_v9_thresholds=dict(similar_ticks=K['SIMILAR_TICKS'],repeat_percent=K['REPEAT_PERCENT'],
++                            spec_lag_us=K['SPEC_LAG_US'],cooldown_us=K['COOLDOWN']))
++    out.put(out.root/'summary.json',result)
++    print(json.dumps(dict(controller_cases=len(windows),clock_cases=len(clocks),retained=len(previous),
++                          malformed_or_incomplete=len(negatives),day_exports=len(day['windows']),
++                          summary_sha256=sha(out.root/'summary.json'),assessment='indeterminate',gate=False,
++                          grant_timing=False),sort_keys=True),flush=True)
++if __name__=='__main__':
++    if len(sys.argv)!=2:raise SystemExit('Usage: python3 -B chain_check.py chain | tmp/new-name')
++    main(sys.argv[1])
+--- /dev/null
++++ b/run_local.py
+@@ -0,0 +1,33 @@
++"""Record an actual CPU-only invocation in a new local result directory."""
++from pathlib import Path
++from datetime import datetime
++from time import monotonic
++import hashlib,json,platform,os,re,subprocess,sys
++here=Path(__file__).resolve().parent
++def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
++def now():return datetime.now().astimezone().isoformat(timespec='milliseconds')
++def main(job,target):
++    if job not in ('day','chain') or not (job==target or re.fullmatch('tmp/[a-z][a-z0-9_-]{0,45}',target)):
++        raise ValueError('Select day or chain and a fresh local destination')
++    out=here/target
++    if out.exists() or out.resolve()!=out:raise ValueError('Will not overwrite an earlier run')
++    names=['run_local.py','fixture_support.py','fixture-scope.json',job+'_check.py']
++    if job=='chain':names.append('timechain.py')
++    seals={n:sha(here/n) for n in names}
++    cmd=[sys.executable,'-B',job+'_check.py',target]
++    env=dict(os.environ,TMPDIR=str(here/'tmp'),PYTHONDONTWRITEBYTECODE='1',OPENBLAS_NUM_THREADS='1',
++             VECLIB_MAXIMUM_THREADS='1',OMP_NUM_THREADS='1')
++    at=now();start=monotonic()
++    process=subprocess.run(cmd,cwd=here,capture_output=True,text=True,env=env)
++    result=dict(argv=cmd,started_at=at,finished_at=now(),elapsed_host_seconds=round(monotonic()-start,4),
++                returncode=process.returncode,stdout=process.stdout,stderr=process.stderr,
++                source_hashes=seals,python=platform.python_version(),assessment='indeterminate',
++                cpu_only=True,device_operations=0,gate=False,grant_timing=False,install_permitted=False)
++    print(process.stdout,flush=True);print(process.stderr,file=sys.stderr,flush=True)
++    if not out.is_dir() or out.resolve()!=out:raise ValueError('Missing private test output')
++    if any(sha(here/n)!=s for n,s in seals.items()):raise ValueError('Source changed during test')
++    if process.returncode==0:result['summary_sha256']=sha(out/'summary.json')
++    with (out/'execution.json').open('x') as stream:json.dump(result,stream,indent=2,sort_keys=True);stream.write('\n')
++    print(json.dumps({k:v for k,v in result.items() if k in ('started_at','finished_at','returncode','summary_sha256')}))
++    raise SystemExit(process.returncode)
++if __name__=='__main__':main(*sys.argv[1:])
+--- /dev/null
++++ b/verify_close.py
+@@ -0,0 +1,78 @@
++"""Verify the handoff against its externally retained digest. Read only."""
++from pathlib import Path
++import hashlib,json,re,runpy,sys
++
++HERE=Path(__file__).resolve().parent
++V9_PIN='6e05a21b4cf466f17edd8ca2d1966a57b83c4bc7633db11e0f4e889d4442dc3c'
++def need(condition,reason):
++    if not condition:raise ValueError(reason)
++def digest(p):
++    need(p.is_file() and p.resolve()==p and p.stat().st_nlink==1,'Unexpected file '+str(p))
++    return hashlib.sha256(p.read_bytes()).hexdigest()
++def check_list(listing,pin):
++    need(digest(listing)==pin,'Changed '+listing.name)
++    inventory={}
++    for line in listing.read_text().splitlines():
++        d,name=line.split('  ',1)
++        rel=Path(name)
++        need(not rel.is_absolute() and rel.as_posix()==name and '..' not in rel.parts and
++             name not in inventory and re.fullmatch(r'[a-f0-9]{64}',d),'Malformed list')
++        need(digest(listing.parent/name)==d,'Changed member '+name)
++        inventory[name]=d
++    need(len(inventory)>0,'No members')
++    return inventory
++def parse(p):return json.loads(p.read_text())
++def main(pin):
++    checked=check_list(HERE/'handoff.sha256',pin)
++    actual=set()
++    for p in HERE.iterdir():
++        if p.name in ('tmp','handoff.sha256'):continue
++        need(not p.is_symlink(),'Linked root file')
++        if p.is_file():actual.add(p.name)
++        else:
++            need(p.is_dir() and p.name in ('day','chain'),'Unexpected output '+p.name)
++            for child in p.rglob('*'):
++                need(not child.is_symlink(),'Unexpected link')
++                if not child.is_dir():actual.add(child.relative_to(HERE).as_posix())
++    need(set(checked)==actual,'Incomplete inventory')
++    previous=check_list(HERE.parent/'v9/handoff.sha256',V9_PIN)
++    need(len(previous)==567,'Unexpected v9 source state')
++    for area in ('day','chain'):
++        receipt=parse(HERE/area/'execution.json')
++        record=parse(HERE/area/'summary.json')
++        need(receipt['returncode']==0 and not receipt['stderr'] and
++             receipt['summary_sha256']==checked[area+'/summary.json'] and
++             all(checked[n]==d for n,d in receipt['source_hashes'].items()),
++             'Changed CPU receipt '+area)
++        need(all(record[k] is False for k in ('gate','grant_timing','install_permitted','source_authenticated'))
++             and record['assessment']=='indeterminate','Unexpected authorization')
++    t=runpy.run_path(str(HERE/'timechain.py'))
++    canonical=t['K']['canonical']
++    replay=t['replay']
++    results=parse(HERE/'chain/summary.json')
++    count=0
++    for job in sorted((HERE/'chain').glob('*/scenario.json')):
++        state=replay(str(job),checked[job.relative_to(HERE).as_posix()])
++        old=parse(job.parent/'observations.json')
++        need(canonical(state)==canonical(old),'Time replay differs '+job.parent.name)
++        need(state['gate'] is False and state['grant_timing'] is False and state['freshness_authenticated'] is False,
++             'Unexpected positive assertion')
++        count+=1
++    need(count==15,'Missing scenarios')
++    day=HERE/'day/all-equal'
++    plan=parse(HERE/'fixture-scope.json')
++    observed=t['analyse'](parse(day/'ledger.json'),results['day']['ledger_sha256'],
++                          [day/k for k in plan['groups']['day']],[1,2,3],'day',plan,results['fixture_declaration_sha256'])
++    need(canonical(observed)==canonical(results['day']),'Day chain observations differ')
++    for k,answer in [('all-equal',[True,True,True]),('reference-drift',[False]),('candidate-difference',[True,False,False])]:
++        compare=parse(HERE/'day'/k/'comparison.json')
++        need([pair['decoded_equal'] for pair in compare['pairs']]==answer and
++             all(len(pair['frames'])==123 for pair in compare['pairs']) and
++             not compare['repeat_F_checked'] and not compare['grant_timing'],'Recorded day branches '+k)
++    print(json.dumps(dict(files=len(checked),handoff_sha256=pin,v9_files=len(previous),
++                          dusk_cases_replayed=count,day_clock_rows=len(observed['windows']),
++                          image_checks='previous CPU receipt and stored results only',
++                          gate=False,grant_timing=False,assessment='indeterminate'),sort_keys=True))
++if __name__=='__main__':
++    if len(sys.argv)!=2:raise SystemExit('Usage: python3 -I -B verify_close.py handoff-sha256')
++    main(sys.argv[1])

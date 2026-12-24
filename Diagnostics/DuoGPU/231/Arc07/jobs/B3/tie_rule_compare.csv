@@ -1,0 +1,6 @@
+serial,label,tl_vis_px,br_vis_px,vis_px_delta_tl_minus_br,tl_pre_samples,br_pre_samples,tl_only_px,br_only_px,both_diff_tri_px,both_diff_mat_px
+211,Nora-01_Harbor_5.0s,921455,921455,0,4670099,4670098,0,0,2,0
+325,Nora-02_OldTownDome_8.8s,910418,910418,0,4796133,4796134,0,0,0,0
+490,Nora-03_Lake_14.3s,253931,253931,0,1458121,1458121,0,0,0,0
+565,Nora-04_EastBankCBD_16.8s,792146,792146,0,3584610,3584608,0,0,0,0
+610,Nora-05_Highrise_18.3s,0,0,0,0,0,0,0,0,0

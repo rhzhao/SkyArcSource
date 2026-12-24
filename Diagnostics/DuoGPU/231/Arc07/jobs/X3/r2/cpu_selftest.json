@@ -1,0 +1,87 @@
+{
+  "mode": "OFFLINE_CPU_SELFTEST_ONLY_NO_GPU_NO_RUSTC",
+  "fixture_x1_sha256": "714a3ac84b95cfdeb2a3a24859a4474b776170175e8324ddac58da9ddda36065",
+  "main_rs_sha256": "77668c0a0457bcf4ce0dca4eb53e7460afaf214c26eaf5ca471a14d4d56d6948",
+  "x3_r2_metal_sha256": "a513e0fd685b9145db6823a7adfa14409b4d575f3112e0fa8a52bf39fccb1c05",
+  "expected_direct_and_x3_rgba_sha256": "00acbdc4a045dc583e9a2e968a2167767e47f68c5395115ed95ad86c07debb0b",
+  "x3_noop_positive": {
+    "bucket_final_counts": [
+      0,
+      703,
+      17,
+      2798,
+      6263,
+      0
+    ],
+    "bucket_offsets": [
+      0,
+      0,
+      703,
+      720,
+      3518,
+      9781
+    ],
+    "indirect_tgs": [
+      0,
+      11,
+      1,
+      44,
+      98,
+      0
+    ],
+    "total_enqueued": 9781,
+    "audit_written_pixels": 9781,
+    "equals_direct_copy": true,
+    "exact_once_write_mask": true
+  },
+  "negative_controls": {
+    "default_off_fallback_pass": true,
+    "stale_scene_gen_fallback_pass": true,
+    "queue_overflow_fallback_pass": true,
+    "excluded_rt_b5_isolated_256_pass": true,
+    "counterexample_vertex_tag_misbucketed_pixels": 185,
+    "counterexample_vertex_tag_counts": [
+      0,
+      880,
+      25,
+      2790,
+      6086,
+      0
+    ]
+  },
+  "static_abi_audit": {
+    "msl_kernels": [
+      "x3_r2_classify_and_count",
+      "x3_r2_clear_poison",
+      "x3_r2_compact_worklist",
+      "x3_r2_direct_copy",
+      "x3_r2_noop_writeback",
+      "x3_r2_prefix_sum_and_indirect"
+    ],
+    "rs_kernels": [
+      "x3_r2_classify_and_count",
+      "x3_r2_clear_poison",
+      "x3_r2_compact_worklist",
+      "x3_r2_direct_copy",
+      "x3_r2_noop_writeback",
+      "x3_r2_prefix_sum_and_indirect"
+    ],
+    "kernels_exact_match": true,
+    "msl_function_constants": [
+      0,
+      1,
+      2
+    ],
+    "rs_function_constants": [
+      0,
+      1,
+      2
+    ],
+    "function_constants_match": true,
+    "fast_math_disabled_in_host": true,
+    "default_off_guard_present": true,
+    "abs_new_out_dir_guard_present": true,
+    "disallowed_crates": [],
+    "all_abi_checks_passed": true
+  }
+}

@@ -1,0 +1,57 @@
+#![allow(dead_code,unused_variables)]
+use metal::*;
+use std::ops::Range;
+
+struct Programs { facade: RenderPipelineState, option231: Option<(&'static str, u8, &'static str, RenderPipelineState)> }
+struct Tile { far: Range<u32> }
+mod v3 {
+    pub(super) fn observe_draw(_: &super::Geometry, _: u64, _: &std::ops::Range<u32>) {}
+}
+mod render {
+    use metal::*;
+    pub(super) fn shared(_d: &DeviceRef, _n:u64) -> Result<Buffer,String> { unreachable!() }
+}
+mod gp219 {
+    pub(super) fn crc(data:&[u8]) -> u32 {unreachable!()}
+}
+mod geometry {
+    use super::*;
+    pub(super) struct Geometry {
+        pub(super) v: Buffer, i: Buffer, pub(super) len: u32, pub(super) facade: bool,
+        index_type: MTLIndexType, generation219: u64, witness219: Option<Buffer>,
+        cuts219: Option<Box<()>>, pub(super) scenery: Vec<Tile>,
+    }
+    impl Geometry {
+        @@GETTER@@
+        @@WIDTH@@
+        @@DRAW@@
+    }
+}
+use geometry::Geometry;
+mod scene {
+    use super::*;
+    type Encoder = RenderCommandEncoderRef;
+    fn subset(_m: &Geometry, _e: &Encoder, _t:&[Tile],_select:impl Fn(&Tile)->bool) {}
+    @@ENCODER@@
+}
+struct Scene { planar_encoded: bool }
+impl Scene {
+    fn uploaded(&self) -> (u32,u64) { unreachable!() }
+    fn v3_city(&self) -> &[Geometry] { unreachable!() }
+}
+mod review {
+    use std::{env,fs,io::Write};
+    use super::*;
+    fn check(s:&mut Scene,d:Device,dir: &std::path::Path, pts:Vec<usize>, period:u8, warm:usize, reps:usize, capture:bool) {
+        @@GUARD@@
+        @@DECL@@
+        for rep in 0..(warm+reps) {
+            let mut block=||{
+                @@STAGE@@
+                @@DONE@@
+                for (page,lo,hi,bytes,alt) in state.trace {assert!(page>0);}
+            };
+            block();
+        }
+    }
+}

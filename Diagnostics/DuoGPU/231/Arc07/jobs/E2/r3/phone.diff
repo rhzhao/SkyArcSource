@@ -1,0 +1,46 @@
+--- ../phone/phone.py	2026-12-21 02:54:29
++++ phone.py	2026-12-21 03:11:52
+@@ -8,7 +8,12 @@
+ from statistics import median
+ import numpy as np
+ np.seterr(all='ignore')
+-P = Path(__file__).resolve().parent; D = P.parents[2]; RUN = sorted((D/'runs').iterdir()); D1 = Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/jobs/D1')
++P = Path(__file__).resolve().parent; D = P.parents[2]
++# r3: exact timing set. Traces, ordinary launches and later folders never enter; a missing or linked flight stops the run.
++NAMES = '01-f 02-f 03-facade-color 04-half-blocks 05-wall-constant 06-facade-no-rt 07-no-planar 08-color-half 09-f'.split()
++RUN = [D/'runs'/k for k in NAMES]; assert all(d.is_dir() and not d.is_symlink() for d in RUN), 'missing flight'
++IGNORED = sorted(d.name for d in (D/'runs').iterdir() if d.name not in NAMES)
++D1 = Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/jobs/D1')
+ rd = lambda p: list(csv.DictReader(open(p, newline=''), strict=True)); js = lambda p: json.loads(p.read_text())
+ ACT = dict(zip('f facade-color half-blocks wall-constant facade-no-rt no-planar color-half'.split(), range(1, 8)))
+ LIB = {2: 'fbd6d5637eac7ef3926cfee0a43b3c059571f99c6e9f51942470670de604098e', 4: 'd1cdc45df9dd288d56e84d69b7d328ba38e5ecce32d61c8561ed717e3027dbf5', 5: 'dc6a64068c342d438bc3233ab410f6bc44341371f73172645bfac9f8558f2f02'}; LIB[7] = LIB[2]
+@@ -84,10 +89,16 @@
+     c = [(bisect_right(t, x+W)-i-1, i) for i, x in enumerate(t) if x+W <= t[-1]]; o = dict(frames=len(q), fps=float(Q(len(g)*W, t[-1]-t[0])), p95=pct(g, Q(95, 100)), p99=pct(g, Q(99, 100)), p99_nearest=sorted(g)[math.ceil(.99*len(g))-1]/1e6, longest=max(g)/1e6)
+     if c: n, i = min(c); o.update(worst_frames=n, worst_t0=q[i]['t']/1e5, worst_t1=q[i+n]['t']/1e5)
+     return o
+-def busy(rows, w):
+-    tot = 0; e = None; q = sel(rows, w)
+-    for x in q: a = x['a'] if e is None else max(e, x['a']); tot += max(0, x['b']-a); e = x['b'] if e is None else max(e, x['b'])
+-    return tot/len(q)/1e6
++def net(rows, w):
++    """GPU time this window adds, integer ns: each span minus everything earlier rows already covered. Adds up over adjacent windows."""
++    tot = 0; e = 0; entry = None
++    for x in rows:                        # every row, so frames before the window are deducted
++        if w[0] <= x['t'] < w[1]:
++            if entry is None: entry = max(0, min(e, x['b'])-x['a'])
++            tot += max(0, x['b']-max(e, x['a']))
++        e = max(e, x['b'])
++    return tot, entry or 0
++busy = lambda rows, w: net(rows, w)[0]/len(sel(rows, w))/1e6
+ def bins(rows, w, zero):
+     o = {}
+     for x in sel(rows, w): o.setdefault((x['t']-zero)//10000, []).append(span(x))
+@@ -103,7 +114,7 @@
+     if (sum(x['up'] for x in p), sum(x['by'] for x in p)) != (sum(x['up'] for x in q), sum(x['by'] for x in q)): why.append('uploads')
+     if any(x['skip'] for x in p+q): why.append('lost drawable')
+     o['blocks'] = why; return o
+-res = dict(runs=admit, idle=idle, display={d: {k: shown(r, w) for k, w in {**CUT, **WIN}.items()} for d, r in R.items()}, gpu={d: {k: dict(n=len(sel(r, w)), median=float(median(map(span, sel(r, w))))/1e6, busy=busy(r, w), overlap=sum(y['a'] < x['b'] for x, y in zip(sel(r, w), sel(r, w)[1:]))) for k, w in WIN.items()} for d, r in R.items()})
++res = dict(ignored_folders=IGNORED, runs=admit, idle=idle, display={d: {k: shown(r, w) for k, w in {**CUT, **WIN}.items()} for d, r in R.items()}, gpu={d: {k: dict(n=len(sel(r, w)), median=float(median(map(span, sel(r, w))))/1e6, busy=busy(r, w), busy_total_ms=net(r, w)[0]/1e6, entry_overlap_ms=net(r, w)[1]/1e6, overlap=sum(y['a'] < x['b'] for x, y in zip(sel(r, w), sel(r, w)[1:]))) for k, w in WIN.items()} for d, r in R.items()})
+ N = [d.name for d in RUN]; pairs = [(f, i) for f in ('02-f', '09-f') for i in N if i[3:] != 'f']+[('02-f', '09-f'), ('01-f', '02-f'), ('01-f', '09-f')]+[(a, b) for i, a in enumerate(N[2:7]) for b in N[2:7][i+1:]]+[('03-facade-color', '08-color-half')]
+ res['pairs'] = [dict(reference=a, item=b, **{k: pair(a, b, k) for k in WIN}) for a, b in pairs]
+ half = {}

@@ -1,0 +1,93 @@
+{
+  "artifacts": {
+    "neighbours558.csv": {
+      "bytes": 15349,
+      "sha256": "5c95a821c30652d68ff581340de8debbb471b6ad617d06e488645b1ac83ad1a9"
+    },
+    "source_tag_by_frame.csv": {
+      "bytes": 13427,
+      "sha256": "8f11e8e83fb977eda24fbaa3b9aa89761f97bb81c73fa318b66b8172feb40403"
+    },
+    "source_tag_totals.csv": {
+      "bytes": 1570,
+      "sha256": "59feb6bec8653903753719d705858b18fbe022e4aad4aa974fd58ad976e100bf"
+    }
+  },
+  "input_files": {
+    "../../../logs/obs4-W.log": "c8c29509878c89260cb26d1f7e7eed41f70c1bd2e60e3cfae7be8d50e87eca3a",
+    "../../../maclab/inputs-lock.sha256": "5e5564aab8a7a26cba814382f1a9a2481ecfc539d075fe3eb86c330d513669d7",
+    "../../../maclab/obs02-W/fixed.txt": "113e01038961b2fff6e1defb437ae6aa76cc1c5b3cd81d67c81a1987d1ad94c6",
+    "../../../maclab/obs4-W/data/558-0000-a.bin": "725de99fb9569466b8236bd78d94b60ce6049b7232c8bf421c3f858a4bab2159",
+    "../../../maclab/obs4-W/draws.csv": "513c4bb47237132207a919e095826066d70e2cceb5a1d2ab1472619267c10b32",
+    "../../../maclab/obs4-W/fixed.txt": "113e01038961b2fff6e1defb437ae6aa76cc1c5b3cd81d67c81a1987d1ad94c6",
+    "../../../maclab/obs4-W/inputs.csv": "e535c468b66e2f976362ce8836b6a3d9471acdd95a7109180d860f0926ded2bd",
+    "../../../maclab/obs4-W/observed.csv": "687477a134bebf9f74af4e98cba6c69b0e8e4de181c0f8107bfd6d82568d02b1",
+    "../../../maclab/obs4-W/platform.txt": "bedb42229dccb10f4fcf08284701c19f4de54558d4aadbeec1fad721e608e741",
+    "../../../maclab/obs4-W/routes.csv": "989987d73d19ca3d14cb6cb533fa944b7ab74d302c2180652b7dcdc08f56a6c5",
+    "../../../maclab/obs4-W/witness.csv": "41ebe51fb045d4b54ecb5bddaa5118984b7d3678cad4d038390e55bd19b1a8b1",
+    "../../../maclab/observe-lock.sha256": "e9f22b3b0223b57752b920a8725c3a74a8e08a2c73c9de84dafba48c78c3aa5e",
+    "../../../maclab/observe-repeat-lock.sha256": "e536a42608d8e3639e02f32fef40da3793afc266f2888badf948c97318c96b18",
+    "../../../maclab/round5-amendment.md": "a0ac82f07c8d1545547dda9625c189f0e96956cdaa2d948f733a4a9857569317",
+    "../../../maclab/round5.sha256": "5e65c2e8778ba9b18d202260c347b180dd4b805b9cc5f980916a3a9a1e544e6c",
+    "../../../maclab/watch2-lock.sha256": "925866cf4d0b69d267e65b5ddc30cc0a4b1cb0d97e98ac9430b005eb6b52f359",
+    "../../../maclab/witness-scope.md": "683dd5f19804f39f0171029a1879cd1b1aa0bad39c0b8de88ded92b7a6ae381f",
+    "../../../review/witness-neon/report.md": "923743eddf6b73d3e9c08fffe0fec0ff4d6749e115a30983bb918b19d0a54de0",
+    "../../../tools/watch2/main.rs": "8123315792bea3ad5ebfbb78280852235b4d2c52aa5445095a186a0a3e8e2247",
+    "../../../tools/watch2/measure.py": "051089ea0d7600eb11d64ceab9a16762239dc7e743e4b4b33fe69023374806a9",
+    "../../../tools/watch2/patch.diff": "7850d960cdc6df5d70746b22738e1748a36e2123b9c5721a0b09721dc40786ba",
+    "../../../tools/watch2/prepare.py": "af8c47330d974621656a4b2180564b68ef6c132343be422b34025268d9700e71",
+    "../../../tools/watch2/prepare2.py": "0d939298ff221344fc655cb6c719dd671157d85842a61127071f8b89bed3650a",
+    "../../../tools/watch2/run.sh": "1be0a723b62fe73a8329aa03b6c02cc2a2746b7c99dfc1be2a406c78ad88a728",
+    "../../../tools/watch2/series.sh": "1f5d8dddb3dbe9e0b3a6e0b301b6197627e9d0f5579a9561f4f7574369395e91",
+    "../../../tools/watch2/shader.py": "be2b490bd0a02df45c1bff3d21c5e500c021b66b33163acf88624579d12d3618",
+    "../../../tools/watch2/witness.air": "3146f6868f291c9c4ff37f55ad2d905cb7d0306e99f15a1b579b1e0904d53f43",
+    "../../../tools/watch2/witness.metal": "416d9094273ccb24aaeee73feb69a2784395daf49591ce83b0a522adc4239cd7",
+    "../../../work/labw2/graphics/src/apple/bench219/F/daylight.metal": "d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378",
+    "../../../work/labw2/graphics/src/apple/pipeline.rs": "c49f3a0fb94853e88afe1038b5e27e9994e78eb0eb4abfbe9f8ae79e47de509d",
+    "../../../work/labw2/graphics/src/apple/review.rs": "92b31c6b05e8a91d845db248380a718d2a0be9f4f3b8e68ad99f2dba592f008c",
+    "../../../work/labw2/graphics/src/apple/scene.rs": "ad6a00a72e970319ce13d29512f25fefec311e05c9192cc36f2114a3cd7bcfae",
+    "../../../work/labw2/graphics/src/apple/witness.metal": "416d9094273ccb24aaeee73feb69a2784395daf49591ce83b0a522adc4239cd7",
+    "../metal/page-14.bits": "2c1a33716498cdc2b33a616473a771b3d1ce7e6fc0c7ffcbc4e462b59643bff2",
+    "../metal/page-15.bits": "a715e31980753047517232a6035514f9f80926011f3914be96783a827a5cb81e",
+    "../metal/page-16.bits": "7bbb4e5edf2f7c78afa2c84dbe0b535d5e0be9bc5fead2c53c9cbbf5699d7d3c",
+    "../metal/page-18.bits": "43177f37e3a26071c48825e2c6b145e8f002b54636812ab86231fd393d780f6b",
+    "../r3/faces.bin": "73cc267e3bea3aadf96a11317ded10f8e90b73cb08d7c1dd7b42d841bbe875dd",
+    "geometry.json": "456d6a5d5403ea84d327045696d9b34fff63d26ef1b4bdf42e744f6adcba3e96",
+    "pages.csv": "0d8430049724752a641e3d64bd27da14708975e402183b293b236804dd2ec558",
+    "receiver_sources.csv": "35ea2298f322f9cca5b7a75f8d0791bf8cd564a9b7e5fffc509c1784fbfc7122",
+    "repeat-archive.csv": "2bff919c66cafa6f83e93bb33c12b34e5f051d890081f80aca8b76d366b3d8f4",
+    "repeat-archive.json": "8dd69db08c1e00626f2c8c62dae5f985acab2354c9140a7fce33b7defaf761f1",
+    "repeat-events.csv": "c655f712c45b8e08610dfb116e16329814119e26d0fddaf536257792e74037f1",
+    "repeat-material.csv": "94e0d325c2fd1aa744d0e396135a37d53d703bece4b5f5a301eb04131d31dd3f",
+    "tags.z": "c19b34b23d955ac15ec15768296a2c3ae5fc2a1f5b2ce1197709c897bccd3958"
+  },
+  "results": {
+    "aux_only": {
+      "cross_either": 29,
+      "foreign_face": 2,
+      "foreign_mat_or_empty": 2,
+      "horizontal_cross": 16,
+      "pixels": 29,
+      "quads": 13,
+      "vertical_cross": 20
+    },
+    "both": {
+      "cross_either": 8,
+      "foreign_face": 0,
+      "foreign_mat_or_empty": 0,
+      "horizontal_cross": 5,
+      "pixels": 8,
+      "quads": 7,
+      "vertical_cross": 8
+    },
+    "neither": {
+      "cross_either": 27,
+      "foreign_face": 24,
+      "foreign_mat_or_empty": 24,
+      "horizontal_cross": 25,
+      "pixels": 221,
+      "quads": 69,
+      "vertical_cross": 2
+    }
+  }
+}

@@ -1,0 +1,97 @@
+{
+  "mode": "OFFLINE_CPU_SELFTEST_ONLY_NO_GPU_NO_RUSTC",
+  "tiled_shape": [
+    1536,
+    1056
+  ],
+  "tiles": [
+    12,
+    11
+  ],
+  "pixels": 1622016,
+  "x1_sample_sha256": "714a3ac84b95cfdeb2a3a24859a4474b776170175e8324ddac58da9ddda36065",
+  "main_rs_sha256": "697ecaace55575860f70adaeed2e5776ba8270ea46abbc470998e07f3c79fb46",
+  "x3_r3_metal_sha256": "14bdca9f3d86219a9b88f124374731df0b0ee62e33fecc061f08e618ae27d992",
+  "tiled_12x11_positive": {
+    "bucket_final_counts": [
+      0,
+      92796,
+      2244,
+      369336,
+      826716,
+      0
+    ],
+    "bucket_offsets": [
+      0,
+      0,
+      92796,
+      95040,
+      464376,
+      1291092
+    ],
+    "indirect_tgs_64": [
+      0,
+      1450,
+      36,
+      5771,
+      12918,
+      0
+    ],
+    "total_enqueued": 1291092,
+    "audit_written_pixels": 1291092,
+    "equals_direct_copy": true,
+    "exact_once_write_mask": true,
+    "expected_full_rgba_sha256": "9b8ce6bec32537ee3c79e8cb3c4ceed397cc1855455b84263aadee4d1e96b834"
+  },
+  "negative_controls_12x11": {
+    "default_off_pass": true,
+    "stale_scene_gen_pass": true,
+    "overflow_cap": 645546,
+    "queue_overflow_pass": true,
+    "excluded_rt_b5_count": 33792,
+    "excluded_rt_pass": true,
+    "counterexample_vertex_tag_misbucketed_tiled": 24420
+  },
+  "static_code_and_hygiene_audit": {
+    "msl_kernels": [
+      "x3_r3_classify_and_count",
+      "x3_r3_clear_all",
+      "x3_r3_clear_dst",
+      "x3_r3_compact_worklist",
+      "x3_r3_direct_copy",
+      "x3_r3_noop_writeback",
+      "x3_r3_prefix_sum_and_indirect"
+    ],
+    "rs_kernels": [
+      "x3_r3_classify_and_count",
+      "x3_r3_clear_all",
+      "x3_r3_clear_dst",
+      "x3_r3_compact_worklist",
+      "x3_r3_direct_copy",
+      "x3_r3_noop_writeback",
+      "x3_r3_prefix_sum_and_indirect"
+    ],
+    "kernels_exact_match": true,
+    "msl_function_constants": [
+      0,
+      1,
+      2
+    ],
+    "rs_function_constants": [
+      0,
+      1,
+      2
+    ],
+    "function_constants_match": true,
+    "bad_const_captures_in_format": [],
+    "has_gpu_start_and_end_msg_send": true,
+    "has_allow_unexpected_cfgs": true,
+    "has_autoreleasepool": true,
+    "fast_math_disabled": true,
+    "default_off_guard": true,
+    "abs_new_out_dir_guard": true,
+    "disallowed_crates": [],
+    "personal_path_hits": [],
+    "all_passed": true
+  }
+}

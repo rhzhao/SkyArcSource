@@ -1,0 +1,293 @@
+--- a/graphics/src/apple/pipeline.rs
++++ b/graphics/src/apple/pipeline.rs
+@@ -128,6 +128,8 @@
+ #[derive(Clone)]
+ pub(super) struct Programs {
+     pub(super) gp219: Option<Box<Programs>>,
++    #[cfg(all(test,target_os="macos"))]
++    pub(super) option231: Option<Extra231>,
+     pub air: Pipe,
+     pub skin: Pipe,
+     pub covered: Pipe,
+@@ -291,6 +293,8 @@
+         let alpha = |vs, fs| make(d, &shader, vs, fs, true);
+         let mut result = Self {
+             gp219: None,
++            #[cfg(all(test,target_os="macos"))]
++            option231: extra231(d,&shader,src,rt)?,
+             air: pipe("air_vs", "air_fs")?,
+             skin: pipe("air_vs", "skin_fs")?,
+             covered: pipe("covered_vs", "covered_fs")?,
+@@ -412,3 +416,78 @@
+         assert!(!source.contains("flight_hit(") && !source.contains("relief_hit("));
+     }
+ }
++
++#[cfg(all(test,target_os="macos"))]
++fn make231(other:&LibraryRef, fc:Option<FunctionConstantValues>, d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool, probe: bool)
++    -> Result<Pipe, String> {
++    let p = RenderPipelineDescriptor::new();
++    p.set_label(&format!("{vs} + {fs}"));
++    p.set_vertex_function(Some(&*lib.get_function(vs, None)?));
++    p.set_vertex_descriptor(descriptors(vs));
++    if !matches!(fs, "cloud_fs" | "shock_fs" | "fs" | "compose_fs") {
++        p.set_depth_attachment_pixel_format(DEPTH);
++    }
++    if !fs.is_empty() {
++        p.set_fragment_function(Some(&*other.get_function(fs, fc)?));
++    }
++    if !fs.is_empty() && !matches!(fs, "leaf_fs" | "solar_depth") {
++        let a = p.color_attachments().object_at(0).unwrap();
++        a.set_pixel_format(if probe {
++            super::gp219::FORMAT
++        } else if matches!(fs, "cloud_fs" | "shock_fs") {
++            CLOUD
++        } else {
++            COLOR
++        });
++        if alpha {
++            use MTLBlendFactor::*;
++            a.set_blending_enabled(true);
++            a.set_source_rgb_blend_factor(
++                if matches!(fs, "plume_fs" | "glass_fs" | "windscreen_fs") {
++                    One
++                } else {
++                    SourceAlpha
++                },
++            );
++            a.set_destination_rgb_blend_factor(if fs == "plume_fs" {
++                One
++            } else {
++                OneMinusSourceAlpha
++            });
++            a.set_source_alpha_blend_factor(One);
++            a.set_destination_alpha_blend_factor(OneMinusSourceAlpha);
++        }
++    }
++    d.new_render_pipeline_state(&p)
++        .map_err(|e| format!("{vs} + {fs}: {e}"))
++}
++#[cfg(all(test,target_os="macos"))]
++type Extra231=(&'static str,u8,&'static str,Pipe);
++#[cfg(all(test,target_os="macos"))]
++fn extra231(d:&DeviceRef,base:&LibraryRef,src:&str,rt:bool)->Result<Option<Extra231>,String>{
++    if !rt {return Ok(None)}
++    let mode = std::env::var("SKYARC_LAB_GATE").unwrap_or_default();
++    if !matches!(mode.as_str(),"HLP"|"P1A"|"P1B"){return Ok(None)}
++    let hlp=mode=="HLP";
++    let (text,hex,profile) = match (src,hlp) {
++        (include_str!("bench219/F/daylight.metal"),true)=>(include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/tools/hlp/r1/daylight-HLP.metal"),"8930effa3139f5f19d2264b027fdac6067609f941b74162e9f79d376d38220cd",2),
++        (include_str!("bench219/F/daylight.metal"),false)=>(include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/B2/constants/out/daylight-FC.metal"),"914437cd3538e7bb5aee2cc26c630b0fbe52f625ae43b7a99eaebb14aa9f671b",2),
++        (include_str!("bench219/F/clear_dusk.metal"),true)=>(include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/tools/hlp/r1/clear_dusk-HLP.metal"),"a855916db1230c67624ef4bb60809a3a1b58c1a171fb5257118693e53c6e736a",3),
++        (include_str!("bench219/F/clear_dusk.metal"),false)=>(include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/B2/constants/out/clear_dusk-FC.metal"),"647bd0316c6222b1cc05c248db60f87a2807369c4f15a4b055c42692e0fa8122",3),
++
++        _=>return Ok(None)
++    };
++    let now=std::time::Instant::now();
++    let lib=d.new_library_with_source(text,&CompileOptions::new())?;
++    let keeper=(!hlp).then(||{
++        let values=FunctionConstantValues::new();
++        let keep=true;
++        values.set_constant_value_at_index((&keep as *const bool).cast(), MTLDataType::Bool,231);
++        values
++    });
++    let name=if hlp{"facade_fs"}else{"n01_facade_fs"};
++    let ps=make231(&lib,keeper,d,base,"facade_vs",name,false,false)?;
++    let tag=if hlp{"HLP"}else{"FC"};
++    eprintln!("LAB_LINK,{mode},{profile},{hex},{name},{}",now.elapsed().as_micros());
++    Ok(Some((tag,profile,hex,ps)))
++}
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -1766,9 +1766,16 @@
+                 for ix in draws { m.draw(e, ix.clone()); }
+             }
+         } else {
+-            for m in &self.city {
+-                e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
+-                subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
++            #[cfg(all(test,target_os="macos"))]
++            let routed=lab231(&self.city, e, pipes, town, |t|visible(&clip,t) && range(t,detail),
++                !map && !v.preview && v.quality==1 && v.rays && !v3_tap && hardware.is_some());
++            #[cfg(not(all(test,target_os="macos")))]
++            let routed=false;
++            if !routed {
++                for m in &self.city {
++                    e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
++                    subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
++                }
+             }
+         }
+         if v3_tap {
+@@ -2500,3 +2507,87 @@
+         if let Some(p)=self.nocturnal.as_mut(){p.v3_depth=None; }
+     }
+ }
++
++// Entire file is confined to a non-shipping, offline, unit-test copy.
++#[cfg(all(test, target_os="macos"))]
++pub(super) struct Lab231 {
++    mode: String,
++    capture: bool,
++    pub uses: usize,
++    pub switches: usize,
++    pub pages: usize,
++    pub frames: usize,
++    pub trace: Vec<(usize,u32,u32,u32,bool)>,
++    pub source: &'static str,
++    pub profile: u8,
++}
++#[cfg(all(test, target_os="macos"))]
++thread_local! {
++    static LAB: std::cell::RefCell<Option<Lab231>> = const { std::cell::RefCell::new(None) };
++}
++#[cfg(all(test, target_os="macos"))]
++pub(super) fn arm231(mode:&str,capture:bool) {
++    assert!(matches!(mode,"F"|"TILE"|"HLP"|"P1A"|"P1B"));
++    LAB.with(|a|{
++        assert!(a.borrow().is_none());
++        *a.borrow_mut()=Some(Lab231{mode:mode.to_string(),capture,uses:0,switches:0,pages:0,
++            frames:0,trace:Vec::with_capacity(1024),source:"",profile:0});
++    });
++}
++#[cfg(all(test, target_os="macos"))]
++pub(super) fn retire231()->Lab231 {LAB.with(|a|a.borrow_mut().take().unwrap())}
++#[cfg(all(test, target_os="macos"))]
++fn lab231(city:&[Geometry], e:&Encoder, pipes:&Programs, town:&RenderPipelineStateRef,
++          select:impl Fn(&Tile)->bool, enabled:bool)->bool {
++    LAB.with(|cell|{
++        let mut borrow=cell.borrow_mut();
++        let Some(r)=borrow.as_mut() else {return false};
++        assert!(enabled && city.len()==23);
++        assert!(r.frames==0); r.frames+=1;
++        let extra=matches!(r.mode.as_str(),"HLP"|"P1A"|"P1B");
++        assert_eq!(extra,pipes.option231.is_some());
++        if let Some((tag,lib,src,_))=pipes.option231.as_ref(){
++            assert_eq!(*tag, if r.mode=="HLP" {"HLP"} else {"FC"});
++            r.source=src;r.profile=*lib;
++        }
++        let mut prev=None;
++        for (page,m) in city.iter().enumerate() {
++            assert_eq!(m.facade,page!=0);
++            if page==0 {
++                e.set_render_pipeline_state(town);
++                subset(m,e,&m.scenery,&select);continue
++            }
++            let alt=match r.mode.as_str() {
++                "P1A"=>(13..=17).contains(&page),
++                "P1B"=>page!=19,
++                "HLP"=>true,
++                "F"|"TILE"=>false,
++                _=>unreachable!(),
++            };
++            r.pages+=1;
++            if prev.is_some_and(|v|v!=alt){r.switches+=1;}
++            prev=Some(alt);
++            let chosen=if alt {&pipes.option231.as_ref().unwrap().3} else {&pipes.facade};
++            e.set_render_pipeline_state(chosen);
++            let split=r.mode=="TILE";
++            let mut emit=|ix:Range<u32>| {
++                if ix.is_empty(){return}
++                assert!(ix.start%3==0 && ix.end%3==0 && ix.end<=m.len);
++                m.draw(e,ix.clone());
++                if alt {r.uses+=1}
++                if r.capture { r.trace.push((page,ix.start,ix.end,m.main_index_bytes219(),alt)); }
++            };
++            let mut ix=0..0;
++            for t in m.scenery.iter().filter(|t|select(t)) {
++                if split {emit(t.far.clone());continue}
++                if ix.end != t.far.start {
++                    emit(ix);ix=t.far.clone()
++                } else {ix.end=t.far.end;}
++            }
++            emit(ix);
++        }
++        assert_eq!(r.pages,22);
++        assert!(r.switches<=2);
++        true
++    })
++}
+--- a/graphics/src/apple/review.rs
++++ b/graphics/src/apple/review.rs
+@@ -808,3 +808,81 @@
+ include!("../../../bench/render024/roll_review.rs");
+ 
+ include!("../../../bench/render024/edges.rs");
++
++// Non-shipping macOS integration test only. Calls the engine's own Scene::encode.
++#[test]
++#[ignore = "Arc07 Metal offline, no app window or phone"]
++fn arc07_research231() {
++    use super::{route::nora,lab218 as lab};
++    use std::{env,io::Write,fs};
++    let name=env::var("SKYARC_TEST_ID").unwrap();
++    assert!(!name.is_empty() && name.len()<72 && name.bytes().all(|x|x.is_ascii_alphanumeric() || b"-_".contains(&x)));
++    let dir=std::path::PathBuf::from(env::var("SKYARC_TEST_ROOT").unwrap()).join(name);
++    fs::create_dir(&dir).unwrap();
++    let points=env::var("SKYARC_POINTS").unwrap_or_else(|_|String::from("325,565"));
++    let pts:Vec<usize>=points.split(',').map(|x|x.parse().unwrap()).collect();
++    assert!(!pts.is_empty() && pts.iter().all(|i|(1..=690).contains(i)) && pts.windows(2).all(|w|w[0]<w[1]));
++    let reps:usize=env::var("SKYARC_REPS").map(|x|x.parse::<usize>().unwrap()).unwrap_or(1);
++    let warm:usize=env::var("SKYARC_WARM").map(|x|x.parse::<usize>().unwrap()).unwrap_or(0);
++    let capture=env::var("SKYARC_READ").map_or(true,|v|v=="1");
++    let period:u8=env::var("SKYARC_PERIOD").map_or(0,|v|v.parse().unwrap());
++    assert!((1..=32).contains(&reps) && warm<=8 && period<=1);
++    let mut log=fs::File::create(dir.join("observed.csv")).unwrap();
++    writeln!(log,"serial,t,rep,role,library,origin,sha,rt,planar,uploads,charged,eye_x,eye_y,eye_z,px,py,pz,cpu_ms,gpu_start,gpu_end,gpu_ms").unwrap();
++    let mode=env::var("SKYARC_LAB_GATE").unwrap_or_else(|_|String::from("F"));
++    let mut enc=std::io::BufWriter::new(fs::File::create(dir.join("draws.csv")).unwrap());
++    writeln!(enc,"serial,rep,page,first_index,end_index,index_bytes,alternate").unwrap();
++    let mut active=fs::File::create(dir.join("routes.csv")).unwrap();
++    writeln!(active,"serial,rep,role,mode,library,shader,pages,active_draws,switches").unwrap();
++    let args=vec!["--experiment219".to_string(),"F".to_string()];
++    lab::init(&args,true);
++    assert_eq!(lab::arm(),lab::Arm::F);
++    objc::rc::autoreleasepool(||{
++        let d=Device::system_default().unwrap();
++        let q=d.new_command_queue();
++        let mut s=Scene::build(&d,&q,Default::default()).expect("RT scene");
++        assert!(s.supports_rt());
++        let targets=Targets::new(&d,[1536,1081]).unwrap();
++        assert_eq!(targets.size,[1536,1081]);
++        let mut flight=Session::new(10,true);
++        assert!(!flight.is_quad()&&!flight.is_arc49()&&flight.weather==0&&flight.visibility==0);
++        eprintln!("Arc07 {:?} {}",d.name(),lab::summary());
++        fs::write(dir.join("platform.txt"),format!("{}\nArc07\n{}\n{}\n",d.name(),lab::summary(),lab::meta_json())).unwrap();
++        for serial in pts {
++            let t=nora::frame_time(serial-1);
++            let pose=nora::fly(&mut flight,t);
++            let (eye,vp)=nora::camera(pose,2853./2007.);
++            let v=View{eye,vp,pose:flight.sample(),camera:0,period,quality:1,preview:false,map:false,rays:true};
++            for rep in 0..(warm+reps) {
++                objc::rc::autoreleasepool(||{
++                    super::scene::arm231(&mode,capture && rep>=warm);
++                    let begin=Instant::now();
++                    let cmd=q.new_command_buffer();
++                    s.encode(&d,cmd,&targets,&v,Some(&flight),true);
++                    let elapsed=begin.elapsed().as_secs_f64()*1000.;
++                    let read=(capture && rep>=warm).then(||SampledFrame::take(&d,cmd,&targets,&dir,serial as u32,rep as u32));
++                    let role=if rep<warm {"warm"} else if capture {"read"} else {"time"};
++                    cmd.commit();cmd.wait_until_completed();assert_eq!(cmd.status(),MTLCommandBufferStatus::Completed);
++                    let (start,end):(f64,f64)=unsafe{(msg_send![cmd,GPUStartTime],msg_send![cmd,GPUEndTime])};
++                    assert!(start>0. && end>start);
++                    let id=s.experiment218.library;
++                    let state=super::scene::retire231();
++                    assert_eq!(state.frames,1);
++                    if state.profile!=0 {assert_eq!(state.profile,id);}
++                    let key=if state.profile==0 {lab::lib_sha(id)} else {state.source};
++                    writeln!(active,"{serial},{rep},{role},{mode},{id},{key},{},{},{}",state.pages,state.uses,state.switches).unwrap();
++                    for (page,lo,hi,bytes,alt) in state.trace{
++                        writeln!(enc,"{serial},{rep},{page},{lo},{hi},{bytes},{}",u8::from(alt)).unwrap();
++                    }
++                    assert_eq!(id,2+period);
++                    assert_eq!(lab::actual_for(id),"F");
++                    assert!(s.supports_rt()&&!s.streaming()&&!s.experiment218.hidden_sea);
++                    let (uploads,bytes)=s.uploaded();
++                    let p=v.pose.p;
++                    writeln!(log,"{serial},{t:.7},{rep},{role},{id},{},{},true,{},{uploads},{bytes},{},{},{},{},{},{},{elapsed:.6},{start:.9},{end:.9},{:.6}",lab::lib_origin(id),lab::lib_sha(id),s.planar_encoded,eye.x,eye.y,eye.z,p.x,p.y,p.z,1000.*(end-start)).unwrap();
++                    if let Some(r)=read {r.save();}
++                });
++            }
++        }
++    });
++}

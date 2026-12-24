@@ -1,0 +1,638 @@
+--- a/chronology232.py
++++ b/chronology232.py
+@@ -1,29 +1,42 @@
+ """Offline time provenance and drop accounting for one immutable run and ordered groups."""
+-from datetime import datetime
+-from decimal import Decimal
++from datetime import datetime, timezone
++from decimal import Decimal, ROUND_CEILING
++from itertools import combinations
+ import hashlib, json, math, re
+ 
+ TICKS=100_000_000
+ US=1_000_000
++COOLDOWN=180*US
++CLOCKS=('submit','gpu_start','gpu_end')
++SIMILAR_TICKS=100   # 1 microsecond
++REPEAT_PERCENT=90   # exclusion screen, never an authentication test
+ 
+ def require(value, message):
+     if not value:raise ValueError(message)
+ 
+ def stamp(row):
+     text=row.get('at')
+-    require(type(text) is str and re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)',text),
+-            'Missing timezone-aware run timestamp')
++    require(type(text) is str and re.fullmatch(
++        r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'
++        r'(?:\.[0-9]{1,6})?(?:Z|[+-](?:0[0-9]|1[0-9]|2[0-3]):[0-5][0-9])',text),
++        'Missing timezone-aware run timestamp')
+     value=datetime.fromisoformat(text.replace('Z','+00:00'))
+-    return round(value.timestamp()*US)
+-
+-def bounds(before,spec,ended,after):
+-    b,s,e,a=map(stamp,(before,spec,ended,after))
++    elapsed=value-datetime(1970,1,1,tzinfo=timezone.utc)
++    return (elapsed.days*86400+elapsed.seconds)*US+elapsed.microseconds
++
++def end_time(ended):
++    marker=stamp(ended)
+     ep=ended['epoch']
+     require(type(ep) in (int,float) and math.isfinite(ep) and ep>0,'Missing end marker')
+-    end=round(ep*US)
+-    # now() is truncated to milliseconds immediately before time.time().
+-    require(abs(e-end)<=10000,'End timestamp and epoch disagree')
+-    require(0<b<=s<min(e,end)<=max(e,end)<a and b<e<a,'Invalid before, launch, end or after chronology')
++    exact=Decimal(str(ep))*US
++    # Controller records the truncated millisecond marker before time.time().
++    require(0<=exact-marker<=10000,'End timestamp and epoch disagree')
++    return marker,int(exact.to_integral_value(rounding=ROUND_CEILING))
++
++def bounds(before,spec,ended,after):
++    b,s,a=map(stamp,(before,spec,after))
++    e,end=end_time(ended)
++    require(0<b<=s<e<=end<a,'Invalid before, launch, end or after chronology')
+     return dict(before_us=b,launch_us=s,ended_us=end,marker_us=e,after_us=a)
+ 
+ def ticks(text):
+@@ -62,16 +75,48 @@
+     device=dict(first_tick=first,last_tick=last,ticks_per_second=TICKS)
+     for name,stream in [('submit',submit),('gpu_start',start),('gpu_end',finish)]:
+         device[name]=dict(first_tick=stream[0],last_tick=stream[-1],sha256=signature(stream),
+-                          relative_sha256=signature([t-stream[0] for t in stream]))
++                          relative_sha256=signature([t-stream[0] for t in stream]),
++                          intervals_ticks=[b-a for a,b in zip(stream,stream[1:])])
+     return dict(controller=wall,device=device,drawables=drops)
++
++def similarities(clocks):
++    # For complete captures only. The caller reopens the raw files and validates
++    # both 690-row schedules before reaching this point. Compare *all* pairs.
++    results=[]
++    for i,j in combinations(range(len(clocks)),2):
++        matches={}
++        for clock in CLOCKS:
++            left,right=(clocks[k]['device'][clock]['intervals_ticks'] for k in (i,j))
++            require(min(len(left),len(right))>0 and all(type(t) is int for t in left+right),
++                    'Incomparable '+clock+' interval vectors')
++            count=sum(abs(a-b)<=SIMILAR_TICKS for a,b in zip(left,right))
++            n=min(len(left),len(right))
++            matches[clock]=[count,n]
++            require(count*100<REPEAT_PERCENT*n,
++                    f'Near-repeated {clock} intervals at {i},{j}: {count}/{n}')
++        results.append(dict(left=i,right=j,within_1us=matches))
++    return results
+ 
+ def ordered(runs):
+     # Each telemetry clock must be independent even after a constant shift.
+     clocks=[r['chronology'] for r in runs]
+-    for clock in ('submit','gpu_start','gpu_end'):
++    require(len(clocks)>=2,'Need multiple runs')
++    for clock in CLOCKS:
+         for key in ('sha256','relative_sha256'):
+             require(len({c['device'][clock][key] for c in clocks})==len(clocks),
+                     'Reused '+clock+' '+key)
++    # Also reject detached interval summaries if ordered() is invoked directly.
++    for item in clocks:
++        for name in CLOCKS:
++            stream=item['device'][name]
++            times=[stream['first_tick']]
++            for dt in stream['intervals_ticks']:
++                require(type(dt) is int,'Malformed clock interval')
++                times.append(times[-1]+dt)
++            require(times[-1]==stream['last_tick'] and signature(times)==stream['sha256'] and
++                    signature([t-times[0] for t in times])==stream['relative_sha256'],
++                    'Detached '+name+' interval summary')
++    near=similarities(clocks)
+     gaps=[]
+     for left,right in zip(clocks,clocks[1:]):
+         x,y=left['controller'],right['controller']
+@@ -81,7 +126,7 @@
+             require('debit' in x and 'debit' in y and x['debit']['ordinal']<y['debit']['ordinal'],
+                     'Reused or misordered launch debit')
+         cooldown=y.get('debit',{}).get('at_us',y['launch_us'])-max(x['ended_us'],x['marker_us'])
+-        require(cooldown>=180*US,'Cooldown shorter than 180 seconds')
++        require(cooldown>=COOLDOWN,'Cooldown shorter than 180 seconds')
+         delta=right['device']['first_tick']-left['device']['last_tick']
+         require(delta>0,'Device intervals overlap or run order reversed')
+         gaps.append(dict(cooldown_us=cooldown,device_gap_ticks=delta))
+@@ -91,28 +136,75 @@
+            -c['device']['first_tick'] for c in clocks)
+     hi=min(100*c['controller']['ended_us']-c['device']['last_tick'] for c in clocks)
+     require(lo<=hi,'Inconsistent device and controller windows')
+-    return dict(gaps=gaps,common_offset_ticks=[lo,hi],tick_seconds=1/TICKS)
+-
+-def debit(folder,wall,entries):
+-    """Authenticate chronology against the controller's independent in-order list.
+-    No ledger IO and no creation of launch permissions. Do not rebuild it from the trial.
+-    """
++    return dict(gaps=gaps,common_offset_ticks=[lo,hi],tick_seconds=1/TICKS,
++                pairwise=near,tolerance_ticks=SIMILAR_TICKS,reject_percent=REPEAT_PERCENT)
++
++def canonical(value):
++    return json.dumps(value,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
++
++def seal(value):
++    return hashlib.sha256(canonical(value)).hexdigest()
++
++def is_sha(value):
++    return type(value) is str and bool(re.fullmatch(r'[0-9a-f]{64}',value)) and value!='0'*64
++
++class RejectedLedger(ValueError):
++    """Preserve the number of reported attempts even when a window cannot close."""
++    def __init__(self,message,entries):
++        self.reported_starts=len(entries) if type(entries) is list else None
++        self.grant_timing=False
++        self.remaining_verified=False
++        super().__init__(message)
++
++def audit_ledger(entries,ledger_sha256):
++    try:
++        return _checked_ledger(entries,ledger_sha256)
++    except (TypeError,ValueError,OverflowError) as error:
++        raise RejectedLedger(str(error),entries) from error
++
++def _checked_ledger(entries,ledger_sha256):
++    """Verify a supplied independent, closed snapshot. Never issue or write a debit."""
+     require(type(entries) is list and 0<len(entries)<=20,'Independent launch ledger required')
+-    names=[];specs=[];times=[]
+-    for item in entries:
+-        require(type(item) is dict and set(item)=={'name','spec','at'} and
+-                type(item['name']) is str and item['name'] and type(item['spec']) is str and
+-                re.fullmatch(r'[0-9a-f]{64}',item['spec']),'Malformed launch debit')
+-        names.append(item['name']);specs.append(item['spec']);times.append(stamp(item))
+-    require(len(names)==len(set(names)) and len(specs)==len(set(specs)) and folder.name in names,
+-            'Missing or duplicate launch debit')
+-    require(all(x<y for x,y in zip(times,times[1:])),'Unordered launch ledger')
+-    index=names.index(folder.name)
+-    require(hashlib.sha256((folder/'spec.json').read_bytes()).hexdigest()==specs[index],
++    require(is_sha(ledger_sha256) and seal(entries)==ledger_sha256,'Unpinned or changed launch ledger')
++    names=set()
++    specs=set()
++    windows=[]
++    keys={'ordinal','name','spec','at','ended','outcome','snapshot_sha256'}
++    for number,item in enumerate(entries,1):
++        require(type(item) is dict and set(item)==keys and
++                type(item['ordinal']) is int and item['ordinal']==number and
++                type(item['name']) is str and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}',item['name'])
++                and is_sha(item['spec']) and type(item['ended']) is dict
++                and set(item['ended'])=={'at','epoch'} and
++                item['outcome'] in ('exported','failed','aborted','other') and
++                (is_sha(item['snapshot_sha256']) if item['outcome']=='exported'
++                 else item['snapshot_sha256'] is None),'Malformed launch debit or missing end')
++        require(item['name'] not in names and item['spec'] not in specs,'Duplicate launch debit')
++        names.add(item['name'])
++        specs.add(item['spec'])
++        at=stamp(item)
++        marker,end=end_time(item['ended'])
++        require(0<at<marker<=end,'Invalid debit duration')
++        gap=at-windows[-1]['ended_us'] if windows else None
++        require(gap is None or gap>=COOLDOWN,'Ledger cooldown shorter than 180 seconds')
++        windows.append(dict(ordinal=number,at_us=at,marker_us=marker,ended_us=end,
++                            idle_before_us=gap,outcome=item['outcome']))
++    return dict(windows=windows,spent=len(entries),next_earliest_us=windows[-1]['ended_us']+COOLDOWN,
++                final_idle_observed=False,grant_timing=False)
++
++def debit(folder,wall,entries,ledger_sha256=None):
++    """The prefix binds intervening failures while keeping append-only receipts stable."""
++    summary=audit_ledger(entries,ledger_sha256)
++    chosen=[i for i,item in enumerate(entries) if item['name']==folder.name]
++    require(len(chosen)==1,'Missing launch debit')
++    index=chosen[0]
++    item=entries[index]
++    window=summary['windows'][index]
++    require(item['outcome']=='exported','Unsuccessful launch cannot supply a receipt')
++    require(hashlib.sha256((folder/'spec.json').read_bytes()).hexdigest()==item['spec'],
+             'Launch debit spec mismatch')
+-    require(wall['launch_us']<=times[index]<min(wall['ended_us'],wall['marker_us']),
+-            'Debit outside controller window')
+-    if index+1<len(entries):
+-        require(times[index+1]-max(wall['ended_us'],wall['marker_us'])>=180*US,
+-                'Next launch debit violates cooldown')
+-    return dict(ordinal=index+1,at_us=times[index],spec_sha256=specs[index])
++    require(wall['launch_us']<=window['at_us']<wall['marker_us'] and
++            wall['marker_us']==window['marker_us'] and wall['ended_us']==window['ended_us'],
++            'Debit outside controller window or different end')
++    return dict(**window,spec_sha256=item['spec'],snapshot_sha256=item['snapshot_sha256'],
++                prefix_sha256=seal(entries[:index+1]))
+--- a/collect232.py
++++ b/collect232.py
+@@ -1,24 +1,34 @@
+ """Offline-only contract for the controller's collect.py. Nothing here contacts a device.
+-Call check after the original authorization, certified(232), export and two readbacks.
+-Then store returned fields plus hashes. Recheck with receipt=True before comparison.
++Only inspect closed, externally pinned archives. No permission to launch, install or time.
++There is no certified real 232 package here. The supplied bundle is a synthetic test.
+ """
+ import hashlib
+-import json
+ import math
+ from pathlib import Path
+ import re
+ import shutil
+ import stat
+ import csv
+-import runpy
+-
+-CLOCK=runpy.run_path(str(Path(__file__).resolve().with_name('chronology232.py')))
++
++VALIDATOR_SHA='c5192ff0a387569a406ba26932d2c44ac8cd0d98c583c7b49634b3f590dbb834'
++TEST_BUNDLE_SHA='a85259afedc1f53db81e8a8c975a1ba44b0200476adaf5c907ac32bf134e15e4'
++CLOCK_SHA='17ed2202a54014cf2630902ebeffe61e56d15f1d4a1ccd7e06c29a78af6b9160'
++UNIFORM_SHA='1bee0c2d7c35cfcf3d62383caa1d0bff8e917562c5c88b96200026929c2bf6b7'
++
+ 
+ class Excluded232(ValueError):
+     """A failed receipt with structured diagnostics for mandatory stop handling."""
+     def __init__(self,result):
+         self.result=result
+         super().__init__('Excluded 232 run '+', '.join(result['exclude']))
++
++FROZEN_A = {
++    'daylight': '390d1659a8f578c7ccb524aaf35a5ff3ec726028457f7ba1777967c6130d124d',
++    'clear_dusk': 'ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877',
++    'hardware': '20a0a8c643175b3644bca7d691c5c75bcd8a0a041e8ea80da849f91fe2e7f6d9',
++    'nocturnal': '89ba634a6c14d253b61ef9b0f741c11b5828fc7e208fcf968ce16961d1956896',
++    'night': '231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6',
++}
+ 
+ FROZEN_F = {
+     'hardware': '761ddc9430bfc54c686267ec08c2d3546d291ebd7c34c0a34a989a57ceabca78',
+@@ -39,13 +49,26 @@
+ 
+ 
+ def regular(file):
+-    return file.is_file() and not file.is_symlink()
++    return file.is_file() and not file.is_symlink() and file.stat().st_nlink==1
++
++
++def sibling(name,sha):
++    path=Path(__file__).resolve().with_name(name)
++    require(regular(path),'Missing or linked v8 module')
++    raw=path.read_bytes()
++    require(digest(raw)==sha,'Changed v8 module '+name)
++    module={'__file__':str(path),'__name__':'_arc07_offline_v8'}
++    exec(compile(raw,str(path),'exec'),module)
++    return module
++
++
++CLOCK=sibling('chronology232.py',CLOCK_SHA)
++UNIFORM=sibling('uniforms232.py',UNIFORM_SHA)
+ 
+ 
+ def capture(label, kind, arm, period, candidate='FN'):
+     """Return the only permitted argument vectors. Does not launch or time anything."""
+-    require(isinstance(candidate,str) and re.fullmatch(r'F[A-Z][A-Z0-9]?',candidate)
+-            and candidate not in ('FS','FW','FC'), 'Invalid candidate')
++    require(candidate=='FN','Unreviewed v7 arm')
+     require(arm in ('F',candidate) and isinstance(label,str) and len(label)<=48
+             and re.fullmatch(r'ArcF232-'+arm+r'-[A-Za-z0-9-]+',label) and kind in ('nora','nora-photos')
+             and type(period) is int and period in (0,1) and (kind=='nora-photos' or period==0),
+@@ -74,7 +97,7 @@
+     path=Path(validator)
+     require(regular(path) and path.name=='duo-nora.py', 'Frozen validator required')
+     code=path.read_bytes()
+-    require(digest(code)==sha,'Changed validator')
++    require(digest(code)==sha==VALIDATOR_SHA and candidate=='FN','Changed or unapproved v7 validator')
+     # Execute exactly the verified bytes, without re-opening the path.
+     namespace={'__file__':str(path.resolve()),'__name__':'_arc07_offline232'}
+     exec(compile(code,str(path),'exec'),namespace)
+@@ -83,13 +106,19 @@
+ 
+ 
+ def package232(bundle, candidate):
+-    require(bundle['build']==232 and bundle['version']=='0.10.39' and set(bundle['arms'])=={candidate}
++    require(candidate=='FN' and type(bundle['build']) is int and bundle['build']==232 and
++            bundle['version']=='0.10.39' and type(bundle['arms']) is dict and set(bundle['arms'])=={candidate}
+             and set(bundle['libs'])==set(FROZEN_F),'Uncertified Build 232 bundle')
++    test=bundle.get('synthetic') is True
++    expected_libraries={'F',candidate} if test else {'A','F',candidate}
+     for key,f in FROZEN_F.items():
+         pins=bundle['libs'][key]
+-        require(pins['F']==f and re.fullmatch(r'[a-f0-9]{64}',pins[candidate]) and
++        require(set(pins)==expected_libraries and pins['F']==f and CLOCK['is_sha'](pins[candidate]) and
+                 (pins[candidate]!=f)==(key in ('daylight','clear_dusk')), 'Unapproved library '+key)
+-    return digest(json.dumps(bundle,sort_keys=True,separators=(',',':'),allow_nan=False).encode())
++        if not test:
++            require(pins['A']==FROZEN_A[key] and pins[candidate]!=digest(('TEST-ONLY-'+key).encode()),
++                    'Changed A library or synthetic candidate '+key)
++    return CLOCK['seal'](bundle)
+ 
+ 
+ def hashes(folder):
+@@ -107,11 +136,57 @@
+     return out
+ 
+ 
+-def check(folder, *, bundle, validator, validator_sha256, expected_pin, debits=None, candidate='FN', receipt=False):
++def exact_record(record,result,inputs):
++    # Canonical JSON distinguishes false, 0 and 0.0, recursively. Parsing also
++    # rejects duplicate keys and non-finite tokens in the frozen v7 strict parser.
++    require(type(record) is dict and set(record)==set(result)|{'hashes'},'Unexpected receipt keys')
++    require(record['hashes']==inputs,'Incomplete, stale or damaged receipt')
++    require(CLOCK['canonical'](record)==CLOCK['canonical'](dict(result,hashes=inputs)),
++            'Receipt value or type changed')
++
++
++def profile(bundle,package_sha,approved_bundle_sha256,expected_pin):
++    fixture=bundle.get('synthetic',False)
++    require(type(fixture) is bool and package_sha==approved_bundle_sha256,'Unpinned or changed bundle')
++    require((package_sha==TEST_BUNDLE_SHA) is fixture and
++            (expected_pin=='0'*64) is fixture,'Synthetic identity mismatch')
++    if not fixture:
++        require('synthetic' not in bundle,'Synthetic field in production manifest')
++    return fixture
++
++
++def controller_schema(spec,before,after,ended,fixture):
++    extra={'synthetic'} if fixture else set()
++    fields={'at','build','bundle','connection','matched','pin','version'}
++    require(all(set(x)==fields|extra and type(x['build']) is int for x in (before,after))
++            and set(ended)=={'at','epoch'}|extra and
++            set(spec)=={'at','args','arm','build','kind','label','period'}|extra|({'source'} if fixture else set()),
++            'Unexpected controller keys or types')
++    if fixture:
++        require(type(spec['source']) is str and spec['source'] and '-TEST-' in spec['label'],
++                'Synthetic source or run label missing')
++    else:
++        require('-TEST-' not in spec['label'],'Test label on production data')
++
++
++def app_schema(app,fixture):
++    lab=app['lab']
++    require(('synthetic' in app) is fixture and type(app['schema']) is int and
++            type(app['startup_ms']) in (int,float) and
++            all(type(app[k]) is int for k in ('process_peak_bytes','end_footprint_bytes')) and
++            set(lab)==set('actual content libs partial post requested resources rt schema seal seal_version table'.split())
++            and type(lab['schema']) is int and type(lab['seal_version']) is int and
++            all(set(item)=={'id','origin','sha256','loaded','note','error'} and type(item['id']) is int
++                for item in lab['libs'].values()),'Unexpected app keys or types')
++
++
++def check(folder, *, bundle, validator, validator_sha256, expected_pin, debits=None, candidate='FN',
++          approved_bundle_sha256=None, ledger_sha256=None, receipt=False):
+     """Verify one completed run. A structurally valid recording grants no timing permission."""
+     folder=Path(folder)
+     require(folder.is_dir() and not folder.is_symlink(), 'Bad run folder')
+     package_sha=package232(bundle,candidate)
++    fixture=profile(bundle,package_sha,approved_bundle_sha256,expected_pin)
+     n=pinned(validator,validator_sha256,candidate)
+     load=lambda p:n['strict232'](p.read_text())
+     required={'before.json','after.json','ended.json','spec.json','launch.log','data'}
+@@ -124,17 +199,20 @@
+             ended['epoch']>0 and isinstance(ended['at'],str) and ended['at'], 'Missing end marker')
+     spec=load(folder/'spec.json')
+     label,kind,arm,period=(spec[k] for k in ('label','kind','arm','period'))
+-    require(spec['build']==232 and spec['args']==capture(label,kind,arm,period,candidate),'Wrong spec or argv')
++    require(type(spec['build']) is int and spec['build']==232 and spec['args']==capture(label,kind,arm,period,candidate),'Wrong spec or argv')
+     before,after=[load(folder/p) for p in ('before.json','after.json')]
++    controller_schema(spec,before,after,ended,fixture)
+     require(all(x['build']==232 and x['matched'] is True and x['bundle']=='org.skyarc.flightlab'
+                 and x['version']==bundle['version'] for x in (before,after))
+             and before['pin']==after['pin']==expected_pin and type(expected_pin) is str
+             and re.fullmatch('[a-f0-9]{64}',expected_pin)
+             and before['connection']==after['connection']=='wired','Changed device or build')
+     wall=CLOCK['bounds'](before,spec,ended,after)
+-    fixture=bundle.get('synthetic',False)
+-    if fixture is not True or debits is not None:
+-        wall['debit']=CLOCK['debit'](folder,wall,debits)
++    wall['debit']=CLOCK['debit'](folder,wall,debits,ledger_sha256)
++    # Compare the full external end value, not only the rounded microsecond.
++    trusted_end=debits[wall['debit']['ordinal']-1]['ended']
++    require(CLOCK['canonical'](trusted_end)==CLOCK['canonical']({k:ended[k] for k in ('at','epoch')}),
++            'Changed launch end value')
+     lib=('daylight','clear_dusk')[period]
+     sig=bundle['libs'][lib][arm]
+     def telemetry(selected):
+@@ -150,8 +228,11 @@
+         heat=sorted({int(x['thermal']) for x in rows}|{load(folder/'data/nora219.json')['end_thermal']})
+         raise Excluded232(dict(exclude=[str(drop)],chronology=chronology,critical=max(heat)>=3,
+                                heat=heat,skipped_drawables=chronology['drawables']['all']['skips'],
+-                               identity_verified=False,grant_timing=False,assessment='indeterminate')) from drop
++                               identity_verified=False,grant_timing=False,assessment='indeterminate',
++                               install_permitted=False,source_authenticated=False,
++                               device_repeat_authenticated=False)) from drop
+     app=load(folder/'data/nora219.json')
++    app_schema(app,fixture)
+     require(type(fixture) is bool and all(x.get('synthetic',False) is fixture
+             for x in (before,after,app,spec,ended)), 'Mixed test and real receipts')
+     lines=(folder/'launch.log').read_text().splitlines()
+@@ -174,9 +255,13 @@
+             require(item['origin']==arm and item['sha256']==bundle['libs'][key][arm]
+                     and not item['note'] and not item['error'], 'Wrong companion library '+key)
+     selected={r['serial'] for r in v.get('capture232',{}).get('frames',[])}
+-    _,chronology=telemetry(selected)
++    rows,chronology=telemetry(selected)
+     formal=chronology['drawables']['formal']
+     exclusions=list(v.get('exclude',[]))
++    lead=chronology['drawables']['lead']
++    # Maximum observed over 21 old photo archives. New outliers stop review.
++    if lead['skips']>4 or lead['undisplayed']>4:
++        exclusions.append('abnormal warm-up retries or missing displays')
+     if v['missing_callbacks']:exclusions.append('missing callback')
+     if formal['undisplayed']:exclusions.append('undisplayed formal frame')
+     if formal['skips']:exclusions.append('retried formal drawable')
+@@ -193,12 +278,20 @@
+                 identity_verified=False,synthetic=fixture,run=label,os=v['os'],pin=before['pin'])
+     if kind=='nora-photos':
+         result['capture232']=v['capture232']
++    result.update(contract='E1-v8-offline',clock_module=CLOCK_SHA,uniform_module=UNIFORM_SHA,
++                  manifest_in_launch=kind=='nora-photos',device_repeat_authenticated=False,
++                  source_authenticated=False,install_permitted=False)
+     if exclusions:
+         raise Excluded232(result)
++    if kind=='nora-photos':
++        result['uniforms_v8']=UNIFORM['packet'](folder,n,period,rows)
++    # External controller snapshot must cover the original transcript, timing
++    # metadata, device output and all file contents, including motion subpaths.
++    inputs=hashes(folder)
++    require(CLOCK['seal'](inputs)==wall['debit']['snapshot_sha256'],
++            'Original transcript or external export snapshot changed')
+     if has_record:
+-        record=load(folder/'record.json')
+-        require(record.get('hashes')==hashes(folder),'Incomplete, stale or damaged receipt')
+-        require(all(record.get(k)==value for k,value in result.items()),'Receipt summary changed')
++        exact_record(load(folder/'record.json'),result,inputs)
+     return result
+ 
+ 
+--- a/compare232.py
++++ b/compare232.py
+@@ -4,11 +4,23 @@
+ import io
+ from functools import lru_cache
+ from pathlib import Path
+-import runpy
+ import numpy as np
+ from PIL import Image
+ 
+-COLLECT=runpy.run_path(str(Path(__file__).resolve().with_name('collect232.py')))
++COLLECT_SHA='7ea035f4d4afff3f93ca154f609c96c558771aca4caa1a081ac8503a47c966bc'
++
++def frozen_collect():
++    path=Path(__file__).resolve().with_name('collect232.py')
++    if not path.is_file() or path.is_symlink() or path.stat().st_nlink!=1:
++        raise ValueError('Missing or linked v8 collector')
++    raw=path.read_bytes()
++    if hashlib.sha256(raw).hexdigest()!=COLLECT_SHA:
++        raise ValueError('Changed v8 collector')
++    module={'__file__':str(path),'__name__':'_arc07_collect_v8'}
++    exec(compile(raw,str(path),'exec'),module)
++    return module
++
++COLLECT=frozen_collect()
+ require=COLLECT['require']
+ sha=COLLECT['digest']
+ HISTORICAL={
+@@ -165,10 +177,16 @@
+     traces=[r['capture232']['frames'] for r in runs]
+     expected=123 if period==0 else 5
+     require(all(len(t)==expected for t in traces),'Incomplete frame set')
+-    result={'period':period,'repeat_F_checked':period==0,'synthetic':baseline['synthetic'],'runs':[v['run'] for v in runs], 'identity_verified':False,
++    result={'period':period,'repeat_F_checked':False,'F_pair_compared':period==0,'synthetic':baseline['synthetic'],'runs':[v['run'] for v in runs], 'identity_verified':False,
+             'grant_timing':False,'blocked':baseline['capture232']['blocked'],'pairs':[]}
+     result.update(assessment='indeterminate',separation=separation,chronology=[r['chronology'] for r in runs],
+-                  device_repeat_authenticated=False,clock_independence_checked=True)
++                  device_repeat_authenticated=False,clock_replay_screened=True,source_authenticated=False,
++                  install_permitted=False,ledger_sha256=options['ledger_sha256'],
++                  ledger=COLLECT['CLOCK']['audit_ledger'](options['debits'],options['ledger_sha256']))
++    result['blocked']=list(result['blocked'])+[
++        'independent authenticated launch, source and repeated-F evidence',
++        'same-build integrated simulation reference for 14 Uniforms words',
++        'dynamic epoch changes after first capture and in-place resource edits']
+     for j in ([2,1,0] if period==0 else [1]):
+         left,right=(0,j) if j else (2,1)
+         details=[]
+--- /dev/null
++++ b/uniforms232.py
+@@ -0,0 +1,126 @@
++"""Additional offline Arc07 Uniforms checks, after the unchanged v7 validator.
++
++The v7 validator supplies the frozen Nora knots and checks the other 125 words.
++Tests may supply archived GP words. The public guard has no 221-derived expected
++words and cannot promote a synthetic test to a measured capture.
++"""
++import hashlib
++import json
++import math
++from pathlib import Path
++import struct
++
++ROUTE_SHA='40cf46d37263ba76e1772f428dd420054f9e41faeb6aaca968142cc9f0a45c5d'
++SLOTS=(*range(92,103),*range(104,112),*range(120,144),*range(148,168),*range(184,188))
++STATIC={
++    93:0.,94:0.,95:0.,98:-.012,99:5.52,100:0.,101:0.,102:0.,106:0.,
++    108:0.,109:0.,110:0.,111:0.,
++    **dict(enumerate([1160.,6200.,47.,1620.,116.,17.,174.,1640.,1190.,370.,0.,0.],120)),
++    134:-0.,137:-0.,138:-0.,139:.57,148:7.3,149:0.,150:0.,151:1.,
++    152:0.,154:0.,156:0.,157:0.,160:0.,161:0.,162:0.,163:0.,164:0.,166:0.,
++    184:300.,185:1538.,186:780.,187:32.
++}
++ROUTE_WORDS=(104,107,132,133,136,167)
++DYNAMIC=(92,96,97,105,135,140,141,142,143,153,155,158,159,165)
++COLUMNS=('speed','mach','agl','gear','throttle')
++
++def require(ok,message):
++    if not ok:raise ValueError(message)
++
++def bit(value):
++    return struct.unpack('<I',struct.pack('<f',value))[0]
++
++def f32(value):
++    return struct.unpack('<f',struct.pack('<f',value))[0]
++
++def checked_route():
++    path=Path(__file__).resolve().with_name('route230.json')
++    require(path.is_file() and not path.is_symlink() and path.stat().st_nlink==1,'Missing frozen route')
++    data=path.read_bytes()
++    require(hashlib.sha256(data).hexdigest()==ROUTE_SHA,'Changed Build 230 route')
++    result={i:columns for i,*columns in json.loads(data)}
++    require(len(result)==123 and len(SLOTS)==67 and
++            sorted((*STATIC,*ROUTE_WORDS,*DYNAMIC))==list(SLOTS),'Wrong route or coverage partition')
++    return result
++
++ROUTE=checked_route()
++
++def vertical_and_speed(knots,index):
++    """Match route/nora.rs::fly's 120 Hz tick rounding and at() polynomial."""
++    t=f32(f32((index+60)*4/120.)-2.)
++    a,b=next((x,y) for x,y in zip(knots,knots[1:]) if x[0]<=t<=y[0])
++    h=b[0]-a[0]
++    u=(t-a[0])/h
++    p=[]
++    v=[]
++    for j in range(3):
++        c0,c1,c2=a[1][j],h*a[2][j],.5*h*h*a[3][j]
++        d,e,f=b[1][j]-c0-c1-c2,h*b[2][j]-c1-2*c2,h*h*b[3][j]-2*c2
++        c3,c4,c5=10*d-4*e+.5*f,-15*d+7*e-f,6*d-3*e+.5*f
++        p.append(f32(c0+u*(c1+u*(c2+u*(c3+u*(c4+u*c5))))))
++        v.append(f32((c1+u*(2*c2+u*(3*c3+u*(4*c4+u*5*c5))))/h))
++    x,y,z=(f32(k*k) for k in v)
++    return p[1],v[1],f32(math.sqrt(f32(f32(x+y)+z)))
++
++def check_words(n,index,binding,row):
++    """A rejection screen. Exactness for integrated simulation state is unproved."""
++    require(type(index) is int and index in ROUTE,'Unknown Uniforms frame')
++    require([row[key] for key in COLUMNS]==ROUTE[index],f'Wrong Build 230 route fields {index}')
++    main=binding['main']['globals']
++    mirror=binding['mirror']['globals']
++    u=n['floats232'](main,192)
++    n['floats232'](mirror,192)
++    require(all(main[k]==mirror[k] for k in range(32,192) if k not in (81,87)),
++            f'Main/mirror Uniforms bits differ {index}')
++    for k,value in STATIC.items():
++        require(main[k]==bit(value),f'Wrong static Uniforms[{k}] at {index}')
++    y,vy,speed=vertical_and_speed(n['KNOTS'],index)
++    require(main[132]==main[85]==bit(y) and main[167]==bit(vy),f'Wrong route altitude or climb {index}')
++    require(main[104]==main[136]==bit(speed) and f'{speed:.3f}'==row['speed'],
++            f'Wrong engine or panel speed {index}')
++    require(main[107]==main[133] and f'{u[107]:.3f}'==row['agl'] and f'{u[95]:.4f}'==row['gear']
++            and f'{u[139]:.4f}'==row['throttle'],f'Wrong height, gear or lever {index}')
++    # Active Arc07 with neutral controls. Keep the narrow historical operating
++    # envelope separate from the relations supplied by f230. Neither proves an
++    # integrated reference for the 14 dynamic words.
++    require(abs(u[92])<.02 and main[96]==main[97] and abs(u[96]+.42*u[92])<1e-7,
++            f'Wrong control or stabilator {index}')
++    require(abs(u[135])<.02 and .95<u[143]<1.10 and abs(u[165])<.02 and
++            0.<float(row['mach'])<.88 and y<1660.,f'Unexpected aero or mist state {index}')
++    spool=u[105]
++    require(.70<spool<.80 and abs(u[141]-(62.+38.*spool**.58))<.0001 and
++            abs(u[153]-(415.+475.*spool**.85))<.001 and
++            .93999<=u[140]/(27.+73.*spool**.78)<=1.03501,f'Wrong power or engine state {index}')
++    require(4300.<u[155]<4500. and u[158]>0. and u[159]>0. and
++            main[142]==bit(u[155]/8200.) and abs(u[155]-sum(u[156:160]))<=.001,
++            f'Wrong tank or fuel fraction {index}')
++    return u[155],u[140]
++
++def step(prior,index,current):
++    # Empirical outlier screen, not an exact engine reference. GP221's 34
++    # sampled positions show a decreasing fan signal, below 0.12 points/s.
++    # Keep a 0.16 points/s stop threshold and report the unresolved state.
++    if prior is not None:
++        j,(old_fuel,old_fan)=prior
++        fuel,fan=current
++        require(index>j and fuel<old_fuel,f'Fuel failed to decrease at {index}')
++        require(0.<old_fan-fan<=.16*(index-j)/30.,f'Fan outlier at {index}')
++    return index,current
++
++def packet(folder,n,period,rows):
++    expected=[i for i,*rest in n['expected232'](period)]
++    seen=[]
++    prior=None
++    with (folder/'data/capture232.jsonl').open() as stream:
++        for line in stream:
++            entry=n['strict232'](line)
++            i=entry['index']
++            require(len(seen)<len(expected) and i==expected[len(seen)],'Changed Uniforms sequence')
++            current=check_words(n,i,entry['binding'],rows[i+60])
++            prior=step(prior,i,current)
++            seen.append(i)
++    require(seen==expected,'Missing Uniforms frames')
++    return dict(frames=len(seen),route_sha256=ROUTE_SHA,common_words_screened=len(SLOTS),
++                static_words=len(STATIC),route_words=list(ROUTE_WORDS),
++                simulation_words_without_independent_reference=list(DYNAMIC),
++                fan_outlier_limit_per_s=.16,complete_simulation_verified=False,world_generation_authenticated=False)
+--- /dev/null
++++ b/route230.json
+@@ -0,0 +1 @@
++[[150,"181.102","0.5344","371.000","0.0000","0.5700"],[228,"199.108","0.5871","292.573","0.0000","0.5700"],[229,"199.333","0.5877","291.602","0.0000","0.5700"],[230,"199.556","0.5884","290.630","0.0000","0.5700"],[231,"199.779","0.5890","289.656","0.0000","0.5700"],[232,"200.000","0.5897","288.680","0.0000","0.5700"],[233,"200.220","0.5903","287.704","0.0000","0.5700"],[234,"200.439","0.5910","286.726","0.0000","0.5700"],[235,"200.656","0.5916","285.746","0.0000","0.5700"],[236,"200.873","0.5922","284.765","0.0000","0.5700"],[237,"201.087","0.5929","283.784","0.0000","0.5700"],[238,"201.301","0.5935","282.800","0.0000","0.5700"],[239,"201.512","0.5941","281.816","0.0000","0.5700"],[240,"201.723","0.5947","280.831","0.0000","0.5700"],[241,"201.931","0.5953","279.845","0.0000","0.5700"],[242,"202.137","0.5959","278.858","0.0000","0.5700"],[243,"202.342","0.5965","277.870","0.0000","0.5700"],[244,"202.545","0.5971","276.882","0.0000","0.5700"],[245,"202.746","0.5977","275.893","0.0000","0.5700"],[246,"202.944","0.5983","274.904","0.0000","0.5700"],[247,"203.141","0.5989","273.914","0.0000","0.5700"],[248,"203.335","0.5994","272.924","0.0000","0.5700"],[249,"203.527","0.6000","271.722","0.0000","0.5700"],[250,"203.717","0.6005","270.405","0.0000","0.5700"],[251,"203.904","0.6011","268.949","0.0000","0.5700"],[252,"204.088","0.6016","266.974","0.0000","0.5700"],[253,"204.270","0.6021","265.000","0.0000","0.5700"],[254,"204.449","0.6027","262.736","0.0000","0.5700"],[255,"204.625","0.6032","260.373","0.0000","0.5700"],[256,"204.799","0.6037","257.978","0.0000","0.5700"],[257,"204.969","0.6042","255.519","0.0000","0.5700"],[258,"205.137","0.6047","253.057","0.0000","0.5700"],[259,"205.302","0.6051","250.744","0.0000","0.5700"],[260,"205.463","0.6056","248.448","0.0000","0.5700"],[261,"205.621","0.6061","246.353","0.0000","0.5700"],[262,"205.776","0.6065","244.473","0.0000","0.5700"],[263,"205.927","0.6070","242.625","0.0000","0.5700"],[264,"206.075","0.6074","241.392","0.0000","0.5700"],[265,"206.219","0.6078","240.168","0.0000","0.5700"],[266,"206.358","0.6082","239.152","0.0000","0.5700"],[267,"206.492","0.6086","238.259","0.0000","0.5700"],[268,"206.623","0.6090","237.369","0.0000","0.5700"],[269,"206.749","0.6093","236.475","0.0000","0.5700"],[270,"206.872","0.6097","235.588","0.0000","0.5700"],[271,"206.992","0.6100","234.700","0.0000","0.5700"],[272,"207.109","0.6104","233.813","0.0000","0.5700"],[273,"207.224","0.6107","232.928","0.0000","0.5700"],[274,"207.337","0.6110","232.043","0.0000","0.5700"],[275,"207.448","0.6114","231.162","0.0000","0.5700"],[276,"207.558","0.6117","230.277","0.0000","0.5700"],[277,"207.667","0.6120","229.399","0.0000","0.5700"],[278,"207.775","0.6123","228.519","0.0000","0.5700"],[279,"207.883","0.6126","227.642","0.0000","0.5700"],[280,"207.990","0.6129","226.770","0.0000","0.5700"],[281,"208.098","0.6132","225.895","0.0000","0.5700"],[282,"208.206","0.6136","225.027","0.0000","0.5700"],[283,"208.315","0.6139","224.158","0.0000","0.5700"],[284,"208.424","0.6142","223.292","0.0000","0.5700"],[285,"208.535","0.6145","222.426","0.0000","0.5700"],[286,"208.647","0.6148","221.565","0.0000","0.5700"],[287,"208.760","0.6152","220.708","0.0000","0.5700"],[429,"232.030","0.6831","148.000","0.0000","0.5700"],[459,"235.224","0.6925","136.938","0.0000","0.5700"],[460,"235.375","0.6929","136.542","0.0000","0.5700"],[461,"235.532","0.6934","136.148","0.0000","0.5700"],[462,"235.695","0.6938","135.757","0.0000","0.5700"],[463,"235.865","0.6943","135.369","0.0000","0.5700"],[464,"236.042","0.6949","134.987","0.0000","0.5700"],[465,"236.225","0.6954","134.609","0.0000","0.5700"],[466,"236.415","0.6960","134.238","0.0000","0.5700"],[467,"236.612","0.6965","133.873","0.0000","0.5700"],[468,"236.815","0.6971","133.516","0.0000","0.5700"],[469,"237.025","0.6977","133.168","0.0000","0.5700"],[470,"237.241","0.6984","132.829","0.0000","0.5700"],[471,"237.463","0.6990","132.500","0.0000","0.5700"],[472,"237.690","0.6997","132.181","0.0000","0.5700"],[473,"237.924","0.7004","131.875","0.0000","0.5700"],[474,"238.163","0.7011","131.582","0.0000","0.5700"],[475,"238.407","0.7018","131.302","0.0000","0.5700"],[476,"238.656","0.7025","131.036","0.0000","0.5700"],[477,"238.909","0.7033","130.786","0.0000","0.5700"],[478,"239.167","0.7040","130.552","0.0000","0.5700"],[479,"239.429","0.7048","130.335","0.0000","0.5700"],[480,"239.694","0.7056","130.137","0.0000","0.5700"],[481,"239.962","0.7064","129.957","0.0000","0.5700"],[482,"240.233","0.7072","129.797","0.0000","0.5700"],[483,"240.505","0.7080","129.658","0.0000","0.5700"],[484,"240.779","0.7088","129.541","0.0000","0.5700"],[485,"241.054","0.7096","129.446","0.0000","0.5700"],[486,"241.330","0.7104","129.374","0.0000","0.5700"],[487,"241.605","0.7112","129.327","0.0000","0.5700"],[488,"241.879","0.7120","129.305","0.0000","0.5700"],[489,"242.152","0.7128","129.309","0.0000","0.5700"],[490,"242.422","0.7136","129.339","0.0000","0.5700"],[491,"242.689","0.7144","129.398","0.0000","0.5700"],[492,"242.952","0.7152","129.484","0.0000","0.5700"],[493,"243.210","0.7159","129.600","0.0000","0.5700"],[494,"243.463","0.7167","129.746","0.0000","0.5700"],[495,"243.709","0.7174","129.922","0.0000","0.5700"],[496,"243.947","0.7181","130.130","0.0000","0.5700"],[497,"244.176","0.7188","130.370","0.0000","0.5700"],[498,"244.396","0.7194","130.642","0.0000","0.5700"],[499,"244.605","0.7200","130.948","0.0000","0.5700"],[500,"244.801","0.7206","131.288","0.0000","0.5700"],[501,"244.985","0.7212","131.663","0.0000","0.5700"],[502,"245.154","0.7217","132.073","0.0000","0.5700"],[503,"245.307","0.7221","132.518","0.0000","0.5700"],[504,"245.442","0.7225","133.000","0.0000","0.5700"],[505,"245.546","0.7228","133.518","0.0000","0.5700"],[506,"245.606","0.7230","134.074","0.0000","0.5700"],[507,"245.626","0.7231","134.667","0.0000","0.5700"],[508,"245.610","0.7230","135.299","0.0000","0.5700"],[509,"245.562","0.7229","135.968","0.0000","0.5700"],[510,"245.485","0.7227","136.677","0.0000","0.5700"],[511,"245.382","0.7224","137.423","0.0000","0.5700"],[512,"245.258","0.7220","138.208","0.0000","0.5700"],[513,"245.114","0.7216","139.031","0.0000","0.5700"],[514,"244.953","0.7211","139.892","0.0000","0.5700"],[515,"244.778","0.7206","140.790","0.0000","0.5700"],[516,"244.591","0.7201","141.726","0.0000","0.5700"],[517,"244.395","0.7195","142.698","0.0000","0.5700"],[518,"244.192","0.7189","143.707","0.0000","0.5700"],[549,"239.301","0.7049","184.950","0.0000","0.5700"]]
+\ No newline at end of file

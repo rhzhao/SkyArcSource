@@ -1,0 +1,537 @@
+[
+ {
+  "case": "unchanged COPY",
+  "old": [
+   "same",
+   "same"
+  ],
+  "strict": [
+   "same",
+   "same"
+  ],
+  "why": {}
+ },
+ {
+  "case": "attribute numbers shuffled",
+  "old": [
+   "same",
+   "same"
+  ],
+  "strict": [
+   "same",
+   "same"
+  ],
+  "why": {}
+ },
+ {
+  "case": "metadata numbers shuffled",
+  "old": [
+   "same",
+   "same"
+  ],
+  "strict": [
+   "same",
+   "same"
+  ],
+  "why": {}
+ },
+ {
+  "case": "comment added after an instruction and a type",
+  "old": [
+   "different",
+   "different"
+  ],
+  "strict": [
+   "same",
+   "same"
+  ],
+  "why": {}
+ },
+ {
+  "case": "CE-A5 facade_glass with _ZL names in both",
+  "old": [
+   "same",
+   "different"
+  ],
+  "strict": [
+   "same",
+   "same"
+  ],
+  "why": {}
+ },
+ {
+  "case": "CE-A1 second !air.fragment record for hlp_facade_fs",
+  "old": [
+   "same",
+   "same"
+  ],
+  "strict": [
+   "refused",
+   "refused"
+  ],
+  "why": "entry record for hlp_facade_fs defined twice"
+ },
+ {
+  "case": "CE-A2 unreferenced @llvm.global_ctors",
+  "old": [
+   "same",
+   "same"
+  ],
+  "strict": [
+   "different",
+   "different"
+  ],
+  "why": {
+   "lib module_differs": [
+    "global llvm.global_ctors"
+   ],
+   "chain module_differs": [
+    "global llvm.global_ctors"
+   ]
+  }
+ },
+ {
+  "case": "CE-A3 %class.RayCfg layout changes",
+  "old": [
+   "same",
+   "same"
+  ],
+  "strict": [
+   "different",
+   "different"
+  ],
+  "why": {
+   "lib changed": [
+    "facade_fs"
+   ],
+   "lib module_differs": [
+    "type class.RayCfg"
+   ],
+   "chain changed": [
+    "facade_fs"
+   ],
+   "chain module_differs": [
+    "type class.RayCfg"
+   ]
+  }
+ },
+ {
+  "case": "CE-A3 control, same layout",
+  "old": [
+   "same",
+   "same"
+  ],
+  "strict": [
+   "same",
+   "same"
+  ],
+  "why": {}
+ },
+ {
+  "case": "alias",
+  "old": [
+   "same",
+   "same"
+  ],
+  "strict": [
+   "refused",
+   "refused"
+  ],
+  "why": "line 45382: '@x = alias float, float* @y'"
+ },
+ {
+  "case": "comdat",
+  "old": [
+   "same",
+   "same"
+  ],
+  "strict": [
+   "refused",
+   "refused"
+  ],
+  "why": "line 45382: '$x = comdat any'"
+ },
+ {
+  "case": "module asm",
+  "old": [
+   "same",
+   "same"
+  ],
+  "strict": [
+   "refused",
+   "refused"
+  ],
+  "why": "line 45382: 'module asm \"nop\"'"
+ },
+ {
+  "case": "use-list order",
+  "old": [
+   "same",
+   "same"
+  ],
+  "strict": [
+   "refused",
+   "refused"
+  ],
+  "why": "line 45382: 'uselistorder i32 0, { 1, 0 }'"
+ },
+ {
+  "case": "unknown named metadata",
+  "old": [
+   "different",
+   "different"
+  ],
+  "strict": [
+   "refused",
+   "refused"
+  ],
+  "why": "line 45382: named metadata !air.mesh"
+ },
+ {
+  "case": "free text",
+  "old": [
+   "same",
+   "same"
+  ],
+  "strict": [
+   "refused",
+   "refused"
+  ],
+  "why": "line 45382: 'hello'"
+ },
+ {
+  "case": "second type of one name",
+  "old": [
+   "different",
+   "different"
+  ],
+  "strict": [
+   "refused",
+   "refused"
+  ],
+  "why": "type struct.Bounce defined twice"
+ },
+ {
+  "case": "second attribute group",
+  "old": [
+   "different",
+   "different"
+  ],
+  "strict": [
+   "refused",
+   "refused"
+  ],
+  "why": "attribute group 0 defined twice"
+ },
+ {
+  "case": "orphan metadata node",
+  "old": [
+   "same",
+   "same"
+  ],
+  "strict": [
+   "refused",
+   "refused"
+  ],
+  "why": "never referenced: ['!708']"
+ },
+ {
+  "case": "second list of one name",
+  "old": [
+   "different",
+   "different"
+  ],
+  "strict": [
+   "refused",
+   "refused"
+  ],
+  "why": "named metadata air.version defined twice"
+ },
+ {
+  "case": "second target",
+  "old": [
+   "different",
+   "different"
+  ],
+  "strict": [
+   "refused",
+   "refused"
+  ],
+  "why": "target triple defined twice"
+ },
+ {
+  "case": "numbered type",
+  "old": [
+   "same",
+   "same"
+  ],
+  "strict": [
+   "refused",
+   "refused"
+  ],
+  "why": "line 45382: numbered type"
+ },
+ {
+  "case": "unknown % name in a body",
+  "old": [
+   "different",
+   "same"
+  ],
+  "strict": [
+   "refused",
+   "refused"
+  ],
+  "why": "%nowhere is neither a type nor a value of the function"
+ },
+ {
+  "case": "unknown @ name in a body",
+  "old": [
+   "refused",
+   "refused"
+  ],
+  "strict": [
+   "refused",
+   "refused"
+  ],
+  "why": "symbol @nowhere"
+ },
+ {
+  "case": "function twice",
+  "old": [
+   "refused",
+   "refused"
+  ],
+  "strict": [
+   "refused",
+   "refused"
+  ],
+  "why": "function sea_fs defined twice"
+ },
+ {
+  "case": "function not closed",
+  "old": [
+   "refused",
+   "refused"
+  ],
+  "strict": [
+   "refused",
+   "refused"
+  ],
+  "why": "function sea_fs is not closed"
+ },
+ {
+  "case": "entry record names no function",
+  "old": [
+   "refused",
+   "refused"
+  ],
+  "strict": [
+   "refused",
+   "refused"
+  ],
+  "why": "air.fragment: record !400 names []"
+ },
+ {
+  "case": "convergent dropped, number kept",
+  "old": [
+   "different",
+   "different"
+  ],
+  "strict": [
+   "different",
+   "different"
+  ],
+  "why": {
+   "lib changed": [
+    "air_fs",
+    "deck_fs",
+    "district_normal",
+    "f1_landscape",
+    "hills",
+    "landscape",
+    "rotor_fs",
+    "skin_fs",
+    "standby"
+   ],
+   "chain changed": [
+    "f1_landscape",
+    "hills"
+   ]
+  }
+ },
+ {
+  "case": "struct layout gains a field",
+  "old": [
+   "different",
+   "different"
+  ],
+  "strict": [
+   "different",
+   "different"
+  ],
+  "why": {
+   "lib changed": [
+    "f1_forward",
+    "f1_landscape"
+   ],
+   "lib module_differs": [
+    "type struct.F1Surface"
+   ],
+   "chain changed": [
+    "f1_forward",
+    "f1_landscape"
+   ],
+   "chain module_differs": [
+    "type struct.F1Surface"
+   ]
+  }
+ },
+ {
+  "case": "unused type and unused global added",
+  "old": [
+   "same",
+   "same"
+  ],
+  "strict": [
+   "different",
+   "different"
+  ],
+  "why": {
+   "lib module_differs": [
+    "global k",
+    "type class.New"
+   ],
+   "chain module_differs": [
+    "global k",
+    "type class.New"
+   ]
+  }
+ },
+ {
+  "case": "unused declaration added",
+  "old": [
+   "same",
+   "same"
+  ],
+  "strict": [
+   "different",
+   "different"
+  ],
+  "why": {
+   "lib module_differs": [
+    "declare air.new"
+   ],
+   "chain module_differs": [
+    "declare air.new"
+   ]
+  }
+ },
+ {
+  "case": "fast math option off",
+  "old": [
+   "different",
+   "different"
+  ],
+  "strict": [
+   "different",
+   "different"
+  ],
+  "why": {
+   "lib module_differs": [
+    "list air.compile_options"
+   ],
+   "chain module_differs": [
+    "list air.compile_options"
+   ]
+  }
+ },
+ {
+  "case": "compiler version differs",
+  "old": [
+   "same",
+   "same"
+  ],
+  "strict": [
+   "different",
+   "different"
+  ],
+  "why": {
+   "lib module_differs": [
+    "list llvm.ident"
+   ],
+   "chain module_differs": [
+    "list llvm.ident"
+   ]
+  }
+ },
+ {
+  "case": "private chain calls the original facade_glass",
+  "old": [
+   "same",
+   "different"
+  ],
+  "strict": [
+   "same",
+   "different"
+  ],
+  "why": {
+   "chain leak": [
+    "facade_glass",
+    "hlp_facade_glass"
+   ]
+  }
+ },
+ {
+  "case": "sea_fs, outside the chain, loses a fast flag",
+  "old": [
+   "different",
+   "same"
+  ],
+  "strict": [
+   "different",
+   "same"
+  ],
+  "why": {
+   "lib changed": [
+    "sea_fs"
+   ]
+  }
+ },
+ {
+  "case": "one extra function",
+  "old": [
+   "different",
+   "same"
+  ],
+  "strict": [
+   "different",
+   "same"
+  ],
+  "why": {
+   "lib added_not_as_expected": [
+    "stray_fs",
+    "count"
+   ]
+  }
+ },
+ {
+  "case": "one extra entry",
+  "old": [
+   "different",
+   "same"
+  ],
+  "strict": [
+   "different",
+   "same"
+  ],
+  "why": {
+   "lib added_not_as_expected": [
+    "stray_fs",
+    "count"
+   ],
+   "lib entries_not_as_expected": [
+    "stray_fs"
+   ]
+  }
+ }
+]

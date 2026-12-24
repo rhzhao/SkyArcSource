@@ -1,0 +1,628 @@
+{
+  "frozen_shader_anchors_verified": {
+    "district_paving_rint_line": 2857,
+    "district_paving_k6_eq_31_line": 2909,
+    "district_paving_1_5_indirect_facade_glass_line": 2997,
+    "kovik_59_indirect_facade_glass_line": 3274,
+    "f1_forward_direct_facade_glass_line": 5040,
+    "f1_forward_paint_w_eq_31_line": 5056,
+    "landscape_direct_facade_glass_line": 6288,
+    "landscape_paint_w_eq_31_line": 6360
+  },
+  "f1_forward_vs_landscape_equivalence": {
+    "probes_tested": 9283,
+    "mismatches": 0,
+    "dual_predicate_31_ulp_split": {
+      "31-1ULP": {
+        "raw_f32": 30.999998092651367,
+        "hex": "41f7ffff",
+        "pred_2909_rint_31": true,
+        "pred_5056_exact_31": false,
+        "complete": false,
+        "branch": "paving_31_water_radiance|street=0|complete=0"
+      },
+      "31": {
+        "raw_f32": 31.0,
+        "hex": "41f80000",
+        "pred_2909_rint_31": true,
+        "pred_5056_exact_31": true,
+        "complete": true,
+        "branch": "paving_31_water_radiance|street=0|complete=1"
+      },
+      "31+1ULP": {
+        "raw_f32": 31.000001907348633,
+        "hex": "41f80001",
+        "pred_2909_rint_31": true,
+        "pred_5056_exact_31": false,
+        "complete": false,
+        "branch": "paving_31_water_radiance|street=0|complete=0"
+      }
+    }
+  },
+  "d1_archive_analysis": {
+    "total_pages": 22,
+    "total_static_triangles": 8366240,
+    "all_pages_mixed_zero": true,
+    "pages_with_31": [
+      19
+    ],
+    "pages_with_64": [
+      19
+    ],
+    "pages_with_wall_38_45_64": [
+      1,
+      4,
+      6,
+      10,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20
+    ],
+    "pages_with_glass_indirect_59_or_1_5": [
+      22
+    ],
+    "pages_with_unknown_materials": [],
+    "coverage_csv_exact_match": true,
+    "coverage_rows": [
+      {
+        "window": "old",
+        "frames": "65",
+        "test": "without31",
+        "draws": "2475",
+        "triangles": "414400472",
+        "eligible_d": "2432",
+        "eligible_t": "407814598",
+        "eligible_t_pct": "98.41075",
+        "pages_with_excluded_value": "19",
+        "frames_with_excluded_page": "26",
+        "transitions_median": "0",
+        "transitions_max": "2"
+      },
+      {
+        "window": "old",
+        "frames": "65",
+        "test": "without32_37_63",
+        "draws": "2475",
+        "triangles": "414400472",
+        "eligible_d": "127",
+        "eligible_t": "257005",
+        "eligible_t_pct": "0.06202",
+        "pages_with_excluded_value": "1|2|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22",
+        "frames_with_excluded_page": "65",
+        "transitions_median": "2",
+        "transitions_max": "2"
+      },
+      {
+        "window": "east",
+        "frames": "29",
+        "test": "without31",
+        "draws": "614",
+        "triangles": "32105073",
+        "eligible_d": "614",
+        "eligible_t": "32105073",
+        "eligible_t_pct": "100.0",
+        "pages_with_excluded_value": "19",
+        "frames_with_excluded_page": "0",
+        "transitions_median": "0",
+        "transitions_max": "0"
+      },
+      {
+        "window": "east",
+        "frames": "29",
+        "test": "without32_37_63",
+        "draws": "614",
+        "triangles": "32105073",
+        "eligible_d": "0",
+        "eligible_t": "0",
+        "eligible_t_pct": "0.0",
+        "pages_with_excluded_value": "1|2|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22",
+        "frames_with_excluded_page": "29",
+        "transitions_median": "0",
+        "transitions_max": "0"
+      },
+      {
+        "window": "route",
+        "frames": "625",
+        "test": "without31",
+        "draws": "22295",
+        "triangles": "2552584668",
+        "eligible_d": "20979",
+        "eligible_t": "2464342326",
+        "eligible_t_pct": "96.54302",
+        "pages_with_excluded_value": "19",
+        "frames_with_excluded_page": "247",
+        "transitions_median": "0",
+        "transitions_max": "2"
+      },
+      {
+        "window": "route",
+        "frames": "625",
+        "test": "without32_37_63",
+        "draws": "22295",
+        "triangles": "2552584668",
+        "eligible_d": "977",
+        "eligible_t": "3222579",
+        "eligible_t_pct": "0.12625",
+        "pages_with_excluded_value": "1|2|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22",
+        "frames_with_excluded_page": "586",
+        "transitions_median": "0",
+        "transitions_max": "2"
+      }
+    ],
+    "page_capabilities_csv": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/A3/page_capabilities.csv"
+  },
+  "falsification_suite": {
+    "total_tests": 17,
+    "all_passed": true,
+    "tests": [
+      {
+        "test": "T01_plan_b_page14_no31_admit",
+        "expected_admitted": true,
+        "result": {
+          "page": 14,
+          "plan_kind": "n01",
+          "requested_template": "N01_NO_WATER_31",
+          "admitted": true,
+          "effective_route": "N01_NO_WATER_31",
+          "required_caps": [
+            "CAP_DISTRICT_PAVING_BASE",
+            "CAP_FACADE_GLASS_DIRECT",
+            "CAP_METAL_TRIM_33_34_35",
+            "CAP_STREET_CONTACT",
+            "CAP_WALL_FINISH_38_45_64"
+          ],
+          "excluded_caps": [
+            "CAP_WATER_31_EXACT_5056",
+            "CAP_WATER_31_RINT_2909"
+          ],
+          "violated_caps": [],
+          "reasons": []
+        }
+      },
+      {
+        "test": "T02_plan_b_page19_has31_reject",
+        "expected_admitted": false,
+        "result": {
+          "page": 19,
+          "plan_kind": "n01",
+          "requested_template": "N01_NO_WATER_31",
+          "admitted": false,
+          "effective_route": "F_FALLBACK",
+          "required_caps": [
+            "CAP_DISTRICT_PAVING_BASE",
+            "CAP_EMISSIVE_47_53",
+            "CAP_FACADE_GLASS_DIRECT",
+            "CAP_FOUNTAIN_51_52",
+            "CAP_KOVIK_54_60",
+            "CAP_METAL_TRIM_33_34_35",
+            "CAP_STREET_CONTACT",
+            "CAP_WALL_FINISH_38_45_64",
+            "CAP_WATER_31_EXACT_5056",
+            "CAP_WATER_31_RINT_2909"
+          ],
+          "excluded_caps": [
+            "CAP_WATER_31_EXACT_5056",
+            "CAP_WATER_31_RINT_2909"
+          ],
+          "violated_caps": [
+            "CAP_WATER_31_EXACT_5056",
+            "CAP_WATER_31_RINT_2909"
+          ],
+          "reasons": [
+            "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']"
+          ]
+        }
+      },
+      {
+        "test": "T03_plan_b_inject31_same_page_id_reject",
+        "expected_admitted": false,
+        "result": {
+          "page": 14,
+          "plan_kind": "n01",
+          "requested_template": "N01_NO_WATER_31",
+          "admitted": false,
+          "effective_route": "F_FALLBACK",
+          "required_caps": [
+            "CAP_DISTRICT_PAVING_BASE",
+            "CAP_FACADE_GLASS_DIRECT",
+            "CAP_METAL_TRIM_33_34_35",
+            "CAP_STREET_CONTACT",
+            "CAP_WALL_FINISH_38_45_64",
+            "CAP_WATER_31_EXACT_5056",
+            "CAP_WATER_31_RINT_2909"
+          ],
+          "excluded_caps": [
+            "CAP_WATER_31_EXACT_5056",
+            "CAP_WATER_31_RINT_2909"
+          ],
+          "violated_caps": [
+            "CAP_WATER_31_EXACT_5056",
+            "CAP_WATER_31_RINT_2909"
+          ],
+          "reasons": [
+            "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']"
+          ]
+        }
+      },
+      {
+        "test": "T04_plan_b_stale_generation_reject",
+        "expected_admitted": false,
+        "result": {
+          "page": 14,
+          "plan_kind": "n01",
+          "requested_template": "N01_NO_WATER_31",
+          "admitted": false,
+          "effective_route": "F_FALLBACK",
+          "required_caps": [
+            "CAP_DISTRICT_PAVING_BASE",
+            "CAP_FACADE_GLASS_DIRECT",
+            "CAP_METAL_TRIM_33_34_35",
+            "CAP_STREET_CONTACT",
+            "CAP_WALL_FINISH_38_45_64"
+          ],
+          "excluded_caps": [
+            "CAP_WATER_31_EXACT_5056",
+            "CAP_WATER_31_RINT_2909"
+          ],
+          "violated_caps": [],
+          "reasons": [
+            "STALE_GENERATION: page.gen=100 != expected=101"
+          ]
+        }
+      },
+      {
+        "test": "T05_plan_b_undo_new_generation_admit",
+        "expected_admitted": true,
+        "result": {
+          "page": 14,
+          "plan_kind": "n01",
+          "requested_template": "N01_NO_WATER_31",
+          "admitted": true,
+          "effective_route": "N01_NO_WATER_31",
+          "required_caps": [
+            "CAP_DISTRICT_PAVING_BASE",
+            "CAP_FACADE_GLASS_DIRECT",
+            "CAP_METAL_TRIM_33_34_35",
+            "CAP_STREET_CONTACT",
+            "CAP_WALL_FINISH_38_45_64"
+          ],
+          "excluded_caps": [
+            "CAP_WATER_31_EXACT_5056",
+            "CAP_WATER_31_RINT_2909"
+          ],
+          "violated_caps": [],
+          "reasons": []
+        }
+      },
+      {
+        "test": "T06_mixed_triangle_30_32_crosses_31_reject",
+        "expected_admitted": false,
+        "result": {
+          "page": 14,
+          "plan_kind": "n01",
+          "requested_template": "N01_NO_WATER_31",
+          "admitted": false,
+          "effective_route": "F_FALLBACK",
+          "required_caps": [
+            "CAP_DISTRICT_PAVING_BASE",
+            "CAP_FACADE_GLASS_DIRECT"
+          ],
+          "excluded_caps": [
+            "CAP_WATER_31_EXACT_5056",
+            "CAP_WATER_31_RINT_2909"
+          ],
+          "violated_caps": [],
+          "reasons": [
+            "MIXED_VERTEX_TRIANGLES: mixed=1 > 0; perspective interpolation can cross arbitrary intermediate IDs"
+          ]
+        }
+      },
+      {
+        "test": "T07_n01_single_predicate_only_reject",
+        "expected_admitted": false,
+        "result": {
+          "page": 14,
+          "plan_kind": "n01",
+          "requested_template": "N01_BROKEN_ONLY_2909",
+          "admitted": false,
+          "effective_route": "F_FALLBACK",
+          "required_caps": [
+            "CAP_DISTRICT_PAVING_BASE",
+            "CAP_FACADE_GLASS_DIRECT",
+            "CAP_METAL_TRIM_33_34_35",
+            "CAP_STREET_CONTACT",
+            "CAP_WALL_FINISH_38_45_64"
+          ],
+          "excluded_caps": [
+            "CAP_WATER_31_RINT_2909"
+          ],
+          "violated_caps": [],
+          "reasons": [
+            "INCOMPLETE_N01_DUAL_PREDICATE: must control BOTH daylight.metal:2909 (rint==31) and 5056 (paint.w==31) under one function constant"
+          ]
+        }
+      },
+      {
+        "test": "T08_missing_interpolation_proof_reject",
+        "expected_admitted": false,
+        "result": {
+          "page": 14,
+          "plan_kind": "n01",
+          "requested_template": "N01_NO_WATER_31",
+          "admitted": false,
+          "effective_route": "F_FALLBACK",
+          "required_caps": [
+            "CAP_DISTRICT_PAVING_BASE",
+            "CAP_FACADE_GLASS_DIRECT",
+            "CAP_METAL_TRIM_33_34_35",
+            "CAP_STREET_CONTACT",
+            "CAP_WALL_FINISH_38_45_64"
+          ],
+          "excluded_caps": [
+            "CAP_WATER_31_EXACT_5056",
+            "CAP_WATER_31_RINT_2909"
+          ],
+          "violated_caps": [],
+          "reasons": [
+            "MISSING_INTERPOLATION_BOUND_PROOF: static page absence alone does not prove hardware unreachability"
+          ]
+        }
+      },
+      {
+        "test": "T09_plan_a_missing_style_label_fallback_f",
+        "expected_admitted": false,
+        "result": {
+          "page": 14,
+          "plan_kind": "plan_a_style",
+          "requested_template": "ORDINARY_NO_GLASS",
+          "admitted": false,
+          "effective_route": "F_FALLBACK",
+          "required_caps": [
+            "CAP_DISTRICT_PAVING_BASE",
+            "CAP_FACADE_GLASS_DIRECT",
+            "CAP_METAL_TRIM_33_34_35",
+            "CAP_STREET_CONTACT",
+            "CAP_WALL_FINISH_38_45_64"
+          ],
+          "excluded_caps": [
+            "CAP_FACADE_GLASS_DIRECT",
+            "CAP_FACADE_GLASS_INDIRECT"
+          ],
+          "violated_caps": [
+            "CAP_FACADE_GLASS_DIRECT"
+          ],
+          "reasons": [
+            "MISSING_STYLE_LABEL: archived page lacks traceable style metadata -> insufficient evidence, fallback F",
+            "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_FACADE_GLASS_DIRECT']"
+          ]
+        }
+      },
+      {
+        "test": "T10_plan_a_inject_curtain_32_into_ordinary_reject",
+        "expected_admitted": false,
+        "result": {
+          "page": 3,
+          "plan_kind": "plan_a_style",
+          "requested_template": "ORDINARY_NO_GLASS",
+          "admitted": false,
+          "effective_route": "F_FALLBACK",
+          "required_caps": [
+            "CAP_DISTRICT_PAVING_BASE",
+            "CAP_FACADE_GLASS_DIRECT",
+            "CAP_METAL_TRIM_33_34_35",
+            "CAP_WALL_FINISH_38_45_64"
+          ],
+          "excluded_caps": [
+            "CAP_FACADE_GLASS_DIRECT",
+            "CAP_FACADE_GLASS_INDIRECT"
+          ],
+          "violated_caps": [
+            "CAP_FACADE_GLASS_DIRECT"
+          ],
+          "reasons": [
+            "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_FACADE_GLASS_DIRECT']"
+          ]
+        }
+      },
+      {
+        "test": "T11_indirect_facade_glass_via_59_reject",
+        "expected_admitted": false,
+        "result": {
+          "page": 22,
+          "plan_kind": "plan_b_capability",
+          "requested_template": "ORDINARY_NO_GLASS",
+          "admitted": false,
+          "effective_route": "F_FALLBACK",
+          "required_caps": [
+            "CAP_DISTRICT_PAVING_BASE",
+            "CAP_FACADE_GLASS_INDIRECT",
+            "CAP_KOVIK_54_60",
+            "CAP_METAL_TRIM_33_34_35"
+          ],
+          "excluded_caps": [
+            "CAP_FACADE_GLASS_DIRECT",
+            "CAP_FACADE_GLASS_INDIRECT"
+          ],
+          "violated_caps": [
+            "CAP_FACADE_GLASS_INDIRECT"
+          ],
+          "reasons": [
+            "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_FACADE_GLASS_INDIRECT']"
+          ]
+        }
+      },
+      {
+        "test": "T12_mat64_maps_to_wall39_reject_no_wall",
+        "expected_admitted": false,
+        "result": {
+          "page": 19,
+          "plan_kind": "plan_b_capability",
+          "requested_template": "NO_WALL_FINISH",
+          "admitted": false,
+          "effective_route": "F_FALLBACK",
+          "required_caps": [
+            "CAP_DISTRICT_PAVING_BASE",
+            "CAP_WALL_FINISH_38_45_64"
+          ],
+          "excluded_caps": [
+            "CAP_WALL_FINISH_38_45_64"
+          ],
+          "violated_caps": [
+            "CAP_WALL_FINISH_38_45_64"
+          ],
+          "reasons": [
+            "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_WALL_FINISH_38_45_64']"
+          ]
+        }
+      },
+      {
+        "test": "T13_unknown_material_id_reject",
+        "expected_admitted": false,
+        "result": {
+          "page": 14,
+          "plan_kind": "plan_b_capability",
+          "requested_template": "N01_NO_WATER_31",
+          "admitted": false,
+          "effective_route": "F_FALLBACK",
+          "required_caps": [
+            "CAP_DISTRICT_PAVING_BASE",
+            "CAP_EMISSIVE_47_53",
+            "CAP_FACADE_GLASS_DIRECT",
+            "CAP_FACADE_GLASS_INDIRECT",
+            "CAP_FOUNTAIN_51_52",
+            "CAP_KOVIK_54_60",
+            "CAP_METAL_TRIM_33_34_35",
+            "CAP_PAVING_WINDOWS_1_5",
+            "CAP_SOFT_49",
+            "CAP_STREET_CONTACT",
+            "CAP_WALL_FINISH_38_45_64",
+            "CAP_WATER_31_EXACT_5056",
+            "CAP_WATER_31_RINT_2909"
+          ],
+          "excluded_caps": [
+            "CAP_WATER_31_EXACT_5056",
+            "CAP_WATER_31_RINT_2909"
+          ],
+          "violated_caps": [
+            "CAP_WATER_31_EXACT_5056",
+            "CAP_WATER_31_RINT_2909"
+          ],
+          "reasons": [
+            "UNKNOWN_MATERIAL_ID: [99] -> mandatory fallback to F",
+            "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']"
+          ]
+        }
+      },
+      {
+        "test": "T14_map_or_preview_hard_gate_reject",
+        "expected_admitted": false,
+        "result": {
+          "page": 14,
+          "plan_kind": "n01",
+          "requested_template": "N01_NO_WATER_31",
+          "admitted": false,
+          "effective_route": "F_FALLBACK",
+          "required_caps": [
+            "CAP_DISTRICT_PAVING_BASE",
+            "CAP_FACADE_GLASS_DIRECT",
+            "CAP_METAL_TRIM_33_34_35",
+            "CAP_STREET_CONTACT",
+            "CAP_WALL_FINISH_38_45_64"
+          ],
+          "excluded_caps": [
+            "CAP_WATER_31_EXACT_5056",
+            "CAP_WATER_31_RINT_2909"
+          ],
+          "violated_caps": [],
+          "reasons": [
+            "HARD_GATE_MAP_OR_PREVIEW: experimental template forbidden in map/preview"
+          ]
+        }
+      },
+      {
+        "test": "T15_flat_id_overwrite_paint_w_reject",
+        "expected_admitted": false,
+        "result": {
+          "page": 14,
+          "plan_kind": "plan_b_capability",
+          "requested_template": "BROKEN_FLAT_ID_OVERWRITE",
+          "admitted": false,
+          "effective_route": "F_FALLBACK",
+          "required_caps": [
+            "CAP_DISTRICT_PAVING_BASE",
+            "CAP_FACADE_GLASS_DIRECT",
+            "CAP_METAL_TRIM_33_34_35",
+            "CAP_STREET_CONTACT",
+            "CAP_WALL_FINISH_38_45_64"
+          ],
+          "excluded_caps": [],
+          "violated_caps": [],
+          "reasons": [
+            "RAW_PAINT_W_OVERWRITTEN: forbidden (breaks wall-interior & exact-f32 predicates)"
+          ]
+        }
+      },
+      {
+        "test": "T16_pso_not_ready_fallback_f",
+        "expected_admitted": false,
+        "result": {
+          "page": 14,
+          "plan_kind": "n01",
+          "requested_template": "N01_NO_WATER_31",
+          "admitted": false,
+          "effective_route": "F_FALLBACK",
+          "required_caps": [
+            "CAP_DISTRICT_PAVING_BASE",
+            "CAP_FACADE_GLASS_DIRECT",
+            "CAP_METAL_TRIM_33_34_35",
+            "CAP_STREET_CONTACT",
+            "CAP_WALL_FINISH_38_45_64"
+          ],
+          "excluded_caps": [
+            "CAP_WATER_31_EXACT_5056",
+            "CAP_WATER_31_RINT_2909"
+          ],
+          "violated_caps": [],
+          "reasons": [
+            "PSO_NOT_READY: async compile pending, must fall back to F"
+          ]
+        }
+      },
+      {
+        "test": "T17_fallback_f_always_safe",
+        "expected_admitted": true,
+        "result": {
+          "page": 14,
+          "plan_kind": "plan_a_style",
+          "requested_template": "F_GENERIC",
+          "admitted": true,
+          "effective_route": "F_GENERIC",
+          "required_caps": [
+            "CAP_DISTRICT_PAVING_BASE",
+            "CAP_EMISSIVE_47_53",
+            "CAP_FACADE_GLASS_DIRECT",
+            "CAP_FACADE_GLASS_INDIRECT",
+            "CAP_FOUNTAIN_51_52",
+            "CAP_KOVIK_54_60",
+            "CAP_METAL_TRIM_33_34_35",
+            "CAP_PAVING_WINDOWS_1_5",
+            "CAP_SOFT_49",
+            "CAP_STREET_CONTACT",
+            "CAP_WALL_FINISH_38_45_64",
+            "CAP_WATER_31_EXACT_5056",
+            "CAP_WATER_31_RINT_2909"
+          ],
+          "excluded_caps": [],
+          "violated_caps": [],
+          "reasons": []
+        }
+      }
+    ]
+  }
+}

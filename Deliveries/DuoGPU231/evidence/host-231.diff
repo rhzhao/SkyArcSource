@@ -1,0 +1,272 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1476,7 +1476,7 @@
+ 
+ [[package]]
+ name = "sky-arc"
+-version = "0.10.37"
++version = "0.10.38"
+ dependencies = [
+  "block2",
+  "bytemuck",
+--- a/graphics/Cargo.toml
++++ b/graphics/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "sky-arc"
+-version = "0.10.37"
++version = "0.10.38"
+ edition = "2021"
+ publish = false
+ 
+--- a/graphics/src/apple/host.rs
++++ b/graphics/src/apple/host.rs
+@@ -317,7 +317,7 @@
+     use winit::dpi::LogicalSize;
+     if std::env::args().any(|x|x=="--duo") && std::env::args().any(|x|x=="--experiment218") {
+         return Window::default_attributes()
+-            .with_title("SkyArc 230 · Metal check")
++            .with_title("SkyArc 231 · Metal check")
+             .with_resizable(false)
+             .with_inner_size(winit::dpi::PhysicalSize::new(2853u32,2007u32));
+     }
+--- a/graphics/src/apple/lab218.rs
++++ b/graphics/src/apple/lab218.rs
+@@ -61,6 +61,34 @@
+         (ARMS.into_iter().find(|x| x.name() == raw).unwrap_or(Self::A), raw)
+     }
+ }
++
++static ABLATE231: OnceLock<u8> = OnceLock::new();
++// No preference, map, menu or photo entry. Invalid or unknown combinations are inactive.
++static LINK231: OnceLock<(&'static str,String)> = OnceLock::new();
++pub(super) fn pin231(h:&'static str,msg:String) {
++    let old=LINK231.get_or_init(||(h,msg.clone()));
++    if old.0!=h || old.1!=msg {eprintln!("Duo231 declined=conflicting links");}
++}
++pub(super) fn receipt231() -> serde_json::Value {
++    let n=ablate231();
++    let (sha256,error)=LINK231.get().cloned().unwrap_or_default();
++    serde_json::json!({"selected":n, "sha256":sha256, "error":error})
++}
++pub(super) fn select231(args: &[String], valid: bool) -> u8 {
++    if !valid { return 0; }
++    let raw: Vec<_> = args.iter().filter(|s|s.starts_with("--")).collect();
++    if raw.len()!=6 {return 0;}
++    let value=|key:&str| args.windows(2).find(|p|p[0]==key).map(|p|p[1].as_str());
++    if value("--duo")!=Some("nora") || value("--only-period")!=Some("0")
++        || value("--quality")!=Some("1") || value("--experiment219")!=Some("F")
++        || !value("--run").is_some_and(|r|r.starts_with("ArcF231-")) { return 0; }
++    match value("--ablate") {
++        Some("f")=>1,Some("facade-color")=>2,Some("half-blocks")=>3,
++        Some("wall-constant")=>4,Some("facade-no-rt")=>5,Some("no-planar")=>6,Some("color-half")=>7,
++        _=>0,
++    }
++}
++pub(super) fn ablate231() -> u8 { ABLATE231.get().copied().unwrap_or(0) }
+ static ACTIVE: OnceLock<Arm> = OnceLock::new();
+ static REQUESTED: OnceLock<String> = OnceLock::new();
+ static TRIAL: OnceLock<bool> = OnceLock::new();
+@@ -73,6 +101,8 @@
+     TRIAL.get_or_init(|| trial);
+     RT_OFF.get_or_init(|| args.iter().any(|s| s == "--rt-off"));
+     RECOVER.get_or_init(|| args.iter().any(|s| s == "--meter-recover"));
++    let a231=*ABLATE231.get_or_init(||select231(args, trial && arm==Arm::F && table::STATE=="on"));
++    if a231!=0 { eprintln!("Duo231 selected={a231}"); }
+     diag_init(args);
+     if trial {
+         eprintln!("Duo219 arm={arm:?} requested={} libraries={} table={}",
+@@ -85,6 +115,9 @@
+ pub(super) struct Stats {
+     pub library: u8,
+     pub hidden_sea: bool,
++    pub used231: u8,
++    pub skip231: bool,
++    pub city231: [[u64;6];2],
+     pub batches: u32,
+     pub rejected: u32,
+     pub triangles: u64,
+@@ -102,6 +135,24 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    #[test]
++    fn nora_231_only() {
++        let s="--run ArcF231-F-test --duo nora --only-period 0 --quality 1 --experiment219 F --ablate ";
++        let pick=|a:&str, ok|select231(&a.split_whitespace().map(str::to_string).collect::<Vec<_>>(),ok);
++        for (i,key) in ["f","facade-color","half-blocks","wall-constant","facade-no-rt","no-planar","color-half"].iter().enumerate() {
++            let ok=format!("{s}{key}");
++            assert_eq!(pick(&ok,true), (i+1) as u8);
++            assert_eq!(pick(&ok,false),0);
++            for tail in [" --ablate f"," --map"," --arc49"," --rt-off"," --meter"," --diag219 use"," --preview"," --motion219 1-30"] {
++                assert_eq!(pick(&(ok.clone()+tail),true),0);
++            }
++            for (a,b) in [("nora","nora-photos"),("period 0","period 1"),("quality 1","quality 2"),("219 F","219 A"),("ArcF231-", "old")] {
++                assert_eq!(pick(&ok.replace(a,b),true),0);
++            }
++        }
++        assert_eq!(pick(s,true),0);
++        assert_eq!(pick(&(s.to_string()+"unknown"),true),0);
++    }
+     #[test]
+     fn normal_launch_cannot_override() {
+         let args = |name:&str| vec!["--experiment219".to_string(), name.to_string()];
+--- a/graphics/src/apple/pipeline.rs
++++ b/graphics/src/apple/pipeline.rs
+@@ -143,6 +143,7 @@
+     pub town: Pipe,
+     pub v3_depth: Option<(Pipe,Pipe)>,
+     pub facade: Pipe,
++    pub diag231: Option<Pipe>,
+     pub facade_depth: Pipe,
+     pub facade_mirror: Pipe,
+     pub ridge: Pipe,
+@@ -309,6 +310,21 @@
+                     .map_err(|e|eprintln!("V3 depth PSO unavailable: {e}")).ok()
+             } else {None},
+             facade: pipe("facade_vs", "facade_fs")?,
++            diag231: {
++                let n=super::lab218::ablate231();
++                let code=match n {
++                2|7 => Some((include_str!("diag231/FK.metal"), "fbd6d5637eac7ef3926cfee0a43b3c059571f99c6e9f51942470670de604098e")),
++                4 => Some((include_str!("diag231/FTW.metal"), "d1cdc45df9dd288d56e84d69b7d328ba38e5ecce32d61c8561ed717e3027dbf5")),
++                5 => Some((include_str!("diag231/FRQ.metal"), "dc6a64068c342d438bc3233ab410f6bc44341371f73172645bfac9f8558f2f02")),
++                    _=>None
++                };
++                code.filter(|_|rt && src==include_str!("bench219/F/daylight.metal")).and_then(|(code,sha)| {
++                    match d.new_library_with_source(code,&opt).and_then(|s|make(d,&s,"facade_vs","facade_fs",false)) {
++                        Ok(p) => {super::lab218::pin231(sha,String::new()); eprintln!("Duo231 linked={n} sha256={sha}"); Some(p)},
++                        Err(err) => {super::lab218::pin231(sha,err.clone()); eprintln!("Duo231 declined={err}"); None}
++                    }
++                })
++            },
+             facade_depth: pipe("facade_depth_vs", "")?,
+             facade_mirror: pipe("facade_vs", "facade_clip_fs")?,
+             town: pipe("settlement_vs", "land_fs")?,
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -1367,6 +1367,19 @@
+             && sea.peek().is_some()
+             && self.proof218.as_ref().is_some_and(|r|r.hidden(v.vp, eye, absolute, cutoff));
+         self.planar_encoded = u.atmosphere[3] > 0. && sea.peek().is_some() && !self.experiment218.hidden_sea;
++        let ablate231=super::lab218::ablate231();
++        let act231=if ablate231!=0 && measured && !map && !v.map && !v.preview && !quad && !arc49
++            && v.period==0 && time==TimeOfDay::Day && v.quality==1 && hardware.is_some() && u.origin[3]==0.
++            && self.experiment218.library==2 && super::lab218::actual_for(2)=="F" && !self.v3_active
++            && (!matches!(ablate231,2|4|5|7) || pipes.diag231.is_some()) {
++            ablate231
++        } else {0};
++        // Overwrite the exact same mirror surface even on an otherwise skipped frame.
++        if act231==6 {
++            self.experiment218.skip231=self.planar_encoded;
++            self.planar_encoded=false;
++            pass("Planar placeholder",Some(&t.mirror),None).end_encoding();
++        }
+         if self.planar_encoded {
+             let rev = u.mirror();
+             let sides = planes(Mat4::from_cols_array(&rev.vp));
+@@ -1766,9 +1779,50 @@
+                 for ix in draws { m.draw(e, ix.clone()); }
+             }
+         } else {
++            if act231!=0 && mode219.is_none() {
++            let main231=if matches!(act231,2|4|5|7) {pipes.diag231.as_ref().unwrap_or(&pipes.facade)} else {&pipes.facade};
++            let half231=matches!(act231,3|7);
++            // Caller supplies the diagnostic flight selector (H or KH only).
++            let applied231 = half231 && measured && !map && !v.map && !v.preview
++                && !quad && !arc49 && v.period == 0 && v.quality == 1
++                && hardware.is_some() && u.origin[3] == 0. && mode219.is_none();
++            // Rows: base, facade. Columns: F tiles/tris/draws, H tiles/tris/draws.
++            // Compute both on the same selected tiles, independent of the arm.
++            let mut city231 = [[0u64; 6]; 2];
++            for m in &self.city {
++                e.set_render_pipeline_state(if m.facade { main231 } else { town });
++                let counts231 = &mut city231[usize::from(m.facade)];
++                let mut full_end231 = None;
++                let mut half_end231 = None;
++                subset(m, e, &m.scenery, |t| {
++                    if !visible(&clip, t) || !range(t, detail) {
++                        return false;
++                    }
++                    // Page-local IDs. Alternate within each group of eight,
++                    // reversing the phase in the next group (omit IDs 7 and 8).
++                    let keep231 = ((t.id ^ (t.id >> 3)) & 1) == 0;
++                    let tris231 = u64::from((t.far.end - t.far.start) / 3);
++                    counts231[0] += 1;
++                    counts231[1] += tris231;
++                    counts231[2] += u64::from(full_end231 != Some(t.far.start));
++                    full_end231 = Some(t.far.end);
++                    if keep231 {
++                        counts231[3] += 1;
++                        counts231[4] += tris231;
++                        counts231[5] += u64::from(half_end231 != Some(t.far.start));
++                        half_end231 = Some(t.far.end);
++                    }
++                    !applied231 || keep231
++                });
++            }
++
++            self.experiment218.used231=if applied231==half231 {act231} else {0};
++            self.experiment218.city231=city231;
++            } else {
+             for m in &self.city {
+                 e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
+                 subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
++            }
+             }
+         }
+         if v3_tap {
+--- a/graphics/src/apple/trial.rs
++++ b/graphics/src/apple/trial.rs
+@@ -110,6 +110,10 @@
+                 .find(|p| p[0] == flag)
+                 .map(|p| p[1].as_str())
+         };
++        if args.iter().any(|x|x=="--ablate" || x.starts_with("--ablate="))
++            && super::lab218::select231(args,true)==0 {
++            eprintln!("Duo save error invalid --ablate"); return None;
++        }
+         let mode = arg("--duo")?;
+         let Ok(motion219) = parse_motion219(args, mode) else {
+             eprintln!("Duo save error --motion219 requires non-GP nora-photos and 0..629 LO-HI (1..32 frames)");
+@@ -752,7 +756,7 @@
+             ext.flush()?;
+         }
+         let mut ext = io::BufWriter::new(fs::File::create(self.path.join("route218.csv"))?);
+-        writeln!(ext,"serial,arm,library,uploads,charged,planar,hidden_sea,batches,candidates,tris,candidate_tris,requested,actual,library_sha256,resources,library_origin")?;
++        writeln!(ext,"serial,arm,library,uploads,charged,planar,hidden_sea,batches,candidates,tris,candidate_tris,requested,actual,library_sha256,resources,library_origin,used231,skipped231,base_tiles,base_tris,base_draws,half_base_tiles,half_base_tris,half_base_draws,face_tiles,face_tris,face_draws,half_face_tiles,half_face_tris,half_face_draws")?;
+         let arm=super::lab218::arm();
+         let requested=super::lab218::requested();
+         let requested=if requested.bytes().all(|b|b.is_ascii_alphanumeric()) {requested} else {"INVALID"};
+@@ -762,8 +766,11 @@
+             let (s,(n,b,m))=r.sample218;
+             let sha=super::lab218::lib_sha(s.library);
+             let origin=super::lab218::lib_origin(s.library);
+-            writeln!(ext,"{},{arm:?},{},{n},{b},{},{},{},{},{},{},{requested},{actual},{sha},{resources},{origin}",i+1,s.library,m as u8,
++            write!(ext,"{},{arm:?},{},{n},{b},{},{},{},{},{},{},{requested},{actual},{sha},{resources},{origin}",i+1,s.library,m as u8,
+                 s.hidden_sea as u8,s.batches,s.rejected,s.selected,s.triangles)?;
++            write!(ext,",{},{}",s.used231,s.skip231 as u8)?;
++            for x in s.city231.iter().flatten(){write!(ext,",{}",x)?;}
++            writeln!(ext)?;
+         }
+         ext.flush()?;
+         self.write_rows(self.path.join("flight.csv"), &self.frames, &stamps)?;
+@@ -1037,6 +1044,7 @@
+         let mut meta = self.meta.clone();
+         meta["lab"] =
+             serde_json::from_str(&super::lab218::meta_json()).map_err(io::Error::other)?;
++        if super::lab218::ablate231()!=0 {meta["diag231"]=super::lab218::receipt231();}
+         meta["interrupted"] = interrupted.into();
+         if meta["recovery"] == true {
+             meta["meter_handoff"] = self.handoff(path).unwrap_or_default();
+--- a/platform/Apple/build-native.sh
++++ b/platform/Apple/build-native.sh
+@@ -62,7 +62,7 @@
+ contents,platform,work=sys.argv[1:]
+ version=re.search(r'^version = "(.*)"',open('graphics/Cargo.toml').read(),re.M)[1]
+ p=dict(CFBundleExecutable="SkyArcApple",CFBundleIdentifier="org.skyarc.flightlab.apple",CFBundlePackageType="APPL",
+- CFBundleDisplayName="SkyArc Apple",CFBundleName="SkyArc Apple",CFBundleVersion="230",CFBundleShortVersionString=version,CFBundleInfoDictionaryVersion="6.0", CFBundleSupportedPlatforms=[platform])
++ CFBundleDisplayName="SkyArc Apple",CFBundleName="SkyArc Apple",CFBundleVersion="231",CFBundleShortVersionString=version,CFBundleInfoDictionaryVersion="6.0", CFBundleSupportedPlatforms=[platform])
+ if platform=="MacOSX":
+  p.update(NSHighResolutionCapable=True,NSPrincipalClass="NSApplication",LSMinimumSystemVersion="13.0",CFBundleIconFile="SkyArc.icns")
+ else:

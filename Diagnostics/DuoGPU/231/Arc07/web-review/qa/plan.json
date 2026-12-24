@@ -1,0 +1,3455 @@
+[
+  {
+    "id": "276",
+    "family": "历代材质",
+    "source": "228 FB",
+    "serial": 211,
+    "layer": "手机截图",
+    "left": "旧 F",
+    "right": "FB",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r4-day-F/data/Nora-01.png",
+      "sha": "f5a211fb306d147b6d7260da0af69df5bd02a09b99e670f0a5d1b5255f5f8e8d"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r4-day-FB/data/Nora-01.png",
+      "sha": "37fe492b629c3c5773ec20f4eab95b95c2d3d8cd96d1e02c6754073bad3d7d62"
+    },
+    "note": "合并材质分支。五张中前四张共 2,140 个差点，东岸占 1,561 个。最后一个机位同图。仅凭固定回放的局部省时不足以放行。",
+    "ref": "/Volumes/SkyArcStorage/Deliveries/DuoGPU228/photos.csv",
+    "kind": "路线",
+    "period": "白天",
+    "expect": 28,
+    "peak": 3,
+    "place": "港铁",
+    "related": [
+      280,
+      284
+    ]
+  },
+  {
+    "id": "277",
+    "family": "历代材质",
+    "source": "228 FB",
+    "serial": 325,
+    "layer": "手机截图",
+    "left": "旧 F",
+    "right": "FB",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r4-day-F/data/Nora-02.png",
+      "sha": "da74508fd0dd7927f9ef230720d45e5954939c28b4f22e73174e1424b755150a"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r4-day-FB/data/Nora-02.png",
+      "sha": "923c3674b0b7f38d9bfccac59c602ea09a0b254f60b352be8ebdc38c5bc20c11"
+    },
+    "note": "合并材质分支。五张中前四张共 2,140 个差点，东岸占 1,561 个。最后一个机位同图。仅凭固定回放的局部省时不足以放行。",
+    "ref": "/Volumes/SkyArcStorage/Deliveries/DuoGPU228/photos.csv",
+    "kind": "路线",
+    "period": "白天",
+    "expect": 109,
+    "peak": 6,
+    "place": "绿穹顶",
+    "related": [
+      280,
+      284
+    ]
+  },
+  {
+    "id": "278",
+    "family": "历代材质",
+    "source": "228 FB",
+    "serial": 490,
+    "layer": "手机截图",
+    "left": "旧 F",
+    "right": "FB",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r4-day-F/data/Nora-03.png",
+      "sha": "a2130aa915358c1abb3a4d7186cad3ed860e26ec0c1b3baabd8bf0b0914b6077"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r4-day-FB/data/Nora-03.png",
+      "sha": "ca57c2bc72806ce5b6de7a78ca7269f10eef8516910c264ae2fc0e2ec48275c0"
+    },
+    "note": "合并材质分支。五张中前四张共 2,140 个差点，东岸占 1,561 个。最后一个机位同图。仅凭固定回放的局部省时不足以放行。",
+    "ref": "/Volumes/SkyArcStorage/Deliveries/DuoGPU228/photos.csv",
+    "kind": "路线",
+    "period": "白天",
+    "expect": 442,
+    "peak": 12,
+    "place": "湖心",
+    "related": [
+      280,
+      284
+    ]
+  },
+  {
+    "id": "279",
+    "family": "历代材质",
+    "source": "228 FB",
+    "serial": 565,
+    "layer": "手机截图",
+    "left": "旧 F",
+    "right": "FB",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r4-day-F/data/Nora-04.png",
+      "sha": "8183c78226bbc413a25b89e19128e02a06239d52a89da70b96053515461172b2"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r4-day-FB/data/Nora-04.png",
+      "sha": "1be7d4343aa3bba51187b7d038763129aff9abcc0a9cfc229c50440b76894205"
+    },
+    "note": "合并材质分支。五张中前四张共 2,140 个差点，东岸占 1,561 个。最后一个机位同图。仅凭固定回放的局部省时不足以放行。",
+    "ref": "/Volumes/SkyArcStorage/Deliveries/DuoGPU228/photos.csv",
+    "kind": "路线",
+    "period": "白天",
+    "expect": 1561,
+    "peak": 15,
+    "place": "东岸越顶",
+    "related": [
+      280,
+      284
+    ]
+  },
+  {
+    "id": "280",
+    "family": "历代材质",
+    "source": "228 FB",
+    "serial": 610,
+    "layer": "手机截图",
+    "left": "旧 F",
+    "right": "FB",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r4-day-F/data/Nora-05.png",
+      "sha": "da9543f79c8023f8d730e8f0aa01635e1a4f3d058eeb8484eba2e786ddc6a8a3"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r4-day-FB/data/Nora-05.png",
+      "sha": "da9543f79c8023f8d730e8f0aa01635e1a4f3d058eeb8484eba2e786ddc6a8a3"
+    },
+    "note": "合并材质分支。五张中前四张共 2,140 个差点，东岸占 1,561 个。最后一个机位同图。仅凭固定回放的局部省时不足以放行。",
+    "ref": "/Volumes/SkyArcStorage/Deliveries/DuoGPU228/photos.csv",
+    "kind": "路线",
+    "period": "白天",
+    "expect": 0,
+    "peak": 0,
+    "place": "高楼越顶",
+    "related": [
+      280,
+      284
+    ]
+  },
+  {
+    "id": "281",
+    "family": "历代材质",
+    "source": "229 FH",
+    "serial": 211,
+    "layer": "手机截图",
+    "left": "旧 F",
+    "right": "FH",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r5-day-F/data/Nora-01.png",
+      "sha": "f5a211fb306d147b6d7260da0af69df5bd02a09b99e670f0a5d1b5255f5f8e8d"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r5-day-FH/data/Nora-01.png",
+      "sha": "37fe492b629c3c5773ec20f4eab95b95c2d3d8cd96d1e02c6754073bad3d7d62"
+    },
+    "note": "同版 FT 与 FH 在这五个机位的候选 PNG 逐张相同。前四张共 2,067 个差点，不能重复计数。相同差分不能指认共同成因。",
+    "ref": "/Volumes/SkyArcStorage/Deliveries/DuoGPU228/photos.csv",
+    "kind": "路线",
+    "period": "白天",
+    "expect": 28,
+    "peak": 3,
+    "place": "港铁",
+    "related": [
+      23
+    ]
+  },
+  {
+    "id": "282",
+    "family": "历代材质",
+    "source": "229 FH",
+    "serial": 325,
+    "layer": "手机截图",
+    "left": "旧 F",
+    "right": "FH",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r5-day-F/data/Nora-02.png",
+      "sha": "da74508fd0dd7927f9ef230720d45e5954939c28b4f22e73174e1424b755150a"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r5-day-FH/data/Nora-02.png",
+      "sha": "923c3674b0b7f38d9bfccac59c602ea09a0b254f60b352be8ebdc38c5bc20c11"
+    },
+    "note": "同版 FT 与 FH 在这五个机位的候选 PNG 逐张相同。前四张共 2,067 个差点，不能重复计数。相同差分不能指认共同成因。",
+    "ref": "/Volumes/SkyArcStorage/Deliveries/DuoGPU228/photos.csv",
+    "kind": "路线",
+    "period": "白天",
+    "expect": 109,
+    "peak": 6,
+    "place": "绿穹顶",
+    "related": [
+      13
+    ]
+  },
+  {
+    "id": "283",
+    "family": "历代材质",
+    "source": "229 FH",
+    "serial": 490,
+    "layer": "手机截图",
+    "left": "旧 F",
+    "right": "FH",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r5-day-F/data/Nora-03.png",
+      "sha": "a2130aa915358c1abb3a4d7186cad3ed860e26ec0c1b3baabd8bf0b0914b6077"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r5-day-FH/data/Nora-03.png",
+      "sha": "ca57c2bc72806ce5b6de7a78ca7269f10eef8516910c264ae2fc0e2ec48275c0"
+    },
+    "note": "同版 FT 与 FH 在这五个机位的候选 PNG 逐张相同。前四张共 2,067 个差点，不能重复计数。相同差分不能指认共同成因。",
+    "ref": "/Volumes/SkyArcStorage/Deliveries/DuoGPU228/photos.csv",
+    "kind": "路线",
+    "period": "白天",
+    "expect": 442,
+    "peak": 12,
+    "place": "湖心",
+    "related": [
+      8
+    ]
+  },
+  {
+    "id": "284",
+    "family": "历代材质",
+    "source": "229 FH",
+    "serial": 565,
+    "layer": "手机截图",
+    "left": "旧 F",
+    "right": "FH",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r5-day-F/data/Nora-04.png",
+      "sha": "8183c78226bbc413a25b89e19128e02a06239d52a89da70b96053515461172b2"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r5-day-FH/data/Nora-04.png",
+      "sha": "43a41c001740eb57f86fa48ec42831ea64efc95e1855e3fabda535ddea266da1"
+    },
+    "note": "同版 FT 与 FH 在这五个机位的候选 PNG 逐张相同。前四张共 2,067 个差点，不能重复计数。相同差分不能指认共同成因。",
+    "ref": "/Volumes/SkyArcStorage/Deliveries/DuoGPU228/photos.csv",
+    "kind": "路线",
+    "period": "白天",
+    "expect": 1488,
+    "peak": 19,
+    "place": "东岸越顶",
+    "related": [
+      27
+    ]
+  },
+  {
+    "id": "285",
+    "family": "历代材质",
+    "source": "229 FH",
+    "serial": 610,
+    "layer": "手机截图",
+    "left": "旧 F",
+    "right": "FH",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r5-day-F/data/Nora-05.png",
+      "sha": "da9543f79c8023f8d730e8f0aa01635e1a4f3d058eeb8484eba2e786ddc6a8a3"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r5-day-FH/data/Nora-05.png",
+      "sha": "da9543f79c8023f8d730e8f0aa01635e1a4f3d058eeb8484eba2e786ddc6a8a3"
+    },
+    "note": "同版 FT 与 FH 在这五个机位的候选 PNG 逐张相同。前四张共 2,067 个差点，不能重复计数。相同差分不能指认共同成因。",
+    "ref": "/Volumes/SkyArcStorage/Deliveries/DuoGPU228/photos.csv",
+    "kind": "路线",
+    "period": "白天",
+    "expect": 0,
+    "peak": 0,
+    "place": "高楼越顶",
+    "related": [
+      12
+    ]
+  },
+  {
+    "id": "286",
+    "family": "历代材质",
+    "source": "228 FR",
+    "serial": 325,
+    "layer": "手机截图",
+    "left": "旧 F",
+    "right": "FR",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r4-day-F/data/Nora-02.png",
+      "sha": "da74508fd0dd7927f9ef230720d45e5954939c28b4f22e73174e1424b755150a"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r4-day-FR/data/Nora-02.png",
+      "sha": "da74508fd0dd7927f9ef230720d45e5954939c28b4f22e73174e1424b755150a"
+    },
+    "note": "拆出反射。十个机位都同图，实飞老城 GPU 反而多用约 0.86 ms。",
+    "ref": "/Volumes/SkyArcStorage/Deliveries/DuoGPU228/photos.csv",
+    "kind": "同图对照",
+    "period": "白天",
+    "expect": 0,
+    "peak": 0,
+    "place": "绿穹顶",
+    "related": []
+  },
+  {
+    "id": "287",
+    "family": "历代材质",
+    "source": "230 FW",
+    "serial": 325,
+    "layer": "手机截图",
+    "left": "旧 F",
+    "right": "FW",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r6-day-F/data/Nora-02.png",
+      "sha": "da74508fd0dd7927f9ef230720d45e5954939c28b4f22e73174e1424b755150a"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r6-day-FW/data/Nora-02.png",
+      "sha": "da74508fd0dd7927f9ef230720d45e5954939c28b4f22e73174e1424b755150a"
+    },
+    "note": "线程分流。日昏固定回放同图，实飞八个窗口都慢，停在性能关。",
+    "ref": "/Volumes/SkyArcStorage/Deliveries/DuoGPU228/photos.csv",
+    "kind": "同图对照",
+    "period": "白天",
+    "expect": 0,
+    "peak": 0,
+    "place": "绿穹顶",
+    "related": []
+  },
+  {
+    "id": "288",
+    "family": "历代材质",
+    "source": "230 FW",
+    "serial": 325,
+    "layer": "手机截图",
+    "left": "旧 F",
+    "right": "FW",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r6-dusk-F/data/Nora-02.png",
+      "sha": "27e7de11a0a59f8be72cacb3740ac0ae3584907160c79e5934e3a2aa8420aa3b"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r6-dusk-FW/data/Nora-02.png",
+      "sha": "27e7de11a0a59f8be72cacb3740ac0ae3584907160c79e5934e3a2aa8420aa3b"
+    },
+    "note": "线程分流。日昏固定回放同图，实飞八个窗口都慢，停在性能关。",
+    "ref": "/Volumes/SkyArcStorage/Deliveries/DuoGPU228/photos.csv",
+    "kind": "同图对照",
+    "period": "黄昏",
+    "expect": 0,
+    "peak": 0,
+    "place": "绿穹顶",
+    "related": []
+  },
+  {
+    "id": "289",
+    "family": "历代材质",
+    "source": "230 FC",
+    "serial": 325,
+    "layer": "手机截图",
+    "left": "旧 F",
+    "right": "FC",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r6-day-F/data/Nora-02.png",
+      "sha": "da74508fd0dd7927f9ef230720d45e5954939c28b4f22e73174e1424b755150a"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r6-day-FC/data/Nora-02.png",
+      "sha": "da74508fd0dd7927f9ef230720d45e5954939c28b4f22e73174e1424b755150a"
+    },
+    "note": "高度采样。两次老城配对一正一负，上传量也不同。这个 230 FC 与本轮 Mac 函数常量实验名称相近，代码不同。",
+    "ref": "/Volumes/SkyArcStorage/Deliveries/DuoGPU228/photos.csv",
+    "kind": "同图对照",
+    "period": "白天",
+    "expect": 0,
+    "peak": 0,
+    "place": "绿穹顶",
+    "related": []
+  },
+  {
+    "id": "290",
+    "family": "历代材质",
+    "source": "230 FC",
+    "serial": 325,
+    "layer": "手机截图",
+    "left": "旧 F",
+    "right": "FC",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r6-dusk-F/data/Nora-02.png",
+      "sha": "27e7de11a0a59f8be72cacb3740ac0ae3584907160c79e5934e3a2aa8420aa3b"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/runs/r6-dusk-FC/data/Nora-02.png",
+      "sha": "27e7de11a0a59f8be72cacb3740ac0ae3584907160c79e5934e3a2aa8420aa3b"
+    },
+    "note": "高度采样。两次老城配对一正一负，上传量也不同。这个 230 FC 与本轮 Mac 函数常量实验名称相近，代码不同。",
+    "ref": "/Volumes/SkyArcStorage/Deliveries/DuoGPU228/photos.csv",
+    "kind": "同图对照",
+    "period": "黄昏",
+    "expect": 0,
+    "peak": 0,
+    "place": "绿穹顶",
+    "related": []
+  },
+  {
+    "id": "291",
+    "family": "历史裁剪与玻璃",
+    "source": "221 V",
+    "serial": 2,
+    "layer": "手机截图",
+    "left": "A 首拍",
+    "right": "V",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/fixed01/02-A-d0q1/data/02.png",
+      "sha": "b93c172fa7ef17a5713d1a57d5ad353783400e046df5f28121f526cf5f584381"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/vFixed/02-V-d0q1/data/02.png",
+      "sha": "1ad57b26c6196e8769c436a721d1346b18352e6ae5d769939327e1f1048cf7e4"
+    },
+    "note": "实际裁剪建筑。28 个固定机位有 7 个超过五次 A 的范围，共 2,677 点。这里收齐这 7 个机位。差点本身不能证明漏掉了一整栋楼。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/images/b221/fixedFive.csv",
+    "kind": "路线",
+    "period": "白天",
+    "expect": 46,
+    "peak": 5,
+    "place": "定点 02",
+    "related": []
+  },
+  {
+    "id": "292",
+    "family": "历史裁剪与玻璃",
+    "source": "221 V",
+    "serial": 3,
+    "layer": "手机截图",
+    "left": "A 首拍",
+    "right": "V",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/fixed01/02-A-d0q1/data/03.png",
+      "sha": "92df4694d6e5bbb8d86348b49ebffc6ef8e64c646f6633216e52bdbd43198ddb"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/vFixed/02-V-d0q1/data/03.png",
+      "sha": "ed13680c74ced2dbc8fdd99c88d851a37df52a03c45616da3e9406357f49cb65"
+    },
+    "note": "实际裁剪建筑。28 个固定机位有 7 个超过五次 A 的范围，共 2,677 点。这里收齐这 7 个机位。差点本身不能证明漏掉了一整栋楼。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/images/b221/fixedFive.csv",
+    "kind": "路线",
+    "period": "白天",
+    "expect": 639,
+    "peak": 12,
+    "place": "定点 03",
+    "related": []
+  },
+  {
+    "id": "293",
+    "family": "历史裁剪与玻璃",
+    "source": "221 V",
+    "serial": 7,
+    "layer": "手机截图",
+    "left": "A 首拍",
+    "right": "V",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/fixed01/02-A-d0q1/data/07.png",
+      "sha": "d08d3e686a77fb7609889afe6f3381d9714eb9e11e7214e73330eefeca8fc0a5"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/vFixed/02-V-d0q1/data/07.png",
+      "sha": "e96c5b8464492f5c62b6b1623960c296575656dfa0021240f7ae05f39ed2c0ac"
+    },
+    "note": "实际裁剪建筑。28 个固定机位有 7 个超过五次 A 的范围，共 2,677 点。这里收齐这 7 个机位。差点本身不能证明漏掉了一整栋楼。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/images/b221/fixedFive.csv",
+    "kind": "路线",
+    "period": "白天",
+    "expect": 470,
+    "peak": 68,
+    "place": "定点 07",
+    "related": []
+  },
+  {
+    "id": "294",
+    "family": "历史裁剪与玻璃",
+    "source": "221 V",
+    "serial": 14,
+    "layer": "手机截图",
+    "left": "A 首拍",
+    "right": "V",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/fixed01/02-A-d0q1/data/14.png",
+      "sha": "229c3694efd7f066297f81b9d31a861e3d639340efcd711e9595cdd84e846265"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/vFixed/02-V-d0q1/data/14.png",
+      "sha": "6d585de7b7da4dd28a00b1c44fe25168eb26937e916f341ea648ce59b0b2ab20"
+    },
+    "note": "实际裁剪建筑。28 个固定机位有 7 个超过五次 A 的范围，共 2,677 点。这里收齐这 7 个机位。差点本身不能证明漏掉了一整栋楼。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/images/b221/fixedFive.csv",
+    "kind": "路线",
+    "period": "白天",
+    "expect": 531,
+    "peak": 22,
+    "place": "定点 14",
+    "related": []
+  },
+  {
+    "id": "295",
+    "family": "历史裁剪与玻璃",
+    "source": "221 V",
+    "serial": 17,
+    "layer": "手机截图",
+    "left": "A 首拍",
+    "right": "V",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/fixed01/01-A-d1q1/data/17.png",
+      "sha": "5bca196f73dcc3f5d519b55cf45f1887fca29cdef525257aacbdc7e28b5c3d78"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/vFixed/01-V-d1q1/data/17.png",
+      "sha": "72ec0a82c0d29be5957ad1c9849f566e9a27e838e20effbec6a8fb76e5525cc9"
+    },
+    "note": "实际裁剪建筑。28 个固定机位有 7 个超过五次 A 的范围，共 2,677 点。这里收齐这 7 个机位。差点本身不能证明漏掉了一整栋楼。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/images/b221/fixedFive.csv",
+    "kind": "路线",
+    "period": "黄昏",
+    "expect": 171,
+    "peak": 5,
+    "place": "定点 17",
+    "related": []
+  },
+  {
+    "id": "296",
+    "family": "历史裁剪与玻璃",
+    "source": "221 V",
+    "serial": 21,
+    "layer": "手机截图",
+    "left": "A 首拍",
+    "right": "V",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/fixed01/01-A-d1q1/data/21.png",
+      "sha": "7acb40ad4a80b161fcdbc18e2682c799a7a338dd67ff25bdddcb4ae900b21431"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/vFixed/01-V-d1q1/data/21.png",
+      "sha": "bd914b8dbae314f76986450025c31283f7aff596bb35dab05eed2742b34e89aa"
+    },
+    "note": "实际裁剪建筑。28 个固定机位有 7 个超过五次 A 的范围，共 2,677 点。这里收齐这 7 个机位。差点本身不能证明漏掉了一整栋楼。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/images/b221/fixedFive.csv",
+    "kind": "路线",
+    "period": "黄昏",
+    "expect": 356,
+    "peak": 74,
+    "place": "定点 21",
+    "related": []
+  },
+  {
+    "id": "297",
+    "family": "历史裁剪与玻璃",
+    "source": "221 V",
+    "serial": 28,
+    "layer": "手机截图",
+    "left": "A 首拍",
+    "right": "V",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/fixed01/01-A-d1q1/data/28.png",
+      "sha": "0e9b7574ee707394221fe5a99abd1253dd32e4d47d6a7c90c6623b688e7d1bd3"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/vFixed/01-V-d1q1/data/28.png",
+      "sha": "06c9e63c8ef19fbb4162ac15e586ca7d39a96bb31d038502dd20191e6f8f7ed9"
+    },
+    "note": "实际裁剪建筑。28 个固定机位有 7 个超过五次 A 的范围，共 2,677 点。这里收齐这 7 个机位。差点本身不能证明漏掉了一整栋楼。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/images/b221/fixedFive.csv",
+    "kind": "路线",
+    "period": "黄昏",
+    "expect": 464,
+    "peak": 24,
+    "place": "定点 28",
+    "related": []
+  },
+  {
+    "id": "298",
+    "family": "历史裁剪与玻璃",
+    "source": "221 GS",
+    "serial": 211,
+    "layer": "手机截图",
+    "left": "A 首拍",
+    "right": "GS",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/nora01b/02-A-d0q1/data/Nora-01.png",
+      "sha": "f5a211fb306d147b6d7260da0af69df5bd02a09b99e670f0a5d1b5255f5f8e8d"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/splitG/02-GS-d0q1/data/Nora-01.png",
+      "sha": "37fe492b629c3c5773ec20f4eab95b95c2d3d8cd96d1e02c6754073bad3d7d62"
+    },
+    "note": "玻璃拆分对照。按五次 A 的范围，共七张超界 2,871 点。本张超界 28 点。白天与 229 FT 对应机位差分相同，不能由此确定成因。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/images/b221/splitG.csv",
+    "kind": "路线",
+    "period": "白天",
+    "expect": 28,
+    "peak": 3,
+    "place": "Nora 01",
+    "related": [
+      23
+    ]
+  },
+  {
+    "id": "299",
+    "family": "历史裁剪与玻璃",
+    "source": "221 GS",
+    "serial": 325,
+    "layer": "手机截图",
+    "left": "A 首拍",
+    "right": "GS",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/nora01b/02-A-d0q1/data/Nora-02.png",
+      "sha": "da74508fd0dd7927f9ef230720d45e5954939c28b4f22e73174e1424b755150a"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/splitG/02-GS-d0q1/data/Nora-02.png",
+      "sha": "923c3674b0b7f38d9bfccac59c602ea09a0b254f60b352be8ebdc38c5bc20c11"
+    },
+    "note": "玻璃拆分对照。按五次 A 的范围，共七张超界 2,871 点。本张超界 109 点。白天与 229 FT 对应机位差分相同，不能由此确定成因。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/images/b221/splitG.csv",
+    "kind": "路线",
+    "period": "白天",
+    "expect": 109,
+    "peak": 6,
+    "place": "Nora 02",
+    "related": [
+      13
+    ]
+  },
+  {
+    "id": "300",
+    "family": "历史裁剪与玻璃",
+    "source": "221 GS",
+    "serial": 490,
+    "layer": "手机截图",
+    "left": "A 首拍",
+    "right": "GS",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/nora01b/02-A-d0q1/data/Nora-03.png",
+      "sha": "a2130aa915358c1abb3a4d7186cad3ed860e26ec0c1b3baabd8bf0b0914b6077"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/splitG/02-GS-d0q1/data/Nora-03.png",
+      "sha": "ca57c2bc72806ce5b6de7a78ca7269f10eef8516910c264ae2fc0e2ec48275c0"
+    },
+    "note": "玻璃拆分对照。按五次 A 的范围，共七张超界 2,871 点。本张超界 442 点。白天与 229 FT 对应机位差分相同，不能由此确定成因。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/images/b221/splitG.csv",
+    "kind": "路线",
+    "period": "白天",
+    "expect": 442,
+    "peak": 12,
+    "place": "Nora 03",
+    "related": [
+      8
+    ]
+  },
+  {
+    "id": "301",
+    "family": "历史裁剪与玻璃",
+    "source": "221 GS",
+    "serial": 565,
+    "layer": "手机截图",
+    "left": "A 首拍",
+    "right": "GS",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/nora01b/02-A-d0q1/data/Nora-04.png",
+      "sha": "8183c78226bbc413a25b89e19128e02a06239d52a89da70b96053515461172b2"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/splitG/02-GS-d0q1/data/Nora-04.png",
+      "sha": "43a41c001740eb57f86fa48ec42831ea64efc95e1855e3fabda535ddea266da1"
+    },
+    "note": "玻璃拆分对照。按五次 A 的范围，共七张超界 2,871 点。本张超界 1488 点。白天与 229 FT 对应机位差分相同，不能由此确定成因。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/images/b221/splitG.csv",
+    "kind": "路线",
+    "period": "白天",
+    "expect": 1488,
+    "peak": 19,
+    "place": "Nora 04",
+    "related": [
+      27
+    ]
+  },
+  {
+    "id": "302",
+    "family": "历史裁剪与玻璃",
+    "source": "221 GS",
+    "serial": 610,
+    "layer": "手机截图",
+    "left": "A 首拍",
+    "right": "GS",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/nora01b/02-A-d0q1/data/Nora-05.png",
+      "sha": "cbe9d1215b1f0f507b75a7ef4f141490a3650a14dac79b2ba9b2888d24218ad6"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/splitG/02-GS-d0q1/data/Nora-05.png",
+      "sha": "da9543f79c8023f8d730e8f0aa01635e1a4f3d058eeb8484eba2e786ddc6a8a3"
+    },
+    "note": "玻璃拆分对照。按五次 A 的范围，共七张超界 2,871 点。本张超界 0 点。这里对照首拍 A，右图与另一拍 A 相同，不能把原版波动算成回归。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/images/b221/splitG.csv",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": 32,
+    "peak": 3,
+    "place": "Nora 05",
+    "related": [
+      308
+    ]
+  },
+  {
+    "id": "303",
+    "family": "历史裁剪与玻璃",
+    "source": "221 GS",
+    "serial": 211,
+    "layer": "手机截图",
+    "left": "A 首拍",
+    "right": "GS",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/nora01b/01-A-d1q1/data/Nora-01.png",
+      "sha": "881a08dfc832eda4eaced771128080209cb20f0b2fa8ad237b7fffdc4deaff0f"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/splitG/01-GS-d1q1/data/Nora-01.png",
+      "sha": "881a08dfc832eda4eaced771128080209cb20f0b2fa8ad237b7fffdc4deaff0f"
+    },
+    "note": "玻璃拆分对照。按五次 A 的范围，共七张超界 2,871 点。本张超界 0 点。黄昏独立判读。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/images/b221/splitG.csv",
+    "kind": "路线",
+    "period": "黄昏",
+    "expect": 0,
+    "peak": 0,
+    "place": "Nora 01",
+    "related": []
+  },
+  {
+    "id": "304",
+    "family": "历史裁剪与玻璃",
+    "source": "221 GS",
+    "serial": 325,
+    "layer": "手机截图",
+    "left": "A 首拍",
+    "right": "GS",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/nora01b/01-A-d1q1/data/Nora-02.png",
+      "sha": "27e7de11a0a59f8be72cacb3740ac0ae3584907160c79e5934e3a2aa8420aa3b"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/splitG/01-GS-d1q1/data/Nora-02.png",
+      "sha": "1f233cf2a70bc458d76e164dd682f196bbe9f3a3f386f3d8e95444f185582701"
+    },
+    "note": "玻璃拆分对照。按五次 A 的范围，共七张超界 2,871 点。本张超界 36 点。黄昏独立判读。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/images/b221/splitG.csv",
+    "kind": "路线",
+    "period": "黄昏",
+    "expect": 36,
+    "peak": 4,
+    "place": "Nora 02",
+    "related": []
+  },
+  {
+    "id": "305",
+    "family": "历史裁剪与玻璃",
+    "source": "221 GS",
+    "serial": 490,
+    "layer": "手机截图",
+    "left": "A 首拍",
+    "right": "GS",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/nora01b/01-A-d1q1/data/Nora-03.png",
+      "sha": "d945f0cc002a451496d070edde2c548701717f5ed53f5b4951da47e755048a2a"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/splitG/01-GS-d1q1/data/Nora-03.png",
+      "sha": "27b80fcfa6aef25430b3b4fe3114659104d21237c71ff3642a100d38e560bf25"
+    },
+    "note": "玻璃拆分对照。按五次 A 的范围，共七张超界 2,871 点。本张超界 237 点。黄昏独立判读。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/images/b221/splitG.csv",
+    "kind": "路线",
+    "period": "黄昏",
+    "expect": 237,
+    "peak": 17,
+    "place": "Nora 03",
+    "related": []
+  },
+  {
+    "id": "306",
+    "family": "历史裁剪与玻璃",
+    "source": "221 GS",
+    "serial": 565,
+    "layer": "手机截图",
+    "left": "A 首拍",
+    "right": "GS",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/nora01b/01-A-d1q1/data/Nora-04.png",
+      "sha": "e59088011709e2e799b047c4fac45b988fcbf1aaee2169057c0c51efbaf82125"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/splitG/01-GS-d1q1/data/Nora-04.png",
+      "sha": "a3a4426c18c361456f3a2f8e856d5c4f4f59fd89e70b7fbeb458a66072f5cc92"
+    },
+    "note": "玻璃拆分对照。按五次 A 的范围，共七张超界 2,871 点。本张超界 531 点。黄昏独立判读。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/images/b221/splitG.csv",
+    "kind": "路线",
+    "period": "黄昏",
+    "expect": 531,
+    "peak": 23,
+    "place": "Nora 04",
+    "related": []
+  },
+  {
+    "id": "307",
+    "family": "历史裁剪与玻璃",
+    "source": "221 GS",
+    "serial": 610,
+    "layer": "手机截图",
+    "left": "A 首拍",
+    "right": "GS",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/nora01b/01-A-d1q1/data/Nora-05.png",
+      "sha": "2001bcac9eca377f756c83ca9b8cdf690dad996aa7b32af37ffc671428ddd5a1"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/splitG/01-GS-d1q1/data/Nora-05.png",
+      "sha": "fada431f044df51fc1097c897174eebb30c7036eaf600aacc39f3ead9dccb381"
+    },
+    "note": "玻璃拆分对照。按五次 A 的范围，共七张超界 2,871 点。本张超界 0 点。这里对照首拍 A，右图与另一拍 A 相同，不能把原版波动算成回归。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/images/b221/splitG.csv",
+    "kind": "自身波动",
+    "period": "黄昏",
+    "expect": 66,
+    "peak": 3,
+    "place": "Nora 05",
+    "related": [
+      309
+    ]
+  },
+  {
+    "id": "308",
+    "family": "历史裁剪与玻璃",
+    "source": "221 A 重拍",
+    "serial": 610,
+    "layer": "手机截图",
+    "left": "A 第 1 拍",
+    "right": "A 第 2 拍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/nora01b/02-A-d0q1/data/Nora-05.png",
+      "sha": "cbe9d1215b1f0f507b75a7ef4f141490a3650a14dac79b2ba9b2888d24218ad6"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/nora02/01-A-d0q1/data/Nora-05.png",
+      "sha": "da9543f79c8023f8d730e8f0aa01635e1a4f3d058eeb8484eba2e786ddc6a8a3"
+    },
+    "note": "同一时段的五拍原版出现两种结果。波动集中在越顶机位，右图也与该时段的 GS 截图一致。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/images/b221/splitG.csv",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": 32,
+    "peak": 3,
+    "place": "Nora 05",
+    "related": [
+      302
+    ]
+  },
+  {
+    "id": "309",
+    "family": "历史裁剪与玻璃",
+    "source": "221 A 重拍",
+    "serial": 610,
+    "layer": "手机截图",
+    "left": "A 第 1 拍",
+    "right": "A 第 3 拍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/nora01b/01-A-d1q1/data/Nora-05.png",
+      "sha": "2001bcac9eca377f756c83ca9b8cdf690dad996aa7b32af37ffc671428ddd5a1"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/frames/b221/images/nora03/01-A-d1q1/data/Nora-05.png",
+      "sha": "fada431f044df51fc1097c897174eebb30c7036eaf600aacc39f3ead9dccb381"
+    },
+    "note": "同一时段的五拍原版出现两种结果。波动集中在越顶机位，右图也与该时段的 GS 截图一致。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/images/b221/splitG.csv",
+    "kind": "自身波动",
+    "period": "黄昏",
+    "expect": 66,
+    "peak": 3,
+    "place": "Nora 05",
+    "related": [
+      307
+    ]
+  },
+  {
+    "id": "310",
+    "family": "历史探针对照",
+    "source": "223 S 无探针",
+    "serial": 610,
+    "layer": "手机截图",
+    "left": "A",
+    "right": "S 无探针",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/runs/223/11-nora-01-A/data/Nora-05.png",
+      "sha": "da9543f79c8023f8d730e8f0aa01635e1a4f3d058eeb8484eba2e786ddc6a8a3"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/runs/223/12-nora-01-S/data/Nora-05.png",
+      "sha": "cbe9d1215b1f0f507b75a7ef4f141490a3650a14dac79b2ba9b2888d24218ad6"
+    },
+    "note": "实时流送的两个版本差 32 点，后续对照没有稳定复现。不能指认太阳查表造成。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/results/blind-key.csv",
+    "kind": "流送差异",
+    "period": "白天",
+    "expect": 32,
+    "peak": 3,
+    "place": "Nora-05 高楼越顶",
+    "related": [
+      311
+    ]
+  },
+  {
+    "id": "311",
+    "family": "历史探针对照",
+    "source": "225 S 无探针",
+    "serial": 610,
+    "layer": "手机截图",
+    "left": "A",
+    "right": "S 无探针",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/runs/225/photo10live-A/data/Nora-05.png",
+      "sha": "da9543f79c8023f8d730e8f0aa01635e1a4f3d058eeb8484eba2e786ddc6a8a3"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/runs/225/photo10live-S/data/Nora-05.png",
+      "sha": "da9543f79c8023f8d730e8f0aa01635e1a4f3d058eeb8484eba2e786ddc6a8a3"
+    },
+    "note": "另一次实时流送在越顶机位同图。跨包回看，不能用这张覆盖之前的记录。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/results/blind-key.csv",
+    "kind": "同图对照",
+    "period": "白天",
+    "expect": 0,
+    "peak": 0,
+    "place": "Nora-05 高楼越顶",
+    "related": [
+      310
+    ]
+  },
+  {
+    "id": "312",
+    "family": "历史探针对照",
+    "source": "225 S 无探针",
+    "serial": 5,
+    "layer": "手机截图",
+    "left": "A",
+    "right": "S 无探针",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/runs/225/05-base-day/data/05.png",
+      "sha": "2a7e5f9219885f4b21a04edfaccc4845a05f703a21a0f993e9883ea6f0173b24"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/runs/225/06-solar-day/data/05.png",
+      "sha": "2a7e5f9219885f4b21a04edfaccc4845a05f703a21a0f993e9883ea6f0173b24"
+    },
+    "note": "不带探针的 S 版。28 个固定机位均与 A 同图，首轮四种条件的实飞都变慢，因此搁置。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/results/blind-key.csv",
+    "kind": "同图对照",
+    "period": "白天",
+    "expect": 0,
+    "peak": 0,
+    "place": "北城回航",
+    "related": [
+      313
+    ]
+  },
+  {
+    "id": "313",
+    "family": "历史探针对照",
+    "source": "225 P 诊断",
+    "serial": 5,
+    "layer": "手机截图",
+    "left": "A",
+    "right": "P 探针",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/runs/225/05-base-day/data/05.png",
+      "sha": "2a7e5f9219885f4b21a04edfaccc4845a05f703a21a0f993e9883ea6f0173b24"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/runs/225/01-proof-day/data/05.png",
+      "sha": "c185ce818338f7ad660884543d696d895b215c6094b088c8f00002fec6c71b2f"
+    },
+    "note": "这是写入诊断数据的 P 版，与普通路线不同。请同时看相同机位、不带探针的 S 版本。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/results/blind-key.csv",
+    "kind": "探针干扰",
+    "period": "白天",
+    "expect": 540775,
+    "peak": 179,
+    "place": "北城回航",
+    "related": [
+      312
+    ]
+  },
+  {
+    "id": "314",
+    "family": "历史探针对照",
+    "source": "225 S 无探针",
+    "serial": 5,
+    "layer": "手机截图",
+    "left": "A",
+    "right": "S 无探针",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/runs/225/08-base-dusk/data/19.png",
+      "sha": "84a488de556620c367dd019de6aadb2ca83e3e49b1349da86810765fdd09b5ef"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/runs/225/07-solar-dusk/data/19.png",
+      "sha": "84a488de556620c367dd019de6aadb2ca83e3e49b1349da86810765fdd09b5ef"
+    },
+    "note": "不带探针的 S 版。28 个固定机位均与 A 同图，首轮四种条件的实飞都变慢，因此搁置。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/results/blind-key.csv",
+    "kind": "同图对照",
+    "period": "黄昏",
+    "expect": 0,
+    "peak": 0,
+    "place": "北城回航",
+    "related": [
+      315
+    ]
+  },
+  {
+    "id": "315",
+    "family": "历史探针对照",
+    "source": "225 P 诊断",
+    "serial": 5,
+    "layer": "手机截图",
+    "left": "A",
+    "right": "P 探针",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/runs/225/08-base-dusk/data/19.png",
+      "sha": "84a488de556620c367dd019de6aadb2ca83e3e49b1349da86810765fdd09b5ef"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/runs/225/02-proof-dusk/data/19.png",
+      "sha": "5dac12728d35a62a47c8de88a21fb49047d6ae4eb263131edd3dd309b255325c"
+    },
+    "note": "这是写入诊断数据的 P 版，与普通路线不同。请同时看相同机位、不带探针的 S 版本。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/results/blind-key.csv",
+    "kind": "探针干扰",
+    "period": "黄昏",
+    "expect": 320543,
+    "peak": 202,
+    "place": "北城回航",
+    "related": [
+      314
+    ]
+  },
+  {
+    "id": "316",
+    "family": "历史探针对照",
+    "source": "225 P 诊断",
+    "serial": 6,
+    "layer": "手机截图",
+    "left": "A",
+    "right": "P 探针",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/runs/225/05-base-day/data/06.png",
+      "sha": "6a0150829f87feb67bc5dfbfdf41d5d6a8948efd2db88ed6c55fcbc19e0b7041"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/runs/225/01-proof-day/data/06.png",
+      "sha": "ca619af522799a0500f2b88018cd48b579b7dce51289077423b55f13327b1c37"
+    },
+    "note": "写入诊断数据的 P 版与 A 不同。317 在相同机位禁写计数，仍得到与这里相同的右图。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/results/blind-key.csv",
+    "kind": "探针干扰",
+    "period": "白天",
+    "expect": 216008,
+    "peak": 152,
+    "place": "低密度住宅",
+    "related": [
+      317
+    ]
+  },
+  {
+    "id": "317",
+    "family": "历史探针对照",
+    "source": "225 I 诊断",
+    "serial": 6,
+    "layer": "手机截图",
+    "left": "A",
+    "right": "I 禁写计数",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/runs/225/05-base-day/data/06.png",
+      "sha": "6a0150829f87feb67bc5dfbfdf41d5d6a8948efd2db88ed6c55fcbc19e0b7041"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/runs/225/12-inert-day/data/06.png",
+      "sha": "ca619af522799a0500f2b88018cd48b579b7dce51289077423b55f13327b1c37"
+    },
+    "note": "保留诊断库和查表，禁止写计数。启动记录为 flags=1、control=2。右图与 316 的 P 图相同，无法将这些变化指认为正式查表误差。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/results/blind-key.csv",
+    "kind": "探针干扰",
+    "period": "白天",
+    "expect": 216008,
+    "peak": 152,
+    "place": "低密度住宅",
+    "related": [
+      316
+    ]
+  },
+  {
+    "id": "318",
+    "family": "分段与入口",
+    "source": "D3 单断点",
+    "serial": 490,
+    "layer": "定点读回",
+    "left": "F 不切段",
+    "right": "单断点",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/d3cut01-f1/490-0001.bgra",
+      "sha": "8d06b9f5ae2b26afc0d866e37ba0a78d080c38ad2a6c11e2e3205d0275a2a5e5"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/d3cut01-split/490-0001.bgra",
+      "sha": "e3778937e79e888f7608174ed83a97d5ad0bd9b8dc305f993554f0cdec491ecc"
+    },
+    "note": "只切第 7 页一次，面数和顺序保留。三种缓冲位置各两读，六次与同一切段图逐字节相同。对未切段的 F 都差 614 点。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/D3/r4/report.md",
+    "kind": "路线",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      3,
+      318,
+      322
+    ]
+  },
+  {
+    "id": "319",
+    "family": "分段与入口",
+    "source": "D3 原缓冲 O",
+    "serial": 490,
+    "layer": "定点读回",
+    "left": "F 不切段",
+    "right": "原缓冲 O",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/d3cut01-f1/490-0001.bgra",
+      "sha": "8d06b9f5ae2b26afc0d866e37ba0a78d080c38ad2a6c11e2e3205d0275a2a5e5"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/d3reloc01/490-0001.bgra",
+      "sha": "e3778937e79e888f7608174ed83a97d5ad0bd9b8dc305f993554f0cdec491ecc"
+    },
+    "note": "只切第 7 页一次，面数和顺序保留。三种缓冲位置各两读，六次与同一切段图逐字节相同。对未切段的 F 都差 614 点。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/D3/r4/report.md",
+    "kind": "路线",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      3,
+      318,
+      322
+    ]
+  },
+  {
+    "id": "320",
+    "family": "分段与入口",
+    "source": "D3 同偏移 S",
+    "serial": 490,
+    "layer": "定点读回",
+    "left": "F 不切段",
+    "right": "同偏移 S",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/d3cut01-f1/490-0001.bgra",
+      "sha": "8d06b9f5ae2b26afc0d866e37ba0a78d080c38ad2a6c11e2e3205d0275a2a5e5"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/d3reloc01/490-0002.bgra",
+      "sha": "e3778937e79e888f7608174ed83a97d5ad0bd9b8dc305f993554f0cdec491ecc"
+    },
+    "note": "只切第 7 页一次，面数和顺序保留。三种缓冲位置各两读，六次与同一切段图逐字节相同。对未切段的 F 都差 614 点。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/D3/r4/report.md",
+    "kind": "路线",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      3,
+      318,
+      322
+    ]
+  },
+  {
+    "id": "321",
+    "family": "分段与入口",
+    "source": "D3 零偏移 Z",
+    "serial": 490,
+    "layer": "定点读回",
+    "left": "F 不切段",
+    "right": "零偏移 Z",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/d3cut01-f1/490-0001.bgra",
+      "sha": "8d06b9f5ae2b26afc0d866e37ba0a78d080c38ad2a6c11e2e3205d0275a2a5e5"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/d3reloc01/490-0003.bgra",
+      "sha": "e3778937e79e888f7608174ed83a97d5ad0bd9b8dc305f993554f0cdec491ecc"
+    },
+    "note": "只切第 7 页一次，面数和顺序保留。三种缓冲位置各两读，六次与同一切段图逐字节相同。对未切段的 F 都差 614 点。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/D3/r4/report.md",
+    "kind": "路线",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      3,
+      318,
+      322
+    ]
+  },
+  {
+    "id": "322",
+    "family": "分段与入口",
+    "source": "D3 F 复画",
+    "serial": 490,
+    "layer": "定点读回",
+    "left": "F 不切段",
+    "right": "F 复画",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/d3cut01-f1/490-0001.bgra",
+      "sha": "8d06b9f5ae2b26afc0d866e37ba0a78d080c38ad2a6c11e2e3205d0275a2a5e5"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/d3cut01-f2/490-0001.bgra",
+      "sha": "8d06b9f5ae2b26afc0d866e37ba0a78d080c38ad2a6c11e2e3205d0275a2a5e5"
+    },
+    "note": "相邻两次未切段 F 同图，保留参照。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/D3/r4/report.md",
+    "kind": "同图对照",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      3,
+      318,
+      322
+    ]
+  },
+  {
+    "id": "323",
+    "family": "分段与入口",
+    "source": "P1B · FC(true)",
+    "serial": 211,
+    "layer": "定点读回",
+    "left": "F",
+    "right": "函数常量 true",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/r3a-f/211-0001.bgra",
+      "sha": "315b43bf204f4768f2bb02291fb6c813068b3517c3055945355c2a68e52e774e"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/r3a-fc/211-0001.bgra",
+      "sha": "584f5627a86a19fbe8d6fd26ff614b927b02395ae8a1e1f00ff01f3a51b4ced1"
+    },
+    "note": "没有删除着色逻辑。四批都在三个机位重复 6、1、1 个差点，最大只差 2 级。停用是因为重复不一致，尚无可见劣化的证据。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "路线",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      326,
+      327
+    ]
+  },
+  {
+    "id": "324",
+    "family": "分段与入口",
+    "source": "P1B · FC(true)",
+    "serial": 325,
+    "layer": "定点读回",
+    "left": "F",
+    "right": "函数常量 true",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/r3a-f/325-0001.bgra",
+      "sha": "d2f84732255086bec6304b423a7b7c70b2615c58d63ec82779b195dc5179852e"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/r3a-fc/325-0001.bgra",
+      "sha": "da0e0cf858c81d2610f618818e2922178c640751c1ad6f3c3c73ca7eb95174de"
+    },
+    "note": "没有删除着色逻辑。四批都在三个机位重复 6、1、1 个差点，最大只差 2 级。停用是因为重复不一致，尚无可见劣化的证据。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "路线",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      326,
+      327
+    ]
+  },
+  {
+    "id": "325",
+    "family": "分段与入口",
+    "source": "P1B · FC(true)",
+    "serial": 565,
+    "layer": "定点读回",
+    "left": "F",
+    "right": "函数常量 true",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/r3a-f/565-0001.bgra",
+      "sha": "e88de706cae7349129a5f7c91a70ae9927c633bf9e63fa1c3eecddc714c2cc24"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/r3a-fc/565-0001.bgra",
+      "sha": "e3db1e48de0bb325b35b3037183158cdc8e4d0c4d8a626ec75875730192eb618"
+    },
+    "note": "没有删除着色逻辑。四批都在三个机位重复 6、1、1 个差点，最大只差 2 级。停用是因为重复不一致，尚无可见劣化的证据。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "路线",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      326,
+      327
+    ]
+  },
+  {
+    "id": "326",
+    "family": "分段与入口",
+    "source": "P1 对照",
+    "serial": 211,
+    "layer": "定点读回",
+    "left": "F",
+    "right": "字面 true",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/r3a-f/211-0001.bgra",
+      "sha": "315b43bf204f4768f2bb02291fb6c813068b3517c3055945355c2a68e52e774e"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/r3a-true/211-0001.bgra",
+      "sha": "315b43bf204f4768f2bb02291fb6c813068b3517c3055945355c2a68e52e774e"
+    },
+    "note": "本臂四批共 20 对均与 F 同图。请与相同机位的函数常量版本对照。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "同图对照",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      323
+    ]
+  },
+  {
+    "id": "327",
+    "family": "分段与入口",
+    "source": "P1 对照",
+    "serial": 211,
+    "layer": "定点读回",
+    "left": "F",
+    "right": "复制入口",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/r3a-f/211-0001.bgra",
+      "sha": "315b43bf204f4768f2bb02291fb6c813068b3517c3055945355c2a68e52e774e"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/r3a-copy/211-0001.bgra",
+      "sha": "315b43bf204f4768f2bb02291fb6c813068b3517c3055945355c2a68e52e774e"
+    },
+    "note": "本臂四批共 20 对均与 F 同图。请与相同机位的函数常量版本对照。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "同图对照",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      323
+    ]
+  },
+  {
+    "id": "328",
+    "family": "分段与入口",
+    "source": "玻璃 COPY",
+    "serial": 565,
+    "layer": "定点读回",
+    "left": "F",
+    "right": "COPY",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/gl3d-f/565-0001.bgra",
+      "sha": "e88de706cae7349129a5f7c91a70ae9927c633bf9e63fa1c3eecddc714c2cc24"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/gl3d-copy/565-0001.bgra",
+      "sha": "f1e6430b3edd85f40c922b3545f042fa7820cb6694b5b7fd8a9f515965f2e102"
+    },
+    "note": "复制入口对 F 的 30 对中，只有这 1 对出现 1 点蓝通道变化。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "基线检查",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      328,
+      329
+    ]
+  },
+  {
+    "id": "329",
+    "family": "分段与入口",
+    "source": "玻璃 HLP",
+    "serial": 565,
+    "layer": "定点读回",
+    "left": "F",
+    "right": "HLP",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/gl3d-f/565-0001.bgra",
+      "sha": "e88de706cae7349129a5f7c91a70ae9927c633bf9e63fa1c3eecddc714c2cc24"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/gl3d-hlp/565-0001.bgra",
+      "sha": "e88de706cae7349129a5f7c91a70ae9927c633bf9e63fa1c3eecddc714c2cc24"
+    },
+    "note": "HLP 与 F 配对 30 次均同图。暂停的依据是空改对照与同一 F 不稳定，无法可靠归因。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "同图对照",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      328,
+      329
+    ]
+  },
+  {
+    "id": "330",
+    "family": "延迟着色",
+    "source": "X2 · 24 B",
+    "serial": 325,
+    "layer": "128 × 96 小样",
+    "left": "直接输出",
+    "right": "X2 · 24 B",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x2-check-01/00-f.raw",
+      "sha": "eacaccdb345ae16026ced14fee1845ff3536c97c2cd467b14b030e70ff671307"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x2-check-01/02-x24.raw",
+      "sha": "91a9bcdd82e1a079914c741430795d15eb1d0f1e12044d8669e4f97adf06e3e5"
+    },
+    "note": "压缩存储的代理场景。136 个差点只占这块小样，不能换算为整机游戏差点。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "代理小样",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "局部代理",
+    "related": [
+      330,
+      331,
+      332,
+      333
+    ]
+  },
+  {
+    "id": "331",
+    "family": "延迟着色",
+    "source": "X2 · 60 B",
+    "serial": 325,
+    "layer": "128 × 96 小样",
+    "left": "直接输出",
+    "right": "X2 · 60 B",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x2-check-01/00-f.raw",
+      "sha": "eacaccdb345ae16026ced14fee1845ff3536c97c2cd467b14b030e70ff671307"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x2-check-01/01-x60.raw",
+      "sha": "eacaccdb345ae16026ced14fee1845ff3536c97c2cd467b14b030e70ff671307"
+    },
+    "note": "保留更多属性后，小样同图。完整场景还要单独看第 550 帧。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "代理小样",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "局部代理",
+    "related": [
+      330,
+      331,
+      332,
+      333
+    ]
+  },
+  {
+    "id": "332",
+    "family": "延迟着色",
+    "source": "X3 · 队列",
+    "serial": 325,
+    "layer": "128 × 96 小样",
+    "left": "直接输出",
+    "right": "X3 · 队列",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x3r2-01/direct_rgba.raw",
+      "sha": "00acbdc4a045dc583e9a2e968a2167767e47f68c5395115ed95ad86c07debb0b"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x3r2-01/x3_noop_rgba.raw",
+      "sha": "00acbdc4a045dc583e9a2e968a2167767e47f68c5395115ed95ad86c07debb0b"
+    },
+    "note": "分桶重排与直接输出的代理颜色相同。16 个小型负载测试未显示稳定收益，不能据此判断完整着色器画质。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "代理小样",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "局部代理",
+    "related": [
+      330,
+      331,
+      332,
+      333
+    ]
+  },
+  {
+    "id": "333",
+    "family": "延迟着色",
+    "source": "X2 · 60 B 首次",
+    "serial": 550,
+    "layer": "main",
+    "left": "直接 F",
+    "right": "片上延迟 D",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/xmotion01-F1/main/550-0000.bgra",
+      "sha": "8190eb3b8953f5fa0f96402caa77458aca9373a3e7e20f63957b4685a9d47d4c"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/xmotion01-D/main/550-0000.bgra",
+      "sha": "8eeb6b86ee72a78b9ad028d8aae2ac580e134cff4b5df19f8683f42c7f11232f"
+    },
+    "note": "首次 123 帧中，只有 550 帧出现变化。三次 F 一致。两次单帧和一次同轨重试都未复现，保留首次反例。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "路线",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      334
+    ]
+  },
+  {
+    "id": "334",
+    "family": "延迟着色",
+    "source": "X2 · 60 B 首次",
+    "serial": 550,
+    "layer": "post",
+    "left": "直接 F",
+    "right": "片上延迟 D",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/xmotion01-F1/550-0000.bgra",
+      "sha": "f3b205ebf37f9b0507c295040e5a375c9f4fb884100fb26dd4c958c058898c47"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/xmotion01-D/550-0000.bgra",
+      "sha": "2ace4be28578a501a767d136f2fb33dd854ccc8be2b466a105c6c37f7ebf61fc"
+    },
+    "note": "首次 123 帧中，只有 550 帧出现变化。三次 F 一致。两次单帧和一次同轨重试都未复现，保留首次反例。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "路线",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      333
+    ]
+  },
+  {
+    "id": "335",
+    "family": "延迟着色",
+    "source": "X2 · 60 B 单帧 A",
+    "serial": 550,
+    "layer": "main",
+    "left": "直接 F",
+    "right": "片上延迟 D",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550a-F1/main/550-0000.bgra",
+      "sha": "8190eb3b8953f5fa0f96402caa77458aca9373a3e7e20f63957b4685a9d47d4c"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550a-D/main/550-0000.bgra",
+      "sha": "8190eb3b8953f5fa0f96402caa77458aca9373a3e7e20f63957b4685a9d47d4c"
+    },
+    "note": "首次 123 帧中，只有 550 帧出现变化。三次 F 一致。两次单帧和一次同轨重试都未复现，保留首次反例。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "未复现",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      336
+    ]
+  },
+  {
+    "id": "336",
+    "family": "延迟着色",
+    "source": "X2 · 60 B 单帧 A",
+    "serial": 550,
+    "layer": "post",
+    "left": "直接 F",
+    "right": "片上延迟 D",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550a-F1/550-0000.bgra",
+      "sha": "f3b205ebf37f9b0507c295040e5a375c9f4fb884100fb26dd4c958c058898c47"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550a-D/550-0000.bgra",
+      "sha": "f3b205ebf37f9b0507c295040e5a375c9f4fb884100fb26dd4c958c058898c47"
+    },
+    "note": "首次 123 帧中，只有 550 帧出现变化。三次 F 一致。两次单帧和一次同轨重试都未复现，保留首次反例。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "未复现",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      335
+    ]
+  },
+  {
+    "id": "337",
+    "family": "延迟着色",
+    "source": "X2 · 60 B 单帧 B",
+    "serial": 550,
+    "layer": "main",
+    "left": "直接 F",
+    "right": "片上延迟 D",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550b-F1/main/550-0000.bgra",
+      "sha": "8190eb3b8953f5fa0f96402caa77458aca9373a3e7e20f63957b4685a9d47d4c"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550b-D/main/550-0000.bgra",
+      "sha": "8190eb3b8953f5fa0f96402caa77458aca9373a3e7e20f63957b4685a9d47d4c"
+    },
+    "note": "首次 123 帧中，只有 550 帧出现变化。三次 F 一致。两次单帧和一次同轨重试都未复现，保留首次反例。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "未复现",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      338
+    ]
+  },
+  {
+    "id": "338",
+    "family": "延迟着色",
+    "source": "X2 · 60 B 单帧 B",
+    "serial": 550,
+    "layer": "post",
+    "left": "直接 F",
+    "right": "片上延迟 D",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550b-F1/550-0000.bgra",
+      "sha": "f3b205ebf37f9b0507c295040e5a375c9f4fb884100fb26dd4c958c058898c47"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550b-D/550-0000.bgra",
+      "sha": "f3b205ebf37f9b0507c295040e5a375c9f4fb884100fb26dd4c958c058898c47"
+    },
+    "note": "首次 123 帧中，只有 550 帧出现变化。三次 F 一致。两次单帧和一次同轨重试都未复现，保留首次反例。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "未复现",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      337
+    ]
+  },
+  {
+    "id": "339",
+    "family": "延迟着色",
+    "source": "X2 · 60 B 同轨",
+    "serial": 550,
+    "layer": "main",
+    "left": "直接 F",
+    "right": "片上延迟 D",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550c-F1/main/550-0000.bgra",
+      "sha": "8190eb3b8953f5fa0f96402caa77458aca9373a3e7e20f63957b4685a9d47d4c"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550c-D/main/550-0000.bgra",
+      "sha": "8190eb3b8953f5fa0f96402caa77458aca9373a3e7e20f63957b4685a9d47d4c"
+    },
+    "note": "首次 123 帧中，只有 550 帧出现变化。三次 F 一致。两次单帧和一次同轨重试都未复现，保留首次反例。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "未复现",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      340
+    ]
+  },
+  {
+    "id": "340",
+    "family": "延迟着色",
+    "source": "X2 · 60 B 同轨",
+    "serial": 550,
+    "layer": "post",
+    "left": "直接 F",
+    "right": "片上延迟 D",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550c-F1/550-0000.bgra",
+      "sha": "f3b205ebf37f9b0507c295040e5a375c9f4fb884100fb26dd4c958c058898c47"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550c-D/550-0000.bgra",
+      "sha": "f3b205ebf37f9b0507c295040e5a375c9f4fb884100fb26dd4c958c058898c47"
+    },
+    "note": "首次 123 帧中，只有 550 帧出现变化。三次 F 一致。两次单帧和一次同轨重试都未复现，保留首次反例。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "未复现",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      339
+    ]
+  },
+  {
+    "id": "341",
+    "family": "延迟着色",
+    "source": "X2 · 60 B 同轨",
+    "serial": 314,
+    "layer": "main",
+    "left": "末次 F",
+    "right": "片上延迟 D",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550c-F2/main/314-0000.bgra",
+      "sha": "6a5dafef1a61bb05b6fbbf47babc1f112876e666430599b28622184d386d76a4"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550c-D/main/314-0000.bgra",
+      "sha": "c34255a50e32ce7e5f5af16237aaf6a01975ce48bbff77a02d1979f348acbf06"
+    },
+    "note": "第 550 帧没再出现相同变化，但另两个位置与同组末次 F 有差。仅说明这批画面不完全一致。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "路线",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      342
+    ]
+  },
+  {
+    "id": "342",
+    "family": "延迟着色",
+    "source": "X2 · 60 B 同轨",
+    "serial": 314,
+    "layer": "post",
+    "left": "末次 F",
+    "right": "片上延迟 D",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550c-F2/314-0000.bgra",
+      "sha": "0a9840a825cdbd761bf55fd9036e35465f8ccfd611be688d29e42f6b66724ca0"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550c-D/314-0000.bgra",
+      "sha": "4a335e329f924a0e3ae58909bb3b3305a7e5a20f99a0cb311f62193e62436e00"
+    },
+    "note": "第 550 帧没再出现相同变化，但另两个位置与同组末次 F 有差。仅说明这批画面不完全一致。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "路线",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      341
+    ]
+  },
+  {
+    "id": "343",
+    "family": "延迟着色",
+    "source": "X2 · 60 B 同轨",
+    "serial": 534,
+    "layer": "main",
+    "left": "末次 F",
+    "right": "片上延迟 D",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550c-F2/main/534-0000.bgra",
+      "sha": "71a84732956c42f3510896d5404694f40b60bb204bfc5a9d914f8216fe98f5f6"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550c-D/main/534-0000.bgra",
+      "sha": "dc8f42ff0d4249cce6e031474acdd40ff1af9f06588f6ec055757c83eceb5133"
+    },
+    "note": "第 550 帧没再出现相同变化，但另两个位置与同组末次 F 有差。仅说明这批画面不完全一致。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "路线",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      344
+    ]
+  },
+  {
+    "id": "344",
+    "family": "延迟着色",
+    "source": "X2 · 60 B 同轨",
+    "serial": 534,
+    "layer": "post",
+    "left": "末次 F",
+    "right": "片上延迟 D",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550c-F2/534-0000.bgra",
+      "sha": "bf8f4f46c6295d83ae0b8ebc1e3d0236477310e948d94f2c5e7b9a2bf4c88e9e"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550c-D/534-0000.bgra",
+      "sha": "a6be230f3830904bd2a8abe5d6da7ca2bcd50a8f7a4973e1d77d7efe09862cee"
+    },
+    "note": "第 550 帧没再出现相同变化，但另两个位置与同组末次 F 有差。仅说明这批画面不完全一致。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "路线",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      343
+    ]
+  },
+  {
+    "id": "345",
+    "family": "延迟着色",
+    "source": "X2 · F 自比",
+    "serial": 523,
+    "layer": "main",
+    "left": "首趟 F",
+    "right": "末趟 F",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550c-F1/main/523-0000.bgra",
+      "sha": "4c4cead7a7340c0be10c2466c4d5f058d243e16621014d9f8f18267a6f52298c"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550c-F2/main/523-0000.bgra",
+      "sha": "8bfd62ff25fcccd6015033c63b649a2e1c5e8f758fe744ecd70cd3ce111616e2"
+    },
+    "note": "同轨两次原 F 也有变化。这一处不能归因给延迟着色。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      346
+    ]
+  },
+  {
+    "id": "346",
+    "family": "延迟着色",
+    "source": "X2 · F 自比",
+    "serial": 523,
+    "layer": "post",
+    "left": "首趟 F",
+    "right": "末趟 F",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550c-F1/523-0000.bgra",
+      "sha": "3c7263dd05f2b2f0d034dfe5a18069e349a3053c9d5bb6725088590ad6e0d9c5"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550c-F2/523-0000.bgra",
+      "sha": "ec7b24de5b566f7b60453355e28ce2e2f31e6d2da76ab943a413d9591b4d2332"
+    },
+    "note": "同轨两次原 F 也有变化。这一处不能归因给延迟着色。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      345
+    ]
+  },
+  {
+    "id": "347",
+    "family": "延迟着色",
+    "source": "X2 · F 自比",
+    "serial": 530,
+    "layer": "main",
+    "left": "首趟 F",
+    "right": "末趟 F",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550c-F1/main/530-0000.bgra",
+      "sha": "d5f673fc2a840392afa8ef40de5da4e962f5a9d12014dd0297931e803750f185"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550c-F2/main/530-0000.bgra",
+      "sha": "99b56897323bac8a0a2b4836f42714cc7b64d7645b282958721d7053e6829771"
+    },
+    "note": "同轨两次原 F 也有变化。这一处不能归因给延迟着色。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      348
+    ]
+  },
+  {
+    "id": "348",
+    "family": "延迟着色",
+    "source": "X2 · F 自比",
+    "serial": 530,
+    "layer": "post",
+    "left": "首趟 F",
+    "right": "末趟 F",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550c-F1/530-0000.bgra",
+      "sha": "3185adf677c0fe5cfdfb7392e6320c78ef5f75d5dccda225c2f4d6fd1799ff42"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/x550c-F2/530-0000.bgra",
+      "sha": "c66fd4c1f6fa6813d382acc4bf2ff4fd15ec3d0d595bdee484ff5995a470f3d3"
+    },
+    "note": "同轨两次原 F 也有变化。这一处不能归因给延迟着色。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round3-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      347
+    ]
+  },
+  {
+    "id": "349",
+    "family": "旧 F 重复",
+    "source": "F · 连续轨迹",
+    "serial": 314,
+    "layer": "main",
+    "left": "第 1 趟 F",
+    "right": "第 3 趟 F",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/stage1-a/main/314-0000.bgra",
+      "sha": "6a5dafef1a61bb05b6fbbf47babc1f112876e666430599b28622184d386d76a4"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/stage1-c/main/314-0000.bgra",
+      "sha": "186af4f90285bfc3976d935544bca86d142359381a36d3d0c7472eb55bee5fc1"
+    },
+    "note": "相同着色代码沿同一航线重复。主色已有少量变化，单看后处理无法解释来源。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/analysis/stage1/comparisons.csv",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      350
+    ]
+  },
+  {
+    "id": "350",
+    "family": "旧 F 重复",
+    "source": "F · 连续轨迹",
+    "serial": 314,
+    "layer": "post",
+    "left": "第 1 趟 F",
+    "right": "第 3 趟 F",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/stage1-a/314-0000.bgra",
+      "sha": "0a9840a825cdbd761bf55fd9036e35465f8ccfd611be688d29e42f6b66724ca0"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/stage1-c/314-0000.bgra",
+      "sha": "bac4a48fb3adaacddaa3aebb691990774eec7be8672c0de5dce89b06a0a24982"
+    },
+    "note": "相同着色代码沿同一航线重复。主色已有少量变化，单看后处理无法解释来源。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/analysis/stage1/comparisons.csv",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      349
+    ]
+  },
+  {
+    "id": "351",
+    "family": "旧 F 重复",
+    "source": "F · 连续轨迹",
+    "serial": 322,
+    "layer": "main",
+    "left": "第 1 趟 F",
+    "right": "第 3 趟 F",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/stage1-a/main/322-0000.bgra",
+      "sha": "52db3bde8fa5f0c607eadb5f683ce1c7405b6e4072efdac8ce031c12a2b8630a"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/stage1-c/main/322-0000.bgra",
+      "sha": "e0ea1fe55a9ebad5408347c69a327c4655705e882152f2cdfa18721265539455"
+    },
+    "note": "相同着色代码沿同一航线重复。主色已有少量变化，单看后处理无法解释来源。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/analysis/stage1/comparisons.csv",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      352
+    ]
+  },
+  {
+    "id": "352",
+    "family": "旧 F 重复",
+    "source": "F · 连续轨迹",
+    "serial": 322,
+    "layer": "post",
+    "left": "第 1 趟 F",
+    "right": "第 3 趟 F",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/stage1-a/322-0000.bgra",
+      "sha": "8dabad03d08eb33f7f4576ea016057b761172ce8ec34ef9ed5a13edf34b1303b"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/stage1-c/322-0000.bgra",
+      "sha": "86706a69b1de5633169dcc70cb58e9b107a54b95e7cf61bee6138c25c83f459a"
+    },
+    "note": "相同着色代码沿同一航线重复。主色已有少量变化，单看后处理无法解释来源。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/analysis/stage1/comparisons.csv",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      351
+    ]
+  },
+  {
+    "id": "353",
+    "family": "旧 F 重复",
+    "source": "F · 连续轨迹",
+    "serial": 333,
+    "layer": "main",
+    "left": "第 1 趟 F",
+    "right": "第 3 趟 F",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/stage1-a/main/333-0000.bgra",
+      "sha": "372091c055aabed54ae6fdfe3ac95dd16c02bae5e699f4681a8b5d3c351bd616"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/stage1-c/main/333-0000.bgra",
+      "sha": "f1f123fa9031a52942161b96f0cec43b15817e06e52b12e5e1dc5b9efb1cdc2d"
+    },
+    "note": "相同着色代码沿同一航线重复。主色已有少量变化，单看后处理无法解释来源。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/analysis/stage1/comparisons.csv",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      354
+    ]
+  },
+  {
+    "id": "354",
+    "family": "旧 F 重复",
+    "source": "F · 连续轨迹",
+    "serial": 333,
+    "layer": "post",
+    "left": "第 1 趟 F",
+    "right": "第 3 趟 F",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/stage1-a/333-0000.bgra",
+      "sha": "150d933d17e0499e92a940dfe5030e967e0fbf7867db5a997b3aa01d828e7814"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/stage1-c/333-0000.bgra",
+      "sha": "eefdf6a3e996a6aa46457549736ade67b05ed1759f727e7d6b03ede246bb9296"
+    },
+    "note": "相同着色代码沿同一航线重复。主色已有少量变化，单看后处理无法解释来源。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/analysis/stage1/comparisons.csv",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      353
+    ]
+  },
+  {
+    "id": "355",
+    "family": "旧 F 重复",
+    "source": "F · 连续轨迹",
+    "serial": 523,
+    "layer": "main",
+    "left": "第 1 趟 F",
+    "right": "第 2 趟 F",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/stage1-a/main/523-0000.bgra",
+      "sha": "8bfd62ff25fcccd6015033c63b649a2e1c5e8f758fe744ecd70cd3ce111616e2"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/stage1-b/main/523-0000.bgra",
+      "sha": "1b9ab5db53fa5c70cdc0854c6f8fd01f34985a3752838f85513ae9f242781a20"
+    },
+    "note": "相同着色代码沿同一航线重复。主色已有少量变化，单看后处理无法解释来源。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/analysis/stage1/comparisons.csv",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      356
+    ]
+  },
+  {
+    "id": "356",
+    "family": "旧 F 重复",
+    "source": "F · 连续轨迹",
+    "serial": 523,
+    "layer": "post",
+    "left": "第 1 趟 F",
+    "right": "第 2 趟 F",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/stage1-a/523-0000.bgra",
+      "sha": "ec7b24de5b566f7b60453355e28ce2e2f31e6d2da76ab943a413d9591b4d2332"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/stage1-b/523-0000.bgra",
+      "sha": "5602e4e3b60db9ae30c75bf5da0ae800a2b9d72a210dfd6c74704cc540907273"
+    },
+    "note": "相同着色代码沿同一航线重复。主色已有少量变化，单看后处理无法解释来源。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/analysis/stage1/comparisons.csv",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      355
+    ]
+  },
+  {
+    "id": "357",
+    "family": "旧 F 重复",
+    "source": "F · 原位复画",
+    "serial": 322,
+    "layer": "main",
+    "left": "i02 第 1 遍",
+    "right": "i02 第 4 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/i02/main/322-0000.bgra",
+      "sha": "52db3bde8fa5f0c607eadb5f683ce1c7405b6e4072efdac8ce031c12a2b8630a"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/i02/main/322-0003.bgra",
+      "sha": "422c3d8e6dfbd8a59ca63608ceae2a5d725afefc81fff4b71fbadc2d1d25f755"
+    },
+    "note": "同一场景重画四次，第 4 次出现变化。八项可读输入及两级深度没有对应变化。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round4-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      358
+    ]
+  },
+  {
+    "id": "358",
+    "family": "旧 F 重复",
+    "source": "F · 原位复画",
+    "serial": 322,
+    "layer": "post",
+    "left": "i02 第 1 遍",
+    "right": "i02 第 4 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/i02/322-0000.bgra",
+      "sha": "8dabad03d08eb33f7f4576ea016057b761172ce8ec34ef9ed5a13edf34b1303b"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/i02/322-0003.bgra",
+      "sha": "34fa739556e60abf2a05547cd36ef85d79a05ed3e03fc4586147ee070973200b"
+    },
+    "note": "同一场景重画四次，第 4 次出现变化。八项可读输入及两级深度没有对应变化。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round4-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      357
+    ]
+  },
+  {
+    "id": "359",
+    "family": "旧 F 重复",
+    "source": "F · 原位复画",
+    "serial": 558,
+    "layer": "main",
+    "left": "i02 第 1 遍",
+    "right": "i02 第 4 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/i02/main/558-0000.bgra",
+      "sha": "a0d1b33f8ab1d13b84b1d06e3aa1283dffe1743f39bf5047cec7e15bd1b61d3e"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/i02/main/558-0003.bgra",
+      "sha": "2efbd97aa2b73c628edd81b312daba7665d869145a6b758eef91f7202b089848"
+    },
+    "note": "同一场景重画四次，第 4 次出现变化。八项可读输入及两级深度没有对应变化。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round4-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      360
+    ]
+  },
+  {
+    "id": "360",
+    "family": "旧 F 重复",
+    "source": "F · 原位复画",
+    "serial": 558,
+    "layer": "post",
+    "left": "i02 第 1 遍",
+    "right": "i02 第 4 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/i02/558-0000.bgra",
+      "sha": "a6766270628231d53dc9d7b5bd8393c3518d92057a5b31b12ac6027955b9d848"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/i02/558-0003.bgra",
+      "sha": "4487d9ec4927958597b08c8fa7de5b59cb6f7bc9bfa1914365c643c04f487748"
+    },
+    "note": "同一场景重画四次，第 4 次出现变化。八项可读输入及两级深度没有对应变化。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round4-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      359
+    ]
+  },
+  {
+    "id": "361",
+    "family": "旧 F 重复",
+    "source": "F · 历史切换",
+    "serial": 530,
+    "layer": "main",
+    "left": "i02 首遍",
+    "right": "i04 首遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/i02/main/530-0000.bgra",
+      "sha": "99b56897323bac8a0a2b4836f42714cc7b64d7645b282958721d7053e6829771"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/i04/main/530-0000.bgra",
+      "sha": "0b263e192e4bd025d9a247766679cddd3424ea7a4a9422b8b23764c74b040d3c"
+    },
+    "note": "不同前序条件下的 F，有少量差异。它与同场景四次复画分开记录。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/tools/inputs/report.md",
+    "kind": "跨批对照",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      362
+    ]
+  },
+  {
+    "id": "362",
+    "family": "旧 F 重复",
+    "source": "F · 历史切换",
+    "serial": 530,
+    "layer": "post",
+    "left": "i02 首遍",
+    "right": "i04 首遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/i02/530-0000.bgra",
+      "sha": "c66fd4c1f6fa6813d382acc4bf2ff4fd15ec3d0d595bdee484ff5995a470f3d3"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/i04/530-0000.bgra",
+      "sha": "c3085389b70feb5f99b74428275aaf62166343d832a225bc9fdce46873980cd9"
+    },
+    "note": "不同前序条件下的 F，有少量差异。它与同场景四次复画分开记录。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/tools/inputs/report.md",
+    "kind": "跨批对照",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      361
+    ]
+  },
+  {
+    "id": "363",
+    "family": "旧 F 重复",
+    "source": "F · 跨批",
+    "serial": 575,
+    "layer": "main",
+    "left": "i03 首遍",
+    "right": "第六轮 F 第 2 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/i03/main/575-0000.bgra",
+      "sha": "167e8c24d691d1204d506c8a1eeede8dfb1f56a2bc706f94225902d6715d35d0"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n61-F/main/575-0001.bgra",
+      "sha": "474ab9a86bff40f2952e355bd7ed0a827830e2c11a7b68e1a1f9b7098372aca2"
+    },
+    "note": "早期批次对照第六轮多数结果。与同轮首遍的 333 点变化幅度不同，不能用跨批对照冲掉原记录。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round6-close.md",
+    "kind": "跨批对照",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      364
+    ]
+  },
+  {
+    "id": "364",
+    "family": "旧 F 重复",
+    "source": "F · 跨批",
+    "serial": 575,
+    "layer": "post",
+    "left": "i03 首遍",
+    "right": "第六轮 F 第 2 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/i03/575-0000.bgra",
+      "sha": "b775c9a59f20ace73b06e70fbe89161d8a19ed83ad662e1054bde35206d51eca"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n61-F/575-0001.bgra",
+      "sha": "d14624e9cc8ce906cfea2d691a7693da0355649d302d93067a0663955e196830"
+    },
+    "note": "早期批次对照第六轮多数结果。与同轮首遍的 333 点变化幅度不同，不能用跨批对照冲掉原记录。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round6-close.md",
+    "kind": "跨批对照",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      363
+    ]
+  },
+  {
+    "id": "365",
+    "family": "玻璃与法线",
+    "source": "W′ 玻璃记录",
+    "serial": 558,
+    "layer": "post",
+    "left": "W′ 第 4 遍",
+    "right": "W′ 第 1 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs4-W/558-0003.bgra",
+      "sha": "b7686dfc92bf54399cf2149bbfb086ea9ed7cd2aef1394bcc2cbb136882bc82b"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs4-W/558-0000.bgra",
+      "sha": "a6766270628231d53dc9d7b5bd8393c3518d92057a5b31b12ac6027955b9d848"
+    },
+    "note": "图 275 对应的后处理。该组 37 处方向改变中，8 处与主色变化共址，其余 29 处主色不变。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round5-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      275
+    ]
+  },
+  {
+    "id": "366",
+    "family": "玻璃与法线",
+    "source": "R5 · F",
+    "serial": 322,
+    "layer": "main",
+    "left": "obs1-F 第 1 遍",
+    "right": "obs1-F 第 3 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs1-F/main/322-0000.bgra",
+      "sha": "52db3bde8fa5f0c607eadb5f683ce1c7405b6e4072efdac8ce031c12a2b8630a"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs1-F/main/322-0002.bgra",
+      "sha": "f183c4eef15dae0bfc8fc2f67a03310a39821aecbf02cb2c676499629fdc4962"
+    },
+    "note": "同一次启动、同一画面四遍中的不同结果。未加附加写出，旧 F 也可能有差。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round5-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      367
+    ]
+  },
+  {
+    "id": "367",
+    "family": "玻璃与法线",
+    "source": "R5 · F",
+    "serial": 322,
+    "layer": "post",
+    "left": "obs1-F 第 1 遍",
+    "right": "obs1-F 第 3 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs1-F/322-0000.bgra",
+      "sha": "8dabad03d08eb33f7f4576ea016057b761172ce8ec34ef9ed5a13edf34b1303b"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs1-F/322-0002.bgra",
+      "sha": "12554514e0ed4cc57a8f4b79dd20bbc4153667c90c5a473b613149dc0a81fb2c"
+    },
+    "note": "同一次启动、同一画面四遍中的不同结果。未加附加写出，旧 F 也可能有差。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round5-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      366
+    ]
+  },
+  {
+    "id": "368",
+    "family": "玻璃与法线",
+    "source": "R5 · F",
+    "serial": 534,
+    "layer": "main",
+    "left": "obs1-F 第 1 遍",
+    "right": "obs1-F 第 2 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs1-F/main/534-0000.bgra",
+      "sha": "b39e89254c46b19a475c88381e301dfcf9f972b8b04c7ebc213d14e45a3ccde7"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs1-F/main/534-0001.bgra",
+      "sha": "71a84732956c42f3510896d5404694f40b60bb204bfc5a9d914f8216fe98f5f6"
+    },
+    "note": "同一次启动、同一画面四遍中的不同结果。未加附加写出，旧 F 也可能有差。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round5-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      369
+    ]
+  },
+  {
+    "id": "369",
+    "family": "玻璃与法线",
+    "source": "R5 · F",
+    "serial": 534,
+    "layer": "post",
+    "left": "obs1-F 第 1 遍",
+    "right": "obs1-F 第 2 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs1-F/534-0000.bgra",
+      "sha": "9341575fa70d2ecfb4ce7d21cb01878b58cdea3d0ca77ab9c7f6b6aec85975c4"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs1-F/534-0001.bgra",
+      "sha": "bf8f4f46c6295d83ae0b8ebc1e3d0236477310e948d94f2c5e7b9a2bf4c88e9e"
+    },
+    "note": "同一次启动、同一画面四遍中的不同结果。未加附加写出，旧 F 也可能有差。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round5-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      368
+    ]
+  },
+  {
+    "id": "370",
+    "family": "玻璃与法线",
+    "source": "R5 · F",
+    "serial": 534,
+    "layer": "main",
+    "left": "obs1-F 第 1 遍",
+    "right": "obs1-F 第 3 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs1-F/main/534-0000.bgra",
+      "sha": "b39e89254c46b19a475c88381e301dfcf9f972b8b04c7ebc213d14e45a3ccde7"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs1-F/main/534-0002.bgra",
+      "sha": "8f8f51fdc9026a5269ad105e131376a6c7a664737654599574a176cbe985d15d"
+    },
+    "note": "同一次启动、同一画面四遍中的不同结果。未加附加写出，旧 F 也可能有差。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round5-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      371
+    ]
+  },
+  {
+    "id": "371",
+    "family": "玻璃与法线",
+    "source": "R5 · F",
+    "serial": 534,
+    "layer": "post",
+    "left": "obs1-F 第 1 遍",
+    "right": "obs1-F 第 3 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs1-F/534-0000.bgra",
+      "sha": "9341575fa70d2ecfb4ce7d21cb01878b58cdea3d0ca77ab9c7f6b6aec85975c4"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs1-F/534-0002.bgra",
+      "sha": "1afe2a10ca1b3c40e1a8d4a34195e735b0dfa326e6ac20a328b03a5f079aec54"
+    },
+    "note": "同一次启动、同一画面四遍中的不同结果。未加附加写出，旧 F 也可能有差。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round5-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      370
+    ]
+  },
+  {
+    "id": "372",
+    "family": "玻璃与法线",
+    "source": "R5 · F",
+    "serial": 534,
+    "layer": "main",
+    "left": "obs1-F 第 2 遍",
+    "right": "obs1-F 第 3 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs1-F/main/534-0001.bgra",
+      "sha": "71a84732956c42f3510896d5404694f40b60bb204bfc5a9d914f8216fe98f5f6"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs1-F/main/534-0002.bgra",
+      "sha": "8f8f51fdc9026a5269ad105e131376a6c7a664737654599574a176cbe985d15d"
+    },
+    "note": "同一次启动、同一画面四遍中的不同结果。未加附加写出，旧 F 也可能有差。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round5-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      373
+    ]
+  },
+  {
+    "id": "373",
+    "family": "玻璃与法线",
+    "source": "R5 · F",
+    "serial": 534,
+    "layer": "post",
+    "left": "obs1-F 第 2 遍",
+    "right": "obs1-F 第 3 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs1-F/534-0001.bgra",
+      "sha": "bf8f4f46c6295d83ae0b8ebc1e3d0236477310e948d94f2c5e7b9a2bf4c88e9e"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs1-F/534-0002.bgra",
+      "sha": "1afe2a10ca1b3c40e1a8d4a34195e735b0dfa326e6ac20a328b03a5f079aec54"
+    },
+    "note": "同一次启动、同一画面四遍中的不同结果。未加附加写出，旧 F 也可能有差。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round5-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      372
+    ]
+  },
+  {
+    "id": "374",
+    "family": "玻璃与法线",
+    "source": "R5 · F",
+    "serial": 550,
+    "layer": "main",
+    "left": "obs1-F 第 1 遍",
+    "right": "obs1-F 第 4 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs1-F/main/550-0000.bgra",
+      "sha": "8190eb3b8953f5fa0f96402caa77458aca9373a3e7e20f63957b4685a9d47d4c"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs1-F/main/550-0003.bgra",
+      "sha": "e333aff8075e682d04064cf65fb62a118510bf9327c42bb46879866eb1889f7f"
+    },
+    "note": "同一次启动、同一画面四遍中的不同结果。未加附加写出，旧 F 也可能有差。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round5-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      375
+    ]
+  },
+  {
+    "id": "375",
+    "family": "玻璃与法线",
+    "source": "R5 · F",
+    "serial": 550,
+    "layer": "post",
+    "left": "obs1-F 第 1 遍",
+    "right": "obs1-F 第 4 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs1-F/550-0000.bgra",
+      "sha": "f3b205ebf37f9b0507c295040e5a375c9f4fb884100fb26dd4c958c058898c47"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs1-F/550-0003.bgra",
+      "sha": "ac89351f25c407fe6781360a234c9eaef718eed3b579c472c67b5056fc91dd63"
+    },
+    "note": "同一次启动、同一画面四遍中的不同结果。未加附加写出，旧 F 也可能有差。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round5-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      374
+    ]
+  },
+  {
+    "id": "376",
+    "family": "玻璃与法线",
+    "source": "R5 · W",
+    "serial": 523,
+    "layer": "main",
+    "left": "obs2-W 第 1 遍",
+    "right": "obs2-W 第 2 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs2-W/main/523-0000.bgra",
+      "sha": "8bfd62ff25fcccd6015033c63b649a2e1c5e8f758fe744ecd70cd3ce111616e2"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs2-W/main/523-0001.bgra",
+      "sha": "643292b45d50eccbad6e15f05e0dc3076cb9d058bc2ecaa06569791c92d75a72"
+    },
+    "note": "同一次启动、同一画面四遍中的不同结果。记录玻璃查询的版本。首组方向变化没有与主色差点重合。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round5-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      377
+    ]
+  },
+  {
+    "id": "377",
+    "family": "玻璃与法线",
+    "source": "R5 · W",
+    "serial": 523,
+    "layer": "post",
+    "left": "obs2-W 第 1 遍",
+    "right": "obs2-W 第 2 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs2-W/523-0000.bgra",
+      "sha": "ec7b24de5b566f7b60453355e28ce2e2f31e6d2da76ab943a413d9591b4d2332"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs2-W/523-0001.bgra",
+      "sha": "de2d8a31b79d70c364e1548a49841d16f75f50908ace3df6a89077fe56876d0d"
+    },
+    "note": "同一次启动、同一画面四遍中的不同结果。记录玻璃查询的版本。首组方向变化没有与主色差点重合。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round5-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      376
+    ]
+  },
+  {
+    "id": "378",
+    "family": "玻璃与法线",
+    "source": "R5 · W",
+    "serial": 545,
+    "layer": "main",
+    "left": "obs2-W 第 1 遍",
+    "right": "obs2-W 第 2 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs2-W/main/545-0000.bgra",
+      "sha": "fc4e9f2ff6bec41abc7e99b119fe62381701734d8946363b75089ef503340b8b"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs2-W/main/545-0001.bgra",
+      "sha": "223c790960ed3659d6f4dbe0b1f56a89ae55f3601c46dd84245b5a097056ed54"
+    },
+    "note": "同一次启动、同一画面四遍中的不同结果。记录玻璃查询的版本。首组方向变化没有与主色差点重合。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round5-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      379
+    ]
+  },
+  {
+    "id": "379",
+    "family": "玻璃与法线",
+    "source": "R5 · W",
+    "serial": 545,
+    "layer": "post",
+    "left": "obs2-W 第 1 遍",
+    "right": "obs2-W 第 2 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs2-W/545-0000.bgra",
+      "sha": "dea148187252820216e985d4333a0acba367a8c3692425a7318cbbbc76239839"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs2-W/545-0001.bgra",
+      "sha": "a21e9479eb5f026920c2a4139644e3e5d3a73c0d4344dbabb1094e38ee1923ca"
+    },
+    "note": "同一次启动、同一画面四遍中的不同结果。记录玻璃查询的版本。首组方向变化没有与主色差点重合。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round5-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      378
+    ]
+  },
+  {
+    "id": "380",
+    "family": "玻璃与法线",
+    "source": "R5 · C",
+    "serial": 333,
+    "layer": "main",
+    "left": "obs3-C 第 1 遍",
+    "right": "obs3-C 第 2 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs3-C/main/333-0000.bgra",
+      "sha": "372091c055aabed54ae6fdfe3ac95dd16c02bae5e699f4681a8b5d3c351bd616"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs3-C/main/333-0001.bgra",
+      "sha": "cade788e30d85a018ca1b20b9491b1233905d0958a8891be48f5bee07ace95b8"
+    },
+    "note": "同一次启动、同一画面四遍中的不同结果。只记录表面编号的版本，输出仍可细微变化。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round5-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      381
+    ]
+  },
+  {
+    "id": "381",
+    "family": "玻璃与法线",
+    "source": "R5 · C",
+    "serial": 333,
+    "layer": "post",
+    "left": "obs3-C 第 1 遍",
+    "right": "obs3-C 第 2 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs3-C/333-0000.bgra",
+      "sha": "150d933d17e0499e92a940dfe5030e967e0fbf7867db5a997b3aa01d828e7814"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs3-C/333-0001.bgra",
+      "sha": "289ae373f51d6c2b52c496f981a31aefdb7218b0f42515ec0273154f6eb8f61e"
+    },
+    "note": "同一次启动、同一画面四遍中的不同结果。只记录表面编号的版本，输出仍可细微变化。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round5-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      380
+    ]
+  },
+  {
+    "id": "382",
+    "family": "玻璃与法线",
+    "source": "R5 · C",
+    "serial": 523,
+    "layer": "main",
+    "left": "obs3-C 第 1 遍",
+    "right": "obs3-C 第 2 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs3-C/main/523-0000.bgra",
+      "sha": "7373847e0b1482a5b7a445786d7abfd8f9805967eaa2261c35bd7ffdc548ab21"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs3-C/main/523-0001.bgra",
+      "sha": "8bfd62ff25fcccd6015033c63b649a2e1c5e8f758fe744ecd70cd3ce111616e2"
+    },
+    "note": "同一次启动、同一画面四遍中的不同结果。只记录表面编号的版本，输出仍可细微变化。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round5-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      383
+    ]
+  },
+  {
+    "id": "383",
+    "family": "玻璃与法线",
+    "source": "R5 · C",
+    "serial": 523,
+    "layer": "post",
+    "left": "obs3-C 第 1 遍",
+    "right": "obs3-C 第 2 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs3-C/523-0000.bgra",
+      "sha": "ec7b24de5b566f7b60453355e28ce2e2f31e6d2da76ab943a413d9591b4d2332"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs3-C/523-0001.bgra",
+      "sha": "ec7b24de5b566f7b60453355e28ce2e2f31e6d2da76ab943a413d9591b4d2332"
+    },
+    "note": "同一次启动、同一画面四遍中的不同结果。只记录表面编号的版本，输出仍可细微变化。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round5-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      382
+    ]
+  },
+  {
+    "id": "384",
+    "family": "玻璃与法线",
+    "source": "R5 · W′",
+    "serial": 523,
+    "layer": "main",
+    "left": "obs4-W 第 1 遍",
+    "right": "obs4-W 第 2 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs4-W/main/523-0000.bgra",
+      "sha": "8bfd62ff25fcccd6015033c63b649a2e1c5e8f758fe744ecd70cd3ce111616e2"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs4-W/main/523-0001.bgra",
+      "sha": "2e5a49e5de038ba2229c8f310d90407ebbabebe626b8498ea917b04da38fc947"
+    },
+    "note": "同一次启动、同一画面四遍中的不同结果。同版 W 再启动。此帧两处主色变化没有立面记录。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round5-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      385
+    ]
+  },
+  {
+    "id": "385",
+    "family": "玻璃与法线",
+    "source": "R5 · W′",
+    "serial": 523,
+    "layer": "post",
+    "left": "obs4-W 第 1 遍",
+    "right": "obs4-W 第 2 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs4-W/523-0000.bgra",
+      "sha": "ec7b24de5b566f7b60453355e28ce2e2f31e6d2da76ab943a413d9591b4d2332"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/obs4-W/523-0001.bgra",
+      "sha": "9950c79e9c30813c57e23a86536d93e55fe104879a9ad435c557dbd7234bf3e8"
+    },
+    "note": "同一次启动、同一画面四遍中的不同结果。同版 W 再启动。此帧两处主色变化没有立面记录。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round5-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      384
+    ]
+  },
+  {
+    "id": "386",
+    "family": "玻璃与法线",
+    "source": "R6 · N",
+    "serial": 333,
+    "layer": "main",
+    "left": "n62-N 第 1 遍",
+    "right": "n62-N 第 2 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n62-N/main/333-0000.bgra",
+      "sha": "372091c055aabed54ae6fdfe3ac95dd16c02bae5e699f4681a8b5d3c351bd616"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n62-N/main/333-0001.bgra",
+      "sha": "4a52a575dd74ae0f358ae8c2325ae8e096902d74b18993b6bb7db5c4b9851a13"
+    },
+    "note": "同一机位重复读回。附加写出会影响运行。不能据此推断手机画面或实际帧率。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round6-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      387
+    ]
+  },
+  {
+    "id": "387",
+    "family": "玻璃与法线",
+    "source": "R6 · N",
+    "serial": 333,
+    "layer": "post",
+    "left": "n62-N 第 1 遍",
+    "right": "n62-N 第 2 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n62-N/333-0000.bgra",
+      "sha": "150d933d17e0499e92a940dfe5030e967e0fbf7867db5a997b3aa01d828e7814"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n62-N/333-0001.bgra",
+      "sha": "3a6ff348240466f8065614593cb28a9df6d59a0939f6da16110bb6e37e4d9e1e"
+    },
+    "note": "同一机位重复读回。附加写出会影响运行。不能据此推断手机画面或实际帧率。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round6-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      386
+    ]
+  },
+  {
+    "id": "388",
+    "family": "玻璃与法线",
+    "source": "R6 · N",
+    "serial": 524,
+    "layer": "main",
+    "left": "n62-N 第 1 遍",
+    "right": "n62-N 第 2 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n62-N/main/524-0000.bgra",
+      "sha": "e9a0c41fcf64bd9db6cf926008925faeb52161eae95b0fa9c5dcb80b3f6aa2a5"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n62-N/main/524-0001.bgra",
+      "sha": "9bee2bc5d75a058e825b62142c577be312db4eeeb95ae2409e0d20a8848e68a6"
+    },
+    "note": "同一机位重复读回。三个主色差点没有对应的立面记录。峰值 118 级，成因未明。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round6-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      389
+    ]
+  },
+  {
+    "id": "389",
+    "family": "玻璃与法线",
+    "source": "R6 · N",
+    "serial": 524,
+    "layer": "post",
+    "left": "n62-N 第 1 遍",
+    "right": "n62-N 第 2 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n62-N/524-0000.bgra",
+      "sha": "562481ac55c3866cfeaa0d2fc318f4aaec6505b8c3bf78180f157476e00241a4"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n62-N/524-0001.bgra",
+      "sha": "5f4f0338bf4ba739c1637a75e0524e06113ec8230d64e2addea1130efcda52b3"
+    },
+    "note": "同一机位重复读回。三个主色差点没有对应的立面记录。峰值 118 级，成因未明。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round6-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      388
+    ]
+  },
+  {
+    "id": "390",
+    "family": "玻璃与法线",
+    "source": "R6 · N",
+    "serial": 558,
+    "layer": "main",
+    "left": "n62-N 第 1 遍",
+    "right": "n62-N 第 2 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n62-N/main/558-0000.bgra",
+      "sha": "a0d1b33f8ab1d13b84b1d06e3aa1283dffe1743f39bf5047cec7e15bd1b61d3e"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n62-N/main/558-0001.bgra",
+      "sha": "b39af2e2e904f6ccbf896264e16d3209c3b871f575dd61f80e35f62cab830864"
+    },
+    "note": "同一机位重复读回。这处颜色变化在上一轮两块玻璃的 258 个关注位置之外。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round6-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      391
+    ]
+  },
+  {
+    "id": "391",
+    "family": "玻璃与法线",
+    "source": "R6 · N",
+    "serial": 558,
+    "layer": "post",
+    "left": "n62-N 第 1 遍",
+    "right": "n62-N 第 2 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n62-N/558-0000.bgra",
+      "sha": "a6766270628231d53dc9d7b5bd8393c3518d92057a5b31b12ac6027955b9d848"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n62-N/558-0001.bgra",
+      "sha": "f2c16285fe7c41e35801781113cacb028b3d69c7c1e820b9d1e9b70761409f42"
+    },
+    "note": "同一机位重复读回。这处颜色变化在上一轮两块玻璃的 258 个关注位置之外。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round6-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      390
+    ]
+  },
+  {
+    "id": "392",
+    "family": "玻璃与法线",
+    "source": "R6 · C",
+    "serial": 322,
+    "layer": "main",
+    "left": "n63-C 第 1 遍",
+    "right": "n63-C 第 2 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n63-C/main/322-0000.bgra",
+      "sha": "f7ac1bdffd6a7cf8f74ec7953be7b752b84b9ac8e8726f3b56543dc3a95077ed"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n63-C/main/322-0001.bgra",
+      "sha": "52db3bde8fa5f0c607eadb5f683ce1c7405b6e4072efdac8ce031c12a2b8630a"
+    },
+    "note": "同一机位重复读回。附加写出会影响运行。不能据此推断手机画面或实际帧率。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round6-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      393
+    ]
+  },
+  {
+    "id": "393",
+    "family": "玻璃与法线",
+    "source": "R6 · C",
+    "serial": 322,
+    "layer": "post",
+    "left": "n63-C 第 1 遍",
+    "right": "n63-C 第 2 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n63-C/322-0000.bgra",
+      "sha": "b5752bf98bf00c66eebd65c57014a98cc7a204cf778eb05bebe2f22ef49312ca"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n63-C/322-0001.bgra",
+      "sha": "8dabad03d08eb33f7f4576ea016057b761172ce8ec34ef9ed5a13edf34b1303b"
+    },
+    "note": "同一机位重复读回。附加写出会影响运行。不能据此推断手机画面或实际帧率。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round6-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      392
+    ]
+  },
+  {
+    "id": "394",
+    "family": "玻璃与法线",
+    "source": "R6 · N′",
+    "serial": 523,
+    "layer": "main",
+    "left": "n64-N 第 1 遍",
+    "right": "n64-N 第 3 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n64-N/main/523-0000.bgra",
+      "sha": "8bfd62ff25fcccd6015033c63b649a2e1c5e8f758fe744ecd70cd3ce111616e2"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n64-N/main/523-0002.bgra",
+      "sha": "531a5c57ad50bef6b8e614139b658a258489a1499a7a6a3cea054998e1561947"
+    },
+    "note": "同一机位重复读回。这一点主色不同，后处理后两张相同。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round6-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      395
+    ]
+  },
+  {
+    "id": "395",
+    "family": "玻璃与法线",
+    "source": "R6 · N′",
+    "serial": 523,
+    "layer": "post",
+    "left": "n64-N 第 1 遍",
+    "right": "n64-N 第 3 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n64-N/523-0000.bgra",
+      "sha": "ec7b24de5b566f7b60453355e28ce2e2f31e6d2da76ab943a413d9591b4d2332"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n64-N/523-0002.bgra",
+      "sha": "ec7b24de5b566f7b60453355e28ce2e2f31e6d2da76ab943a413d9591b4d2332"
+    },
+    "note": "同一机位重复读回。这一点主色不同，后处理后两张相同。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round6-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      394
+    ]
+  },
+  {
+    "id": "396",
+    "family": "玻璃与法线",
+    "source": "R6 · N′",
+    "serial": 550,
+    "layer": "main",
+    "left": "n64-N 第 1 遍",
+    "right": "n64-N 第 4 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n64-N/main/550-0000.bgra",
+      "sha": "8190eb3b8953f5fa0f96402caa77458aca9373a3e7e20f63957b4685a9d47d4c"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n64-N/main/550-0003.bgra",
+      "sha": "c9ef2e8a4cc36af98644f2da97a657c5524e1414d8ffb55af8e1edf84c866f6d"
+    },
+    "note": "同一机位重复读回。附加写出会影响运行。不能据此推断手机画面或实际帧率。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round6-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      397
+    ]
+  },
+  {
+    "id": "397",
+    "family": "玻璃与法线",
+    "source": "R6 · N′",
+    "serial": 550,
+    "layer": "post",
+    "left": "n64-N 第 1 遍",
+    "right": "n64-N 第 4 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n64-N/550-0000.bgra",
+      "sha": "f3b205ebf37f9b0507c295040e5a375c9f4fb884100fb26dd4c958c058898c47"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n64-N/550-0003.bgra",
+      "sha": "ef0b77a1a1bb4d88d07457c0c5809d2cfb5b8c7898a2b84ed93df60d91ff65ad"
+    },
+    "note": "同一机位重复读回。附加写出会影响运行。不能据此推断手机画面或实际帧率。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round6-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      396
+    ]
+  },
+  {
+    "id": "398",
+    "family": "玻璃与法线",
+    "source": "R6 · N′",
+    "serial": 575,
+    "layer": "main",
+    "left": "n64-N 第 1 遍",
+    "right": "n64-N 第 3 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n64-N/main/575-0000.bgra",
+      "sha": "474ab9a86bff40f2952e355bd7ed0a827830e2c11a7b68e1a1f9b7098372aca2"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n64-N/main/575-0002.bgra",
+      "sha": "976d8880568ce7ef2ec65dee28644a73bc2ab889f20f79c5c45106f1f4d412bb"
+    },
+    "note": "同一机位重复读回。重复的法线诊断组只有零星变化。对照图 271、272 时需区分不同程序。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round6-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      399
+    ]
+  },
+  {
+    "id": "399",
+    "family": "玻璃与法线",
+    "source": "R6 · N′",
+    "serial": 575,
+    "layer": "post",
+    "left": "n64-N 第 1 遍",
+    "right": "n64-N 第 3 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n64-N/575-0000.bgra",
+      "sha": "d14624e9cc8ce906cfea2d691a7693da0355649d302d93067a0663955e196830"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n64-N/575-0002.bgra",
+      "sha": "fd4d3ba8fed6245dafab76b47fba06a747be805fa149c8b7294ea637ebf908a7"
+    },
+    "note": "同一机位重复读回。重复的法线诊断组只有零星变化。对照图 271、272 时需区分不同程序。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round6-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      398
+    ]
+  },
+  {
+    "id": "400",
+    "family": "玻璃与法线",
+    "source": "R6 · N′",
+    "serial": 575,
+    "layer": "main",
+    "left": "n64-N 第 1 遍",
+    "right": "n64-N 第 4 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n64-N/main/575-0000.bgra",
+      "sha": "474ab9a86bff40f2952e355bd7ed0a827830e2c11a7b68e1a1f9b7098372aca2"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n64-N/main/575-0003.bgra",
+      "sha": "9ac4664eccf61eb7adc0726e062c4bde10fe2cb98d066651f02339f98e0e7d75"
+    },
+    "note": "同一机位重复读回。重复的法线诊断组只有零星变化。对照图 271、272 时需区分不同程序。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round6-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      401
+    ]
+  },
+  {
+    "id": "401",
+    "family": "玻璃与法线",
+    "source": "R6 · N′",
+    "serial": 575,
+    "layer": "post",
+    "left": "n64-N 第 1 遍",
+    "right": "n64-N 第 4 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n64-N/575-0000.bgra",
+      "sha": "d14624e9cc8ce906cfea2d691a7693da0355649d302d93067a0663955e196830"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n64-N/575-0003.bgra",
+      "sha": "4b1b546cdbef49d775507ed8980fdd049e119421682189a7526ec84e02a5b8f8"
+    },
+    "note": "同一机位重复读回。重复的法线诊断组只有零星变化。对照图 271、272 时需区分不同程序。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round6-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      400
+    ]
+  },
+  {
+    "id": "402",
+    "family": "玻璃与法线",
+    "source": "R6 · N′",
+    "serial": 575,
+    "layer": "main",
+    "left": "n64-N 第 3 遍",
+    "right": "n64-N 第 4 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n64-N/main/575-0002.bgra",
+      "sha": "976d8880568ce7ef2ec65dee28644a73bc2ab889f20f79c5c45106f1f4d412bb"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n64-N/main/575-0003.bgra",
+      "sha": "9ac4664eccf61eb7adc0726e062c4bde10fe2cb98d066651f02339f98e0e7d75"
+    },
+    "note": "同一机位重复读回。重复的法线诊断组只有零星变化。对照图 271、272 时需区分不同程序。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round6-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      403
+    ]
+  },
+  {
+    "id": "403",
+    "family": "玻璃与法线",
+    "source": "R6 · N′",
+    "serial": 575,
+    "layer": "post",
+    "left": "n64-N 第 3 遍",
+    "right": "n64-N 第 4 遍",
+    "L": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n64-N/575-0002.bgra",
+      "sha": "fd4d3ba8fed6245dafab76b47fba06a747be805fa149c8b7294ea637ebf908a7"
+    },
+    "R": {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/n64-N/575-0003.bgra",
+      "sha": "4b1b546cdbef49d775507ed8980fdd049e119421682189a7526ec84e02a5b8f8"
+    },
+    "note": "同一机位重复读回。重复的法线诊断组只有零星变化。对照图 271、272 时需区分不同程序。",
+    "ref": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/round6-close.md",
+    "kind": "自身波动",
+    "period": "白天",
+    "expect": null,
+    "peak": null,
+    "place": "",
+    "related": [
+      402
+    ]
+  }
+]

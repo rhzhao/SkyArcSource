@@ -1,0 +1,11 @@
+--- tools/norm6/focus.py	2026-12-21 05:58:39
++++ tools/norm6/focus2.py	2026-12-21 06:11:26
+@@ -163,7 +163,7 @@
+     compare.append(dict(group=label,left=l,right=r,x=x,y=y,left_class=g,right_class=t,changed='+'.join(diff),main=int(ct),dR=cd[0],dG=cd[1],dB=cd[2],dA=cd[3],W_ray=int(p in rays),W_color=int(p in col),i02_color=int(p in hist),same_sign_and_step_as_W=int(w5signed.get(p)==cd) if ct and p in col else''))
+  for t in ('examined both diagonal diagonal_plus_other inside other_edge incomplete fields receiver derived local dx dy normal footprint paintW main coincident changed_diagonal changed_diagonal_plus_other changed_inside changed_other_edge changed_incomplete').split():
+   q=sets[t]
+-  union.append(dict(group=label,metric=t,n=len(q),on_W_37=len(q&rays),on_W_8=len(q&col),on_i02_6=len(q&hist)))
++  union.append(dict(group=label,metric=t,n=len(q),on_W_37=len(q&rays),on_W_8=len(q&col),on_i02_6=len(q&hist.keys())))
+ O.mkdir()
+ write('samples',samples);write('frames',single)
+ if union:write('summary',union)

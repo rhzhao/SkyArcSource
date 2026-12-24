@@ -1,0 +1,15 @@
+case,scope,tested,bad,unit,meaning
+filter_before_merge,123 frames,3440,810,draws,emitted range is not an original draw. 94 frames affected. Net extra draws 259
+previous_frame_mask,118 neighbour pairs,261,0,draws,visible draw removed by a one-frame-old mask. 0 surviving triangles in 0 frames
+ten_frame_old_mask,window pairs,109,0,draws,visible draw removed. 0 surviving triangles
+reversed_route_1_frame_mask,window pairs,276,3,draws,visible draw removed. 362 surviving triangles in 2 frames
+reversed_route_10_frame_mask,window pairs,182,21,draws,visible draw removed. 1927 surviving triangles in 11 frames
+main_boxes_on_mirror,123 frames,12509,10,tiles,visible in the mirror yet outside the main view. 499 surviving triangles
+skipped_tiles_still_in_mirror_list,123 frames,261,0,tiles,kept by the separate mirror list
+in_place_edit_same_generation,serial 325 page 1,1,1,edit,NOT detected. 1276 moved triangles visible but draw still skipped. Editor must issue a new generation before writing
+edit_with_new_generation_old_boxes,serial 325,1,0,edit,whole frame returns to the original loop
+edit_with_rebuilt_boxes,serial 325,1,0,edit,moved tile is drawn
+undo_with_rebuild,serial 325,1,0,edit,plan equals the first one
+fail_closed_inputs,serial 325,23,0,cases,original loop and no partial plan
+mutant_plane_shifted_200_units,every tenth frame,66,34,draws,triangle check must see it
+random_boxes_all_corners,serial 325,175569,0,boxes,rejected boxes have every f32 corner beyond the named side

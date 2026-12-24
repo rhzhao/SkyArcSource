@@ -1,0 +1,56 @@
+{
+  "artifacts": {
+    "pages.csv": {
+      "bytes": 6792,
+      "sha256": "0d8430049724752a641e3d64bd27da14708975e402183b293b236804dd2ec558"
+    },
+    "tags.z": {
+      "bytes": 122961,
+      "sha256": "c19b34b23d955ac15ec15768296a2c3ae5fc2a1f5b2ce1197709c897bccd3958"
+    }
+  },
+  "input_files": {
+    "../../../../../228/F406/work/f230/graphics/assets/atlas150/01.z": "f5608e1db6eade946557a39d498c221065dc732b61fefb3ddb97c44b91ceafa7",
+    "../../../../../228/F406/work/f230/graphics/assets/atlas150/02.z": "a545c58a233290e8a7cc317fff81ae8471d9e92ec7f58fed9e849957150c289e",
+    "../../../../../228/F406/work/f230/graphics/assets/atlas150/05.z": "81e71c512fd7bc6b0d7476a9e70fb2c24d6ae78d44d3b9d6f30719fee4ef5011",
+    "../../../../../228/F406/work/f230/graphics/assets/atlas150/07.z": "1df283bc9efc52cbbb240e801e9d00d1be83fb85117d2a9608affed456af1570",
+    "../../../../../228/F406/work/f230/graphics/assets/atlas152/03.z": "d9d1d7d59f30423d835fb65c1a0d9a88c5d28c2df366b6831fb3baf0d940dda8",
+    "../../../../../228/F406/work/f230/graphics/assets/atlas152/04.z": "e646221ff2cb3c0fc541119a8e9abba20f51ab53e25bc3f6cb925fa5ba84ff9a",
+    "../../../../../228/F406/work/f230/graphics/assets/atlas152/06.z": "4330ae19099b2827cf46577b6de808f6793a6c3e02531fb628192cfbaef204a3",
+    "../../../../../228/F406/work/f230/graphics/assets/atlas154/08.z": "92c21d83391b947bad8c103e15730a6b1738b57c3ad104f311a6792f2b889020",
+    "../../../../../228/F406/work/f230/graphics/src/apple/geometry.rs": "f7f42a2071d7574ecc823dbbbc2f8bc456231610118cd7bf47a84d9bccdf5922",
+    "../../../../../228/F406/work/f230/graphics/src/world.rs": "eac84cd573a81be2d6a481b6b2bb55fd4957d8f9650bf43574d062b2fea9b24c",
+    "../../../../../228/F406/work/f230/graphics/src/world/kovik.rs": "cde4d77df228e95be7ed7cf68d790db2e350c4f46ab96deb013b01149290a9ff",
+    "../../../../../228/F406/work/f230/graphics/src/world/survey.rs": "c1d840e5efb098e8f04807cb3cf55ac7756e40996badad0c5f2732a0bc4737e8",
+    "../../../maclab/inputs-lock.sha256": "5e5564aab8a7a26cba814382f1a9a2481ecfc539d075fe3eb86c330d513669d7",
+    "../../../maclab/obs02-W/fixed.txt": "113e01038961b2fff6e1defb437ae6aa76cc1c5b3cd81d67c81a1987d1ad94c6",
+    "../../../maclab/round5-amendment.md": "a0ac82f07c8d1545547dda9625c189f0e96956cdaa2d948f733a4a9857569317",
+    "../../../maclab/round5.sha256": "5e65c2e8778ba9b18d202260c347b180dd4b805b9cc5f980916a3a9a1e544e6c",
+    "../../../maclab/watch2-lock.sha256": "925866cf4d0b69d267e65b5ddc30cc0a4b1cb0d97e98ac9430b005eb6b52f359",
+    "../../../maclab/witness-scope.md": "683dd5f19804f39f0171029a1879cd1b1aa0bad39c0b8de88ded92b7a6ae381f",
+    "../../../review/witness-neon/report.md": "923743eddf6b73d3e9c08fffe0fec0ff4d6749e115a30983bb918b19d0a54de0",
+    "../../../tools/watch2/main.rs": "8123315792bea3ad5ebfbb78280852235b4d2c52aa5445095a186a0a3e8e2247",
+    "../../../tools/watch2/patch.diff": "7850d960cdc6df5d70746b22738e1748a36e2123b9c5721a0b09721dc40786ba",
+    "../../../tools/watch2/prepare.py": "af8c47330d974621656a4b2180564b68ef6c132343be422b34025268d9700e71",
+    "../../../tools/watch2/prepare2.py": "0d939298ff221344fc655cb6c719dd671157d85842a61127071f8b89bed3650a",
+    "../../../tools/watch2/run.sh": "1be0a723b62fe73a8329aa03b6c02cc2a2746b7c99dfc1be2a406c78ad88a728",
+    "../../../tools/watch2/series.sh": "1f5d8dddb3dbe9e0b3a6e0b301b6197627e9d0f5579a9561f4f7574369395e91",
+    "../../../tools/watch2/shader.py": "be2b490bd0a02df45c1bff3d21c5e500c021b66b33163acf88624579d12d3618",
+    "../../../tools/watch2/witness.air": "3146f6868f291c9c4ff37f55ad2d905cb7d0306e99f15a1b579b1e0904d53f43",
+    "../../../tools/watch2/witness.metal": "416d9094273ccb24aaeee73feb69a2784395daf49591ce83b0a522adc4239cd7",
+    "../../../work/labw2/graphics/src/apple/bench219/F/daylight.metal": "d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378",
+    "../../../work/labw2/graphics/src/apple/pipeline.rs": "c49f3a0fb94853e88afe1038b5e27e9994e78eb0eb4abfbe9f8ae79e47de509d",
+    "../../../work/labw2/graphics/src/apple/review.rs": "92b31c6b05e8a91d845db248380a718d2a0be9f4f3b8e68ad99f2dba592f008c",
+    "../../../work/labw2/graphics/src/apple/scene.rs": "ad6a00a72e970319ce13d29512f25fefec311e05c9192cc36f2114a3cd7bcfae",
+    "../../../work/labw2/graphics/src/apple/witness.metal": "416d9094273ccb24aaeee73feb69a2784395daf49591ce83b0a522adc4239cd7",
+    "../r4/cohort.json": "14d0ec1b4c556e326f3836fff3596cbe7d137f97c11534c7008ee6f44dafa63c"
+  },
+  "results": {
+    "indices_verified": 22,
+    "pages": 22,
+    "tag_digest": "303804a45e7bd0b9b3594de7175a56549f28c4444d06a9ebb2cd17776ba306b1",
+    "triangles": 8366240,
+    "vertices": 16908462,
+    "vertices_verified": 22
+  }
+}

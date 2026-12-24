@@ -1,0 +1,6 @@
+resolution,width,height,opaque_coverage,visible_samples,transient_memory_MiB,upstream_vis_write_MiB,x3_queue_compact_wb_MiB,x3_bytes_per_visible_sample_no_geom,x3_geom_reconstruct_cold_MiB,x3_geom_reconstruct_8x_reuse_MiB,f_tbdr_color_store_MiB,global_sync_barriers,indirect_dispatches_opaque_max
+Crop_128x96,128,96,1.0,12288,0.25,0.094,0.539,46.0,0.984,0.123,0.047,4,5
+Arc07_Balanced_1536x1081,1536,1081,0.25,415104,33.257,12.668,30.086,76.0,33.253,4.157,6.334,4,5
+Arc07_Balanced_1536x1081,1536,1081,0.5,830208,33.257,12.668,44.338,56.0,66.507,8.313,6.334,4,5
+Arc07_Balanced_1536x1081,1536,1081,0.75,1245312,33.257,12.668,58.589,49.33,99.76,12.47,6.334,4,5
+Arc07_Balanced_1536x1081,1536,1081,1.0,1660416,33.257,12.668,72.841,46.0,133.014,16.627,6.334,4,5

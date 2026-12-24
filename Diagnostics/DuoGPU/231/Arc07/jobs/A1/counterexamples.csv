@@ -1,0 +1,72 @@
+case,expected,observed,detail
+same_old_family_different_keys,[32],[32],06-0020d7c429 06-0339b656d2
+same_station_family_different_caps,CAP_STREET_CONTACT,CAP_STREET_CONTACT,01-ad6a7e41b0 01-dad2b64923
+same_keys_different_look,True,True,04-00852f5fc5 04-030d81df18
+whole_page_O_plus_M,F,F,insert curtain body
+whole_page_O_plus_S,F,F,insert special finish
+whole_page_O_plus_U,F,F,unknown object
+whole_page_O_plus_incomplete,F,F,
+empty_set,F,F,
+missing_finish,F,F,
+same_key_O_M_O_redundant_changes,2,2,
+all_O_with_glass_key,1410,1410,
+page_12_unassigned_dominates,F,F,8496 unknown triangles
+page_19_31_retains_fallback,F,F,96 authored 31
+O_hypothetical_ready_positive,O,O,synthetic only
+O_inject31_same_page,F,F,
+O_late_pre_edit,F,F,
+O_undo_previous_table,F,F,
+O_undo_new_stamp_hypothetical,O,O,synthetic only
+O_late_edit_after_undo,F,F,
+O_unknown_id,F,F,
+O_empty_geometry,F,F,
+O_mixed_30_32_32,F,F,0.5*30+0.25*32+0.25*32=31
+O_one_predicate,F,F,
+O_other_predicate,F,F,
+O_pso,F,F,
+O_shader,F,F,
+O_mapview,F,F,
+O_interp,F,F,
+O_raw,F,F,
+O_order,F,F,
+O_extra,F,F,
+O_positive,F,F,
+O_bound1,F,F,
+O_bound2,F,F,
+O_positive_missing,F,F,
+O_no_F,A,A,
+N01_hypothetical_ready_positive,N01,N01,synthetic only
+N01_inject31_same_page,F,F,
+N01_late_pre_edit,F,F,
+N01_undo_previous_table,F,F,
+N01_undo_new_stamp_hypothetical,N01,N01,synthetic only
+N01_late_edit_after_undo,F,F,
+N01_unknown_id,F,F,
+N01_empty_geometry,F,F,
+N01_mixed_30_32_32,F,F,0.5*30+0.25*32+0.25*32=31
+N01_one_predicate,F,F,
+N01_other_predicate,F,F,
+N01_pso,F,F,
+N01_shader,F,F,
+N01_mapview,F,F,
+N01_interp,F,F,
+N01_raw,F,F,
+N01_order,F,F,
+N01_extra,F,F,
+N01_positive,F,F,
+N01_bound1,F,F,
+N01_bound2,F,F,
+N01_positive_missing,F,F,
+N01_no_F,A,A,
+ordinary_no_tag,F,F,
+no_precision_certificate,F,F,
+ordinary_key_31_bypass_style,F,F,"O retained, capability rejects even with synthetic ready"
+drop_last,True,True,
+duplicate_first,True,True,
+reversed,True,True,
+gap_at_start,True,True,
+force_19_ordinary,True,True,
+misaligned_new_cut,0,0,44313 indices * 2 bytes
+budget_zero,0,0,
+aligned_positive_control,14772,14772,"synthetic next triangle, aligned offset"
+exhaustive_small_DP,3279,3279,

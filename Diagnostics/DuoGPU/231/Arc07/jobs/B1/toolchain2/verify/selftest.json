@@ -1,0 +1,11 @@
+[
+  "unknown opcode rejected",
+  "indirect call rejected",
+  "unclosed switch rejected",
+  "unknown branch rejected",
+  "33 next ULP takes paving",
+  "38 prior ULP leaves wall",
+  "31 next ULP flips completion",
+  "48 next ULP misses street contact",
+  "59 next ULP keeps rounded kovik"
+]

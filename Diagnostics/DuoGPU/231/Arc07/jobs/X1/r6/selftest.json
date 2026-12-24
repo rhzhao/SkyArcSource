@@ -1,0 +1,12 @@
+{
+  "district_body_matches": true,
+  "known_directions": true,
+  "landscape_body_matches": true,
+  "no_stamp_color": true,
+  "quad_negative": true,
+  "read_before_flip": true,
+  "reject_corrupt": 5,
+  "reject_missing": 2,
+  "single_word": 15,
+  "source": "e7d52e52aae3c51d2998e56f353fec8865b87b0b3ecc95bad13e83dc6b1eb19d"
+}

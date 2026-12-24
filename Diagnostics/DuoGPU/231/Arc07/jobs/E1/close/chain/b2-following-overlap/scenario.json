@@ -1,0 +1,14 @@
+{
+  "folders": [
+    "TEST-DUSK-F",
+    "TEST-DUSK-FN",
+    "TEST-TIMING-OFF"
+  ],
+  "group": "dusk",
+  "ledger_sha256": "9bff3060780f9933716d6dcd5c81db036924b42df99c8f0df9ac653ff1857af2",
+  "pick": [
+    1,
+    2
+  ],
+  "scope_sha256": "e65a7b4051ef67b0f7fd30f420340bbd90ea531f406ecd97e6ab0a90c2ec2568"
+}

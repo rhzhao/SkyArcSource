@@ -1,0 +1,91 @@
+--- a/graphics/src/apple/pipeline.rs
++++ b/graphics/src/apple/pipeline.rs
+@@ -467,24 +467,16 @@
+ fn extra231(d:&DeviceRef,base:&LibraryRef,src:&str,rt:bool)->Result<Option<Extra231>,String>{
+     let mode=std::env::var("SKYARC_LAB_GATE").unwrap_or_default();
+     if !rt || src!=include_str!("bench219/F/daylight.metal") || mode=="F" {return Ok(None)}
+-    assert_eq!(mode,"P1B");
++    assert_eq!(mode,"GLASS");
+     let choice=std::env::var("SKYARC_CONTROL").unwrap();
+     let (text,hex)=match choice.as_str(){
+-        "COPY"=>(include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/B2/constants/out/daylight-COPY.metal"),"c7936985311d93a2e7b0225182dc19ceb8e8a92fd40e2dd53787f05858368120"),
+-        "TRUE"=>(include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/B2/constants/out/daylight-TRUE.metal"),"cf33e9040ab6cea00651b1dd6be87f52008e363b8b34e84679cd2173ce4543ac"),
+-        "FC"=>(include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/B2/constants/out/daylight-FC.metal"),"914437cd3538e7bb5aee2cc26c630b0fbe52f625ae43b7a99eaebb14aa9f671b"),
++        "COPY"=>(include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/A2/fix/out/daylight-COPY.metal"),"eb2e30ffa04cbe3bec0096cbfd7e132941e75dad4e48cff28e636e99e5c48ee1"),
++        "HLP"=>(include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/A2/fix/out/daylight-HLP.metal"),"f5a936a0795873bfd721412e896fe5f25c8ff23b44111316afec6a86c469c92d"),
+         _=>panic!("unexpected route")
+     };
+-    let fc=choice=="FC";
+-    let keeper=fc.then(||{
+-        let values=FunctionConstantValues::new();
+-        let keep=true;
+-        values.set_constant_value_at_index((&keep as *const bool).cast(), MTLDataType::Bool,231);
+-        values
+-    });
+-    let name="n01_facade_fs";
++    let name="hlp_facade_fs";
+     let lib=d.new_library_with_source(text,&CompileOptions::new())?;
+-    let ps=make231(&lib,keeper,d,base,"facade_vs",name,false,false)?;
+-    eprintln!("LAB_LINK,{mode},2,{hex},{name},{choice},{}",if fc {"231:bool:true"}else{"none"});
+-    Ok(Some(("NEUTRAL",2,hex,ps)))
+-}
++    let ps=make231(&lib,None,d,base,"facade_vs",name,false,false)?;
++    eprintln!("LAB_LINK,{mode},2,{hex},{name},{choice},none");
++    Ok(Some(("ISOLATED",2,hex,ps)))
++}
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -2527,7 +2527,7 @@
+ }
+ #[cfg(all(test, target_os="macos"))]
+ pub(super) fn arm231(mode:&str,capture:bool) {
+-    assert!(matches!(mode,"F"|"P1B"));
++    assert!(matches!(mode,"F"|"GLASS"));
+     LAB.with(|a|{
+         assert!(a.borrow().is_none());
+         *a.borrow_mut()=Some(Lab231{mode:mode.to_string(),capture,uses:0,switches:0,pages:0,
+@@ -2546,10 +2546,10 @@
+         if measured {assert_eq!(r.frames,0); r.frames+=1;}
+         // First-use initialization uses the same PSO, but no initialization sample enters the trace.
+         if !measured {assert_eq!(r.frames,0);}
+-        let extra=r.mode=="P1B";
++        let extra=r.mode=="GLASS";
+         assert_eq!(extra,pipes.option231.is_some());
+         if let Some((tag,lib,src,_))=pipes.option231.as_ref(){
+-            assert_eq!(*tag, "NEUTRAL");
++            assert_eq!(*tag, "ISOLATED");
+             r.source=src;r.profile=*lib;
+         }
+         let mut prev=None;
+@@ -2561,7 +2561,7 @@
+             }
+             let (nv,n31,vc,ic)=m.packed231;
+             assert!(nv>0);
+-            let alt=extra && n31==0;
++            let alt=extra;
+             if measured && r.capture {
+                 eprintln!("LAB_ROUTE,{page},{nv},{n31},{vc},{ic},{},{},{}",m.len,m.main_index_bytes219(),u8::from(alt));
+             }
+@@ -2589,7 +2589,7 @@
+         }
+         assert_eq!(r.pages,22);
+         assert!(r.switches<=2);
+-        if !measured {r.uses=0;r.switches=0;r.pages=0;}
++        if !measured {r.uses=0;r.switches=0;r.pages=0;r.profile=0;r.source="";}
+         true
+     })
+ }
+--- a/graphics/src/apple/review.rs
++++ b/graphics/src/apple/review.rs
+@@ -829,7 +829,10 @@
+     assert!((1..=32).contains(&reps) && warm<=8 && period<=1);
+     let mut log=fs::File::create(dir.join("observed.csv")).unwrap();
+     writeln!(log,"serial,t,rep,role,library,origin,sha,rt,planar,uploads,charged,eye_x,eye_y,eye_z,px,py,pz,cpu_ms,gpu_start,gpu_end,gpu_ms").unwrap();
+-    let mode=env::var("SKYARC_LAB_GATE").unwrap_or_else(|_|String::from("F"));
++    let mode=env::var("SKYARC_LAB_GATE").unwrap();
++    let alt=env::var("SKYARC_CONTROL").unwrap();
++    assert_eq!(mode=="F",alt=="F");
++    fs::write(dir.join("EXPERIMENT.txt"),format!("macOS only; daytime; host library F plus measured route {mode}/{alt}; requires routes.csv, LAB_LINK, LAB_ROUTE, draws.csv; never grade as F by platform.txt alone.")).unwrap();
+     let mut enc=std::io::BufWriter::new(fs::File::create(dir.join("draws.csv")).unwrap());
+     writeln!(enc,"serial,rep,page,first_index,end_index,index_bytes,alternate").unwrap();
+     let mut active=fs::File::create(dir.join("routes.csv")).unwrap();

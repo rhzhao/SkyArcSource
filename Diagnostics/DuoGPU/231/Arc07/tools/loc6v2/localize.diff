@@ -1,0 +1,66 @@
+--- tools/n6final/localize.py	2026-12-21 06:21:24
++++ tools/loc6v2/localize.py	2026-12-21 06:31:18
+@@ -13,7 +13,7 @@
+ a=manifest(A/'w5final-repeat/results.sha256','adca00695127987c29d5cab4f6e764fa619443f38d0712d7ba53525d1691c754')
+ old=rows(get(A/'inputs01/fields.csv','d5090b238e241b112f180e497f847d86a3bff9c9fd1715cddeb2709b5d8060f8'))
+ of=rows(get(A/'inputs01/frames.csv','eb6c59a4f716270f6adc6150bf1080690122a50508812da63d5a7122095a8c8a'))
+-dest=A/'n6final-locate';assert dest.resolve()==dest and not dest.exists()
++dest=A/'loc6v2';assert dest.resolve()==dest and not dest.exists()
+ runs=['n61-F','obs1-F','i03','i04']
+ def key(r):return (r['run'],int(r['serial']),int(r['rep']))
+ def keep(r):return r['run']in runs and int(r['serial'])in (322,575)
+@@ -32,15 +32,30 @@
+   depth=np.frombuffer(b,'<f4').reshape(1081,1536)
+ common='globals rev tiles traffic fine cloud shadow leaves planar'.split()
+ assert len(sources)==256 and stream.keys()==meta.keys()
++def reference(keys):
++ # A run's main and post must match jointly. No per-channel mixing.
++ assert set(keys)==set(range(4))
++ counts=collections.Counter(keys.values())
++ keep=[k for k,v in keys.items()if counts[v]>len(keys)//2]
++ assert len(keep)>=3,'no strict joint majority'
++ return min(keep)
++assert reference({3:'x',1:'y',2:'x',0:'x'})==0
++assert reference({3:'y',1:'y',2:'y',0:'x'})==1
++for bad in [('x','x','y','y'),('a','b','c','d'),('a','a','a'),((1,1),(1,2),(1,2),(2,2))]:
++ try: reference(dict(enumerate(bad)))
++ except AssertionError: pass
++ else: raise AssertionError('invalid majority accepted')
++anchors={sn:reference({rep:tuple(stream['n61-F',sn,rep][t]for t in ('main','post'))for rep in range(4)})for sn in (322,575)}
++assert anchors=={322:0,575:1}
+ for k in sorted(stream):
+  r,sn,rep=k
+- u=stream[k];ref=stream['n61-F',sn,1];m=meta[k]
++ u=stream[k];anchor=('n61-F',sn,anchors[sn]);ref=stream[anchor];m=meta[k]
+  assert set(u.keys())==set(common+['main','post']+([]if r=='i03'else ['mainZ','planarZ']))
+- assert m['draws']==meta['n61-F',sn,1]['draws']
++ assert m['draws']==meta[anchor]['draws']
+  def eq(t):return int(u[t]==ref[t])if t in u else ''
+- row=dict(run=r,serial=sn,rep=rep,draws=m['draws'],uploads=m['uploads'],charged=m.get('charged',m.get('bytes')),leaf=m.get('leaf',m.get('leaf_rerender')),**{t:eq(t)for t in [*common,'mainZ','planarZ']})
++ row=dict(run=r,serial=sn,rep=rep,ref_run=anchor[0],ref_rep=anchor[2],draws=m['draws'],uploads=m['uploads'],charged=m.get('charged',m.get('bytes')),leaf=m.get('leaf',m.get('leaf_rerender')),**{t:eq(t)for t in [*common,'mainZ','planarZ']})
+  for t in ('main','post'):
+-  arr=images[k,t]-images[('n61-F',sn,1),t];dif=np.max(np.abs(arr),axis=2)
++  arr=images[k,t]-images[anchor,t];dif=np.max(np.abs(arr),axis=2)
+   row[t]=int(np.count_nonzero(dif));row[t+'_peak']=int(dif.max());row[t+'_sha']=u[t]
+  assert all(row[t]==1 for t in common)
+  if r!='i03':assert row['mainZ']==row['planarZ']==1
+@@ -60,6 +75,7 @@
+ def extent(g):return [min(x for x,y in g),min(y for x,y in g),max(x for x,y in g),max(y for x,y in g)]
+ points=[];summ=[];check=table(z,'rgba');clusters=[]
+ for sn,k0,k1 in [(575,0,1),(322,1,0)]:
++ assert k1==anchors[sn]
+  for t in ('main','post'):
+   first=images[('n61-F',sn,k0),t];other=images[('n61-F',sn,k1),t]
+   # Outlier minus matching reference, so 322 and 575 can each be inspected in that order.
+@@ -82,6 +98,11 @@
+     points.append(dict(serial=sn,layer=t,rep=k0,reference=k1,x=x,y=y,component=ci,size=len(g),peak=val,band=label,dR=d[0],dG=d[1],dB=d[2],dA=d[3],odd=' '.join(map(str,first[y,x])),ref=' '.join(map(str,other[y,x])),depth=float(depth[y,x])if (sn,t)==(575,'main')else'',overlaps_i03_i04=int((x,y)in previous)))
+   summ.append(dict(serial=sn,layer=t,rep=k0,reference=k1,points=len(pts),peak=int(peak.max()),components=len(comp),single=sum(len(g)==1 for g in comp),largest=len(comp[0]),extent=extent(pts),bands=frozen,prior=len(previous),overlap=len(pts&previous),prior_sign=prior))
+ assert [(r['points'],r['peak'])for r in summ][:2]==[(333,132),(1216,113)]
++def fit(row):return tuple(row[k]for k in ('main','main_peak','post','post_peak'))
++assert len(frames)==20
++for row in frames:
++ k=key(row)
++ assert fit(row)=={('n61-F',322,1):(1,54,9,20),('obs1-F',322,2):(2,1,4,1),('n61-F',575,0):(333,132,1216,113),('i03',575,0):(4,1,12,6)}.get(k,(0,0,0,0)), k
+ dest.mkdir()
+ for tag,data in [('frames',frames),('points',points),('components',clusters)]:
+  with (dest/(tag+'.csv')).open('x',newline='')as f:

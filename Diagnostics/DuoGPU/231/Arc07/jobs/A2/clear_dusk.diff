@@ -1,0 +1,76 @@
+--- F/clear_dusk.metal
++++ FRQ/clear_dusk.metal
+@@ -1415,13 +1415,17 @@
+     return _e3;
+ }
+ 
++constant bool FRQ_FACADE_NO_RT = true;
++
+ metal::float2 airHit(
+     metal::float3 rayStart,
+     metal::float3 rayVector,
+     float rayBound,
+     float rayBias,
+     metal::raytracing::primitive_acceleration_structure nativeVehicle
+-) {    using namespace metal::raytracing;
++) {
++    if (FRQ_FACADE_NO_RT) return metal::float2(rayBound, -1.0f);
++    using namespace metal::raytracing;
+     ray r;
+     r.origin = rayStart;
+     r.direction = rayVector;
+@@ -1628,7 +1632,9 @@
+     float rayBound_1,
+     float rayBias_1,
+     metal::raytracing::primitive_acceleration_structure nativeScene
+-) {    using namespace metal::raytracing;
++) {
++    if (FRQ_FACADE_NO_RT) return metal::float2(rayBound_1, -1.0f);
++    using namespace metal::raytracing;
+     ray r;
+     r.origin = rayStart_1;
+     r.direction = rayVector_1;
+@@ -1647,7 +1653,9 @@
+     float rayBound_2,
+     float rayBias_2,
+     metal::raytracing::primitive_acceleration_structure nativeScene
+-) {    using namespace metal::raytracing;
++) {
++    if (FRQ_FACADE_NO_RT) return metal::float2(rayBound_2, -1.0f);
++    using namespace metal::raytracing;
+     ray r;
+     r.origin = rayStart_2;
+     r.direction = rayVector_2;
+@@ -1665,7 +1673,9 @@
+     float rayBound_3,
+     float rayBias_3,
+     metal::raytracing::primitive_acceleration_structure nativeScene
+-) {    // A closest opaque hit may choose either face of a coplanar pair.
++) {
++    if (FRQ_FACADE_NO_RT) return metal::float2(rayBound_3, -1.0f);
++    // A closest opaque hit may choose either face of a coplanar pair.
+     // Keep hardware traversal, but order its triangle candidates by distance
+     // then by the immutable index into this snapshot's surface table.
+     using namespace metal::raytracing;
+@@ -1811,7 +1821,9 @@
+     float rayBound_4,
+     float rayBias_4,
+     metal::raytracing::primitive_acceleration_structure nativeRelief
+-) {    using namespace metal::raytracing;
++) {
++    if (FRQ_FACADE_NO_RT) return metal::float2(rayBound_4, -1.0f);
++    using namespace metal::raytracing;
+     ray r;
+     r.origin = rayStart_4;
+     r.direction = rayVector_4;
+@@ -2358,7 +2370,9 @@
+     float rayBound_5,
+     float rayBias_5,
+     metal::raytracing::primitive_acceleration_structure nativeRelief
+-) {    using namespace metal::raytracing;
++) {
++    if (FRQ_FACADE_NO_RT) return metal::float2(rayBound_5, -1.0f);
++    using namespace metal::raytracing;
+     ray r;
+     r.origin = rayStart_5;
+     r.direction = rayVector_5;

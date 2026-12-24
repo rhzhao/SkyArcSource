@@ -1,0 +1,10 @@
+{
+  "description": "Predeclared exercise only. These are synthetic cases, not actual session boundaries.",
+  "synthetic": true,
+  "opens": "2026-12-20T20:00:00-08:00",
+  "closes": "2026-12-21T00:00:00-08:00",
+  "groups": {
+    "day": ["TEST-DAY", "TEST-DAY-FN", "TEST-DAY-F2"],
+    "dusk": ["TEST-DUSK-F", "TEST-DUSK-FN"]
+  }
+}

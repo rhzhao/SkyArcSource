@@ -1,0 +1,1 @@
+macOS only; daytime; host library F plus measured route GLASS/COPY; requires routes.csv, LAB_LINK, LAB_ROUTE, draws.csv; never grade as F by platform.txt alone.

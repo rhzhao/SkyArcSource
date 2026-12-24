@@ -1,0 +1,189 @@
+use std::{cell::RefCell, ops::Range, fs::File, io::{BufWriter,Write}};
+use glam::{Vec3, Vec4, Mat4, Quat};
+@@tile@@
+@@route@@
+@@subset@@
+
+#[derive(Debug,Default,PartialEq)]
+struct Encoder {
+    psos: RefCell<Vec<u8>>,
+    calls: RefCell<Vec<(usize,u32,u32)>>,
+}
+impl Encoder {
+    fn set_render_pipeline_state(&self,p:&u8) { self.psos.borrow_mut().push(*p); }
+}
+struct Geometry { page:usize, facade:bool, scenery:Vec<Tile> }
+impl Geometry {
+    fn draw(&self, e:&Encoder, ix:Range<u32>) {
+        if !ix.is_empty() {
+            assert_eq!(ix.start%3 + ix.end%3,0);
+            e.calls.borrow_mut().push((self.page,ix.start,ix.end));
+        }
+    }
+}
+struct Pipes { facade: u8 }
+struct Context { map:bool, preview:bool, period:u8, quality:u8 }
+struct Uniform { origin:[f32;4] }
+struct World { city:Vec<Geometry> }
+type Audit = [[u64;6];2];
+impl World {
+    fn run(&self, half231:bool, gate:u8, baseline:bool,
+           clip:[Vec4;4], visible:impl Fn(&[Vec4;4],&Tile)->bool,
+           range:impl Fn(&Tile,f32)->bool) -> (bool, Audit, Encoder) {
+        let e=&Encoder::default();
+        let pipes=Pipes{ facade:22 };
+        let town=&11;
+        let measured=gate!=1; let map=gate==2;
+        let v=Context {map:gate==3,preview:gate==4,period:u8::from(gate==7),
+            quality:if gate==8 {2} else {1}};
+        let quad=gate==5; let arc49=gate==6;
+        let hardware=(gate!=9).then_some(());
+        let u=Uniform{origin:[0.,0.,0.,if gate==10 {1.} else {0.}]};
+        let mode219=(gate==11).then_some(());
+        let detail=1.0;
+        let (used, stats) = if baseline {
+@@old@@
+            (false,[[0;6];2])
+        } else {
+@@half@@
+            (applied231,city231)
+        };
+        let result=Encoder{psos:RefCell::new(e.psos.take()),calls:RefCell::new(e.calls.take())};
+        (used,stats,result)
+    }
+    fn verify(&self,clip:[Vec4;4],visible:impl Fn(&[Vec4;4],&Tile)->bool,
+              range:impl Fn(&Tile,f32)->bool, gates:bool) -> (Audit, Encoder, Encoder) {
+        let run=|h,g,b|self.run(h,g,b,clip,&visible,&range);
+        let (_,_,original)=run(false,0,true);
+        let (applied_f,stats,full)=run(false,0,false);
+        let (applied_h,stats_h,half)=run(true,0,false);
+        assert!(!applied_f && applied_h);
+        assert_eq!(full,original);
+        assert_eq!(stats,stats_h);
+        assert_eq!(full.psos,half.psos);
+        assert_eq!(full.psos.borrow().len(),self.city.len());
+        if gates {
+            for gate in 1..=11 {
+                let (used,s,c)=run(true,gate,false);
+                assert!(!used);
+                assert_eq!(s,stats);
+                assert_eq!(c,original,"gate {gate} must preserve full calls");
+            }
+        }
+        // Independent per-tile oracle. Decode coalesced ranges and compare
+        // against immutable page membership, including tile identity/order.
+        for (arm,e) in [(0,&full),(1,&half)] {
+            let mut independent=[[0u64;3];2];
+            let mut expected=Vec::new();
+            let mut got=Vec::new();
+            let mut prev=None;
+            for m in &self.city {
+                for tile in &m.scenery {
+                    if !visible(&clip,tile)||!range(tile,1.) {continue}
+                    if arm==1 && !matches!(tile.id%16,0|2|4|6|9|11|13|15) {continue}
+                    expected.push((m.page,tile.id));
+                    let row=&mut independent[usize::from(m.facade)];
+                    row[0]+=1;
+                    row[1]+=tile.far.len() as u64/3;
+                    row[2]+=u64::from(prev!=Some((m.page,tile.far.start)));
+                    prev=Some((m.page,tile.far.end));
+                }
+            }
+            for &(p,l,r) in e.calls.borrow().iter() {
+                let m=&self.city[p];
+                let mut x=l;
+                for t in m.scenery.iter().filter(|t|t.far.start>=l && t.far.end<=r) {
+                    assert_eq!(t.far.start,x);
+                    got.push((p,t.id));
+                    x=t.far.end;
+                }
+                assert_eq!(r,x);
+                if p==3 && arm==1 {assert_eq!(l%2,0);}
+            }
+            assert_eq!(expected,got);
+            for k in 0..2 {assert_eq!(independent[k],stats[k][arm*3..arm*3+3]);}
+            assert_eq!(e.calls.borrow().len() as u64,independent.iter().map(|s|s[2]).sum::<u64>());
+        }
+        (stats,full,half)
+    }
+}
+fn simple() {
+    let mut w=World{city:Vec::new()};
+    for p in 0..2 {
+        let mut at=0;
+        let scenery=(0..17).map(|id|{
+            let lo=at;
+            at+=3*(1+((id+p)%5) as u32);
+            Tile{id,far:lo..at,center:Vec3::ZERO,radius:1.,reach:1.}
+        }).collect();
+        w.city.push(Geometry{page:p,facade:p==1,scenery});
+    }
+    let all=[Vec4::ZERO;4];
+    for mask in 0u32..(1<<17) {
+        let v=|_:&[Vec4;4],t:&Tile| (mask & (1<<t.id))!=0;
+        w.verify(all,v,|_,_|true,mask==0x1ffff);
+    }
+    let (_,_,h)=w.verify(all,|_,_|true,|t,_| t.id!=0 && t.id!=6, true);
+    let calls=h.calls.borrow();
+    assert_eq!(calls[0].1,w.city[0].scenery[2].far.start);
+    println!("PASS synthetic base + facade, all 131072 visibility masks, independent reach, 11 exclusion gates, original F vs instrumented F, fixed H lookup and order");
+}
+fn main() {
+    simple();
+    let d=std::path::PathBuf::from(std::env::args().nth(1).unwrap());
+    let input=|file:&str|std::fs::read_to_string(d.join(file)).unwrap();
+    let mut w=World{city:(0..=22).map(|page| Geometry{page,facade:page!=0,scenery:Vec::new()}).collect()};
+    for line in input("tiles.csv").lines().skip(1) {
+        let x:Vec<_>=line.split(',').collect();
+        let p:usize=x[0].parse().unwrap();
+        let id:usize=x[1].parse().unwrap();
+        let page=&mut w.city[p].scenery;
+        assert_eq!(id,page.len());
+        let f=|i:usize| x[i].parse::<f32>().unwrap();
+        let start=x[2].parse().unwrap(); let end=x[3].parse().unwrap();
+        assert!(start<end && start==page.last().map_or(0,|t|t.far.end) && end%3==0);
+        page.push(Tile{id,far:start..end,center:Vec3::new(f(4),f(5),f(6)),radius:f(7),reach:f(8)});
+    }
+    assert_eq!(w.city[3].scenery.iter().filter(|t|t.far.start%2!=0).map(|t|t.id).collect::<Vec<_>>(),[7,8]);
+    let mut reference=vec![Vec::new();691];
+    for line in input("parent.csv").lines().skip(1) {
+        let x:Vec<_>=line.split(',').collect();
+        let j:usize=x[0].parse().unwrap();
+        reference[j].push((x[2].parse::<usize>().unwrap(),x[3].parse::<u32>().unwrap(),x[4].parse::<u32>().unwrap()));
+    }
+    let mut out=BufWriter::new(File::create("facade.csv").unwrap());
+    let mut anchor=BufWriter::new(File::create("commands325.csv").unwrap());
+    writeln!(out,"serial,t,shot,f_tiles,f_tris,f_draws,h_tiles,h_tris,h_draws").unwrap();
+    writeln!(anchor,"arm,page,start_index,end_index,byte_offset").unwrap();
+    let poses=input("poses.csv");
+    assert_eq!(poses.lines().count(),690);
+    for (j,line) in std::iter::once("0,-3,0").chain(poses.lines()).enumerate() {
+        let x:Vec<f32>=line.split(',').map(|s|s.parse().unwrap()).collect();
+        let t=if j==0 {-3.} else {frame_time(j-1)};
+        let s=at(((t+LEAD)*120.).round()/120.-LEAD);
+        let (eye,vp)=camera(s,2853./2007.);
+        let absolute=s.p+eye;
+        let cutoff=f32::INFINITY;
+        assert_eq!(x[0] as usize,j);
+        assert!((t-x[1]).abs()<0.000006);
+        if j>0 {
+            assert_eq!(PHOTOS.contains(&j.wrapping_sub(61)), x[2]==1.);
+            for (a,b) in s.p.to_array().into_iter().chain(absolute.to_array()).zip(&x[3..]) {assert!((a-b).abs()<=0.00075);}
+        }
+@@visible@@
+        let (stats,full,half)=w.verify(planes(vp),|c,t|j==0 || visible(c,t),|t,d|j==0 || range(t,d),j==325);
+        assert_eq!(*full.calls.borrow(),reference[j],"F draw mismatch on {j}");
+        assert_eq!(stats[0],[0;6]);
+        let a=stats[1];
+        writeln!(out,"{j},{t:.5},{},{},{},{},{},{},{}",x[2],a[0],a[1],a[2],a[3],a[4],a[5]).unwrap();
+        if j==325 {
+            for (arm,c) in [("F",&full),("H",&half)] {
+                for &(p,l,r) in c.calls.borrow().iter() {
+                    writeln!(anchor,"{arm},{p},{l},{r},{}",l*if p==3 {2} else {4}).unwrap();
+                }
+            }
+            println!("325 F/H counts {a:?}");
+        }
+    }
+    println!("PASS static + 690 archived Nora poses. 22 facade pages, 455 tiles, all F ranges identical to D1. H order, membership, counts and offsets checked. Base page tested on synthetic fixtures only.");
+}

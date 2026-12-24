@@ -1,0 +1,1219 @@
+{
+  "frozen_shader_pins": {
+    "daylight_sha256": "d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378",
+    "clear_dusk_sha256": "01fbce1ec3ab591e1ca28dbb06c6e46411f6638687c8a4c2bae5d0ae5bff2fdc"
+  },
+  "f1_forward_vs_landscape_equivalence": {
+    "probes_tested": 9283,
+    "mismatches": 0,
+    "dual_predicate_31_ulp_split": {
+      "30.5": {
+        "raw_f32": 30.5,
+        "hex": "41f40000",
+        "pred_2909_rint_31": false,
+        "pred_5056_exact_31": false,
+        "complete": false,
+        "branch": "paving_mottled_30|street=0|complete=0"
+      },
+      "30.5+1ULP": {
+        "raw_f32": 30.500001907348633,
+        "hex": "41f40001",
+        "pred_2909_rint_31": true,
+        "pred_5056_exact_31": false,
+        "complete": false,
+        "branch": "paving_31_water_radiance|street=0|complete=0"
+      },
+      "31-1ULP": {
+        "raw_f32": 30.999998092651367,
+        "hex": "41f7ffff",
+        "pred_2909_rint_31": true,
+        "pred_5056_exact_31": false,
+        "complete": false,
+        "branch": "paving_31_water_radiance|street=0|complete=0"
+      },
+      "31": {
+        "raw_f32": 31.0,
+        "hex": "41f80000",
+        "pred_2909_rint_31": true,
+        "pred_5056_exact_31": true,
+        "complete": true,
+        "branch": "paving_31_water_radiance|street=0|complete=1"
+      },
+      "31+1ULP": {
+        "raw_f32": 31.000001907348633,
+        "hex": "41f80001",
+        "pred_2909_rint_31": true,
+        "pred_5056_exact_31": false,
+        "complete": false,
+        "branch": "paving_31_water_radiance|street=0|complete=0"
+      },
+      "31.5-1ULP": {
+        "raw_f32": 31.499998092651367,
+        "hex": "41fbffff",
+        "pred_2909_rint_31": true,
+        "pred_5056_exact_31": false,
+        "complete": false,
+        "branch": "paving_31_water_radiance|street=0|complete=0"
+      },
+      "31.5": {
+        "raw_f32": 31.5,
+        "hex": "41fc0000",
+        "pred_2909_rint_31": false,
+        "pred_5056_exact_31": false,
+        "complete": true,
+        "branch": "facade_glass_32"
+      }
+    }
+  },
+  "d1_and_a1_b2_first_draft_analysis": {
+    "total_pages": 22,
+    "total_static_triangles": 8366240,
+    "deployable_admitted_pages": 0,
+    "coverage_csv_exact_match": true,
+    "planned_123_readback_mat31_audit": {
+      "planned_serial_count": 123,
+      "frames_submitting_page19": 21,
+      "frames_submitting_tile30_mat31": 0,
+      "a1_summary31_rows": 6,
+      "a1_summary31_unoccluded_all_nora": 0,
+      "b2_visible31_survivors_all_nora": 0,
+      "b2_hemisphere_open_rays_of_196608": 0
+    },
+    "a1_b2_l0_routes_audit": {
+      "A1": {
+        "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/A1/routes.csv",
+        "sha256": "b9a2ab4c840b5ac81f048e0e8a02f8b12bde43da151b07e68370136bfd7c250b",
+        "all_rows": 77816,
+        "l0_rows": 25769,
+        "matches_d1_parent_exact": true,
+        "non_f_l0_draws": 0,
+        "bad_parent_or_triangles_or_hint": 0
+      },
+      "B2/ability": {
+        "path": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/B2/ability/routes.csv",
+        "sha256": "4ec3dcc5108814fc47457c88aa6c789f517b467e22728eac00a1a48190b53f3e",
+        "all_rows": 77579,
+        "l0_rows": 25769,
+        "matches_d1_parent_exact": true,
+        "non_f_l0_draws": 0,
+        "bad_parent_or_triangles_or_hint": 0
+      },
+      "binding_negative_controls": {
+        "empty_summary31_rejected": true,
+        "A1_route_N01_rejected": [
+          "NON_F_L0_DRAWS: 1"
+        ],
+        "A1_range_shift_rejected": [
+          "L0_KEY_SEQUENCE_DIVERGES_FROM_D1_PARENT",
+          "BAD_TRIANGLES_OR_RANGE_ROWS: 1"
+        ],
+        "A1_parent_45_rejected": [
+          "BAD_PARENT_ORDINAL_ROWS: 1"
+        ],
+        "A1_triangles_12857_rejected": [
+          "BAD_TRIANGLES_OR_RANGE_ROWS: 1"
+        ],
+        "A1_omit_rejected": [
+          "L0_COUNT_MISMATCH: 25768 != 25769",
+          "L0_KEY_SEQUENCE_DIVERGES_FROM_D1_PARENT",
+          "BAD_PARENT_ORDINAL_ROWS: 8"
+        ],
+        "A1_duplicate_rejected": [
+          "L0_COUNT_MISMATCH: 25770 != 25769",
+          "L0_KEY_SEQUENCE_DIVERGES_FROM_D1_PARENT",
+          "BAD_PARENT_ORDINAL_ROWS: 9"
+        ],
+        "B2/ability_route_N01_rejected": [
+          "NON_F_L0_DRAWS: 1"
+        ],
+        "B2/ability_range_shift_rejected": [
+          "L0_KEY_SEQUENCE_DIVERGES_FROM_D1_PARENT",
+          "BAD_TRIANGLES_OR_RANGE_ROWS: 1"
+        ],
+        "B2/ability_parent_45_rejected": [
+          "BAD_PARENT_ORDINAL_ROWS: 1"
+        ],
+        "B2/ability_triangles_12857_rejected": [
+          "BAD_TRIANGLES_OR_RANGE_ROWS: 1"
+        ],
+        "B2/ability_omit_rejected": [
+          "L0_COUNT_MISMATCH: 25768 != 25769",
+          "L0_KEY_SEQUENCE_DIVERGES_FROM_D1_PARENT",
+          "BAD_PARENT_ORDINAL_ROWS: 8"
+        ],
+        "B2/ability_duplicate_rejected": [
+          "L0_COUNT_MISMATCH: 25770 != 25769",
+          "L0_KEY_SEQUENCE_DIVERGES_FROM_D1_PARENT",
+          "BAD_PARENT_ORDINAL_ROWS: 9"
+        ]
+      }
+    },
+    "page_capabilities_csv": "page_capabilities.csv"
+  },
+  "gate_and_synthetic_verification": {
+    "total_cases": 58,
+    "offline_deployment_authorization_physically_removed": true,
+    "production_gate_zero_deployable": true,
+    "production_gate_all_faults_specifically_diagnosed": true,
+    "interpolation_bound_numeric_guard_tests": {
+      "neg_-1.0": false,
+      "nan": false,
+      "pos_inf": false,
+      "neg_inf": false,
+      "bool_False": false,
+      "bool_True": false,
+      "str_0.01": false,
+      "at_0.5": false,
+      "gt_0.6": false,
+      "valid_0.0": true,
+      "valid_0.01": true
+    },
+    "production_gate_results": {
+      "baseline_hypothesis_14": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "A1_01_no_proofs": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "UNAUDITED_INDIRECT_CALLERS",
+          "MISSING_ACTUAL_LIBRARY_AND_CALLCHAIN_PROOF",
+          "MISSING_HARDWARE_INTERPOLATION_BOUND_PROOF",
+          "MISSING_REAL_EXPOSED_MAT31_POSITIVE_CONTROL",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "A1_02_no_callers": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "UNAUDITED_INDIRECT_CALLERS",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "A1_03_empty": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "EMPTY_PAGE_MATERIAL_SET",
+          "MATERIAL_SET_MISMATCH_UNDER_SAME_DIGEST: page 14 materials differ from frozen canonical archive under identical digest",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "A1_04_unknown_plan": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "UNKNOWN_PLAN_KIND: 'x'",
+          "PLAN_TEMPLATE_MISMATCH: plan_kind='x' not allowed for template='N01_NO_WATER_31'",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "A1_05_unknown_cap": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "TEMPLATE_CONTRACT_CAPS_MISMATCH: template='N01_NO_WATER_31' expects exact ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909'], got ['x']",
+          "UNKNOWN_EXCLUDED_CAPABILITIES: ['x']",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "A1_06_extra": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "TEMPLATE_CONTRACT_CAPS_MISMATCH: template='N01_NO_WATER_31' expects exact ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909'], got ['CAP_KOVIK_54_60', 'CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "A1_07_nothing_removed": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "TEMPLATE_CONTRACT_CAPS_MISMATCH: template='N01_NO_WATER_31' expects exact ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909'], got []",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "A1_08_fake_F_preview": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "INVALID_ACTUAL_PSO_ID: 'pso_n01_facade_daylight' not in allowed ['pso_f_facade_daylight']",
+          "MAP_PREVIEW_F_UNVERIFIED_OR_UNAVAILABLE -> A_FALLBACK",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker cannot authorize deployment or preview F switch"
+        ]
+      },
+      "missing_interpolation_bound_proved": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "MISSING_HARDWARE_INTERPOLATION_BOUND_PROOF",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "missing_positive_control_31_proved": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "MISSING_REAL_EXPOSED_MAT31_POSITIVE_CONTROL",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "missing_indirect_caller_audited": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "UNAUDITED_INDIRECT_CALLERS",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "missing_actual_library_and_callchain_proved": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "MISSING_ACTUAL_LIBRARY_AND_CALLCHAIN_PROOF",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "0_page": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "INVALID_PAGE_ID: page=0 not in canonical 1..22",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "0_triangles": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "INVALID_TRIANGLE_COUNT: triangles=0",
+          "CANONICAL_TRIANGLES_MISMATCH: got 0, canonical 499073",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "mixed": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "MIXED_VERTEX_TRIANGLES: mixed=1",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "real_19": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "injected_31": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "MATERIAL_SET_MISMATCH_UNDER_SAME_DIGEST: page 14 materials differ from frozen canonical archive under identical digest",
+          "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "unknown_material": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "MATERIAL_SET_MISMATCH_UNDER_SAME_DIGEST: page 14 materials differ from frozen canonical archive under identical digest",
+          "UNKNOWN_MATERIAL_ID: [100]",
+          "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "stale_generation": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "STALE_OR_ZERO_GENERATION: page.gen=99, expected=100",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "night": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "LIBRARY_SHA_NOT_PINNED: lib='night', sha='d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378'",
+          "UNVERIFIABLE_ACTUAL_PSO_ID: 'pso_n01_facade_daylight'",
+          "MANDATORY_FALLBACK_F_UNVERIFIED_OR_UNAVAILABLE -> A_FALLBACK",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "bad_sha": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "LIBRARY_SHA_NOT_PINNED: lib='daylight', sha='0000000000000000000000000000000000000000000000000000000000000000'",
+          "MANDATORY_FALLBACK_F_UNVERIFIED_OR_UNAVAILABLE -> A_FALLBACK",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "single_predicate": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "TEMPLATE_CONTRACT_CAPS_MISMATCH: template='N01_NO_WATER_31' expects exact ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909'], got ['CAP_WATER_31_EXACT_5056']",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "single_constant_false": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "TEMPLATE_SINGLE_FC_VIOLATION: template='N01_NO_WATER_31' requires single_function_constant=True",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "missing_F_on_bad_page": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']",
+          "MANDATORY_FALLBACK_F_UNVERIFIED_OR_UNAVAILABLE -> A_FALLBACK",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "bad_F_SHA_on_bad_page": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']",
+          "MANDATORY_FALLBACK_F_UNVERIFIED_OR_UNAVAILABLE -> A_FALLBACK",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "bad_F_PSO_on_bad_page": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']",
+          "MANDATORY_FALLBACK_F_UNVERIFIED_OR_UNAVAILABLE -> A_FALLBACK",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "bad_F_on_good_page": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "MANDATORY_FALLBACK_F_UNVERIFIED_OR_UNAVAILABLE -> A_FALLBACK",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "no_independent_F_proof": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']",
+          "UNAUDITED_INDIRECT_CALLERS",
+          "MISSING_ACTUAL_LIBRARY_AND_CALLCHAIN_PROOF",
+          "MANDATORY_FALLBACK_F_UNVERIFIED_OR_UNAVAILABLE -> A_FALLBACK",
+          "MISSING_HARDWARE_INTERPOLATION_BOUND_PROOF",
+          "MISSING_REAL_EXPOSED_MAT31_POSITIVE_CONTROL",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "page99": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "INVALID_PAGE_ID: page=99 not in canonical 1..22",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "wrong_layer": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "CANONICAL_LAYER_MISMATCH: got 90, canonical 6",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "wrong_range_length": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "INDEX_RANGE_LENGTH_MISMATCH: span=3 != triangles*3=1497219",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "unaligned_range": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "UNALIGNED_OR_INVALID_INDEX_RANGE: (1, 1497220)",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "bad_digest_format": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "INVALID_DERIVED_TABLE_SHA256_FORMAT: '????????????????????????????????????????????????????????????????'",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "wrong_page_digest": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "DERIVED_TABLE_DIGEST_MISMATCH: page 14 got 8cd000e7cb43, expected 5173bc813e53",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "missing_31_same_page_digest": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "MATERIAL_SET_MISMATCH_UNDER_SAME_DIGEST: page 19 materials differ from frozen canonical archive under identical digest",
+          "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "wrong_actual_pso": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "INVALID_ACTUAL_PSO_ID: 'pso_facade_mirror_night' not in allowed ['pso_n01_facade_daylight']",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "invalid_style_M_ordinary": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "INVALID_ACTUAL_PSO_ID: 'pso_n01_facade_daylight' not in allowed ['pso_ordinary_no_glass_facade_daylight']",
+          "CANONICAL_STYLE_HINT_MISMATCH: declared style='M' != frozen A1 hint='F'",
+          "INCOMPATIBLE_STYLE_FOR_TEMPLATE: style='M' forbidden for 'ORDINARY_NO_GLASS' (requires ['O'])",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "invalid_style_unknown_ordinary": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "INVALID_ACTUAL_PSO_ID: 'pso_n01_facade_daylight' not in allowed ['pso_ordinary_no_glass_facade_daylight']",
+          "UNKNOWN_STYLE_LABEL: 'typo'",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "plan_b_n01_19_empty_no_proof": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "TEMPLATE_CONTRACT_CAPS_MISMATCH: template='N01_NO_WATER_31' expects exact ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909'], got []",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "plan_b_n01_not_single_fc": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "TEMPLATE_SINGLE_FC_VIOLATION: template='N01_NO_WATER_31' requires single_function_constant=True",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "p1_deletes_31": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "TEMPLATE_CONTRACT_CAPS_MISMATCH: template='P1_ROUTE_ONLY' expects exact [], got ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']",
+          "INVALID_ACTUAL_PSO_ID: 'pso_n01_facade_daylight' not in allowed ['pso_p1_facade_daylight']",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "n01_uses_F_label": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "TEMPLATE_FALLBACK_FLAG_MISMATCH: template='F_GENERIC' expects is_fallback_f=True",
+          "TEMPLATE_CONTRACT_CAPS_MISMATCH: template='F_GENERIC' expects exact [], got ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']",
+          "PLAN_TEMPLATE_MISMATCH: plan_kind='n01' not allowed for template='F_GENERIC'",
+          "INVALID_ACTUAL_PSO_ID: 'pso_n01_facade_daylight' not in allowed ['pso_f_facade_daylight']",
+          "FALLBACK_F_CONTRACT_MISMATCH",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker cannot authorize F deployment"
+        ]
+      },
+      "preview_fake_F_excludes_31": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "UNKNOWN_PLAN_KIND: 'x'",
+          "TEMPLATE_FALLBACK_FLAG_MISMATCH: template='N01_NO_WATER_31' expects is_fallback_f=False",
+          "PLAN_TEMPLATE_MISMATCH: plan_kind='x' not allowed for template='N01_NO_WATER_31'",
+          "HARD_GATE_MAP_OR_PREVIEW: only verified F_GENERIC passthrough permitted",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker cannot authorize deployment or preview F switch"
+        ]
+      },
+      "night_F_SHA_mismatch": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "LIBRARY_SHA_NOT_PINNED: lib='night', sha='0000000000000000000000000000000000000000000000000000000000000000'",
+          "UNVERIFIABLE_ACTUAL_PSO_ID: 'pso_n01_facade_daylight'",
+          "FALLBACK_F_UNAVAILABLE_OR_UNVERIFIED -> A_FALLBACK",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker cannot authorize F deployment"
+        ]
+      },
+      "F_name_mismatch": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "TEMPLATE_FALLBACK_FLAG_MISMATCH: template='N01_NO_WATER_31' expects is_fallback_f=False",
+          "TEMPLATE_CONTRACT_CAPS_MISMATCH: template='N01_NO_WATER_31' expects exact ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909'], got []",
+          "PLAN_TEMPLATE_MISMATCH: plan_kind='fallback_f' not allowed for template='N01_NO_WATER_31'",
+          "FALLBACK_F_CONTRACT_MISMATCH",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker cannot authorize F deployment"
+        ]
+      },
+      "string_false_as_proofs": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "INVALID_NON_BOOL_FLAG:interpolation_bound_proved='false'",
+          "INVALID_NON_BOOL_FLAG:positive_control_31_proved='false'",
+          "INVALID_NON_BOOL_FLAG:indirect_caller_audited='false'",
+          "INVALID_NON_BOOL_FLAG:actual_library_and_callchain_proved='false'",
+          "UNAUDITED_INDIRECT_CALLERS",
+          "MISSING_ACTUAL_LIBRARY_AND_CALLCHAIN_PROOF",
+          "MISSING_HARDWARE_INTERPOLATION_BOUND_PROOF",
+          "MISSING_REAL_EXPOSED_MAT31_POSITIVE_CONTROL",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "p14_aligned_out_of_range": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "INDEX_RANGE_OUT_OF_PAGE_BOUNDS: got (3, 1497222), expected (0, 1497219)",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "p14_unrelated_object_snapshot": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "UNBOUND_OR_MISMATCHED_OBJECT_VERSION: page=701, expected=10",
+          "UNBOUND_OR_MISMATCHED_SNAPSHOT_VERSION: page=702, expected=20",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "p14_missing_expected_versions": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "UNBOUND_OR_MISMATCHED_OBJECT_VERSION: page=10, expected=None",
+          "UNBOUND_OR_MISMATCHED_SNAPSHOT_VERSION: page=20, expected=None",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "p19_remove_31_caller_supplied_canonical": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "CALLER_CANONICAL_OVERRIDE_REJECTED: caller-supplied canonical_pages diverges from SHA-verified frozen archive",
+          "MATERIAL_SET_MISMATCH_UNDER_SAME_DIGEST: page 19 materials differ from frozen canonical archive under identical digest",
+          "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "p3_hint_F_declared_O": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "CANONICAL_STYLE_HINT_MISMATCH: declared style='O' != frozen A1 hint='F'",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "p3_hint_F_declared_M_route_only": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "PLAN_TEMPLATE_MISMATCH: plan_kind='plan_a_style' not allowed for template='P1_ROUTE_ONLY'",
+          "CANONICAL_STYLE_HINT_MISMATCH: declared style='M' != frozen A1 hint='F'",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      },
+      "flight_fake_F_wrong_actual_pso": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "INVALID_ACTUAL_PSO_ID: 'pso_facade_mirror_night' not in allowed ['pso_f_facade_daylight']",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker cannot authorize F deployment"
+        ]
+      },
+      "flight_fake_F_wrong_pso_stale_reorder": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "STALE_OR_ZERO_GENERATION: page.gen=99, expected=100",
+          "INVALID_ACTUAL_PSO_ID: 'pso_facade_mirror_night' not in allowed ['pso_f_facade_daylight']",
+          "RAW_PAINT_W_OVERWRITTEN",
+          "L0_BUDGET_VIOLATION",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker cannot authorize F deployment"
+        ]
+      },
+      "preview_fake_F_wrong_actual_pso": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "INVALID_ACTUAL_PSO_ID: 'pso_facade_mirror_night' not in allowed ['pso_f_facade_daylight']",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker cannot authorize deployment or preview F switch"
+        ]
+      },
+      "preview_fake_F_wrong_pso_stale_reorder": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "STALE_OR_ZERO_GENERATION: page.gen=99, expected=100",
+          "INVALID_ACTUAL_PSO_ID: 'pso_facade_mirror_night' not in allowed ['pso_f_facade_daylight']",
+          "RAW_PAINT_W_OVERWRITTEN",
+          "L0_BUDGET_VIOLATION",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker cannot authorize deployment or preview F switch"
+        ]
+      },
+      "forbidden_credentials_kwarg_rejected": {
+        "deployable_admitted": false,
+        "effective_route": "A_FALLBACK",
+        "reasons": [
+          "UNSUPPORTED_OR_FORBIDDEN_KWARGS: ['credentials']",
+          "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+        ]
+      }
+    },
+    "synthetic_rule_model_isolated_tests": {
+      "notice": "SYNTHETIC_TESTS_ONLY — deployable_admitted is hardcoded False for all cases",
+      "all_passed": true,
+      "results": {
+        "baseline_hypothesis_14": {
+          "synthetic_rule_pass": true,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "N01_NO_WATER_31",
+          "reasons": []
+        },
+        "A1_01_no_proofs": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "UNAUDITED_INDIRECT_CALLERS",
+            "MISSING_ACTUAL_LIBRARY_AND_CALLCHAIN_PROOF",
+            "MISSING_HARDWARE_INTERPOLATION_BOUND_PROOF",
+            "MISSING_REAL_EXPOSED_MAT31_POSITIVE_CONTROL"
+          ]
+        },
+        "A1_02_no_callers": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "UNAUDITED_INDIRECT_CALLERS"
+          ]
+        },
+        "A1_03_empty": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "EMPTY_PAGE_MATERIAL_SET",
+            "MATERIAL_SET_MISMATCH_UNDER_SAME_DIGEST: page 14 materials differ from frozen canonical archive under identical digest"
+          ]
+        },
+        "A1_04_unknown_plan": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "UNKNOWN_PLAN_KIND: 'x'",
+            "PLAN_TEMPLATE_MISMATCH: plan_kind='x' not allowed for template='N01_NO_WATER_31'"
+          ]
+        },
+        "A1_05_unknown_cap": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "TEMPLATE_CONTRACT_CAPS_MISMATCH: template='N01_NO_WATER_31' expects exact ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909'], got ['x']",
+            "UNKNOWN_EXCLUDED_CAPABILITIES: ['x']"
+          ]
+        },
+        "A1_06_extra": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "TEMPLATE_CONTRACT_CAPS_MISMATCH: template='N01_NO_WATER_31' expects exact ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909'], got ['CAP_KOVIK_54_60', 'CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']"
+          ]
+        },
+        "A1_07_nothing_removed": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "TEMPLATE_CONTRACT_CAPS_MISMATCH: template='N01_NO_WATER_31' expects exact ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909'], got []"
+          ]
+        },
+        "A1_08_fake_F_preview": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "A_FALLBACK",
+          "reasons": [
+            "INVALID_ACTUAL_PSO_ID: 'pso_n01_facade_daylight' not in allowed ['pso_f_facade_daylight']",
+            "MAP_PREVIEW_F_UNVERIFIED_OR_UNAVAILABLE -> A_FALLBACK"
+          ]
+        },
+        "missing_interpolation_bound_proved": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "MISSING_HARDWARE_INTERPOLATION_BOUND_PROOF"
+          ]
+        },
+        "missing_positive_control_31_proved": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "MISSING_REAL_EXPOSED_MAT31_POSITIVE_CONTROL"
+          ]
+        },
+        "missing_indirect_caller_audited": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "UNAUDITED_INDIRECT_CALLERS"
+          ]
+        },
+        "missing_actual_library_and_callchain_proved": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "MISSING_ACTUAL_LIBRARY_AND_CALLCHAIN_PROOF"
+          ]
+        },
+        "0_page": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "INVALID_PAGE_ID: page=0 not in canonical 1..22"
+          ]
+        },
+        "0_triangles": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "INVALID_TRIANGLE_COUNT: triangles=0",
+            "CANONICAL_TRIANGLES_MISMATCH: got 0, canonical 499073"
+          ]
+        },
+        "mixed": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "MIXED_VERTEX_TRIANGLES: mixed=1"
+          ]
+        },
+        "real_19": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']"
+          ]
+        },
+        "injected_31": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "MATERIAL_SET_MISMATCH_UNDER_SAME_DIGEST: page 14 materials differ from frozen canonical archive under identical digest",
+            "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']"
+          ]
+        },
+        "unknown_material": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "MATERIAL_SET_MISMATCH_UNDER_SAME_DIGEST: page 14 materials differ from frozen canonical archive under identical digest",
+            "UNKNOWN_MATERIAL_ID: [100]",
+            "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']"
+          ]
+        },
+        "stale_generation": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "STALE_OR_ZERO_GENERATION: page.gen=99, expected=100"
+          ]
+        },
+        "night": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "A_FALLBACK",
+          "reasons": [
+            "LIBRARY_SHA_NOT_PINNED: lib='night', sha='d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378'",
+            "UNVERIFIABLE_ACTUAL_PSO_ID: 'pso_n01_facade_daylight'",
+            "MANDATORY_FALLBACK_F_UNVERIFIED_OR_UNAVAILABLE -> A_FALLBACK"
+          ]
+        },
+        "bad_sha": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "A_FALLBACK",
+          "reasons": [
+            "LIBRARY_SHA_NOT_PINNED: lib='daylight', sha='0000000000000000000000000000000000000000000000000000000000000000'",
+            "MANDATORY_FALLBACK_F_UNVERIFIED_OR_UNAVAILABLE -> A_FALLBACK"
+          ]
+        },
+        "single_predicate": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "TEMPLATE_CONTRACT_CAPS_MISMATCH: template='N01_NO_WATER_31' expects exact ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909'], got ['CAP_WATER_31_EXACT_5056']"
+          ]
+        },
+        "single_constant_false": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "TEMPLATE_SINGLE_FC_VIOLATION: template='N01_NO_WATER_31' requires single_function_constant=True"
+          ]
+        },
+        "missing_F_on_bad_page": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "A_FALLBACK",
+          "reasons": [
+            "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']",
+            "MANDATORY_FALLBACK_F_UNVERIFIED_OR_UNAVAILABLE -> A_FALLBACK"
+          ]
+        },
+        "bad_F_SHA_on_bad_page": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "A_FALLBACK",
+          "reasons": [
+            "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']",
+            "MANDATORY_FALLBACK_F_UNVERIFIED_OR_UNAVAILABLE -> A_FALLBACK"
+          ]
+        },
+        "bad_F_PSO_on_bad_page": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "A_FALLBACK",
+          "reasons": [
+            "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']",
+            "MANDATORY_FALLBACK_F_UNVERIFIED_OR_UNAVAILABLE -> A_FALLBACK"
+          ]
+        },
+        "bad_F_on_good_page": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "A_FALLBACK",
+          "reasons": [
+            "MANDATORY_FALLBACK_F_UNVERIFIED_OR_UNAVAILABLE -> A_FALLBACK"
+          ]
+        },
+        "no_independent_F_proof": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "A_FALLBACK",
+          "reasons": [
+            "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']",
+            "UNAUDITED_INDIRECT_CALLERS",
+            "MISSING_ACTUAL_LIBRARY_AND_CALLCHAIN_PROOF",
+            "MANDATORY_FALLBACK_F_UNVERIFIED_OR_UNAVAILABLE -> A_FALLBACK",
+            "MISSING_HARDWARE_INTERPOLATION_BOUND_PROOF",
+            "MISSING_REAL_EXPOSED_MAT31_POSITIVE_CONTROL"
+          ]
+        },
+        "page99": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "INVALID_PAGE_ID: page=99 not in canonical 1..22"
+          ]
+        },
+        "wrong_layer": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "CANONICAL_LAYER_MISMATCH: got 90, canonical 6"
+          ]
+        },
+        "wrong_range_length": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "INDEX_RANGE_LENGTH_MISMATCH: span=3 != triangles*3=1497219"
+          ]
+        },
+        "unaligned_range": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "UNALIGNED_OR_INVALID_INDEX_RANGE: (1, 1497220)"
+          ]
+        },
+        "bad_digest_format": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "INVALID_DERIVED_TABLE_SHA256_FORMAT: '????????????????????????????????????????????????????????????????'"
+          ]
+        },
+        "wrong_page_digest": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "DERIVED_TABLE_DIGEST_MISMATCH: page 14 got 8cd000e7cb43, expected 5173bc813e53"
+          ]
+        },
+        "missing_31_same_page_digest": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "MATERIAL_SET_MISMATCH_UNDER_SAME_DIGEST: page 19 materials differ from frozen canonical archive under identical digest",
+            "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']"
+          ]
+        },
+        "wrong_actual_pso": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "INVALID_ACTUAL_PSO_ID: 'pso_facade_mirror_night' not in allowed ['pso_n01_facade_daylight']"
+          ]
+        },
+        "invalid_style_M_ordinary": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "INVALID_ACTUAL_PSO_ID: 'pso_n01_facade_daylight' not in allowed ['pso_ordinary_no_glass_facade_daylight']",
+            "CANONICAL_STYLE_HINT_MISMATCH: declared style='M' != frozen A1 hint='F'",
+            "INCOMPATIBLE_STYLE_FOR_TEMPLATE: style='M' forbidden for 'ORDINARY_NO_GLASS' (requires ['O'])"
+          ]
+        },
+        "invalid_style_unknown_ordinary": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "INVALID_ACTUAL_PSO_ID: 'pso_n01_facade_daylight' not in allowed ['pso_ordinary_no_glass_facade_daylight']",
+            "UNKNOWN_STYLE_LABEL: 'typo'"
+          ]
+        },
+        "plan_b_n01_19_empty_no_proof": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "TEMPLATE_CONTRACT_CAPS_MISMATCH: template='N01_NO_WATER_31' expects exact ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909'], got []"
+          ]
+        },
+        "plan_b_n01_not_single_fc": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "TEMPLATE_SINGLE_FC_VIOLATION: template='N01_NO_WATER_31' requires single_function_constant=True"
+          ]
+        },
+        "p1_deletes_31": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "TEMPLATE_CONTRACT_CAPS_MISMATCH: template='P1_ROUTE_ONLY' expects exact [], got ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']",
+            "INVALID_ACTUAL_PSO_ID: 'pso_n01_facade_daylight' not in allowed ['pso_p1_facade_daylight']"
+          ]
+        },
+        "n01_uses_F_label": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "A_FALLBACK",
+          "reasons": [
+            "TEMPLATE_FALLBACK_FLAG_MISMATCH: template='F_GENERIC' expects is_fallback_f=True",
+            "TEMPLATE_CONTRACT_CAPS_MISMATCH: template='F_GENERIC' expects exact [], got ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']",
+            "PLAN_TEMPLATE_MISMATCH: plan_kind='n01' not allowed for template='F_GENERIC'",
+            "INVALID_ACTUAL_PSO_ID: 'pso_n01_facade_daylight' not in allowed ['pso_f_facade_daylight']",
+            "FALLBACK_F_CONTRACT_MISMATCH"
+          ]
+        },
+        "preview_fake_F_excludes_31": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "A_FALLBACK",
+          "reasons": [
+            "UNKNOWN_PLAN_KIND: 'x'",
+            "TEMPLATE_FALLBACK_FLAG_MISMATCH: template='N01_NO_WATER_31' expects is_fallback_f=False",
+            "PLAN_TEMPLATE_MISMATCH: plan_kind='x' not allowed for template='N01_NO_WATER_31'",
+            "HARD_GATE_MAP_OR_PREVIEW: only verified F_GENERIC passthrough permitted"
+          ]
+        },
+        "night_F_SHA_mismatch": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "A_FALLBACK",
+          "reasons": [
+            "LIBRARY_SHA_NOT_PINNED: lib='night', sha='0000000000000000000000000000000000000000000000000000000000000000'",
+            "UNVERIFIABLE_ACTUAL_PSO_ID: 'pso_n01_facade_daylight'",
+            "FALLBACK_F_UNAVAILABLE_OR_UNVERIFIED -> A_FALLBACK"
+          ]
+        },
+        "F_name_mismatch": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "A_FALLBACK",
+          "reasons": [
+            "TEMPLATE_FALLBACK_FLAG_MISMATCH: template='N01_NO_WATER_31' expects is_fallback_f=False",
+            "TEMPLATE_CONTRACT_CAPS_MISMATCH: template='N01_NO_WATER_31' expects exact ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909'], got []",
+            "PLAN_TEMPLATE_MISMATCH: plan_kind='fallback_f' not allowed for template='N01_NO_WATER_31'",
+            "FALLBACK_F_CONTRACT_MISMATCH"
+          ]
+        },
+        "string_false_as_proofs": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "INVALID_NON_BOOL_FLAG:interpolation_bound_proved='false'",
+            "INVALID_NON_BOOL_FLAG:positive_control_31_proved='false'",
+            "INVALID_NON_BOOL_FLAG:indirect_caller_audited='false'",
+            "INVALID_NON_BOOL_FLAG:actual_library_and_callchain_proved='false'",
+            "UNAUDITED_INDIRECT_CALLERS",
+            "MISSING_ACTUAL_LIBRARY_AND_CALLCHAIN_PROOF",
+            "MISSING_HARDWARE_INTERPOLATION_BOUND_PROOF",
+            "MISSING_REAL_EXPOSED_MAT31_POSITIVE_CONTROL"
+          ]
+        },
+        "p14_aligned_out_of_range": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "INDEX_RANGE_OUT_OF_PAGE_BOUNDS: got (3, 1497222), expected (0, 1497219)"
+          ]
+        },
+        "p14_unrelated_object_snapshot": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "UNBOUND_OR_MISMATCHED_OBJECT_VERSION: page=701, expected=10",
+            "UNBOUND_OR_MISMATCHED_SNAPSHOT_VERSION: page=702, expected=20"
+          ]
+        },
+        "p14_missing_expected_versions": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "UNBOUND_OR_MISMATCHED_OBJECT_VERSION: page=10, expected=None",
+            "UNBOUND_OR_MISMATCHED_SNAPSHOT_VERSION: page=20, expected=None"
+          ]
+        },
+        "p19_remove_31_caller_supplied_canonical": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "CALLER_CANONICAL_OVERRIDE_REJECTED: caller-supplied canonical_pages diverges from SHA-verified frozen archive",
+            "MATERIAL_SET_MISMATCH_UNDER_SAME_DIGEST: page 19 materials differ from frozen canonical archive under identical digest",
+            "REACHABLE_CAPABILITY_EXCLUDED: ['CAP_WATER_31_EXACT_5056', 'CAP_WATER_31_RINT_2909']"
+          ]
+        },
+        "p3_hint_F_declared_O": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "CANONICAL_STYLE_HINT_MISMATCH: declared style='O' != frozen A1 hint='F'"
+          ]
+        },
+        "p3_hint_F_declared_M_route_only": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "PLAN_TEMPLATE_MISMATCH: plan_kind='plan_a_style' not allowed for template='P1_ROUTE_ONLY'",
+            "CANONICAL_STYLE_HINT_MISMATCH: declared style='M' != frozen A1 hint='F'"
+          ]
+        },
+        "flight_fake_F_wrong_actual_pso": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "A_FALLBACK",
+          "reasons": [
+            "INVALID_ACTUAL_PSO_ID: 'pso_facade_mirror_night' not in allowed ['pso_f_facade_daylight']"
+          ]
+        },
+        "flight_fake_F_wrong_pso_stale_reorder": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "A_FALLBACK",
+          "reasons": [
+            "STALE_OR_ZERO_GENERATION: page.gen=99, expected=100",
+            "INVALID_ACTUAL_PSO_ID: 'pso_facade_mirror_night' not in allowed ['pso_f_facade_daylight']",
+            "RAW_PAINT_W_OVERWRITTEN",
+            "L0_BUDGET_VIOLATION"
+          ]
+        },
+        "preview_fake_F_wrong_actual_pso": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "A_FALLBACK",
+          "reasons": [
+            "INVALID_ACTUAL_PSO_ID: 'pso_facade_mirror_night' not in allowed ['pso_f_facade_daylight']"
+          ]
+        },
+        "preview_fake_F_wrong_pso_stale_reorder": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "A_FALLBACK",
+          "reasons": [
+            "STALE_OR_ZERO_GENERATION: page.gen=99, expected=100",
+            "INVALID_ACTUAL_PSO_ID: 'pso_facade_mirror_night' not in allowed ['pso_f_facade_daylight']",
+            "RAW_PAINT_W_OVERWRITTEN",
+            "L0_BUDGET_VIOLATION"
+          ]
+        },
+        "forbidden_credentials_kwarg_rejected": {
+          "synthetic_rule_pass": false,
+          "deployable_admitted": false,
+          "synthetic_effective_route": "F_FALLBACK",
+          "reasons": [
+            "UNSUPPORTED_OR_FORBIDDEN_KWARGS: ['credentials']"
+          ]
+        }
+      }
+    }
+  }
+}

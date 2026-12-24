@@ -1,0 +1,421 @@
+{
+ "events": {
+  "i02/3 322": [
+   "32"
+  ],
+  "i02/3 558": [
+   "32"
+  ],
+  "i03 545": [
+   "32"
+  ],
+  "i03 575": [
+   "32"
+  ],
+  "i04 317": [
+   "not facade"
+  ],
+  "i04 318": [
+   "not facade"
+  ],
+  "i04 530": [
+   "32"
+  ],
+  "stage1-b 523": [
+   "not facade"
+  ],
+  "stage1-c 314": [
+   "32"
+  ],
+  "stage1-c 322": [
+   "32"
+  ],
+  "stage1-c 333": [
+   "32"
+  ],
+  "xmotion01-D 550": [
+   "32"
+  ],
+  "x550c-F1 523": [
+   "32"
+  ],
+  "x550c-F1 530": [
+   "32"
+  ]
+ },
+ "points": 36,
+ "by_material": {
+  "32": 32,
+  "not facade": 4
+ },
+ "by_source": {
+  "i02/3": {
+   "32": 7
+  },
+  "i03": {
+   "32": 7
+  },
+  "i04": {
+   "not facade": 3,
+   "32": 1
+  },
+  "stage1-b": {
+   "not facade": 1
+  },
+  "stage1-c": {
+   "32": 3
+  },
+  "xmotion01-D": {
+   "32": 7
+  },
+  "x550c-F1": {
+   "32": 7
+  }
+ },
+ "grid_samples": 1188,
+ "grid_share": {
+  "not facade": 0.6027,
+  "0": 0.1692,
+  "40": 0.0513,
+  "32": 0.0488,
+  "46": 0.032,
+  "33": 0.0261,
+  "48": 0.0219,
+  "65": 0.016,
+  "37": 0.0084,
+  "66": 0.0084,
+  "26": 0.0042,
+  "24": 0.0042,
+  "60": 0.0025,
+  "61": 0.0025,
+  "50": 0.0017
+ },
+ "glass_grid_share": 0.0572,
+ "glass_points": 32,
+ "rows": [
+  {
+   "src": "i02/3",
+   "serial": 322,
+   "x": 298,
+   "y": 359,
+   "metres": 1965.7,
+   "material": 32,
+   "miss_m": 0.0002
+  },
+  {
+   "src": "i02/3",
+   "serial": 558,
+   "x": 239,
+   "y": 706,
+   "metres": 445.3,
+   "material": 32,
+   "miss_m": 0.0003
+  },
+  {
+   "src": "i02/3",
+   "serial": 558,
+   "x": 239,
+   "y": 707,
+   "metres": 445.4,
+   "material": 32,
+   "miss_m": 0.0003
+  },
+  {
+   "src": "i02/3",
+   "serial": 558,
+   "x": 240,
+   "y": 707,
+   "metres": 445.4,
+   "material": 32,
+   "miss_m": 0.0003
+  },
+  {
+   "src": "i02/3",
+   "serial": 558,
+   "x": 243,
+   "y": 708,
+   "metres": 445.4,
+   "material": 32,
+   "miss_m": 0.0003
+  },
+  {
+   "src": "i02/3",
+   "serial": 558,
+   "x": 246,
+   "y": 710,
+   "metres": 445.5,
+   "material": 32,
+   "miss_m": 0.0003
+  },
+  {
+   "src": "i02/3",
+   "serial": 558,
+   "x": 251,
+   "y": 713,
+   "metres": 445.6,
+   "material": 32,
+   "miss_m": 0.0003
+  },
+  {
+   "src": "i03",
+   "serial": 545,
+   "x": 1231,
+   "y": 348,
+   "metres": 476.1,
+   "material": 32,
+   "miss_m": 0.0
+  },
+  {
+   "src": "i03",
+   "serial": 545,
+   "x": 1233,
+   "y": 351,
+   "metres": 476.0,
+   "material": 32,
+   "miss_m": 0.0
+  },
+  {
+   "src": "i03",
+   "serial": 545,
+   "x": 1234,
+   "y": 352,
+   "metres": 475.9,
+   "material": 32,
+   "miss_m": 0.0
+  },
+  {
+   "src": "i03",
+   "serial": 575,
+   "x": 519,
+   "y": 385,
+   "metres": 300.6,
+   "material": 32,
+   "miss_m": 0.0002
+  },
+  {
+   "src": "i03",
+   "serial": 575,
+   "x": 521,
+   "y": 387,
+   "metres": 300.6,
+   "material": 32,
+   "miss_m": 0.0002
+  },
+  {
+   "src": "i03",
+   "serial": 575,
+   "x": 524,
+   "y": 388,
+   "metres": 300.4,
+   "material": 32,
+   "miss_m": 0.0002
+  },
+  {
+   "src": "i03",
+   "serial": 575,
+   "x": 526,
+   "y": 390,
+   "metres": 300.4,
+   "material": 32,
+   "miss_m": 0.0002
+  },
+  {
+   "src": "i04",
+   "serial": 317,
+   "x": 43,
+   "y": 364,
+   "metres": 1706.2,
+   "material": "not facade",
+   "miss_m": null
+  },
+  {
+   "src": "i04",
+   "serial": 318,
+   "x": 600,
+   "y": 10,
+   "metres": 3683.0,
+   "material": "not facade",
+   "miss_m": null
+  },
+  {
+   "src": "i04",
+   "serial": 318,
+   "x": 600,
+   "y": 11,
+   "metres": 3681.5,
+   "material": "not facade",
+   "miss_m": null
+  },
+  {
+   "src": "i04",
+   "serial": 530,
+   "x": 260,
+   "y": 345,
+   "metres": 654.3,
+   "material": 32,
+   "miss_m": 0.0004
+  },
+  {
+   "src": "stage1-b",
+   "serial": 523,
+   "x": 936,
+   "y": 207,
+   "metres": 2095.7,
+   "material": "not facade",
+   "miss_m": null
+  },
+  {
+   "src": "stage1-c",
+   "serial": 314,
+   "x": 626,
+   "y": 278,
+   "metres": 2306.0,
+   "material": 32,
+   "miss_m": 0.0003
+  },
+  {
+   "src": "stage1-c",
+   "serial": 322,
+   "x": 924,
+   "y": 283,
+   "metres": 2057.6,
+   "material": 32,
+   "miss_m": 0.0014
+  },
+  {
+   "src": "stage1-c",
+   "serial": 333,
+   "x": 573,
+   "y": 267,
+   "metres": 2074.6,
+   "material": 32,
+   "miss_m": 0.0001
+  },
+  {
+   "src": "xmotion01-D",
+   "serial": 550,
+   "x": 1469,
+   "y": 505,
+   "metres": 463.8,
+   "material": 32,
+   "miss_m": 0.0003
+  },
+  {
+   "src": "xmotion01-D",
+   "serial": 550,
+   "x": 1470,
+   "y": 506,
+   "metres": 463.7,
+   "material": 32,
+   "miss_m": 0.0003
+  },
+  {
+   "src": "xmotion01-D",
+   "serial": 550,
+   "x": 1470,
+   "y": 507,
+   "metres": 463.7,
+   "material": 32,
+   "miss_m": 0.0003
+  },
+  {
+   "src": "xmotion01-D",
+   "serial": 550,
+   "x": 1461,
+   "y": 509,
+   "metres": 465.3,
+   "material": 32,
+   "miss_m": 0.0002
+  },
+  {
+   "src": "xmotion01-D",
+   "serial": 550,
+   "x": 1472,
+   "y": 510,
+   "metres": 463.5,
+   "material": 32,
+   "miss_m": 0.0002
+  },
+  {
+   "src": "xmotion01-D",
+   "serial": 550,
+   "x": 1472,
+   "y": 511,
+   "metres": 463.5,
+   "material": 32,
+   "miss_m": 0.0003
+  },
+  {
+   "src": "xmotion01-D",
+   "serial": 550,
+   "x": 1442,
+   "y": 533,
+   "metres": 469.0,
+   "material": 32,
+   "miss_m": 0.0004
+  },
+  {
+   "src": "x550c-F1",
+   "serial": 523,
+   "x": 1408,
+   "y": 438,
+   "metres": 588.0,
+   "material": 32,
+   "miss_m": 0.0004
+  },
+  {
+   "src": "x550c-F1",
+   "serial": 523,
+   "x": 1408,
+   "y": 439,
+   "metres": 588.0,
+   "material": 32,
+   "miss_m": 0.0005
+  },
+  {
+   "src": "x550c-F1",
+   "serial": 523,
+   "x": 1409,
+   "y": 439,
+   "metres": 587.8,
+   "material": 32,
+   "miss_m": 0.0004
+  },
+  {
+   "src": "x550c-F1",
+   "serial": 530,
+   "x": 1325,
+   "y": 426,
+   "metres": 555.4,
+   "material": 32,
+   "miss_m": 0.0
+  },
+  {
+   "src": "x550c-F1",
+   "serial": 530,
+   "x": 1328,
+   "y": 428,
+   "metres": 555.0,
+   "material": 32,
+   "miss_m": 0.0002
+  },
+  {
+   "src": "x550c-F1",
+   "serial": 530,
+   "x": 1329,
+   "y": 428,
+   "metres": 554.8,
+   "material": 32,
+   "miss_m": 0.0002
+  },
+  {
+   "src": "x550c-F1",
+   "serial": 530,
+   "x": 1333,
+   "y": 431,
+   "metres": 554.3,
+   "material": 32,
+   "miss_m": 0.0004
+  }
+ ]
+}

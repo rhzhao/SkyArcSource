@@ -1,0 +1,508 @@
+{
+ "spec_errors": [],
+ "spec_sha": "b586e2a10d807ae432164d82be0b65f918faf059355782e753c9a762aafcf445",
+ "rows": 123,
+ "readbacks": 123,
+ "motion_files": 120,
+ "files": 125,
+ "overlap": [
+  264,
+  504
+ ],
+ "segments": [
+  {
+   "formal": [
+    228,
+    287
+   ],
+   "serial": [
+    289,
+    348
+   ],
+   "frames": 60,
+   "seconds": [
+    7.599999904632568,
+    9.566666603088379
+   ],
+   "markers": {
+    "2": 60
+   }
+  },
+  {
+   "formal": [
+    459,
+    518
+   ],
+   "serial": [
+    520,
+    579
+   ],
+   "frames": 60,
+   "seconds": [
+    15.300000190734863,
+    17.266666412353516
+   ],
+   "markers": {
+    "3": 8,
+    "4": 52
+   }
+  }
+ ],
+ "marker_switch": [
+  207,
+  347,
+  467,
+  527
+ ],
+ "windows": {
+  "town": {
+   "first": 222,
+   "last": 287,
+   "frames": 66,
+   "in_motion": 60,
+   "missing": [
+    222,
+    223,
+    224,
+    225,
+    226,
+    227
+   ]
+  },
+  "dome": {
+   "first": 258,
+   "last": 287,
+   "frames": 30,
+   "in_motion": 30,
+   "missing": []
+  },
+  "east": {
+   "first": 489,
+   "last": 518,
+   "frames": 30,
+   "in_motion": 30,
+   "missing": []
+  }
+ },
+ "faults": {
+  "missing 0264": {
+   "rejected": true,
+   "first": [
+    "count 122 != 123"
+   ]
+  },
+  "duplicate 0500": {
+   "rejected": true,
+   "first": [
+    "count 124 != 123"
+   ]
+  },
+  "swap 0270/0271": {
+   "rejected": true,
+   "first": [
+    "order"
+   ]
+  },
+  "serial off by one": {
+   "rejected": true,
+   "first": [
+    "287 serial: '349' != '348'"
+   ]
+  },
+  "marker 0466 as 04": {
+   "rejected": true,
+   "first": [
+    "466 expected_marker: '04' != '03'"
+   ]
+  },
+  "segment two all 04": {
+   "rejected": true,
+   "first": [
+    "459 expected_marker: '04' != '03'"
+   ]
+  },
+  "extra 0288": {
+   "rejected": true,
+   "first": [
+    "count 124 != 123"
+   ]
+  },
+  "lost overlap file": {
+   "rejected": true,
+   "first": [
+    "504 motion_image: '' != 'Motion/frame-0504.png'"
+   ]
+  },
+  "truncated tail": {
+   "rejected": true,
+   "first": [
+    "count 118 != 123"
+   ]
+  }
+ },
+ "raw_bytes": 2748466080,
+ "raw_gib": 2.5597085058689117,
+ "png_n": 105,
+ "png_median": 10609162,
+ "png_est_gib": 1.185666248202324,
+ "reference": "r4-day-A",
+ "runs": [
+  {
+   "run": "r4-day-A",
+   "arm": "A",
+   "build": 228,
+   "period": 0,
+   "rows": 690,
+   "clock_or_marker_errors": 0,
+   "pose_rows_differing": 0,
+   "up_seg": [
+    2,
+    8
+   ],
+   "streaming_rows_seg": [
+    0,
+    0
+   ]
+  },
+  {
+   "run": "r4-day-F",
+   "arm": "F",
+   "build": 228,
+   "period": 0,
+   "rows": 690,
+   "clock_or_marker_errors": 0,
+   "pose_rows_differing": 0,
+   "up_seg": [
+    2,
+    8
+   ],
+   "streaming_rows_seg": [
+    0,
+    0
+   ]
+  },
+  {
+   "run": "r4-day-FB",
+   "arm": "FB",
+   "build": 228,
+   "period": 0,
+   "rows": 690,
+   "clock_or_marker_errors": 0,
+   "pose_rows_differing": 0,
+   "up_seg": [
+    2,
+    8
+   ],
+   "streaming_rows_seg": [
+    0,
+    0
+   ]
+  },
+  {
+   "run": "r4-day-FR",
+   "arm": "FR",
+   "build": 228,
+   "period": 0,
+   "rows": 690,
+   "clock_or_marker_errors": 0,
+   "pose_rows_differing": 0,
+   "up_seg": [
+    2,
+    8
+   ],
+   "streaming_rows_seg": [
+    0,
+    0
+   ]
+  },
+  {
+   "run": "r4-dusk-A",
+   "arm": "A",
+   "build": 228,
+   "period": 1,
+   "rows": 690,
+   "clock_or_marker_errors": 0,
+   "pose_rows_differing": 0,
+   "up_seg": [
+    2,
+    8
+   ],
+   "streaming_rows_seg": [
+    0,
+    0
+   ]
+  },
+  {
+   "run": "r4-dusk-F",
+   "arm": "F",
+   "build": 228,
+   "period": 1,
+   "rows": 690,
+   "clock_or_marker_errors": 0,
+   "pose_rows_differing": 0,
+   "up_seg": [
+    2,
+    8
+   ],
+   "streaming_rows_seg": [
+    0,
+    0
+   ]
+  },
+  {
+   "run": "r4-dusk-FR",
+   "arm": "FR",
+   "build": 228,
+   "period": 1,
+   "rows": 690,
+   "clock_or_marker_errors": 0,
+   "pose_rows_differing": 0,
+   "up_seg": [
+    2,
+    8
+   ],
+   "streaming_rows_seg": [
+    0,
+    0
+   ]
+  },
+  {
+   "run": "r5-day-A",
+   "arm": "A",
+   "build": 229,
+   "period": 0,
+   "rows": 690,
+   "clock_or_marker_errors": 0,
+   "pose_rows_differing": 0,
+   "up_seg": [
+    2,
+    8
+   ],
+   "streaming_rows_seg": [
+    0,
+    0
+   ]
+  },
+  {
+   "run": "r5-day-F",
+   "arm": "F",
+   "build": 229,
+   "period": 0,
+   "rows": 690,
+   "clock_or_marker_errors": 0,
+   "pose_rows_differing": 0,
+   "up_seg": [
+    2,
+    8
+   ],
+   "streaming_rows_seg": [
+    0,
+    0
+   ]
+  },
+  {
+   "run": "r5-day-FH",
+   "arm": "FH",
+   "build": 229,
+   "period": 0,
+   "rows": 690,
+   "clock_or_marker_errors": 0,
+   "pose_rows_differing": 0,
+   "up_seg": [
+    2,
+    8
+   ],
+   "streaming_rows_seg": [
+    0,
+    0
+   ]
+  },
+  {
+   "run": "r5-day-FT",
+   "arm": "FT",
+   "build": 229,
+   "period": 0,
+   "rows": 690,
+   "clock_or_marker_errors": 0,
+   "pose_rows_differing": 0,
+   "up_seg": [
+    2,
+    8
+   ],
+   "streaming_rows_seg": [
+    0,
+    0
+   ]
+  },
+  {
+   "run": "r5-dusk-A",
+   "arm": "A",
+   "build": 229,
+   "period": 1,
+   "rows": 690,
+   "clock_or_marker_errors": 0,
+   "pose_rows_differing": 0,
+   "up_seg": [
+    2,
+    8
+   ],
+   "streaming_rows_seg": [
+    0,
+    0
+   ]
+  },
+  {
+   "run": "r5-dusk-F",
+   "arm": "F",
+   "build": 229,
+   "period": 1,
+   "rows": 690,
+   "clock_or_marker_errors": 0,
+   "pose_rows_differing": 0,
+   "up_seg": [
+    2,
+    8
+   ],
+   "streaming_rows_seg": [
+    0,
+    0
+   ]
+  },
+  {
+   "run": "r6-day-A",
+   "arm": "A",
+   "build": 230,
+   "period": 0,
+   "rows": 690,
+   "clock_or_marker_errors": 0,
+   "pose_rows_differing": 0,
+   "up_seg": [
+    2,
+    8
+   ],
+   "streaming_rows_seg": [
+    0,
+    0
+   ]
+  },
+  {
+   "run": "r6-day-F",
+   "arm": "F",
+   "build": 230,
+   "period": 0,
+   "rows": 690,
+   "clock_or_marker_errors": 0,
+   "pose_rows_differing": 0,
+   "up_seg": [
+    2,
+    8
+   ],
+   "streaming_rows_seg": [
+    0,
+    0
+   ]
+  },
+  {
+   "run": "r6-day-FC",
+   "arm": "FC",
+   "build": 230,
+   "period": 0,
+   "rows": 690,
+   "clock_or_marker_errors": 0,
+   "pose_rows_differing": 0,
+   "up_seg": [
+    2,
+    8
+   ],
+   "streaming_rows_seg": [
+    0,
+    0
+   ]
+  },
+  {
+   "run": "r6-day-FW",
+   "arm": "FW",
+   "build": 230,
+   "period": 0,
+   "rows": 690,
+   "clock_or_marker_errors": 0,
+   "pose_rows_differing": 0,
+   "up_seg": [
+    2,
+    8
+   ],
+   "streaming_rows_seg": [
+    0,
+    0
+   ]
+  },
+  {
+   "run": "r6-dusk-A",
+   "arm": "A",
+   "build": 230,
+   "period": 1,
+   "rows": 690,
+   "clock_or_marker_errors": 0,
+   "pose_rows_differing": 0,
+   "up_seg": [
+    2,
+    8
+   ],
+   "streaming_rows_seg": [
+    0,
+    0
+   ]
+  },
+  {
+   "run": "r6-dusk-F",
+   "arm": "F",
+   "build": 230,
+   "period": 1,
+   "rows": 690,
+   "clock_or_marker_errors": 0,
+   "pose_rows_differing": 0,
+   "up_seg": [
+    2,
+    8
+   ],
+   "streaming_rows_seg": [
+    0,
+    0
+   ]
+  },
+  {
+   "run": "r6-dusk-FC",
+   "arm": "FC",
+   "build": 230,
+   "period": 1,
+   "rows": 690,
+   "clock_or_marker_errors": 0,
+   "pose_rows_differing": 0,
+   "up_seg": [
+    2,
+    8
+   ],
+   "streaming_rows_seg": [
+    0,
+    0
+   ]
+  },
+  {
+   "run": "r6-dusk-FW",
+   "arm": "FW",
+   "build": 230,
+   "period": 1,
+   "rows": 690,
+   "clock_or_marker_errors": 0,
+   "pose_rows_differing": 0,
+   "up_seg": [
+    2,
+    8
+   ],
+   "streaming_rows_seg": [
+    0,
+    0
+   ]
+  }
+ ]
+}

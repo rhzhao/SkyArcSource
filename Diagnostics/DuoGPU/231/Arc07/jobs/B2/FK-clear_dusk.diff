@@ -1,0 +1,11 @@
+--- F/clear_dusk.metal
++++ FK/clear_dusk.metal
+@@ -10694,7 +10694,7 @@
+     f_2 = s_16;
+     f_2.part = 3.5;
+     Surface _e4 = f_2;
+-    metal::float4 _e5 = f1_landscape(_e4, g, noise_tex, repeat_samp, height_tex, twilight_map, shadow_tex, shadow_sampler, sky_volume, district_depth, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, leafDepth, _buffer_sizes);
++    metal::float4 _e5 = metal::float4(0.18, 0.18, 0.18, 1.0);
+     return facade_fsOutput { _e5 };
+ }
+ 

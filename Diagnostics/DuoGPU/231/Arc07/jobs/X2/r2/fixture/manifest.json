@@ -1,0 +1,20 @@
+{
+ "triangles": 43871,
+ "width": 128,
+ "height": 96,
+ "stride": 44,
+ "live": 9781,
+ "noninteger": 1105,
+ "x1": {
+  "sample.npz": "714a3ac84b95cfdeb2a3a24859a4474b776170175e8324ddac58da9ddda36065",
+  "fixture.py": "2641fd5fea4b9ab1b8670680a8b5f2da5fe6a7aef79a86309c8ccde1473d4df9"
+ },
+ "files": {
+  "vertices.bin": "823ef29c8b771a2fa7c5ced868b95789cee3754992cba98937650ddb1e9cd311",
+  "params.bin": "25b0047600507396328132154c7d72d9459680427b77a66cf7efb18c22408b10",
+  "ref_rgba.bin": "00bb27afc64bf39f2740b3426563616b1fa84333b19ad21d9d6244d63dd9a9c7",
+  "ref_id.bin": "7e908e1fe9c1dab312e77d93ecc226fbe290b91cee29c285063f3d38e24f629e",
+  "ref_raw.bin": "f551daeec6dc64157fa74d198afae4c73f645a1a4eabd348313fb586cb6f4391",
+  "ref_fp.bin": "0816e08d77000792bce33e902ef4cee7f18a9dc8d4d7df4f2abda090f48538df"
+ }
+}

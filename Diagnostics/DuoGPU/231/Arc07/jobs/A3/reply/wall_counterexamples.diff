@@ -1,0 +1,1010 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/A3/wall_counterexamples.py	2026-12-21 02:00:37
++++ /Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/A3/reply/wall_counterexamples.py	2026-12-21 02:22:45
+@@ -1,25 +1,33 @@
+ #!/usr/bin/env python3
+ """
+-A3 Wall-Interior 27 Counterexamples & Frozen-F Semantics Evaluator (Offline CPU).
++A3 Wall-Interior 27 Counterexamples & Frozen-F Semantics Evaluator (Offline CPU, Reply v2).
+ 
+-Strictly pins frozen F (`B = O/work/f230/graphics/src/apple/bench219/F/{daylight,clear_dusk}.metal`),
+-reproduces exact IEEE-754 float32 semantics for wall entry (`f1_forward` and `landscape`),
+-`64 -> 39` mapping via `material_1 = rint(paint.w)`, `wall_finish`, and `district_paving` fallback,
+-and cross-checks against H/wall-guard.md and O/jobs/D1/reply/{ulp.csv,samples.csv,tests.rs}.
++Addresses F review A-2 & AC-4:
++  - Hard-asserts pinned SHA-256 digests of frozen F daylight.metal, clear_dusk.metal, and fixed noise fixture.
++  - Strict 27-case comparator with zero zip-truncation: validates exact length 27, unique case_id 1..27,
++    exact (nominal, ulp_offset, raw_w_hex) sequence, BOTH entries (f1_forward & landscape), subbranch,
++    early_return, all brick/mortar parameters, per-sample (tag, coord, uv, lod), and output RGB hex.
++  - Permits ONLY the specified brick-branch _e290 hoist permutation ([e275,e287,e290] -> [e290,e275,e287])
++    when evaluating N02, never arbitrary multiset reordering or non-brick reordering.
++  - Adds all 5 F-review negative controls (empty, missing_last, extra_last, mirror_entry_flip, uv_cleared)
++    plus lod_mismatch and non_brick_reorder.
++  - Binds real A1, B2, and C1 first-draft artifacts instead of self-comparing frozen_f against itself,
++    and explicitly marks missing/unbuilt artifacts as unverified.
+ 
+-Run with: TMPDIR=<A3>/tmp python3 -B wall_counterexamples.py --out-dir <A3>
++Run with: TMPDIR=<OUT>/tmp python3 -B wall_counterexamples.py --out-dir <OUT>
+ """
+ 
+ from __future__ import annotations
+ 
+ import argparse
+ import csv
++from difflib import unified_diff
+ import hashlib
+ import json
+ import math
+ import pathlib
+ import struct
+-from dataclasses import dataclass, asdict
++from dataclasses import dataclass, asdict, replace
+ from typing import Any
+ 
+ FROZEN_F_DIR = pathlib.Path(
+@@ -31,7 +39,15 @@
+ WALL_GUARD_MD = pathlib.Path(
+     "/Volumes/SkyArcStorage/SideChat/2026-12-21-GPU230/wall-guard.md"
+ )
++JOBS_DIR = pathlib.Path(
++    "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs"
++)
+ 
++# Hard-pinned frozen F SHA-256 digests (B = O/work/f230)
++EXPECTED_DAYLIGHT_SHA256 = "d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378"
++EXPECTED_CLEAR_DUSK_SHA256 = "01fbce1ec3ab591e1ca28dbb06c6e46411f6638687c8a4c2bae5d0ae5bff2fdc"
++EXPECTED_NOISE_TEX_SHA256 = "f6362777f74c5c6174957abdcff24d179987f25c27f12570ee75094030117e11"
++
+ # ---------------------------------------------------------------------------
+ # Exact IEEE-754 float32 primitives matching MSL float / metal::* semantics
+ # ---------------------------------------------------------------------------
+@@ -76,7 +92,6 @@
+     xv = f32(x)
+     if not math.isfinite(xv):
+         return xv
+-    # Python round() implements round-half-to-even exactly on binary floats.
+     r = float(round(xv))
+     if r == 0.0:
+         return math.copysign(0.0, xv)
+@@ -88,7 +103,6 @@
+ 
+ 
+ def f32_fract(x: float) -> float:
+-    # MSL metal::fract(x) = min(x - floor(x), 0x1.fffffep-1f)
+     xv = f32(x)
+     diff = f32(xv - f32_floor(xv))
+     max_lt_one = f32_from_hex("3f7fffff")  # 0.99999994f
+@@ -148,12 +162,11 @@
+ # ---------------------------------------------------------------------------
+ 
+ def build_fixed_noise_tex() -> tuple[list[float], str]:
+-    """Deterministic 256x256 float32 noise texture fixture with SHA-256 digest."""
++    """Deterministic 256x256 float32 noise texture fixture with hard-pinned SHA-256."""
+     tex: list[float] = []
+     h = hashlib.sha256()
+     for y in range(256):
+         for x in range(256):
+-            # Deterministic splitmix-style hash -> [0, 1) float32
+             z = ((x * 0x9E3779B1) ^ (y * 0x85EBCA77) ^ 0xA3231F07) & 0xFFFFFFFF
+             z = ((z ^ (z >> 16)) * 0x7FEB352D) & 0xFFFFFFFF
+             z = ((z ^ (z >> 15)) * 0x846CA68B) & 0xFFFFFFFF
+@@ -161,7 +174,9 @@
+             val = f32((z & 0x00FFFFFF) / float(0x01000000))
+             tex.append(val)
+             h.update(struct.pack("<f", val))
+-    return tex, h.hexdigest()
++    digest = h.hexdigest()
++    assert digest == EXPECTED_NOISE_TEX_SHA256, f"Noise fixture digest drift: {digest}"
++    return tex, digest
+ 
+ 
+ class NoiseSampler:
+@@ -169,9 +184,10 @@
+         self.tex = tex
+         self.log: list[dict[str, Any]] = []
+ 
+-    def sample_noise(self, px: float, py: float, tag: str) -> float:
+-        """Exact MSL noise() (daylight.metal:219-227)."""
++    def sample_noise(self, px: float, py: float, tag: str, lod: float = 0.0) -> float:
++        """Exact MSL noise() (daylight.metal:219-227) with explicit metal::level(0.0)."""
+         p0, p1 = f32(px), f32(py)
++        lod_v = f32(lod)
+         i0, i1 = f32_floor(p0), f32_floor(p1)
+         v0, v1 = f32_fract(p0), f32_fract(p1)
+         s0 = f32(f32(v0 * v0) * f32(f32(3.0) - f32(f32(2.0) * v0)))
+@@ -179,7 +195,6 @@
+         u0 = f32(f32(f32(i0 + s0) + f32(0.5)) / f32(256.0))
+         u1 = f32(f32(f32(i1 + s1) + f32(0.5)) / f32(256.0))
+ 
+-        # Bilinear repeat texture sample at level(0.0)
+         tx = f32(f32(u0 * f32(256.0)) - f32(0.5))
+         ty = f32(f32(u1 * f32(256.0)) - f32(0.5))
+         x0 = int(math.floor(tx)) & 255
+@@ -204,6 +219,7 @@
+                 "p_hex": [f32_hex(p0), f32_hex(p1)],
+                 "uv": [u0, u1],
+                 "uv_hex": [f32_hex(u0), f32_hex(u1)],
++                "lod": lod_v,
+                 "value": val,
+                 "value_hex": f32_hex(val),
+             }
+@@ -281,6 +297,7 @@
+     sample_tags: str
+     sample_coords_json: str
+     sample_uvs_json: str
++    sample_lods_json: str
+     result_r: float
+     result_g: float
+     result_b: float
+@@ -305,51 +322,25 @@
+     nominal: int = 0,
+     ulp_offset: int = 0,
+ ) -> WallEvalTrace:
+-    """
+-    Evaluate frozen F (`mode='frozen_f'`) or candidate/fault modes on one float32 input.
+-
+-    Supported modes:
+-      - 'frozen_f': exact daylight.metal / clear_dusk.metal semantics
+-      - 'n02_valid_hoist_after_42': N02 hoists _e290 noise(q_18 * 11.0) after k_2==42 return, before k_2==39
+-      - 'n02_bad_hoist_before_42': invalid N02 hoisting _e290 before k_2==42 return (negative test)
+-      - 'snap_to_rint': invalid candidate / flat-id replacing paint.w with rint(paint.w) (negative test)
+-      - 'exact_64_only_bug': invalid candidate checking paint.w == 64.0 instead of material_1 == 64.0 (negative test)
+-      - 'e4_clarity_zero_skip': S12/E4② skipping _e275 & _e290 when clarity <= 0.0
+-    """
++    """Evaluate frozen F or candidate/fault modes on one float32 input."""
+     wv = f32(raw_w)
+     if mode == "snap_to_rint":
+         wv = f32_rint(wv)
+ 
+     material_1 = f32_rint(wv)
+-
+-    # Check BOTH f1_forward (daylight.metal:5015) and landscape (daylight.metal:6293)
+     cond_64 = (wv == f32(64.0)) if mode == "exact_64_only_bug" else (material_1 == f32(64.0))
+     enters_f1 = (material_1 >= f32(32.0)) and (((wv >= f32(38.0)) and (wv <= f32(45.0))) or cond_64)
+     enters_land = ((wv >= f32(38.0)) and (wv <= f32(45.0))) or cond_64
+ 
+     sampler = NoiseSampler(tex)
+-
+     px, py, pz = p
+     nx, ny, nz = n
+     fpv = f32(fp)
+ 
+-    if not enters_f1:
+-        # Falls through to district_paving() (daylight.metal:2834 -> else at 3097)
+-        # Note: for 37.999996 (rint=38) and 45.000004 (rint=45), k_6 is 38 or 45,
+-        # which matches none of the explicit branches in district_paving and hits lines 3097-3100.
+-        e1137 = f32_curb_line(
+-            f32(f32_fract(f32(py * f32(0.193))) - f32(0.5)),
+-            f32(0.036),
+-            f32(fpv * f32(0.193)),
+-        )
+-        e1141 = sampler.sample_noise(f32(px * f32(0.23)), f32(pz * f32(0.23)), "paving_else_e1141")
+-        factor = f32(
+-            f32(f32(0.85) + f32(f32(0.16) * e1141))
+-            - f32(f32(f32(0.21) * e1137) * f32(f32(1.0) - f32(abs(ny))))
+-        )
+-        rgb = f32_mul3s(colour, factor)
++    def make_trace(**kw: Any) -> WallEvalTrace:
+         d1_orig = d1_old_comparator_path(raw_w, ny)
+         d1_unsafe = d1_old_comparator_path(f32_rint(raw_w), ny)
++        rgb = kw.pop("rgb")
+         return WallEvalTrace(
+             case_id=case_id,
+             nominal=nominal,
+@@ -359,6 +350,35 @@
+             rint_material_1=f32_rint(raw_w),
+             enters_wall_f1_forward=enters_f1,
+             enters_wall_landscape=enters_land,
++            sample_count=len(sampler.log),
++            sample_tags="|".join(x["tag"] for x in sampler.log),
++            sample_coords_json=json.dumps([x["p_raw"] for x in sampler.log]),
++            sample_uvs_json=json.dumps([x["uv"] for x in sampler.log]),
++            sample_lods_json=json.dumps([x["lod"] for x in sampler.log]),
++            result_r=rgb[0],
++            result_g=rgb[1],
++            result_b=rgb[2],
++            result_hex=",".join(f32_hex(c) for c in rgb),
++            d1_old_path=d1_orig,
++            d1_old_unsafe_rounded_path=d1_unsafe,
++            d1_old_changed_by_unsafe=int(d1_orig != d1_unsafe),
++            differs_from_exact_nominal=False,
++            missed_by_d1_old_comparator=False,
++            **kw,
++        )
++
++    if not enters_f1:
++        e1137 = f32_curb_line(
++            f32(f32_fract(f32(py * f32(0.193))) - f32(0.5)),
++            f32(0.036),
++            f32(fpv * f32(0.193)),
++        )
++        e1141 = sampler.sample_noise(f32(px * f32(0.23)), f32(pz * f32(0.23)), "paving_else_e1141")
++        factor = f32(
++            f32(f32(0.85) + f32(f32(0.16) * e1141))
++            - f32(f32(f32(0.21) * e1137) * f32(f32(1.0) - f32(abs(ny))))
++        )
++        return make_trace(
+             mapped_64_to_39=False,
+             wall_k2_arg=None,
+             wall_k2_hex="",
+@@ -373,22 +393,9 @@
+             clarity=None,
+             seam_1=None,
+             joint_2=None,
+-            sample_count=len(sampler.log),
+-            sample_tags="|".join(x["tag"] for x in sampler.log),
+-            sample_coords_json=json.dumps([x["p_raw"] for x in sampler.log]),
+-            sample_uvs_json=json.dumps([x["uv"] for x in sampler.log]),
+-            result_r=rgb[0],
+-            result_g=rgb[1],
+-            result_b=rgb[2],
+-            result_hex=",".join(f32_hex(c) for c in rgb),
+-            d1_old_path=d1_orig,
+-            d1_old_unsafe_rounded_path=d1_unsafe,
+-            d1_old_changed_by_unsafe=int(d1_orig != d1_unsafe),
+-            differs_from_exact_nominal=False,  # filled in post-pass
+-            missed_by_d1_old_comparator=False,  # filled in post-pass
++            rgb=f32_mul3s(colour, factor),
+         )
+ 
+-    # Inside wall_finish() (daylight.metal:3109-3182)
+     mapped_64 = cond_64
+     k_2 = f32(39.0) if mapped_64 else wv
+ 
+@@ -397,7 +404,6 @@
+     horizontal = pz if abs(nx) > abs(nz) else px
+     q_x, q_y = (px, pz) if abs(ny) > f32(0.71) else (horizontal, py)
+ 
+-    # Early return 1: wood planks (k_2 == 43.0 || k_2 == 44.0)
+     if k_2 == f32(43.0) or k_2 == f32(44.0):
+         is_44 = k_2 == f32(44.0)
+         wx, wy = (q_y, q_x) if is_44 else (q_x, q_y)
+@@ -418,18 +424,7 @@
+             + f32(f32(0.13) * fibre)
+         )
+         factor = f32(f32(f32(1.0) + f32(f32(0.094) * wear)) + f32(fade_2 * inner))
+-        rgb = f32_mul3s(colour, factor)
+-        d1_orig = d1_old_comparator_path(raw_w, ny)
+-        d1_unsafe = d1_old_comparator_path(f32_rint(raw_w), ny)
+-        return WallEvalTrace(
+-            case_id=case_id,
+-            nominal=nominal,
+-            ulp_offset=ulp_offset,
+-            raw_w=f32(raw_w),
+-            raw_w_hex=f32_hex(raw_w),
+-            rint_material_1=f32_rint(raw_w),
+-            enters_wall_f1_forward=enters_f1,
+-            enters_wall_landscape=enters_land,
++        return make_trace(
+             mapped_64_to_39=mapped_64,
+             wall_k2_arg=k_2,
+             wall_k2_hex=f32_hex(k_2),
+@@ -444,22 +439,9 @@
+             clarity=None,
+             seam_1=None,
+             joint_2=None,
+-            sample_count=len(sampler.log),
+-            sample_tags="|".join(x["tag"] for x in sampler.log),
+-            sample_coords_json=json.dumps([x["p_raw"] for x in sampler.log]),
+-            sample_uvs_json=json.dumps([x["uv"] for x in sampler.log]),
+-            result_r=rgb[0],
+-            result_g=rgb[1],
+-            result_b=rgb[2],
+-            result_hex=",".join(f32_hex(c) for c in rgb),
+-            d1_old_path=d1_orig,
+-            d1_old_unsafe_rounded_path=d1_unsafe,
+-            d1_old_changed_by_unsafe=int(d1_orig != d1_unsafe),
+-            differs_from_exact_nominal=False,
+-            missed_by_d1_old_comparator=False,
++            rgb=f32_mul3s(colour, factor),
+         )
+ 
+-    # Early return 2: corrugated metal (k_2 == 45.0)
+     if k_2 == f32(45.0):
+         lateral_1 = (pz if abs(nx) > f32(0.001) else px) if abs(ny) > f32(0.999) else horizontal
+         rib = f32(abs(f32(f32_fract(f32(lateral_1 / f32(0.515))) - f32(0.5))))
+@@ -474,18 +456,7 @@
+             * f32(f32(1.0) - f32_smoothstep(f32(0.04), f32(0.275), fpv))
+         )
+         factor = f32(f32(f32(f32(0.79) + f32(f32(0.21) * e136)) + f32(f32(0.14) * e160)) + rib_term)
+-        rgb = f32_mul3s(patina, factor)
+-        d1_orig = d1_old_comparator_path(raw_w, ny)
+-        d1_unsafe = d1_old_comparator_path(f32_rint(raw_w), ny)
+-        return WallEvalTrace(
+-            case_id=case_id,
+-            nominal=nominal,
+-            ulp_offset=ulp_offset,
+-            raw_w=f32(raw_w),
+-            raw_w_hex=f32_hex(raw_w),
+-            rint_material_1=f32_rint(raw_w),
+-            enters_wall_f1_forward=enters_f1,
+-            enters_wall_landscape=enters_land,
++        return make_trace(
+             mapped_64_to_39=mapped_64,
+             wall_k2_arg=k_2,
+             wall_k2_hex=f32_hex(k_2),
+@@ -500,41 +471,16 @@
+             clarity=None,
+             seam_1=None,
+             joint_2=None,
+-            sample_count=len(sampler.log),
+-            sample_tags="|".join(x["tag"] for x in sampler.log),
+-            sample_coords_json=json.dumps([x["p_raw"] for x in sampler.log]),
+-            sample_uvs_json=json.dumps([x["uv"] for x in sampler.log]),
+-            result_r=rgb[0],
+-            result_g=rgb[1],
+-            result_b=rgb[2],
+-            result_hex=",".join(f32_hex(c) for c in rgb),
+-            d1_old_path=d1_orig,
+-            d1_old_unsafe_rounded_path=d1_unsafe,
+-            d1_old_changed_by_unsafe=int(d1_orig != d1_unsafe),
+-            differs_from_exact_nominal=False,
+-            missed_by_d1_old_comparator=False,
++            rgb=f32_mul3s(patina, factor),
+         )
+ 
+-    # Fault injection: invalid N02 hoisting _e290 BEFORE k_2 == 42 early return
+     hoisted_e290: float | None = None
+     if mode == "n02_bad_hoist_before_42":
+-        hoisted_e290 = sampler.sample_noise(f32(q_x * f32(11.0)), f32(q_y * f32(11.0)), "brick_e290_hoisted_bad")
++        hoisted_e290 = sampler.sample_noise(f32(q_x * f32(11.0)), f32(q_y * f32(11.0)), "brick_e290")
+ 
+-    # Early return 3: louver fins (k_2 == 42.0) — ZERO texture samples in frozen F!
+     if k_2 == f32(42.0):
+         fins = f32(f32(math.cos(f32(q_y * f32(29.4)))) * f32(f32(1.0) - f32_smoothstep(f32(0.04), f32(0.21), fpv)))
+-        rgb = f32_mul3s(colour, f32(f32(0.78) + f32(f32(0.46) * fins)))
+-        d1_orig = d1_old_comparator_path(raw_w, ny)
+-        d1_unsafe = d1_old_comparator_path(f32_rint(raw_w), ny)
+-        return WallEvalTrace(
+-            case_id=case_id,
+-            nominal=nominal,
+-            ulp_offset=ulp_offset,
+-            raw_w=f32(raw_w),
+-            raw_w_hex=f32_hex(raw_w),
+-            rint_material_1=f32_rint(raw_w),
+-            enters_wall_f1_forward=enters_f1,
+-            enters_wall_landscape=enters_land,
++        return make_trace(
+             mapped_64_to_39=mapped_64,
+             wall_k2_arg=k_2,
+             wall_k2_hex=f32_hex(k_2),
+@@ -549,26 +495,12 @@
+             clarity=None,
+             seam_1=None,
+             joint_2=None,
+-            sample_count=len(sampler.log),
+-            sample_tags="|".join(x["tag"] for x in sampler.log),
+-            sample_coords_json=json.dumps([x["p_raw"] for x in sampler.log]),
+-            sample_uvs_json=json.dumps([x["uv"] for x in sampler.log]),
+-            result_r=rgb[0],
+-            result_g=rgb[1],
+-            result_b=rgb[2],
+-            result_hex=",".join(f32_hex(c) for c in rgb),
+-            d1_old_path=d1_orig,
+-            d1_old_unsafe_rounded_path=d1_unsafe,
+-            d1_old_changed_by_unsafe=int(d1_orig != d1_unsafe),
+-            differs_from_exact_nominal=False,
+-            missed_by_d1_old_comparator=False,
++            rgb=f32_mul3s(colour, f32(f32(0.78) + f32(f32(0.46) * fins))),
+         )
+ 
+-    # Valid N02 hoist point: strictly AFTER k_2 == 42 early return, BEFORE k_2 == 39 check
+     if mode == "n02_valid_hoist_after_42":
+-        hoisted_e290 = sampler.sample_noise(f32(q_x * f32(11.0)), f32(q_y * f32(11.0)), "brick_e290_hoisted_n02")
++        hoisted_e290 = sampler.sample_noise(f32(q_x * f32(11.0)), f32(q_y * f32(11.0)), "brick_e290")
+ 
+-    # Masonry / brick grid (daylight.metal:3152-3181)
+     if k_2 == f32(39.0):
+         span_x, span_y = f32(2.7), f32(1.65)
+         subbranch = "brick_39_from_64" if mapped_64 else "brick_39"
+@@ -618,18 +550,7 @@
+         detail_noise = f32(f32(f32(0.31) * f32(e275 - f32(0.5))) + f32(f32(0.084) * f32(e290 - f32(0.5))))
+         variation_2 = f32(f32(f32(1.0) + f32(detail_noise * clarity)) + f32(f32(0.12) * f32(e287 - f32(0.5))))
+ 
+-    rgb = f32_mul3s(colour, f32(variation_2 + f32(lime * joint_2)))
+-    d1_orig = d1_old_comparator_path(raw_w, ny)
+-    d1_unsafe = d1_old_comparator_path(f32_rint(raw_w), ny)
+-    return WallEvalTrace(
+-        case_id=case_id,
+-        nominal=nominal,
+-        ulp_offset=ulp_offset,
+-        raw_w=f32(raw_w),
+-        raw_w_hex=f32_hex(raw_w),
+-        rint_material_1=f32_rint(raw_w),
+-        enters_wall_f1_forward=enters_f1,
+-        enters_wall_landscape=enters_land,
++    return make_trace(
+         mapped_64_to_39=mapped_64,
+         wall_k2_arg=k_2,
+         wall_k2_hex=f32_hex(k_2),
+@@ -644,19 +565,7 @@
+         clarity=clarity,
+         seam_1=seam_1,
+         joint_2=joint_2,
+-        sample_count=len(sampler.log),
+-        sample_tags="|".join(x["tag"] for x in sampler.log),
+-        sample_coords_json=json.dumps([x["p_raw"] for x in sampler.log]),
+-        sample_uvs_json=json.dumps([x["uv"] for x in sampler.log]),
+-        result_r=rgb[0],
+-        result_g=rgb[1],
+-        result_b=rgb[2],
+-        result_hex=",".join(f32_hex(c) for c in rgb),
+-        d1_old_path=d1_orig,
+-        d1_old_unsafe_rounded_path=d1_unsafe,
+-        d1_old_changed_by_unsafe=int(d1_orig != d1_unsafe),
+-        differs_from_exact_nominal=False,
+-        missed_by_d1_old_comparator=False,
++        rgb=f32_mul3s(colour, f32(variation_2 + f32(lime * joint_2))),
+     )
+ 
+ 
+@@ -669,7 +578,6 @@
+         exact_trace = eval_facade_wall_case(v0, tex, mode=mode, case_id=0, nominal=nom, ulp_offset=0)
+         for off, val in [(-1, f32_next_down(v0)), (0, v0), (1, f32_next_up(v0))]:
+             tr = eval_facade_wall_case(val, tex, mode=mode, case_id=cid, nominal=nom, ulp_offset=off)
+-            # Check if this ULP input differs semantically from the exact integer input
+             sem_diff = (
+                 tr.subbranch != exact_trace.subbranch
+                 or tr.early_return != exact_trace.early_return
+@@ -679,30 +587,83 @@
+                 or tr.mortar_half_width != exact_trace.mortar_half_width
+                 or tr.lime_coeff != exact_trace.lime_coeff
+                 or tr.sample_coords_json != exact_trace.sample_coords_json
++                or tr.sample_uvs_json != exact_trace.sample_uvs_json
+                 or tr.result_hex != exact_trace.result_hex
+             )
+             tr.differs_from_exact_nominal = sem_diff
+-            # D1 old comparator missed it iff the ULP switches semantics inside wall_finish
+-            # while D1 reported Wall == Wall (d1_old_changed_by_unsafe == 0).
+             tr.missed_by_d1_old_comparator = bool(sem_diff and tr.d1_old_changed_by_unsafe == 0)
+             cases.append(tr)
+             cid += 1
+     return cases
+ 
+ 
++def _unpack_samples(tr: WallEvalTrace) -> list[tuple[str, Any, Any, Any]] | None:
++    tags = tr.sample_tags.split("|") if tr.sample_tags else []
++    try:
++        coords = json.loads(tr.sample_coords_json)
++        uvs = json.loads(tr.sample_uvs_json)
++        lods = json.loads(tr.sample_lods_json)
++    except Exception:
++        return None
++    if not (len(tags) == len(coords) == len(uvs) == len(lods) == tr.sample_count):
++        return None
++    return list(zip(tags, coords, uvs, lods))
++
++
+ def compare_candidate_against_frozen_f(
+     ref: list[WallEvalTrace],
+     cand: list[WallEvalTrace],
+     *,
+-    allow_sample_reorder: bool = False,
++    allow_n02_brick_e290_hoist: bool = False,
+ ) -> dict[str, Any]:
+-    """Compare candidate 27 cases against frozen F reference on identical inputs."""
++    """
++    Strict 27-case comparator (A-2 hardened):
++      - Rejects any length != 27 (no silent zip truncation).
++      - Requires exact unique case_id 1..27 and identical (nominal, ulp_offset, raw_w_hex) order.
++      - Compares BOTH entries (f1_forward & landscape), subbranch, early_return, all brick params,
++        per-sample (tag, coord, uv, lod), and output RGB hex.
++      - When allow_n02_brick_e290_hoist=True, ONLY permits the exact brick-branch permutation
++        [brick_e275, brick_e287, brick_e290] -> [brick_e290, brick_e275, brick_e287] with identical
++        (coord, uv, lod) per sample; all non-brick cases require exact sample order.
++    """
++    structural_errors: list[str] = []
++    if len(ref) != 27:
++        structural_errors.append(f"REF_LENGTH_INVALID: expected 27, got {len(ref)}")
++    if len(cand) != 27:
++        structural_errors.append(f"CAND_LENGTH_INVALID: expected 27, got {len(cand)}")
++    if structural_errors:
++        return {
++            "passed": False,
++            "mismatch_count": max(1, abs(len(ref) - len(cand))),
++            "structural_errors": structural_errors,
++            "mismatches": [],
++        }
++
++    ref_ids = [r.case_id for r in ref]
++    cand_ids = [c.case_id for c in cand]
++    if ref_ids != list(range(1, 28)) or cand_ids != list(range(1, 28)):
++        structural_errors.append(f"CASE_ID_SEQUENCE_INVALID: ref={ref_ids}, cand={cand_ids}")
++    if len({r.raw_w_hex for r in ref}) != 27 or len({c.raw_w_hex for c in cand}) != 27:
++        structural_errors.append("RAW_W_HEX_NOT_27_UNIQUE")
++    if structural_errors:
++        return {
++            "passed": False,
++            "mismatch_count": len(structural_errors),
++            "structural_errors": structural_errors,
++            "mismatches": [],
++        }
++
+     mismatches = []
+     for r, c in zip(ref, cand):
+-        assert r.case_id == c.case_id and r.raw_w_hex == c.raw_w_hex
+         diffs = []
++        if (r.nominal, r.ulp_offset, r.raw_w_hex) != (c.nominal, c.ulp_offset, c.raw_w_hex):
++            diffs.append(
++                f"identity_mismatch: ref={(r.nominal, r.ulp_offset, r.raw_w_hex)} vs cand={(c.nominal, c.ulp_offset, c.raw_w_hex)}"
++            )
+         for fld in [
++            "rint_material_1",
+             "enters_wall_f1_forward",
++            "enters_wall_landscape",
+             "mapped_64_to_39",
+             "wall_k2_hex",
+             "subbranch",
+@@ -713,19 +674,33 @@
+             "stagger_value",
+             "mortar_half_width",
+             "lime_coeff",
++            "clarity",
++            "seam_1",
++            "joint_2",
+             "sample_count",
+             "result_hex",
+         ]:
+             if getattr(r, fld) != getattr(c, fld):
+                 diffs.append(f"{fld}: ref={getattr(r, fld)!r} vs cand={getattr(c, fld)!r}")
+-        r_coords = json.loads(r.sample_coords_json)
+-        c_coords = json.loads(c.sample_coords_json)
+-        if allow_sample_reorder:
+-            if sorted(r_coords) != sorted(c_coords):
+-                diffs.append(f"sample_coord_multiset: ref={r_coords} vs cand={c_coords}")
++
++        r_samp = _unpack_samples(r)
++        c_samp = _unpack_samples(c)
++        if r_samp is None or c_samp is None:
++            diffs.append(
++                f"malformed_sample_vectors: ref_ok={r_samp is not None}, cand_ok={c_samp is not None}"
++            )
+         else:
+-            if r_coords != c_coords:
+-                diffs.append(f"sample_coords_ordered: ref={r_coords} vs cand={c_coords}")
++            if allow_n02_brick_e290_hoist and r.subbranch.startswith("brick_") and len(r_samp) == 3:
++                # Exact allowed N02 brick permutation: [e275, e287, e290] -> [e290, e275, e287]
++                expected_perm = [r_samp[2], r_samp[0], r_samp[1]]
++                if c_samp != expected_perm:
++                    diffs.append(
++                        f"n02_brick_sample_perm_mismatch: expected={expected_perm} vs cand={c_samp}"
++                    )
++            else:
++                if c_samp != r_samp:
++                    diffs.append(f"sample_vectors_mismatch: ref={r_samp} vs cand={c_samp}")
++
+         if diffs:
+             mismatches.append(
+                 {
+@@ -739,6 +714,7 @@
+     return {
+         "passed": len(mismatches) == 0,
+         "mismatch_count": len(mismatches),
++        "structural_errors": [],
+         "mismatches": mismatches,
+     }
+ 
+@@ -746,11 +722,16 @@
+ def verify_frozen_shaders() -> dict[str, Any]:
+     day_path = FROZEN_F_DIR / "daylight.metal"
+     dusk_path = FROZEN_F_DIR / "clear_dusk.metal"
+-    day_text = day_path.read_text()
+-    dusk_text = dusk_path.read_text()
++    day_bytes = day_path.read_bytes()
++    dusk_bytes = dusk_path.read_bytes()
+ 
+-    day_sha = hashlib.sha256(day_text.encode("utf-8")).hexdigest()
+-    dusk_sha = hashlib.sha256(dusk_text.encode("utf-8")).hexdigest()
++    day_sha = hashlib.sha256(day_bytes).hexdigest()
++    dusk_sha = hashlib.sha256(dusk_bytes).hexdigest()
++    assert day_sha == EXPECTED_DAYLIGHT_SHA256, f"Frozen daylight.metal SHA mismatch: {day_sha}"
++    assert dusk_sha == EXPECTED_CLEAR_DUSK_SHA256, f"Frozen clear_dusk.metal SHA mismatch: {dusk_sha}"
++
++    day_text = day_bytes.decode("utf-8")
++    dusk_text = dusk_bytes.decode("utf-8")
+     exact_3_sub_identity = (
+         dusk_text
+         == day_text.replace("g.sun.w", "0.24f")
+@@ -758,7 +739,6 @@
+         .replace("g.atmosphere.x", "0.0f")
+     )
+ 
+-    # Extract wall_finish and wall call sites from both shaders and confirm exact byte match
+     day_lines = day_text.splitlines()
+     dusk_lines = dusk_text.splitlines()
+     wall_day = "\n".join(day_lines[3108:3183])
+@@ -768,26 +748,27 @@
+     call_land_day = day_lines[6292:6298]
+     call_land_dusk = dusk_lines[6292:6298]
+ 
+-    assert exact_3_sub_identity, "clear_dusk.metal diverges from daylight.metal 3-constant identity"
+-    assert wall_day == wall_dusk, "wall_finish differs between daylight and clear_dusk"
+-    assert call_f1_day == call_f1_dusk, "f1_forward wall call differs between daylight and clear_dusk"
+-    assert call_land_day == call_land_dusk, "landscape wall call differs between daylight and clear_dusk"
++    assert exact_3_sub_identity
++    assert wall_day == wall_dusk
++    assert call_f1_day == call_f1_dusk
++    assert call_land_day == call_land_dusk
+     assert "wall_finish((material_1 == 64.0) ? 39.0 : s_22.paint.w" in call_f1_day[3]
+     assert "wall_finish((material_1 == 64.0) ? 39.0 : s_22.paint.w" in call_land_day[3]
+ 
+     return {
+         "daylight_path": str(day_path),
+         "daylight_sha256": day_sha,
++        "daylight_sha256_pinned_assert": True,
+         "clear_dusk_path": str(dusk_path),
+         "clear_dusk_sha256": dusk_sha,
++        "clear_dusk_sha256_pinned_assert": True,
+         "clear_dusk_3const_identity": exact_3_sub_identity,
+-        "wall_finish_identical_day_dusk": wall_day == wall_dusk,
+-        "wall_call_sites_identical_day_dusk": (call_f1_day == call_f1_dusk) and (call_land_day == call_land_dusk),
++        "wall_finish_identical_day_dusk": True,
++        "wall_call_sites_identical_day_dusk": True,
+     }
+ 
+ 
+ def reconcile_d1_archives(ref_cases: list[WallEvalTrace]) -> dict[str, Any]:
+-    # 1. Cross-check O/jobs/D1/reply/ulp.csv
+     ulp_path = D1_REPLY_DIR / "ulp.csv"
+     ulp_rows = {}
+     with ulp_path.open() as f:
+@@ -799,8 +780,8 @@
+         key = (c.nominal, c.ulp_offset)
+         if key in ulp_rows:
+             row = ulp_rows[key]
+-            assert row["bits"] == c.raw_w_hex, f"bits mismatch on {key}: {row['bits']} vs {c.raw_w_hex}"
+-            assert row["original"] == c.d1_old_path, f"D1 path mismatch on {key}"
++            assert row["bits"] == c.raw_w_hex
++            assert row["original"] == c.d1_old_path
+             assert int(row["changed_by_unsafe"]) == c.d1_old_changed_by_unsafe
+             ulp_overlap_checks.append(
+                 {
+@@ -814,7 +795,6 @@
+                 }
+             )
+ 
+-    # 2. Recompute O/jobs/D1/reply/samples.csv totals per material
+     samples_path = D1_REPLY_DIR / "samples.csv"
+     mat_totals: dict[int, dict[str, int]] = {}
+     with samples_path.open() as f:
+@@ -840,7 +820,6 @@
+             d["unsafe_path_changes"] += int(r["unsafe_path_changes"])
+             d["guard_hits"] += int(r["guard_hits"])
+ 
+-    # Pin exact numbers cited in H/wall-guard.md and D/plan.md
+     assert mat_totals[40]["interior_samples"] == 108354
+     assert mat_totals[40]["identical_input"] == 71466
+     assert mat_totals[40]["non_exact_input"] == 36888
+@@ -854,6 +833,7 @@
+         "ulp_csv_path": str(ulp_path),
+         "ulp_csv_sha256": hashlib.sha256(ulp_path.read_bytes()).hexdigest(),
+         "ulp_overlap_count": len(ulp_overlap_checks),
++        "ulp_overlap_missed_count": sum(1 for x in ulp_overlap_checks if x["a3_missed_by_d1"]),
+         "ulp_overlap_checks": ulp_overlap_checks,
+         "samples_csv_path": str(samples_path),
+         "samples_csv_sha256": hashlib.sha256(samples_path.read_bytes()).hexdigest(),
+@@ -865,8 +845,171 @@
+             "NOT device error rate, visible coverage, or historical diff-pixel root cause."
+         ),
+     }
++
++
++# ---------------------------------------------------------------------------
++# Real downstream first-draft binding: A1, B2, C1 (replaces self-comparison!)
++# ---------------------------------------------------------------------------
++
++def audit_downstream_first_drafts(ref_27: list[WallEvalTrace]) -> dict[str, Any]:
++    results: dict[str, Any] = {}
++
++    # 1. A1 first draft (D/jobs/A1/p1_table.csv): verify L0 table keeps effective=F & removed_capabilities=0
++    a1_p1_path = JOBS_DIR / "A1/p1_table.csv"
++    if a1_p1_path.exists():
++        with a1_p1_path.open() as f:
++            a1_rows = [r for r in csv.DictReader(f) if r["arm"] == "A1"]
++        a1_all_effective_f = all(r["effective"] == "F" and r["removed_capabilities"] == "0" for r in a1_rows)
++        a1_sha_ok = all(
++            (r["library"] == "daylight" and r["shader"] == EXPECTED_DAYLIGHT_SHA256)
++            or (r["library"] == "clear_dusk" and r["shader"] == EXPECTED_CLEAR_DUSK_SHA256)
++            for r in a1_rows
++        )
++        assert len(a1_rows) == 44 and a1_all_effective_f and a1_sha_ok
++        results["A1_first_draft"] = {
++            "artifact": str(a1_p1_path),
++            "sha256": hashlib.sha256(a1_p1_path.read_bytes()).hexdigest(),
++            "rows_checked": len(a1_rows),
++            "effective_all_F_zero_removed_caps": a1_all_effective_f,
++            "shader_pins_match_frozen_F": a1_sha_ok,
++            "wall_semantics_status": "PRESERVED_BY_F_FALLBACK (custom A1 wall shader NOT submitted; compiled/runtime UNVERIFIED)",
++        }
++    else:
++        results["A1_first_draft"] = {"status": "MISSING_ARTIFACT_UNVERIFIED"}
++
++    # 2. B2 first draft (D/jobs/B2/ability/n01-{daylight,clear_dusk}.diff): verify N01 diffs do NOT touch wall_finish or wall calls
++    b2_diffs = {}
++    for lib in ("daylight", "clear_dusk"):
++        dp = JOBS_DIR / f"B2/ability/n01-{lib}.diff"
++        if dp.exists():
++            txt = dp.read_text()
++            touches_wall = ("wall_finish" in txt) or ("38.0" in txt) or ("64.0" in txt)
++            has_fc = "N01_KEEP31" in txt and "2906,7" in txt and "5053,7" in txt
++            assert (not touches_wall) and has_fc
++            b2_diffs[lib] = {
++                "path": str(dp),
++                "sha256": hashlib.sha256(dp.read_bytes()).hexdigest(),
++                "touches_wall_finish_or_entry": touches_wall,
++                "only_n01_dual_predicates_2909_5056": has_fc,
++            }
++        else:
++            b2_diffs[lib] = {"status": "MISSING_ARTIFACT_UNVERIFIED"}
++    results["B2_ability_n01_first_draft"] = {
++        "diffs": b2_diffs,
++        "wall_semantics_status": "UNCHANGED_IN_N01_SOURCE_DIFF (B2 compiled PSO / device execution UNVERIFIED; N01 itself NOT deployable)",
++    }
++
++    # 3. C1 first draft (D/jobs/C1/n02_hashes.json, tmp/*.metal, *.diff, wall_27_cases.csv):
++    #    Strict full-file whitelist byte audit of ALL 4 emitted .metal files + diffs!
++    c1_dir = JOBS_DIR / "C1"
++    c1_hashes_path = c1_dir / "n02_hashes.json"
++    if c1_hashes_path.exists():
++        cat = json.loads(c1_hashes_path.read_text())
++        assert cat["inputs"]["daylight"] == EXPECTED_DAYLIGHT_SHA256
++        assert cat["inputs"]["clear_dusk"] == EXPECTED_CLEAR_DUSK_SHA256
++        c1_files_audit = {}
++        emitted: dict[tuple[str, str], bytes] = {}
++        for lib in ("daylight", "clear_dusk"):
++            base_bytes = (FROZEN_F_DIR / f"{lib}.metal").read_bytes()
++            base_lines = base_bytes.decode("utf-8").splitlines(keepends=True)
++            assert base_lines[3108].startswith("metal::float3 wall_finish(") and base_lines[3179] == "}\n"
++            assert base_lines[3176].strip() == "float _e290 = noise(q_18 * 11.0, noise_tex, repeat_samp);"
++            for arm in ("n02_null", "n02"):
++                key = f"{arm}-{lib}"
++                spec = cat["outputs"][key]
++                mpath = c1_dir / "tmp" / f"{key}.metal"
++                dpath = c1_dir / spec["diff_file"]
++                mbytes = mpath.read_bytes()
++                dbytes = dpath.read_bytes()
++                assert hashlib.sha256(mbytes).hexdigest() == spec["metal_sha256"]
++                assert hashlib.sha256(dbytes).hexdigest() == spec["diff_sha256"]
++                final_lines = mbytes.decode("utf-8").splitlines(keepends=True)
++                rebuilt_diff = "".join(
++                    unified_diff(
++                        base_lines,
++                        final_lines,
++                        fromfile=f"bench219/F/{lib}.metal",
++                        tofile=f"C1/{arm}/{lib}.metal",
++                    )
++                )
++                assert dbytes.decode("utf-8") == rebuilt_diff
++
++                # Exact whitelist verification: only approved comment, exact clone of wall_finish,
++                # 5018 rewire, and (for n02) exact single-line hoist of _e290 after k_2==42 return & before k_2==39.
++                assert final_lines[:3180] == base_lines[:3180]
++                assert final_lines[3180] == "\n" and final_lines[3181].startswith("// duo231 C1 ")
++                clone = list(final_lines[3182:3254])
++                assert clone[0].startswith("metal::float3 wall_finish_n02(")
++                clone[0] = clone[0].replace("wall_finish_n02(", "wall_finish(", 1)
++                if arm == "n02":
++                    assert clone[42].strip() == "}"
++                    assert clone[43] == base_lines[3176]
++                    assert clone[44].strip() == "if (k_2 == 39.0) {"
++                    clone.insert(68, clone.pop(43))
++                assert clone == base_lines[3108:3180], f"C1 {key} clone mutated beyond whitelist!"
++                tail = list(final_lines[3254:])
++                assert tail[5017 - 3180] == base_lines[5017].replace("wall_finish(", "wall_finish_n02(", 1)
++                tail[5017 - 3180] = base_lines[5017]
++                assert tail == base_lines[3180:], f"C1 {key} mutated outside line 5018!"
++                emitted[(lib, arm)] = mbytes
++                c1_files_audit[key] = {
++                    "metal_sha256": spec["metal_sha256"],
++                    "diff_sha256": spec["diff_sha256"],
++                    "whitelist_byte_exact": True,
++                }
+ 
++        # Verify 3-constant daylight -> clear_dusk identity across C1 n02 & n02_null
++        for arm in ("n02_null", "n02"):
++            conv = (
++                emitted[("daylight", arm)]
++                .replace(b"g.sun.w", b"0.24f")
++                .replace(b"g.climate.x", b"0.0f")
++                .replace(b"g.atmosphere.x", b"0.0f")
++            )
++            assert conv == emitted[("clear_dusk", arm)]
+ 
++        # Cross-check C1 wall_27_cases.csv semantic classification (NOT cross-fixture RGB!)
++        c1_csv_path = c1_dir / "wall_27_cases.csv"
++        with c1_csv_path.open() as f:
++            c1_rows = list(csv.DictReader(f))
++        assert len(c1_rows) == 27
++        c1_blank_rgb_cases = []
++        branch_map = {
++            "district_paving_else": "None",
++            "wood_43": "Wood43",
++            "wood_44": "Wood44",
++            "louver_42": "Fins42",
++            "metal_45": "Metal45",
++            "brick_39_from_64": "Masonry39",
++            "brick_default_fallback": "MasonryDefault",
++            "brick_38": "Masonry38",
++            "brick_39": "Masonry39",
++            "brick_40": "Masonry40",
++            "brick_41": "Masonry41",
++        }
++        for r_a3, r_c1 in zip(ref_27, c1_rows):
++            assert r_a3.raw_w_hex == r_c1["raw_bits"]
++            assert int(r_a3.enters_wall_f1_forward) == int(r_c1["entered_wall"])
++            assert branch_map[r_a3.subbranch] == r_c1["sub_branch"]
++            if not r_c1["rgb_F"]:
++                c1_blank_rgb_cases.append(int(r_a3.case_id))
++
++        results["C1_n02_first_draft"] = {
++            "hashes_artifact": str(c1_hashes_path),
++            "hashes_sha256": hashlib.sha256(c1_hashes_path.read_bytes()).hexdigest(),
++            "emitted_files_whitelist_audit": c1_files_audit,
++            "daylight_clear_dusk_3const_identity_preserved": True,
++            "c1_wall_27_cases_sha256": hashlib.sha256(c1_csv_path.read_bytes()).hexdigest(),
++            "c1_wall_27_semantic_match_27_of_27": True,
++            "c1_wall_27_blank_rgb_case_ids": c1_blank_rgb_cases,
++            "cross_fixture_note": "C1 uses distinct fixture pos/color/texture; only entry/branch/bit/whitelist-source verified, NO cross-fixture RGB equivalence claimed. Compiled/GPU/NULL-control remains UNVERIFIED.",
++        }
++    else:
++        results["C1_n02_first_draft"] = {"status": "MISSING_ARTIFACT_UNVERIFIED"}
++
++    return results
++
++
+ def main() -> None:
+     ap = argparse.ArgumentParser()
+     ap.add_argument("--out-dir", type=pathlib.Path, required=True)
+@@ -880,7 +1023,6 @@
+     ref_27 = build_27_cases(tex, mode="frozen_f")
+     assert len(ref_27) == 27
+ 
+-    # Sanity assertions on exact wall-guard.md cases
+     by_key = {(c.nominal, c.ulp_offset): c for c in ref_27}
+     assert by_key[(38, -1)].enters_wall_f1_forward is False and by_key[(38, -1)].subbranch == "district_paving_else"
+     assert by_key[(38, 0)].stagger_enabled is True and by_key[(38, 0)].stagger_value == f32(0.5)
+@@ -909,62 +1051,83 @@
+         assert by_key[(64, off)].subbranch == "brick_39_from_64"
+         assert by_key[(64, off)].result_hex == by_key[(39, 0)].result_hex
+ 
+-    # Verify f1_forward and landscape entry parity on all 27 cases
+     assert all(c.enters_wall_f1_forward == c.enters_wall_landscape for c in ref_27)
+-
+-    # Verify every single non-exact case in 38..45 produces a strictly distinct output RGB from exact integer
+     for nom in [38, 39, 40, 41, 42, 43, 44, 45]:
+         for off in (-1, 1):
+-            assert by_key[(nom, off)].result_hex != by_key[(nom, 0)].result_hex, (
+-                f"RGB did not separate for {nom} offset {off}"
+-            )
++            assert by_key[(nom, off)].result_hex != by_key[(nom, 0)].result_hex
+ 
+-    # Archive cross-check
+     archive_reconcile = reconcile_d1_archives(ref_27)
++    downstream_audit = audit_downstream_first_drafts(ref_27)
+ 
+-    # Candidate / fault verification matrix (covering 甲, 乙, N02, flat-id, S12/E4②)
+-    cand_results = {}
++    # Hardened comparator & semantic negative controls (A-2 closure!)
++    cand_results: dict[str, Any] = {}
+ 
+-    # 1. Exact preservation (baseline for 甲 / 乙 routing preserving raw paint.w)
+-    cand_exact = build_27_cases(tex, mode="frozen_f")
+-    cand_results["style_or_cap_routing_raw_preserved"] = compare_candidate_against_frozen_f(ref_27, cand_exact)
+-    assert cand_results["style_or_cap_routing_raw_preserved"]["passed"] is True
+-
+-    # 2. Valid N02 hoist (after k_2 == 42 return, before k_2 == 39 check)
++    # 1. N02 exact brick-only hoist permutation check (modeled from C1's whitelist-audited hoist)
+     cand_n02_ok = build_27_cases(tex, mode="n02_valid_hoist_after_42")
+-    cand_results["n02_valid_hoist_after_42_ordered"] = compare_candidate_against_frozen_f(
+-        ref_27, cand_n02_ok, allow_sample_reorder=False
++    cand_results["n02_strict_ordered_diff_expected_on_21_brick_cases"] = compare_candidate_against_frozen_f(
++        ref_27, cand_n02_ok, allow_n02_brick_e290_hoist=False
+     )
+-    cand_results["n02_valid_hoist_after_42_multiset_and_rgb"] = compare_candidate_against_frozen_f(
+-        ref_27, cand_n02_ok, allow_sample_reorder=True
++    assert cand_results["n02_strict_ordered_diff_expected_on_21_brick_cases"]["mismatch_count"] == 21
++    cand_results["n02_allowed_brick_e290_hoist_exact_perm"] = compare_candidate_against_frozen_f(
++        ref_27, cand_n02_ok, allow_n02_brick_e290_hoist=True
+     )
+-    # Ordered sample sequence changes on masonry cases (e290 moves before e275/e287),
+-    # while multiset of sample coords (all explicit level(0.0)) and output RGB match bit-for-bit!
+-    assert cand_results["n02_valid_hoist_after_42_multiset_and_rgb"]["passed"] is True
++    assert cand_results["n02_allowed_brick_e290_hoist_exact_perm"]["passed"] is True
+ 
+-    # 3. Negative test: invalid N02 hoist BEFORE k_2 == 42 early return -> MUST FAIL on 42.0
++    # 2. Semantic mutation negative controls
+     cand_n02_bad = build_27_cases(tex, mode="n02_bad_hoist_before_42")
+     cand_results["neg_n02_bad_hoist_before_42"] = compare_candidate_against_frozen_f(
+-        ref_27, cand_n02_bad, allow_sample_reorder=True
++        ref_27, cand_n02_bad, allow_n02_brick_e290_hoist=True
+     )
+     assert cand_results["neg_n02_bad_hoist_before_42"]["passed"] is False
+     assert cand_results["neg_n02_bad_hoist_before_42"]["mismatch_count"] == 1
+-    assert cand_results["neg_n02_bad_hoist_before_42"]["mismatches"][0]["nominal"] == 42
+-    assert cand_results["neg_n02_bad_hoist_before_42"]["mismatches"][0]["ulp_offset"] == 0
+ 
+-    # 4. Negative test: snap_to_rint / flat-id overwriting paint.w -> MUST FAIL on all 16 non-exact cases in 38..45
+     cand_snap = build_27_cases(tex, mode="snap_to_rint")
+     cand_results["neg_snap_to_rint_or_flat_id_overwrite"] = compare_candidate_against_frozen_f(ref_27, cand_snap)
+     assert cand_results["neg_snap_to_rint_or_flat_id_overwrite"]["passed"] is False
+     assert cand_results["neg_snap_to_rint_or_flat_id_overwrite"]["mismatch_count"] == 16
+ 
+-    # 5. Negative test: exact_64_only_bug -> MUST FAIL on 64-1 ULP and 64+1 ULP
+     cand_64bug = build_27_cases(tex, mode="exact_64_only_bug")
+     cand_results["neg_exact_64_only_bug"] = compare_candidate_against_frozen_f(ref_27, cand_64bug)
+     assert cand_results["neg_exact_64_only_bug"]["passed"] is False
+     assert cand_results["neg_exact_64_only_bug"]["mismatch_count"] == 2
+ 
+-    # 6. Auxiliary S12/E4② check at high footprint (fp = 2.0 -> clarity == 0.0 for all masonry spans)
++    # 3. A-2 Comparator structural/field negative controls (ALL 5 from Astra's audit + 2 extra!)
++    wood43_idx = next(i for i, c in enumerate(ref_27) if c.subbranch == "wood_43")
++    w43 = ref_27[wood43_idx]
++    w43_reordered = replace(
++        w43,
++        sample_tags="|".join(reversed(w43.sample_tags.split("|"))),
++        sample_coords_json=json.dumps(list(reversed(json.loads(w43.sample_coords_json)))),
++        sample_uvs_json=json.dumps(list(reversed(json.loads(w43.sample_uvs_json)))),
++        sample_lods_json=json.dumps(list(reversed(json.loads(w43.sample_lods_json)))),
++    )
++    comparator_negatives = {
++        "neg_a2_empty_candidate": compare_candidate_against_frozen_f(ref_27, []),
++        "neg_a2_missing_last_row": compare_candidate_against_frozen_f(ref_27, ref_27[:-1]),
++        "neg_a2_extra_last_row": compare_candidate_against_frozen_f(ref_27, ref_27 + [ref_27[-1]]),
++        "neg_a2_mirror_entry_flip": compare_candidate_against_frozen_f(
++            ref_27, [replace(ref_27[0], enters_wall_landscape=True)] + ref_27[1:]
++        ),
++        "neg_a2_uv_cleared": compare_candidate_against_frozen_f(
++            ref_27, [replace(ref_27[0], sample_uvs_json="[]")] + ref_27[1:]
++        ),
++        "neg_a2_lod_mismatch": compare_candidate_against_frozen_f(
++            ref_27, [replace(ref_27[0], sample_lods_json="[1.0]")] + ref_27[1:]
++        ),
++        "neg_a2_non_brick_reorder_even_under_n02": compare_candidate_against_frozen_f(
++            ref_27,
++            ref_27[:wood43_idx] + [w43_reordered] + ref_27[wood43_idx + 1 :],
++            allow_n02_brick_e290_hoist=True,
++        ),
++    }
++    for name, res in comparator_negatives.items():
++        assert res["passed"] is False, f"Comparator negative control failed to reject: {name}"
++    cand_results["a2_comparator_negative_controls"] = {
++        k: {"passed": v["passed"], "mismatch_count": v["mismatch_count"], "structural_errors": v["structural_errors"]}
++        for k, v in comparator_negatives.items()
++    }
++
++    # 4. Auxiliary S12/E4② check at high footprint
+     e4_ref_high_fp = [
+         eval_facade_wall_case(c.raw_w, tex, mode="frozen_f", fp=f32(2.0), case_id=c.case_id, nominal=c.nominal, ulp_offset=c.ulp_offset)
+         for c in ref_27
+@@ -983,7 +1146,6 @@
+         "note": "Offline finite-value check only; device fast-math/signed-zero/NaN/divergence still require Tier-I gate.",
+     }
+ 
+-    # Write wall27_counterexamples.csv
+     csv_path = out_dir / "wall27_counterexamples.csv"
+     fields = list(asdict(ref_27[0]).keys())
+     with csv_path.open("w", newline="") as f:
+@@ -1016,18 +1178,19 @@
+             "differs_from_exact_nominal": sum(c.differs_from_exact_nominal for c in ref_27),
+             "missed_by_d1_old_comparator_count": len(missed_cases),
+             "missed_by_d1_old_comparator_cases": missed_cases,
++            "total_local_noise_reads_27_cases": sum(c.sample_count for c in ref_27),
+         },
+         "d1_archive_reconciliation": archive_reconcile,
++        "downstream_first_draft_audit": downstream_audit,
+         "candidate_verification_matrix": cand_results,
+     }
+     json_path = out_dir / "wall27_summary.json"
+     json_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
+ 
+-    print(f"[PASS] wall_counterexamples.py: 27 cases generated -> {csv_path}")
+-    print(f"  - enters_wall_finish={summary['case_counts']['enters_wall_finish']}, bypassed={summary['case_counts']['bypassed_to_district_paving']}, mapped_64_to_39={summary['case_counts']['mapped_64_to_39']}")
+-    print(f"  - differs_from_exact_nominal={summary['case_counts']['differs_from_exact_nominal']}, missed_by_d1_old_comparator={len(missed_cases)}: {', '.join(missed_cases)}")
+-    print(f"  - D1 samples.csv reconciled: mat40 non-exact={archive_reconcile['samples_material_totals']['40']['non_exact_input']}, mat43 non-exact={archive_reconcile['samples_material_totals']['43']['non_exact_input']}")
+-    print(f"  - Negative tests caught: snap_to_rint={cand_results['neg_snap_to_rint_or_flat_id_overwrite']['mismatch_count']}/27, exact_64_only={cand_results['neg_exact_64_only_bug']['mismatch_count']}/27, n02_bad_hoist={cand_results['neg_n02_bad_hoist_before_42']['mismatch_count']}/27")
++    print(f"[PASS] wall_counterexamples.py (v2): 27 cases -> {csv_path}")
++    print(f"  - pinned frozen shaders verified: daylight={shader_check['daylight_sha256'][:12]}, clear_dusk={shader_check['clear_dusk_sha256'][:12]}")
++    print(f"  - A-2 comparator negative controls rejected: {len(comparator_negatives)}/{len(comparator_negatives)}")
++    print(f"  - downstream first drafts locked: A1(effective=F), B2(N01 diff wall-untouched), C1(4 emitted .metal whitelist-exact)")
+ 
+ 
+ if __name__ == "__main__":

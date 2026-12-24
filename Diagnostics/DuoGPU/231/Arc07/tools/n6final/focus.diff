@@ -1,0 +1,96 @@
+--- tools/norm6/focus2.py	2026-12-21 06:11:26
++++ tools/n6final/focus.py	2026-12-21 06:18:47
+@@ -8,7 +8,7 @@
+ assert D==Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07')
+ assert len(sys.argv)==2 and sys.argv[1]in('pilot','formal')
+ pilot=sys.argv[1]=='pilot'
+-O=A/('norm6-focus-'+sys.argv[1]); src=A/('norm6-'+sys.argv[1])
++O=A/('n6final-focus-'+sys.argv[1]); src=A/('n6final-'+sys.argv[1])
+ assert O.resolve()==O and not O.exists()
+ pinned={}
+ def digest(p,h=None):
+@@ -63,7 +63,21 @@
+  changes=[int(a[0])^int(b[0])]+[int(x!=y)for x,y in zip(a[1:],b[1:])]
+  return tuple(f for f,v in zip(('receiver','derived','local','dx','dy','normal','footprint','paintW'),
+    (changes[0]&0x7fffffff,changes[0]>>31,*[any(changes[i:i+3]) for i in (1,4,7,10)],changes[13],changes[14])) if v)
++def changed_bucket(va,vb,g,t):
++ if va!=vb:return 'changed_one_side'
++ if not va:return 'changed_neither'
++ if g!=t:return 'changed_class_shifted'
++ return 'changed_'+g
++def combined(prior,subsets):
++ result=set(prior)
++ for u in subsets:result.update(u)
++ return result
+ def check():
++ assert combined({1},[{2,3},{2,4}])=={1,2,3,4}
++ assert changed_bucket(True,False,'inside','not_in_rect')==changed_bucket(False,True,'not_in_rect','inside')=='changed_one_side'
++ assert changed_bucket(True,True,'diagonal','inside')==changed_bucket(True,True,'inside','diagonal')=='changed_class_shifted'
++ assert changed_bucket(False,False,'','')=='changed_neither'
++ assert changed_bucket(True,True,'inside','inside')=='changed_inside'
+  base=(32<<24)|(7<<19)|79464
+  k=np.array([[base,base],[base,base],[base,0]],dtype='<u4')
+  assert block(k,0,0)=='inside'and block(k,0,2)=='incomplete'
+@@ -115,11 +129,14 @@
+   signed[key]=tuple(int(z['d'+t])for t in 'RGBA')
+ samples=[];single=[];compare=[];union=[];detail={}
+ runs=['n602-N']if pilot else ['n62-N','n64-N']
++# Always extract the same footprint from all repetitions.
++active=combined(wk.keys(),(find(get(f,r,i,'a')[:,:,0])for r in runs for i in range(1 if pilot else 4)))
++assert len(active)<2048,'unexpected membership change; abort without dropping any point'
+ for r in runs:
+  for i in range(1 if pilot else 4):
+   tag=r+'_'+str(i);assert tag not in detail
+   k=get(f,r,i,'a')[:,:,0];target=find(k);assert len(target)==len(set(target))
+-  active=set(target)|wk.keys();assert len(active)<2048,'unexpected membership change; keep raw data and investigate without censoring'
++  assert set(target)<=active
+   xs,ys=zip(*sorted(active,key=lambda t:(t[1],t[0])))
+   coords=(np.array(ys,dtype=int),np.array(xs,dtype=int))
+   aux=np.concatenate([get(f,r,i,t)[coords]for t in 'abcde'],axis=1)
+@@ -136,10 +153,13 @@
+   single.append(dict(run=r,rep=i,total=len(target),stable_key_against_W=sum(receiver(a[0])==wk.get(p)for p,(a,*_)in comp.items()),derived=sum(int(x[0][0])>>31 for x in comp.values()if x[2]),**{t:ng[t]for t in 'inside diagonal diagonal_plus_other other_edge incomplete not_in_rect'.split()}))
+ groups={} if pilot else {r:[(r+'_'+str(i),r+'_'+str(j))for i,j in itertools.combinations(range(4),2)]for r in runs}
+ if not pilot:groups['n62-N__n64-N']=[('n62-N_'+str(i),'n64-N_'+str(i))for i in range(4)]
++fourth=[]
+ for label,pairs in groups.items():
+  sets=defaultdict(set)
+  for l,r in pairs:
+-  for p in detail[l].keys()|detail[r].keys():
++  counts=Counter()
++  assert detail[l].keys()==detail[r].keys()==active
++  for p in sorted(active):
+    assert p in detail[l] and p in detail[r],'missing matching side'
+    x,y=p;u,before,va,g=detail[l][p];v,after,vb,t=detail[r][p]
+    diff=mask(u,v);cd=rgba(before,after);ct=any(cd);ed=bool(diff)
+@@ -148,7 +168,7 @@
+    if ed or ct:
+     e=events[key]
+     assert int(e['main'])==ct and int(e['aux'])==ed
+-    assert e['mask']==('+'.join(diff)or 'all-recorded-equal')
++    assert e['mask']==('+'.join(diff)or ('all-recorded-equal' if (u[0] or v[0]) else 'no-stamp-both'))
+    if ct:assert signed[key]==cd
+    sets['examined'].add(p)
+    if va and vb:
+@@ -158,16 +178,20 @@
+    for name in diff:sets[name].add(p)
+    if ct:sets['main'].add(p)
+    if ct and ed:sets['coincident'].add(p)
+-   if ed and va and vb and g==t:sets['changed_'+g].add(p)
++   if ed:sets[changed_bucket(va,vb,g,t)].add(p)
++   counts.update(points=1,main=int(ct),fields=int(ed),coincident=int(ct and ed),membership_shift=int(va!=vb),class_shift=int(va and vb and g!=t))
+    if ed or ct:
+     compare.append(dict(group=label,left=l,right=r,x=x,y=y,left_class=g,right_class=t,changed='+'.join(diff),main=int(ct),dR=cd[0],dG=cd[1],dB=cd[2],dA=cd[3],W_ray=int(p in rays),W_color=int(p in col),i02_color=int(p in hist),same_sign_and_step_as_W=int(w5signed.get(p)==cd) if ct and p in col else''))
+- for t in ('examined both diagonal diagonal_plus_other inside other_edge incomplete fields receiver derived local dx dy normal footprint paintW main coincident changed_diagonal changed_diagonal_plus_other changed_inside changed_other_edge changed_incomplete').split():
++  fourth.append(dict(group=label,left=l,right=r,includes_fourth=int(l.endswith('_3')or r.endswith('_3')),**counts))
++ assert combined(set(),(u for name,u in sets.items()if name.startswith('changed_')))==sets['fields']
++ for t in ('examined both diagonal diagonal_plus_other inside other_edge incomplete fields receiver derived local dx dy normal footprint paintW main coincident changed_diagonal changed_diagonal_plus_other changed_inside changed_other_edge changed_incomplete changed_one_side changed_neither changed_class_shifted').split():
+   q=sets[t]
+   union.append(dict(group=label,metric=t,n=len(q),on_W_37=len(q&rays),on_W_8=len(q&col),on_i02_6=len(q&hist.keys())))
+ O.mkdir()
+ write('samples',samples);write('frames',single)
+ if union:write('summary',union)
+ if compare:write('changed',compare)
++if fourth:write('repetitions',fourth)
+ (O/'inputs.sha256').write_text(''.join(f'{h}  {p}\n'for p,h in sorted(pinned.items())))
+ (O/'results.sha256').write_text(''.join(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n'for p in sorted(O.iterdir())))
+ print('checked',len(samples),'records',len(pinned),'sources',len(compare),'changed pairs x locations')

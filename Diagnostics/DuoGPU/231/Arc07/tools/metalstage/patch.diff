@@ -1,0 +1,90 @@
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -2594,3 +2594,10 @@
+         true
+     })
+ }
++
++#[cfg(all(test,target_os="macos"))]
++impl Targets {
++    pub(super) fn inputs231(&self)->[(&'static str,&TextureRef);2] {
++        [("main",&self.image),("planar",&self.mirror)]
++    }
++}
+--- a/graphics/src/apple/review.rs
++++ b/graphics/src/apple/review.rs
+@@ -827,6 +827,9 @@
+     let capture=env::var("SKYARC_READ").map_or(true,|v|v=="1");
+     let period:u8=env::var("SKYARC_PERIOD").map_or(0,|v|v.parse().unwrap());
+     assert!((1..=32).contains(&reps) && warm<=8 && period<=1);
++    let taps=match env::var("SKYARC_TAP").unwrap().as_str() {"yes"=>true,"no"=>false,_=>panic!("tap must be yes or no")};
++    assert!(period==0 && capture && reps==1 && warm==0);
++    if taps {for name in ["main","planar"]{fs::create_dir(dir.join(name)).unwrap();}}
+     let mut log=fs::File::create(dir.join("observed.csv")).unwrap();
+     writeln!(log,"serial,t,rep,role,library,origin,sha,rt,planar,uploads,charged,eye_x,eye_y,eye_z,px,py,pz,cpu_ms,gpu_start,gpu_end,gpu_ms").unwrap();
+     let mode=env::var("SKYARC_LAB_GATE").unwrap_or_else(|_|String::from("F"));
+@@ -861,6 +864,9 @@
+                     s.encode(&d,cmd,&targets,&v,Some(&flight),true);
+                     let elapsed=begin.elapsed().as_secs_f64()*1000.;
+                     let read=(capture && rep>=warm).then(||SampledFrame::take(&d,cmd,&targets,&dir,serial as u32,rep as u32));
++                    assert_eq!(mode,"F");
++                    assert!(s.planar_encoded);
++                    let taps=taps.then(|| targets.inputs231().map(|(tag,t)| SampledFrame::pre231(&d,cmd,t,tag,&dir,serial as u32,rep as u32)));
+                     let role=if rep<warm {"warm"} else if capture {"read"} else {"time"};
+                     cmd.commit();cmd.wait_until_completed();assert_eq!(cmd.status(),MTLCommandBufferStatus::Completed);
+                     let (start,end):(f64,f64)=unsafe{(msg_send![cmd,GPUStartTime],msg_send![cmd,GPUEndTime])};
+@@ -881,8 +887,54 @@
+                     let p=v.pose.p;
+                     writeln!(log,"{serial},{t:.7},{rep},{role},{id},{},{},true,{},{uploads},{bytes},{},{},{},{},{},{},{elapsed:.6},{start:.9},{end:.9},{:.6}",lab::lib_origin(id),lab::lib_sha(id),s.planar_encoded,eye.x,eye.y,eye.z,p.x,p.y,p.z,1000.*(end-start)).unwrap();
+                     if let Some(r)=read {r.save();}
++                    if let Some(values)=taps { for tap in values {tap.save();} }
+                 });
+             }
+         }
+     });
+ }
++
++impl SampledFrame {
++    fn pre231(
++        d: &DeviceRef,
++        cmd: &CommandBufferRef,
++        target: &TextureRef, tag:&str,
++        folder: &Path,
++        id: u32,
++        frame: u32,
++    ) -> Self {
++        let (w,h)=(target.width(),target.height());
++        assert_eq!(target.pixel_format(),COLOR);
++        assert_eq!((w,h), if tag=="main" {(1536,1081)} else {(768,541)});
++        let td = TextureDescriptor::new();
++        td.set_width(w);
++        td.set_height(h);
++        td.set_pixel_format(COLOR);
++        td.set_storage_mode(MTLStorageMode::Shared);
++        td.set_usage(MTLTextureUsage::ShaderRead);
++        let texture = d.new_texture(&td);
++        let blit = cmd.new_blit_command_encoder();
++        let o = MTLOrigin { x: 0, y: 0, z: 0 };
++        blit.copy_from_texture(
++            target,
++            0,
++            0,
++            o,
++            MTLSize {
++                width: w,
++                height: h,
++                depth: 1,
++            },
++            &texture,
++            0,
++            0,
++            o,
++        );
++        blit.end_encoding();
++        Self {
++            texture,
++            path: folder.join(format!("{tag}/{id:02}-{frame:04}.bgra")),
++        }
++    }
++
++}

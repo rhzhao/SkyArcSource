@@ -1,0 +1,29 @@
+--- jobs/X2/r2/main.rs	2026-12-21 03:10:21
++++ tools/xlab/exact.rs	2026-12-21 03:17:10
+@@ -49,7 +49,7 @@
+     arm("bad_rint60", "x2_store60", "x2_bad_rint60", "", Exact),
+     Arm { name: "f_again", ..F },
+ ];
+-const TIMED: [Arm; 8] = [UNLIT, F, ATTACHED, EMPTY60, X60, EMPTY24, X24, BACKED];
++const TIMED: [Arm; 6] = [UNLIT, F, ATTACHED, EMPTY60, X60, BACKED];
+ 
+ struct Made { arm: Arm, wall: RenderPipelineState, other: Option<RenderPipelineState>, screen: Option<RenderPipelineState> }
+ struct Bench { device: Device, queue: CommandQueue, library: Library, vertices: Buffer, count: u64, params: Vec<f32> }
+@@ -250,7 +250,7 @@
+     writeln!(same, "loops,arm,different_from_f_px,different_from_first_cell_px").map_err(|e| e.to_string())?;
+     for &n in loops {
+         let mut reference = Vec::new();
+-        for i in [1usize, 2, 4, 6, 7, 1] {
++        for i in [1usize, 2, 4, 5, 1] {
+             autoreleasepool(|| -> Result<(), String> {
+                 let (m, t) = &made[i];
+                 b.draw(m, t, grid, n)?;
+@@ -261,7 +261,7 @@
+                 let d = different(&reference, &p);
+                 writeln!(same, "{n},{},{d},{uneven}", m.arm.name).map_err(|e| e.to_string())?;
+                 // x24 is lossy on purpose. Everything else must match, including the repeated f.
+-                if d > 0 && m.arm.layout != Folded { return Err(format!("{} differs from f in {d} pixels at loops {n}, not timed", m.arm.name)); }
++                if d > 0 { return Err(format!("{} differs from f in {d} pixels at loops {n}, not timed", m.arm.name)); }
+                 Ok(())
+             })?;
+         }
