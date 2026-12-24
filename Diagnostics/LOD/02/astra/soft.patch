@@ -1,0 +1,39 @@
+--- a/sky-lod/src/simplify.rs
++++ b/sky-lod/src/simplify.rs
+@@ -202,6 +202,17 @@
+             if new.len2() > 1e-20 && old.len2() > 1e-20 && old.dot(new) < self.o.turn * l {
+                 return None;
+             }
++            // A large vertical receiver can move behind its own RT source
++            // when a thin wall collapses. Preserve its outer side, allowing
++            // coplanar simplification and removal of small trim.
++            if new.len2() >= 64. && old.len2() >= 64.
++                && old.1.abs() <= 0.01 * old.len()
++                && (pb - pa).dot(old) < -0.02 * old.len()
++            {
++                // Past the direct-shadow range ordinary reductions should
++                // still be possible. Use metres of projected error.
++                e_cross = e_cross.max(2.2);
++            }
+             if new.len2() > 1e-20 {
+                 e_cross = e_cross.max(self.crossing(a, next, new));
+             }
+@@ -728,6 +739,18 @@
+     }
+ 
+     #[test]
++    fn folding_a_thin_wall_behind_its_sun_receiver_costs_extra() {
++        // Only vertex 0 moves. The cheap edge leads across the wall.
++        let fold = |z| {
++            let p = [V3(0., 0., 0.), V3(4., 0., 0.), V3(0., 6., 0.), V3(0., 0., z)];
++            let t = [Tri { v: [0, 1, 2], face: 0 }, Tri { v: [0, 3, 1], face: 0 }];
++            reduce(&t, &|i| p[i as usize], &|i| i != 0, &[paint(0)], 1, &[], Options::default())
++        };
++        assert!(fold(-0.34).error >= 2.2);
++        assert!(fold(0.34).error < 2.2);
++    }
++
++    #[test]
+     fn a_flat_grid_becomes_one_quad_without_error() {
+         let mut s = soup();
+         for i in 0..8 {

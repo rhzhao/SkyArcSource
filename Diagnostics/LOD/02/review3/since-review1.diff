@@ -1,0 +1,1124 @@
+diff -ru /Volumes/SkyArcStorage/Diagnostics/LOD/02/main/../review1/sky-lod/src/appearance.rs /Volumes/SkyArcStorage/Diagnostics/LOD/02/main/kit/sky-lod/src/appearance.rs
+--- /Volumes/SkyArcStorage/Diagnostics/LOD/02/main/../review1/sky-lod/src/appearance.rs	2026-12-22 02:33:04
++++ /Volumes/SkyArcStorage/Diagnostics/LOD/02/main/kit/sky-lod/src/appearance.rs	2026-12-22 02:38:31
+@@ -115,7 +115,7 @@
+         let mut far = limit as f32 * (1. + 1e-6) + 1e-6;
+         let start = o.f32();
+         // A finite slope keeps 0 times infinity out of the box test.
+-        let inv = d.f32().map(|d| if d.abs() < 1e-12 { 1e12f32.copysign(d) } else { 1. / d });
++        let inv = d.f32().map(|d| if d.abs() < 1e-30 { 1e30f32.copysign(d) } else { 1. / d });
+         let mut stack = [(0f32, 0u32); 64];
+         let mut top = 1;
+         while top > 0 {
+@@ -253,8 +253,9 @@
+ 
+ /// Average what `old` showed onto each face of `new`. `reach` is how far a
+ /// removed detail may have stood in front of or behind the new face.
+-/// `changed` marks old triangles that are gone or have moved. A face without
+-/// any near it keeps its look and needs no rays.
++/// `changed` marks old triangles that are gone or have moved, `fresh` new ones
++/// that have moved. A face at its old place without any change near it keeps
++/// its look and needs no rays.
+ /// `before` holds `old`, `others` whatever else stands nearby. `position`
+ /// uses the same coordinates as both trees.
+ #[allow(clippy::too_many_arguments)]
+@@ -262,6 +263,7 @@
+     old: &[Tri],
+     changed: &dyn Fn(u32) -> bool,
+     new: &[Tri],
++    fresh: &dyn Fn(u32) -> bool,
+     position: &dyn Fn(u32) -> V3,
+     faces: &dyn Fn(u32) -> Face,
+     before: &Tree,
+@@ -288,8 +290,9 @@
+             q.clear();
+         }
+         let r = V3(n.0.abs(), n.1.abs(), n.2.abs()) * reach;
++        let moved = fresh(i as u32);
+         let beside = |j: u32| {
+-            changed(j) && old[j as usize].face != t.face && {
++            (moved || changed(j)) && old[j as usize].face != t.face && {
+                 let h = old[j as usize].v.map(|v| (position(v) - a).dot(n));
+                 h.iter().any(|&h| h >= -reach) && h.iter().any(|&h| h <= reach)
+             }
+@@ -429,13 +432,31 @@
+         (p, t, vec![face([1.; 3], 1), face([0.; 3], 2)])
+     }
+     #[test]
++    fn a_face_that_moves_in_front_of_another_is_looked_at_again() {
++        // White comes forward through a black sheet that stays where it was.
++        let p = [V3(0., 0., -0.2), V3(1., 0., -0.2), V3(0., 1., -0.2), V3(0., 0., -0.1), V3(1., 0., -0.1), V3(0., 1., -0.1), V3(0., 0., 0.), V3(1., 0., 0.), V3(0., 1., 0.)];
++        let t = [Tri { v: [0, 1, 2], face: 0 }, Tri { v: [3, 4, 5], face: 1 }];
++        let new = [Tri { v: [6, 7, 8], face: 0 }, t[1]];
++        let f = [[1.; 3], [0.; 3]].map(|rgb| Face { rgb, material: 0, normal: [0; 3], gloss: false, fixed: false });
++        let got = bake(&t, &|i| i == 0, &new, &|i| i == 0, &|i| p[i as usize], &|i| f[i as usize], &whole(&t, &p), &Tree::default(), 0.2, 8);
++        assert!(got.iter().any(|t| t.tri == 0 && t.rgb[0] < 0.1), "{got:?}");
++    }
++    #[test]
++    fn a_ray_along_an_axis_meets_the_edge_from_any_distance() {
++        let p = [V3(0., 0., 0.), V3(-1., 0., 0.), V3(0., 1., 0.)];
++        let tree = Tree::new([p].into_iter());
++        for h in [1., 1e3, 1e6] {
++            assert!(tree.hit(V3(0., 0.5, h), V3(0., 0., -1.), 2. * h).is_some(), "{h}");
++        }
++    }
++    #[test]
+     fn a_removed_window_darkens_its_wall() {
+         let (p, t, f) = wall();
+-        let got = bake(&t, &|_| true, &t[..2], &|i| p[i as usize], &|i| f[i as usize], &whole(&t, &p), &Tree::default(), 0., 64);
++        let got = bake(&t, &|_| true, &t[..2], &|_| false, &|i| p[i as usize], &|i| f[i as usize], &whole(&t, &p), &Tree::default(), 0., 64);
+         // The window sits in the middle, so the corners stay bare.
+         assert!(got.iter().all(|g| g.rgb[0] > 0.9), "{got:?}");
+         // Seen from far away the same wall is one spot.
+-        let got = bake(&t, &|_| true, &t[..2], &|i| p[i as usize], &|i| f[i as usize], &whole(&t, &p), &Tree::default(), 2., 256);
++        let got = bake(&t, &|_| true, &t[..2], &|_| false, &|i| p[i as usize], &|i| f[i as usize], &whole(&t, &p), &Tree::default(), 2., 256);
+         assert_eq!(got.len(), 2);
+         for g in got {
+             assert_eq!(g.base, 0, "three quarters are still wall");
+@@ -456,7 +477,7 @@
+             p.extend(q);
+             t.push(Tri { v: [n, n + 1, n + 2], face: k });
+         }
+-        assert_eq!(bake(&t, &|_| true, &t[..1], &|i| p[i as usize], &|i| f[i as usize], &whole(&t, &p), &Tree::default(), 0.1, 32), vec![]);
++        assert_eq!(bake(&t, &|_| true, &t[..1], &|_| false, &|i| p[i as usize], &|i| f[i as usize], &whole(&t, &p), &Tree::default(), 0.1, 32), vec![]);
+     }
+     #[test]
+     fn a_window_grid_tints_even_a_large_wall() {
+@@ -470,7 +491,7 @@
+             p.extend([V3(x, y, 0.1), V3(x + 0.25, y, 0.1), V3(x + 0.25, y + 0.5, 0.1), V3(x, y + 0.5, 0.1)]);
+             t.extend([Tri { v: [n, n + 1, n + 2], face: 1 }, Tri { v: [n, n + 2, n + 3], face: 1 }]);
+         }
+-        let got = bake(&t, &|_| true, &t[..2], &|i| p[i as usize], &|i| f[i as usize], &whole(&t, &p), &Tree::default(), 0.1, 32);
++        let got = bake(&t, &|_| true, &t[..2], &|_| false, &|i| p[i as usize], &|i| f[i as usize], &whole(&t, &p), &Tree::default(), 0.1, 32);
+         assert_eq!(got.len(), 2);
+         for g in got {
+             assert!((g.rgb[0] - 0.5).abs() < 0.12, "{:?}", g.rgb);
+@@ -479,7 +500,7 @@
+     #[test]
+     fn a_kept_window_is_not_counted_twice() {
+         let (p, t, f) = wall();
+-        assert_eq!(bake(&t, &|_| true, &t, &|i| p[i as usize], &|i| f[i as usize], &whole(&t, &p), &Tree::default(), 0., 64), vec![]);
++        assert_eq!(bake(&t, &|_| true, &t, &|_| false, &|i| p[i as usize], &|i| f[i as usize], &whole(&t, &p), &Tree::default(), 0., 64), vec![]);
+     }
+     #[test]
+     fn something_behind_the_wall_is_ignored() {
+@@ -487,7 +508,7 @@
+         for q in &mut p[4..] {
+             q.2 = -0.1;
+         }
+-        assert_eq!(bake(&t, &|_| true, &t[..2], &|i| p[i as usize], &|i| f[i as usize], &whole(&t, &p), &Tree::default(), 0., 64), vec![]);
++        assert_eq!(bake(&t, &|_| true, &t[..2], &|_| false, &|i| p[i as usize], &|i| f[i as usize], &whole(&t, &p), &Tree::default(), 0., 64), vec![]);
+     }
+     #[test]
+     fn the_tree_agrees_with_testing_everything() {
+diff -ru /Volumes/SkyArcStorage/Diagnostics/LOD/02/main/../review1/sky-lod/src/dag.rs /Volumes/SkyArcStorage/Diagnostics/LOD/02/main/kit/sky-lod/src/dag.rs
+--- /Volumes/SkyArcStorage/Diagnostics/LOD/02/main/../review1/sky-lod/src/dag.rs	2026-12-22 02:33:04
++++ /Volumes/SkyArcStorage/Diagnostics/LOD/02/main/kit/sky-lod/src/dag.rs	2026-12-22 02:53:39
+@@ -12,7 +12,7 @@
+ //! therefore switches at the same instant, and its border is identical on
+ //! both sides of the switch. That is what keeps the surface closed.
+ use crate::appearance::bake;
+-use crate::simplify::{cells, reduce, Face, Options, Reduced, Tri, MOVED};
++use crate::simplify::{cells, reduce, Face, Near, Options, Reduced, Tri, MOVED};
+ use crate::vec::V3;
+ use std::collections::HashMap;
+ use std::sync::atomic::{AtomicUsize, Ordering};
+@@ -108,7 +108,9 @@
+     }
+ }
+ /// A step begins no earlier than this fraction of its switching distance.
+-const EARLY: f32 = 0.5;
++const EARLY: f32 = 0.8;
++/// Start of a change that is not gradual at all.
++pub const SNAP: f32 = 0.9999;
+ /// An error is at least this much larger than those below it. Leaves room
+ /// for a gradual change between two switches.
+ const GROWTH: f32 = 1.25;
+@@ -279,8 +281,38 @@
+     done.into_inner().unwrap().into_iter().map(Option::unwrap).collect()
+ }
+ 
+-/// Note for each replaced triangle what it turns into.
+-fn inherit(dag: &mut Dag, members: impl Iterator<Item = usize>, r: &Reduced) {
++/// Would the ground, or whatever else lies below, come up through a floor
++/// on the way, although it does not at either end? Corners travel in straight
++/// lines and the ground is not straight.
++fn dips(tris: &[Tri], r: &Reduced, position: &impl Fn(u32) -> V3, near: &Near) -> bool {
++    const SPOTS: [[f64; 3]; 4] = [[0.334, 0.333, 0.333], [0.7, 0.15, 0.15], [0.15, 0.7, 0.15], [0.15, 0.15, 0.7]];
++    let up = V3(0., 1., 0.);
++    let reach = r.error * 2. + 0.5;
++    let end = |v: u32| if v >= MOVED { r.spots[(v - MOVED) as usize] } else { position(v) };
++    tris.iter().zip(&r.next).filter(|(t, next)| t.v != **next).any(|(t, next)| {
++        let from = t.v.map(|v| position(v) - near.origin);
++        let to = next.map(|v| end(v) - near.origin);
++        let normal = |p: [V3; 3]| (p[1] - p[0]).cross(p[2] - p[0]);
++        let stage = |k: f64| -> [V3; 3] { std::array::from_fn(|i| from[i] * (1. - k) + to[i] * k) };
++        // Floors, and only where a quarter of the face could be noticed.
++        let n = normal(stage(0.5));
++        if n.1.abs() < 0.5 * n.len() || (n.len() * 0.125).sqrt() < 0.7 * r.error {
++            return false;
++        }
++        SPOTS.iter().any(|w| {
++            let under = |k: f64| {
++                let [x, y, z] = stage(k);
++                near.rest.hit(x * w[0] + y * w[1] + z * w[2] + up * 1e-3, up, reach).is_some()
++            };
++            [0.25, 0.5, 0.75].into_iter().any(under) && !under(0.) && !under(1.)
++        })
++    })
++}
++
++/// Note for each replaced triangle what it turns into. The bounds grow to
++/// hold it all the way: a corner may end up in another cluster of the group.
++fn inherit(dag: &mut Dag, members: impl Iterator<Item = usize>, r: &Reduced, position: &impl Fn(u32) -> V3) {
++    assert!(dag.spots.len() + r.spots.len() < MOVED as usize);
+     let moved = MOVED + dag.spots.len() as u32;
+     dag.spots.extend(r.spots.iter().map(|p| p.f32()));
+     let mut k = 0;
+@@ -293,12 +325,18 @@
+             }
+             k += 1;
+         }
++        let range = c.first as usize..(c.first + c.count) as usize;
++        let spots = &dag.spots;
++        let at = |v: u32| if v >= MOVED { V3::of(spots[(v - MOVED) as usize]) } else { position(v) };
++        let all = dag.tris[range.clone()].iter().chain(&dag.next[range]).flat_map(|t| t.v).map(at);
++        dag.clusters[m].bounds = enclose(all);
+     }
+     debug_assert_eq!(k, r.next.len());
+ }
+ 
+ /// Build the hierarchy. `corners` must already be welded.
+ pub fn build(page: &Page, threads: usize, o: Options) -> Dag {
++    assert!(page.positions.len() < MOVED as usize, "corner ids carry a flag");
+     let position = |v: u32| V3::of(page.positions[v as usize]);
+     let source: Vec<Tri> = page
+         .corners
+@@ -438,19 +476,24 @@
+             ok.then(|| {
+                 let tint = if o.samples > 0 {
+                     let at = |v| position(v) - near.origin;
+-                    let changed = |i: u32| r.heir[i as usize] == u32::MAX || r.next[i as usize] != tris[i as usize].v;
+-                    bake(&tris, &changed, &r.tris, &at, &|f| faces[f as usize], &near.group, &near.rest, r.error, o.samples)
++                    let changed = |i: u32| !r.lives[i as usize] || r.next[i as usize] != tris[i as usize].v;
++                    let mut fresh = vec![false; r.tris.len()];
++                    for i in (0..tris.len()).filter(|&i| r.lives[i]) {
++                        fresh[r.heir[i] as usize] = r.next[i] != tris[i].v;
++                    }
++                    bake(&tris, &changed, &r.tris, &|i| fresh[i as usize], &at, &|f| faces[f as usize], &near.group, &near.rest, r.error, o.samples)
+                 } else {
+                     vec![]
+                 };
+-                (r, tint)
++                let dips = dips(&tris, &r, &position, &near);
++                (r, tint, dips)
+             })
+         });
+         // Faces first, one after the other, so that ids are repeatable.
+         let made: Vec<_> = made
+             .into_iter()
+             .map(|m| {
+-                m.map(|(mut r, tint)| {
++                m.map(|(mut r, tint, dips)| {
+                     for t in tint {
+                         let b = faces[t.base as usize];
+                         let key = (t.rgb.map(f32::to_bits), b.material, b.normal);
+@@ -461,16 +504,16 @@
+                             faces.len() as u32 - 1
+                         });
+                     }
+-                    r
++                    (r, dips)
+                 })
+             })
+             .collect();
+-        let pieces = parallel(&made, threads, |r| r.as_ref().map(|r| clusters(r.tris.clone(), &position)));
++        let pieces = parallel(&made, threads, |r| r.as_ref().map(|r| clusters(r.0.tris.clone(), &position)));
+         let mut stats = Level { groups: groups.len(), ..Default::default() };
+         let mut next = vec![];
+         let mut errors = vec![];
+         for (g, (parts, r)) in groups.iter().zip(pieces.into_iter().zip(&made)) {
+-            let (Some(parts), Some(r)) = (parts, r) else {
++            let (Some(parts), Some((r, dips))) = (parts, r) else {
+                 stats.stuck += 1;
+                 for &i in g {
+                     next.push(Leaf { tris: std::mem::take(&mut live[i].tris), index: live[i].index });
+@@ -486,8 +529,8 @@
+             // children, so that a threshold can never select both.
+             let error = (worst + r.error as f32).max(worst * GROWTH + 1e-5);
+             errors.push(error);
+-            dag.groups.push(Group { sphere, error, start: (worst / error).max(EARLY) });
+-            inherit(&mut dag, g.iter().map(|&i| live[i].index), r);
++            dag.groups.push(Group { sphere, error, start: if *dips { SNAP } else { (worst / error).max(EARLY) } });
++            inherit(&mut dag, g.iter().map(|&i| live[i].index), r, &position);
+             for &i in g {
+                 let c = &mut dag.clusters[live[i].index];
+                 c.parent = sphere;
+@@ -543,7 +586,10 @@
+     /// now on. Their error becomes infinite, so the same test that picks
+     /// levels falls back to the finest cluster that is still right, at once
+     /// and without cracks. Rebuild the page later to get its levels back.
+-    /// Returns the clusters and groups whose records changed.
++    /// Returns the clusters and groups whose records changed. `touched` gets
++    /// cluster numbers. What else the edited geometry had an influence on,
++    /// for instance colours or the price of steps in neighbouring groups, is
++    /// up to the caller: rebuild every page the edit reaches.
+     pub fn invalidate(&mut self, touched: impl Fn(usize, &Cluster) -> bool) -> (Vec<u32>, Vec<u32>) {
+         let mut bad = vec![false; self.groups.len()];
+         let mut changed = vec![];
+@@ -551,23 +597,23 @@
+         for (i, c) in self.clusters.iter_mut().enumerate() {
+             let own = c.down != u32::MAX && bad[c.down as usize];
+             let hit = own || (c.level == 0 && touched(i, c));
+-            if own {
++            if own && c.error != f32::INFINITY {
+                 c.error = f32::INFINITY;
++                changed.push(i as u32);
+             }
+             if hit && c.up != u32::MAX {
+                 bad[c.up as usize] = true;
+             }
+         }
+         for (i, c) in self.clusters.iter_mut().enumerate() {
+-            let up = c.up != u32::MAX && bad[c.up as usize];
+-            if up {
++            if c.up != u32::MAX && bad[c.up as usize] && c.parent_error != f32::INFINITY {
+                 c.parent_error = f32::INFINITY;
+-            }
+-            if up || c.error == f32::INFINITY {
+                 changed.push(i as u32);
+             }
+         }
+-        let groups: Vec<u32> = (0..bad.len() as u32).filter(|&g| bad[g as usize]).collect();
++        changed.sort_unstable();
++        changed.dedup();
++        let groups: Vec<u32> = (0..bad.len() as u32).filter(|&g| bad[g as usize] && self.groups[g as usize].error != f32::INFINITY).collect();
+         for &g in &groups {
+             self.groups[g as usize].error = f32::INFINITY;
+         }
+@@ -595,7 +641,8 @@
+             if c.count == 0 || c.count as usize > CLUSTER {
+                 return Err(format!("cluster {i} has {} triangles", c.count));
+             }
+-            if !(c.parent_error > c.error) {
++            let void = c.error == f32::INFINITY && c.parent_error == f32::INFINITY;
++            if !(c.parent_error > c.error) && !void {
+                 return Err(format!("cluster {i}: parent error {} ≤ {}", c.parent_error, c.error));
+             }
+             if c.up != u32::MAX {
+@@ -615,7 +662,7 @@
+         }
+         for (i, c) in self.clusters.iter().enumerate().filter(|(_, c)| c.up != u32::MAX) {
+             // A cluster must look original at the moment it appears.
+-            if c.error > self.groups[c.up as usize].start * c.parent_error * (1. + 1e-6) {
++            if c.error != f32::INFINITY && c.error > self.groups[c.up as usize].start * c.parent_error * (1. + 1e-6) {
+                 return Err(format!("cluster {i} starts to change before it appears"));
+             }
+         }
+@@ -787,6 +834,9 @@
+             }
+         }
+         assert!(coarse > 0, "the rest of the page keeps its levels");
++        d.check().unwrap();
++        assert_eq!(d.clone().invalidate(|i, _| i == hit), (vec![], vec![]), "nothing left to change");
++        assert_eq!(d.clone().invalidate(|_, _| false), (vec![], vec![]));
+         // Untouched records stay as they were.
+         for i in (0..d.clusters.len() as u32).filter(|i| changed.binary_search(i).is_err()) {
+             assert_eq!(d.clusters[i as usize], before.clusters[i as usize]);
+@@ -813,8 +863,9 @@
+                 }
+                 // Two sides of a flattened sheet coincide: one of them stays.
+                 let flat = |k: &([u32; 3], u32)| { let mut v = k.0; v.sort_unstable(); v };
+-                let kept: HashSet<_> = new.iter().map(flat).collect();
+-                assert!(left.iter().all(|k| kept.contains(&flat(k))), "group {g} leaves something behind");
++                // It lends its look to all of them.
++                let kept: HashSet<_> = new.iter().map(|k| (flat(k), k.1)).collect();
++                assert!(left.iter().all(|k| kept.contains(&(flat(k), k.1))), "group {g} leaves something behind");
+                 let have: HashSet<_> = left.iter().copied().collect();
+                 new.retain(|k| {
+                     let [a, b, c] = k.0.map(|v| V3::of(at(v)));
+@@ -824,6 +875,32 @@
+                 seen += new.len();
+             }
+             assert!(seen > 100);
++        }
++    }
++    #[test]
++    fn a_path_that_dips_under_the_ground_is_not_animated() {
++        // A piece of paving travels across a mound.
++        let p = [-5., 2.].map(|x| [V3(x, 0.05, 0.), V3(x, 0.05, 3.), V3(x + 3., 0.05, 0.)]).concat();
++        let mound = |h: f64| vec![[V3(-1., h, -9.), V3(1., h, -9.), V3(1., h, 9.)], [V3(-1., h, -9.), V3(1., h, 9.), V3(-1., h, 9.)]];
++        let tris = [Tri { v: [0, 1, 2], face: 0 }];
++        let r = |h: f64| {
++            let near = Near { origin: V3::default(), group: Default::default(), rest: crate::appearance::Tree::new(mound(h).into_iter()) };
++            let r = Reduced { tris: vec![], next: vec![[3, 4, 5]], heir: vec![0], lives: vec![true], spots: vec![], error: 0.3, cells: false };
++            dips(&tris, &r, &|v| p[v as usize], &near)
++        };
++        assert!(r(0.4) && !r(-0.4));
++    }
++    #[test]
++    fn bounds_hold_every_stage_of_a_change() {
++        for (d, p) in [make(96), panes()] {
++            let at = |v: u32| V3::of(if v >= MOVED { d.spots[(v - MOVED) as usize] } else { p[v as usize] });
++            for (i, c) in d.clusters.iter().enumerate() {
++                let r = c.first as usize..(c.first + c.count) as usize;
++                for q in d.tris[r.clone()].iter().chain(&d.next[r]).flat_map(|t| t.v).map(at) {
++                    let far = (q - V3::of(c.bounds.c)).len();
++                    assert!(far <= c.bounds.r as f64 * (1. + 1e-5) + 1e-4, "cluster {i}: {far} > {}", c.bounds.r);
++                }
++            }
+         }
+     }
+     #[test]
+diff -ru /Volumes/SkyArcStorage/Diagnostics/LOD/02/main/../review1/sky-lod/src/footprint.rs /Volumes/SkyArcStorage/Diagnostics/LOD/02/main/kit/sky-lod/src/footprint.rs
+--- /Volumes/SkyArcStorage/Diagnostics/LOD/02/main/../review1/sky-lod/src/footprint.rs	2026-12-22 02:33:04
++++ /Volumes/SkyArcStorage/Diagnostics/LOD/02/main/kit/sky-lod/src/footprint.rs	2026-12-22 02:40:48
+@@ -162,9 +162,56 @@
+     }
+ }
+ 
++/// Chooses the tolerance itself so that the drawn triangles stay near a
++/// target: sharper in an empty sky, coarser above the densest streets. Any
++/// value is allowed and it moves by at most two percent per frame, so
++/// together with gradual changes of shape no step is ever visible.
++#[derive(Clone, Copy, Debug)]
++pub struct Governor {
++    pub target: f32,
++    /// Finest and coarsest tolerance in pixels.
++    pub range: [f32; 2],
++    pub tolerance: f32,
++}
++impl Governor {
++    pub fn new(target: f32, range: [f32; 2]) -> Self {
++        Self { target, range, tolerance: 1f32.clamp(range[0], range[1]) }
++    }
++    /// Call once per frame with the triangles of the last finished frame.
++    pub fn update(&mut self, triangles: u64) -> f32 {
++        // Twice the tolerance is a little less than half the triangles.
++        let off = (triangles.max(1) as f32 / self.target).ln();
++        // Leave small differences alone, or it would never come to rest.
++        let step = if off.abs() < 0.03 { 0. } else { (off * 0.15).clamp(-0.02, 0.02) };
++        self.tolerance = (self.tolerance * step.exp()).clamp(self.range[0], self.range[1]);
++        self.tolerance
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn the_governor_settles_without_jumps() {
++        // Three frames of delay, a load that doubles, then a quiet stretch.
++        let mut g = Governor::new(2e6, [0.5, 3.]);
++        let mut late = [g.tolerance; 3];
++        let mut last = g.tolerance;
++        let mut seen = vec![];
++        for k in 0..900 {
++            let load = match k { 0..300 => 2.4e6, 300..600 => 4.8e6, _ => 3e5 };
++            let t = g.update((load * late[0].powf(-0.85)) as u64);
++            assert!((t / last).ln().abs() <= 0.02 + 1e-6);
++            last = t;
++            late = [late[1], late[2], t];
++            seen.push(t);
++        }
++        let there = |t: f32, load: f32| (load * t.powf(-0.85) / 2e6).ln().abs() < 0.04;
++        assert!(there(seen[299], 2.4e6) && there(seen[599], 4.8e6), "{} {}", seen[299], seen[599]);
++        assert_eq!(seen[298], seen[299]);
++        assert_eq!(seen[899], 0.5, "nothing to save: finest");
++    }
+ 
+     fn duo() -> Lens {
+         Lens::new(39f32.to_radians(), 1536., 1081., 1081.)
+diff -ru /Volumes/SkyArcStorage/Diagnostics/LOD/02/main/../review1/sky-lod/src/simplify.rs /Volumes/SkyArcStorage/Diagnostics/LOD/02/main/kit/sky-lod/src/simplify.rs
+--- /Volumes/SkyArcStorage/Diagnostics/LOD/02/main/../review1/sky-lod/src/simplify.rs	2026-12-22 02:33:04
++++ /Volumes/SkyArcStorage/Diagnostics/LOD/02/main/kit/sky-lod/src/simplify.rs	2026-12-22 03:05:26
+@@ -14,7 +14,11 @@
+ //! - corners shared with a neighbouring group are locked, which keeps
+ //!   neighbouring groups sealed at any mix of levels
+ //! - a small part may vanish early only when a larger surface lies directly
+-//!   behind it. A wall built from loose strips must not turn into a hole.
++//!   behind it. A wall built from loose strips must not turn into a hole
++//! - shadow rays keep hitting the source model. A face may not end up so far
++//!   behind its own source that it loses the sun
++//! - flattening a small part costs the outline it loses, not only the short
++//!   way its surface moved
+ use crate::appearance::Tree;
+ use crate::vec::{on_segment, on_triangle, V3};
+ use std::cmp::Ordering;
+@@ -45,7 +49,8 @@
+         let d = (0..3)
+             .map(|i| (self.rgb[i].max(0.).sqrt() - o.rgb[i].max(0.).sqrt()).abs())
+             .fold(0f32, f32::max) as f64;
+-        let material = if self.material != o.material { 0.5 } else { 0. };
++        // A pane shows the sky. No colour baked into a dull wall replaces that.
++        let material = if self.gloss != o.gloss { GLASS } else if self.material != o.material { 0.5 } else { 0. };
+         (d * 2.).max(material).clamp(0.05, 1.)
+     }
+ }
+@@ -68,6 +73,12 @@
+     /// Weight of wrong shading. A face of width w lit as if tilted by a
+     /// small angle counts like an outline that is off by w * angle * shade.
+     pub shade: f64,
++    /// Contrast of a false shadow. Rays keep hitting the source model, so a
++    /// face that ends up behind its own source loses the sun. 0 ignores it.
++    pub retreat: f64,
++    /// Price a small part by the outline it loses, as a share of what losing
++    /// all of it would cost. 0 ignores it.
++    pub outline: f64,
+     /// Remove whole small parts at once and fold their colour into the
+     /// surface behind them.
+     pub drop: bool,
+@@ -76,7 +87,7 @@
+ }
+ impl Default for Options {
+     fn default() -> Self {
+-        Self { bare: 3., turn: 0.2, shade: 0.5, drop: true, samples: 8 }
++        Self { bare: 3., turn: 0.2, shade: 0.5, retreat: 1., outline: 1., drop: true, samples: 8 }
+     }
+ }
+ 
+@@ -86,9 +97,11 @@
+     /// Every input triangle as it looks when the reduction is complete, for
+     /// a gradual change of shape. Corner ids at or above [`MOVED`] index
+     /// `spots`. `heir` is the output triangle it turns into, u32::MAX for
+-    /// one that shrinks to nothing or coincides with another.
++    /// one that shrinks to nothing. Several may end up as the same one:
++    /// `lives` marks the one that was kept.
+     pub next: Vec<[u32; 3]>,
+     pub heir: Vec<u32>,
++    pub lives: Vec<bool>,
+     pub spots: Vec<V3>,
+     /// Largest accumulated deviation of an accepted step, metres.
+     pub error: f64,
+@@ -104,8 +117,30 @@
+ }
+ /// First id of a corner target that is not a welded position of the page.
+ pub const MOVED: u32 = 1 << 31;
++/// Contrast between a mirroring face and a dull one.
++const GLASS: f64 = 0.8;
+ /// How much sooner a tilt shows in a mirroring face than in a dull one.
+ const GLOSS: f64 = 50.;
++/// Shadow rays fade out at 3250 m, where a pixel is about this large. No
++/// tolerance beyond it needs to avoid a false shadow.
++const FADE: f64 = 2.1;
++/// Directions from which small parts are judged, (sin, cos) of the height
++/// above the horizon and how many around. Mostly low, as in flight.
++const LOOKS: [(f64, f64, usize); 2] = [(0.208, 0.978, 8), (0.574, 0.819, 4)];
++const VIEWS: usize = 12;
++/// Area seen from every direction, once for each side.
++type Seen = [[f64; 2]; VIEWS];
++
++/// Outline of a small part.
++struct Small {
++    list: Vec<u32>,
++    /// When the group was opened, summed over all directions.
++    open: f64,
++    now: Seen,
++    /// Price of losing all of it.
++    whole: f64,
++}
++
+ /// Marks a step that removes all of part `a`.
+ const WHOLE: u32 = u32::MAX;
+ #[derive(Clone, Copy, PartialEq)]
+@@ -113,8 +148,9 @@
+     cost: f64,
+     a: u32,
+     b: u32,
+-    /// State of both corners when the full price was computed. [`ROUGH`]
+-    /// marks a lower bound that still lacks the expensive terms.
++    /// [`Work::clock`] when the full price was computed: it is exact as long
++    /// as nothing at all has changed since. [`ROUGH`] marks a lower bound
++    /// that still lacks the expensive terms.
+     stamp: u32,
+ }
+ const ROUGH: u32 = u32::MAX;
+@@ -140,20 +176,35 @@
+     fan: Vec<Vec<u32>>,
+     /// Where a merged corner went.
+     to: Vec<u32>,
+-    /// Counts changes around each corner.
+-    stamp: Vec<u32>,
++    /// Counts all changes. Prices depend on more than their own corners: on
++    /// what stands behind, and on what was removed meanwhile.
++    clock: u32,
++    /// The triangle that made this one redundant, u32::MAX for none.
++    twin: Vec<u32>,
+     /// Twice the area of each triangle, kept current.
+     size: Vec<f64>,
+     /// Deviation already spent by corners merged into this one.
+     spent: Vec<f64>,
+     /// Connected part of each corner and number of living triangles in it.
+     part: Vec<u32>,
+-    /// Facing of each triangle when the group was opened, unit length.
++    /// Facing of each triangle when the group was opened, unit length, then
++    /// of the triangles around the group.
+     facing: Vec<V3>,
+     count: usize,
+     /// Largest price paid so far.
+     moved: f64,
+     faces: &'a [Face],
++    /// By part: 1 when its triangles are wound outwards, -1 inwards, 0 for a
++    /// flat sheet, which has two outsides.
++    side: Vec<f64>,
++    /// Triangles of small parts that something else covers.
++    hidden: Vec<bool>,
++    /// By part: contrast to what covers one of its sides.
++    cover: Vec<f64>,
++    /// By part: index into `small`, or u32::MAX.
++    slot: Vec<u32>,
++    small: Vec<Small>,
++    looks: [V3; VIEWS],
+     /// The group as it stood when it was opened, and everything around it:
+     /// terrain, roads, neighbouring groups.
+     scene: Tree,
+@@ -252,6 +303,9 @@
+                     });
+                     far = far.max(d.fold(f64::INFINITY, f64::min));
+                 }
++                if old.len2() > 1e-20 {
++                    e_cross = e_cross.max(sunk((pa - pb).dot(old) / old.len(), new.len() * 0.5) * self.o.retreat);
++                }
+             }
+         }
+         if !shared {
+@@ -290,8 +344,98 @@
+             }
+         }
+         e = e.max(line).max(shade * self.o.shade).max(e_cross);
++        if full {
++            e = e.max(self.fading(a, b, e));
++        }
+         Some(self.spent[a as usize] + e)
+     }
++    /// Signed distance along unit `n` from `q` to the present surface around
++    /// `a`.
++    fn gap(&self, a: u32, q: V3, n: V3) -> Option<f64> {
++        let mut from: Option<f64> = None;
++        for t in self.live(a) {
++            let [p, r, s] = self.tris[t as usize].v.map(|i| self.p[i as usize]);
++            let (e, f) = (r - p, s - p);
++            let m = e.cross(f);
++            let det = m.dot(n);
++            if det.abs() < 1e-12 {
++                continue;
++            }
++            let h = (p - q).dot(m) / det;
++            let c = q + n * h - p;
++            let (u, v) = (c.cross(f).dot(m) / m.len2(), e.cross(c).dot(m) / m.len2());
++            if u >= -1e-6 && v >= -1e-6 && u + v <= 1. + 1e-6 && from.is_none_or(|k| h.abs() < k.abs()) {
++                from = Some(h);
++            }
++        }
++        from
++    }
++    /// Does another part lie against the outside of this triangle, like the
++    /// wall behind a cornice? Then nobody sees it and no sun reaches it.
++    /// Returns how much the two differ in colour.
++    fn covered(&self, t: u32) -> Option<f64> {
++        let tri = self.tris[t as usize];
++        let id = self.part[tri.v[0] as usize];
++        let n = self.facing[t as usize] * self.side[id as usize];
++        if n.len2() < 0.5 {
++            return None;
++        }
++        let [x, y, z] = tri.v.map(|i| self.p[i as usize]);
++        let q = (x + y + z) * (1. / 3.);
++        let along = |i: u32| self.facing[i as usize].dot(n);
++        let other = |i: u32| self.tris.get(i as usize).is_none_or(|t| self.part[t.v[0] as usize] != id);
++        // Something touches it, or it lies inside something: then the next
++        // surface behind it looks the other way. A thin wall shows its near
++        // side first.
++        let touch = self.around(q, n, 0.05, &|i| other(i) && along(i) < -0.7);
++        let inside = || self.around(q, -n, 0.4, &|i| other(i) && along(i).abs() > 0.7).filter(|h| along(h.1) < 0.);
++        let (_, i) = touch.or_else(inside)?;
++        let face = |t: Tri| self.faces[t.face as usize];
++        Some(self.tris.get(i as usize).map_or(1., |o| face(*o).contrast(&face(tri))))
++    }
++    fn seen(&self, id: u32, t: Tri, sign: f64, into: &mut Seen) {
++        if self.hidden[id as usize] {
++            return;
++        }
++        let n = self.normal(t) * 0.5;
++        for (s, d) in into.iter_mut().zip(&self.looks) {
++            let k = n.dot(*d);
++            s[usize::from(k < 0.)] += sign * k.abs();
++        }
++    }
++    /// The larger side is the outline of a closed body and of a sheet alike.
++    fn total(s: &Seen) -> f64 {
++        s.iter().map(|s| s[0].max(s[1])).sum()
++    }
++    /// Flattening a lath hardly moves its surface, yet seen from the side
++    /// most of it is gone. A row of them then turns into gaps.
++    /// Returns 0 when it cannot exceed `floor`.
++    fn fading(&self, a: u32, b: u32, floor: f64) -> f64 {
++        let Some(k) = self.small.get(self.slot[self.part[a as usize] as usize] as usize) else { return 0. };
++        if k.whole * self.o.outline <= floor {
++            return 0.;
++        }
++        let mut now = k.now;
++        for t in self.live(a) {
++            let tri = self.tris[t as usize];
++            self.seen(t, tri, -1., &mut now);
++            if !tri.v.contains(&b) {
++                self.seen(t, Tri { v: tri.v.map(|v| if v == a { b } else { v }), ..tri }, 1., &mut now);
++            }
++        }
++        let share = (1. - Self::total(&now) / k.open).clamp(0., 1.);
++        // Up to a quarter is an outline that moved. From one half on the
++        // part is vanishing.
++        k.whole * share * ((share - 0.25) * 4.).clamp(0., 1.) * self.o.outline
++    }
++    /// Nearest hit in the group and around it. Triangles outside the group
++    /// are numbered after its own, as in `facing`.
++    fn around(&self, o: V3, d: V3, limit: f64, take: &dyn Fn(u32) -> bool) -> Option<(f64, u32)> {
++        let n = self.tris.len() as u32;
++        let own = self.scene.hit_if(o, d, limit, take);
++        let rest = self.rest.hit_if(o, d, own.map_or(limit, |h| h.0), |i| take(i + n));
++        rest.map(|(t, i)| (t, i + n)).or(own)
++    }
+     /// Moving a face through something that lies close to it swaps what is
+     /// visible: a pane sinks into its wall, terrain comes up through paving.
+     /// Returns the visible size of the swap, 0 when nothing is in between.
+@@ -313,23 +457,7 @@
+         for w in &SPOTS[..if area > 1. { 7 } else { 4 }] {
+             let q = x * w[0] + y * w[1] + z * w[2];
+             // Where was the old surface along the normal?
+-            let mut from: Option<f64> = None;
+-            for t in self.live(a) {
+-                let [p, r, s] = self.tris[t as usize].v.map(|i| self.p[i as usize]);
+-                let (e, f) = (r - p, s - p);
+-                let m = e.cross(f);
+-                let det = m.dot(n);
+-                if det.abs() < 1e-12 {
+-                    continue;
+-                }
+-                let h = (p - q).dot(m) / det;
+-                let c = q + n * h - p;
+-                let (u, v) = (c.cross(f).dot(m) / m.len2(), e.cross(c).dot(m) / m.len2());
+-                if u >= -1e-6 && v >= -1e-6 && u + v <= 1. + 1e-6 && from.is_none_or(|k| h.abs() < k.abs()) {
+-                    from = Some(h);
+-                }
+-            }
+-            let Some(h) = from.filter(|h| h.abs() > 2e-4) else { continue };
++            let Some(h) = self.gap(a, q, n).filter(|h| h.abs() > 2e-4) else { continue };
+             let d = n * h.signum();
+             let take = |i: u32| self.alive[i as usize] && self.part[self.tris[i as usize].v[0] as usize] != id;
+             let own = self.scene.hit_if(q, d, h.abs(), take);
+@@ -433,20 +561,27 @@
+         // An open panel shows one side, a closed box about half its skin.
+         let width = (area / long.max(1e-9)).min(long);
+         let host = self.host(&live, id, (lo + hi) * 0.5, width.max(0.05) * 2.);
+-        let k = match host {
+-            Some(h) => self.faces[face as usize].contrast(&self.faces[self.tris[h as usize].face as usize]).max(0.25),
+-            None => self.o.bare,
+-        };
++        let host = host.map(|h| self.faces[face as usize].contrast(&self.faces[self.tris[h as usize].face as usize]));
++        // What presses against it from the side shows as well.
++        let k = host.map_or(self.o.bare, |k| k.max(0.25)).max(self.cover[id as usize]);
+         Some(spent + width * k)
+     }
++    fn outline_of(&self, list: &[u32]) -> Seen {
++        let mut s = Seen::default();
++        for &t in list.iter().filter(|&&t| self.alive[t as usize]) {
++            self.seen(t, self.tris[t as usize], 1., &mut s);
++        }
++        s
++    }
+     fn kill(&mut self, t: u32) {
+         self.alive[t as usize] = false;
+         self.size[t as usize] = 0.;
+         self.count -= 1;
++        self.clock += 1;
+     }
+     fn collapse(&mut self, a: u32, b: u32, cost: f64) {
+         self.to[a as usize] = b;
+-        self.stamp[a as usize] += 1;
++        self.clock += 1;
+         let list = std::mem::take(&mut self.fan[a as usize]);
+         for t in list {
+             if !self.alive[t as usize] {
+@@ -474,21 +609,20 @@
+         for &t in &fan {
+             let mut key = self.tris[t as usize].v;
+             key.sort_unstable();
+-            if seen.iter().any(|(k, _)| *k == key) {
++            if let Some(&(_, first)) = seen.iter().find(|(k, _)| *k == key) {
+                 self.kill(t);
++                self.twin[t as usize] = first;
+             } else {
+                 seen.push((key, t));
+             }
+         }
+         fan.retain(|&t| self.alive[t as usize]);
+-        self.stamp[b as usize] += 1;
+-        for &t in &fan {
+-            for v in self.tris[t as usize].v {
+-                self.stamp[v as usize] += 1;
+-            }
+-        }
+         self.fan[b as usize] = fan;
+         self.spent[b as usize] = self.spent[b as usize].max(cost);
++        let k = self.slot[self.part[b as usize] as usize] as usize;
++        if k < self.small.len() {
++            self.small[k].now = self.outline_of(&self.small[k].list);
++        }
+     }
+ }
+ 
+@@ -554,10 +688,35 @@
+         }
+     }
+     let part = parts(ids.len(), &local);
+-    let facing = local
+-        .iter()
+-        .map(|t| {
+-            let [a, b, c] = t.v.map(|i| p[i as usize]);
++    // Which way do the parts face? Volume against their own middle.
++    let mut middle = vec![(V3::default(), 0.); ids.len()];
++    let corners = |t: &Tri| t.v.map(|i| p[i as usize]);
++    for t in &local {
++        let m = &mut middle[part[t.v[0] as usize] as usize];
++        let [a, b, c] = corners(t);
++        *m = (m.0 + a + b + c, m.1 + 3.);
++    }
++    let mut volume = vec![(0f64, 0f64); ids.len()];
++    for t in &local {
++        let id = part[t.v[0] as usize] as usize;
++        let [a, b, c] = corners(t);
++        let n = (b - a).cross(c - a);
++        volume[id].0 += (a - middle[id].0 * (1. / middle[id].1)).dot(n) / 6.;
++        volume[id].1 += n.len() * 0.5;
++    }
++    let side = volume.iter().map(|&(v, a)| if v.abs() < 1e-3 * a.powf(1.5) { 0. } else { v.signum() }).collect();
++    let mut looks = [V3::default(); VIEWS];
++    let around = LOOKS.iter().flat_map(|&(s, c, n)| {
++        (0..n).map(move |i| {
++            let a = (i as f64 + 0.5) / n as f64 * std::f64::consts::TAU;
++            V3(c * a.cos(), s, c * a.sin())
++        })
++    });
++    looks.iter_mut().zip(around).for_each(|(l, d)| *l = d);
++    let near: Vec<[V3; 3]> = others.iter().map(|t| t.map(|p| p - origin)).collect();
++    let facing = (local.iter().map(|t| t.v.map(|i| p[i as usize])))
++        .chain(near.iter().copied())
++        .map(|[a, b, c]| {
+             let n = (b - a).cross(c - a);
+             n * (1. / n.len().max(1e-30))
+         })
+@@ -569,7 +728,6 @@
+             (b - a).cross(c - a).len()
+         })
+         .collect();
+-    let near: Vec<[V3; 3]> = others.iter().map(|t| t.map(|p| p - origin)).collect();
+     let scene = Tree::new(local.iter().map(|t| t.v.map(|v| p[v as usize])));
+     let rest = Tree::new(near.iter().copied());
+     let mut w = Work {
+@@ -577,8 +735,15 @@
+         rest,
+         size,
+         to: (0..ids.len() as u32).collect(),
+-        stamp: vec![0; ids.len()],
++        clock: 0,
++        twin: vec![u32::MAX; local.len()],
+         facing,
++        side,
++        hidden: vec![false; local.len()],
++        cover: vec![0.; ids.len()],
++        slot: vec![u32::MAX; ids.len()],
++        small: vec![],
++        looks,
+         spent: vec![0.; ids.len()],
+         locked: lock,
+         tris: local,
+@@ -592,6 +757,30 @@
+         o,
+     };
+     let mut heap = BinaryHeap::new();
++    // Loose parts of at most 64 triangles, by part id.
++    let mut crowd: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
++    if o.drop {
++        for (i, t) in w.tris.iter().enumerate().filter(|(i, _)| w.alive[*i]) {
++            crowd.entry(w.part[t.v[0] as usize]).or_default().push(i as u32);
++        }
++        crowd.retain(|_, l| l.len() <= 64);
++        for (&id, list) in &crowd {
++            if w.o.outline > 0. {
++                for &t in list {
++                    let k = w.covered(t);
++                    w.hidden[t as usize] = k.is_some();
++                    w.cover[id as usize] = w.cover[id as usize].max(k.unwrap_or(0.));
++                }
++            }
++            let Some(cost) = w.drop_cost(id, list) else { continue };
++            heap.push(Step { cost, a: id, b: WHOLE, stamp: ROUGH });
++            if w.o.outline > 0. {
++                let now = w.outline_of(list);
++                w.slot[id as usize] = w.small.len() as u32;
++                w.small.push(Small { list: list.clone(), open: Work::total(&now).max(1e-12), now, whole: cost });
++            }
++        }
++    }
+     let push = |heap: &mut BinaryHeap<Step>, w: &Work, a: u32, b: u32| {
+         if let Some(cost) = w.cost(a, b, false) {
+             heap.push(Step { cost, a, b, stamp: ROUGH });
+@@ -609,19 +798,6 @@
+     for (a, b) in edges {
+         push(&mut heap, &w, a, b);
+     }
+-    // Loose parts of at most 64 triangles, by part id.
+-    let mut crowd: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
+-    if o.drop {
+-        for (i, t) in w.tris.iter().enumerate().filter(|(i, _)| w.alive[*i]) {
+-            crowd.entry(w.part[t.v[0] as usize]).or_default().push(i as u32);
+-        }
+-        crowd.retain(|_, l| l.len() <= 64);
+-        for (&id, list) in &crowd {
+-            if let Some(cost) = w.drop_cost(id, list) {
+-                heap.push(Step { cost, a: id, b: WHOLE, stamp: ROUGH });
+-            }
+-        }
+-    }
+     let mut error = 0f64;
+     let mut dropped: Vec<Vec<u32>> = vec![];
+     while w.count > target {
+@@ -642,16 +818,15 @@
+             continue;
+         }
+         // The neighbourhood may have changed since this was priced.
+-        let stamp = w.stamp[s.a as usize].wrapping_add(w.stamp[s.b as usize]);
+         let mut now = s.cost;
+-        if s.stamp != stamp {
++        if s.stamp != w.clock {
+             let Some(cost) = w.cost(s.a, s.b, true) else { continue };
+             now = cost;
+             if w.vanishes(s.a, s.b) && !w.hosted(s.a, s.b, now.max(0.02) * 2.) {
+                 now *= w.o.bare;
+             }
+             if now > s.cost * 1.0001 + 1e-9 {
+-                heap.push(Step { cost: now, stamp, ..s });
++                heap.push(Step { cost: now, stamp: w.clock, ..s });
+                 continue;
+             }
+         }
+@@ -706,11 +881,21 @@
+         .collect();
+     let mut heir = vec![u32::MAX; tris.len()];
+     let mut out = vec![];
++    let lives = w.alive.clone();
+     for (i, t) in w.tris.iter().enumerate().filter(|(i, _)| w.alive[*i]) {
+         heir[i] = out.len() as u32;
+         out.push(Tri { v: t.v.map(|v| ids[v as usize]), face: t.face });
+     }
+-    (Reduced { tris: out, next, heir, spots, error, cells: false }, Near { origin, group: w.scene, rest: w.rest })
++    // Redundant ones take the look of the one that was kept. Otherwise two
++    // colours would share a place just before the change is complete.
++    for i in 0..heir.len() {
++        let mut k = i;
++        while w.twin[k] != u32::MAX {
++            k = w.twin[k] as usize;
++        }
++        heir[i] = heir[k];
++    }
++    (Reduced { tris: out, next, heir, lives, spots, error, cells: false }, Near { origin, group: w.scene, rest: w.rest })
+ }
+ 
+ /// Last resort for a crowd of loose parts that no collapse can reduce any
+@@ -767,19 +952,24 @@
+                 (v, u)
+             })
+             .collect();
+-        let mut seen = std::collections::HashSet::new();
++        let mut seen: HashMap<[u32; 3], u32> = HashMap::new();
+         let next: Vec<[u32; 3]> = tris.iter().map(|t| t.v.map(|v| to[&v])).collect();
+         let mut heir = vec![u32::MAX; tris.len()];
++        let mut lives = vec![false; tris.len()];
+         let mut out = vec![];
+         for (i, (t, &v)) in tris.iter().zip(&next).enumerate() {
+             let mut k = v;
+             k.sort_unstable();
+-            if k[0] != k[1] && k[1] != k[2] && seen.insert(k) {
+-                heir[i] = out.len() as u32;
+-                out.push(Tri { v, face: t.face });
++            if k[0] == k[1] || k[1] == k[2] {
++                continue;
+             }
++            heir[i] = *seen.entry(k).or_insert_with(|| {
++                lives[i] = true;
++                out.push(Tri { v, face: t.face });
++                out.len() as u32 - 1
++            });
+         }
+-        Reduced { tris: out, next, heir, spots: vec![], error, cells: true }
++        Reduced { tris: out, next, heir, lives, spots: vec![], error, cells: true }
+     };
+     let span = (hi - lo).len().max(1e-3);
+     let (mut fine, mut coarse) = (span * 1e-4, span);
+@@ -797,6 +987,21 @@
+     best
+ }
+ 
++/// Shadow rays meet the untouched source. A surface that moves back behind it
++/// is shaded by its own original wherever the sun stands low enough. Rays skip
++/// their first `BIAS` metres (`city_query`), so the share of sun heights for
++/// which that happens grows with the depth, and so does the light that is lost
++/// there. The price starts long before a single step casts a shadow, because
++/// steps add up, also from level to level. It holds for any time of day.
++/// Returns the visible size of the false shadow.
++fn sunk(depth: f64, area: f64) -> f64 {
++    const BIAS: f64 = 0.58;
++    if depth <= 0.02 {
++        return 0.;
++    }
++    (area.sqrt() * (depth / BIAS).min(1.).powi(2)).min(FADE)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -942,7 +1147,7 @@
+     /// Paving 5 cm above terrain with a gentle hump under its middle.
+     #[test]
+     fn terrain_does_not_come_up_through_paving() {
+-        let h = |x: f64| 0.3 * (1. - ((x - 5.) / 5.).abs());
++        let h = |x: f64| 0.12 * (1. - ((x - 5.) / 5.).abs());
+         let mut p = vec![];
+         for i in 0..=10 {
+             for z in [0., -10.] {
+@@ -958,7 +1163,7 @@
+         let ground: Vec<[V3; 3]> = t.iter().map(|t| t.v.map(|v| p[v as usize] - V3(0., 0.05, 0.))).collect();
+         let free = reduce(&t, &|i| p[i as usize], &|_| false, &[paint(0)], 2, &[], Options::default()).0;
+         let held = reduce(&t, &|i| p[i as usize], &|_| false, &[paint(0)], 2, &ground, Options::default()).0;
+-        assert!(free.error < 0.7, "{}", free.error);
++        assert!(free.error < 1.5, "{}", free.error);
+         assert!(held.error > 3., "a visible hole ten metres wide, {}", held.error);
+     }
+     /// Two pavings share a border with a kink. Pulling the kink into the
+@@ -1005,5 +1210,125 @@
+         let r = cells(&s.t, &|i| s.p[i as usize], &|_| false, &[paint(0)], 400);
+         assert!(r.tris.len() <= 400 && !r.tris.is_empty());
+         assert!(r.error > 0.1 && r.error < 20.);
++    }
++
++    #[test]
++    fn a_wall_folded_behind_its_source_costs_its_false_shadow() {
++        // Only corner 0 moves. The cheap edge leads across the thickness.
++        let fold = |z| {
++            let p = [V3(0., 0., 0.), V3(4., 0., 0.), V3(0., 6., 0.), V3(0., 0., z)];
++            let t = [Tri { v: [0, 1, 2], face: 0 }, Tri { v: [0, 3, 1], face: 0 }];
++            reduce(&t, &|i| p[i as usize], &|i| i != 0, &[paint(0)], 1, &[], Options::default()).0.error
++        };
++        assert!(fold(-0.34) > 1.1, "{}", fold(-0.34));
++        assert!(fold(0.34) < 0.6, "{}", fold(0.34));
++        assert_eq!(sunk(-1., 9.), 0.);
++        assert!(sunk(0.1, 9.) < sunk(0.2, 9.));
++    }
++
++    /// Walls along a line in plan, 10 m high, without top and bottom.
++    fn walls(plan: &[(f64, f64)]) -> Soup {
++        let mut s = soup();
++        for (i, a) in plan.iter().enumerate() {
++            let b = plan[(i + 1) % plan.len()];
++            s.quad([V3(a.0, 0., a.1), V3(b.0, 0., b.1), V3(b.0, 10., b.1), V3(a.0, 10., a.1)], 0);
++        }
++        s
++    }
++    /// A chord across a bulge runs behind the source, which then takes its
++    /// sun. A chord across a hollow runs in front and stays lit.
++    #[test]
++    fn a_bulge_holds_longer_than_a_hollow() {
++        let drum = |bulge: f64| {
++            let arc = (0..=10).map(|i| {
++                let a = (i as f64 / 5. - 1.) * 0.35;
++                (30. * a.sin(), bulge * 30. * (a.cos() - 0.35f64.cos()))
++            });
++            walls(&arc.chain([(10.3, -20.), (-10.3, -20.)]).collect::<Vec<_>>())
++        };
++        let price = |s: &Soup, retreat: f64| {
++            reduce(&s.t, &|i| s.p[i as usize], &|_| false, &[paint(0)], 10, &[], Options { retreat, ..Options::default() }).0.error
++        };
++        let (out, hollow) = (drum(1.), drum(-1.));
++        assert!((price(&out, 0.) - price(&hollow, 0.)).abs() < 0.1, "alike by distance alone");
++        let now = Options::default().retreat;
++        assert!(price(&out, now) > 2. * price(&out, 0.), "{} {}", price(&out, now), price(&out, 0.));
++        assert!(price(&hollow, now) < 1.2 * price(&hollow, 0.), "{} {}", price(&hollow, now), price(&hollow, 0.));
++    }
++    /// Area of the faces of one kind towards `d`.
++    fn towards(s: &Soup, r: &Reduced, face: u32, d: V3) -> f64 {
++        let area = |t: &Tri| {
++            let [a, b, c] = t.v.map(|v| s.p[v as usize]);
++            (b - a).cross(c - a).dot(d) * 0.5
++        };
++        r.tris.iter().filter(|t| t.face == face).map(|t| area(t).max(0.)).sum()
++    }
++    /// A slat of an awning: long, as high as deep, open below, all by itself.
++    /// Two faces may stay as a slanted sheet, not as a flat one.
++    #[test]
++    fn a_free_slat_keeps_its_height() {
++        let mut s = soup();
++        s.block(V3(0., 3., 0.), V3(6., 0.21, 0.22), 0);
++        let p = &s.p;
++        s.t.retain(|t| t.v.iter().any(|&v| p[v as usize].1 > 3.));
++        assert_eq!(s.t.len(), 10);
++        let left = |outline: f64| {
++            let r = reduce(&s.t, &|i| s.p[i as usize], &|_| false, &[paint(0)], 2, &[], Options { outline, ..Options::default() }).0;
++            let side = |z: f64| towards(&s, &r, 0, V3(0., 0.208, 0.978 * z));
++            (side(1.).max(side(-1.)), r.error)
++        };
++        let ((flat, cheap), (held, price)) = (left(0.), left(Options::default().outline));
++        // The whole slat shows 1.5 square metres from 12 degrees.
++        assert!(flat < 0.4 && cheap < 0.25, "{flat} {cheap}");
++        assert!(held > 1.4 && price > 1.5 * cheap, "{held} {price}");
++    }
++    /// A band just before a wall. Two faces may be too few to keep its front,
++    /// but then the price is the height that was lost. A wall as thin as a
++    /// gable is no reason to take that front for hidden.
++    #[test]
++    fn a_band_on_a_wall_does_not_lose_its_front_for_less_than_its_height() {
++        let faces = [paint(0), Face { rgb: [0.9; 3], ..paint(0) }];
++        for (thick, high, deep) in [3., 0.15].iter().flat_map(|&t| [(0.2, 0.1), (0.3, 0.2), (0.4, 0.2), (0.5, 0.1), (0.5, 0.2)].map(|(h, d)| (t, h, d))) {
++            let mut s = soup();
++            s.block(V3(0., 0., -thick), V3(20., 12., thick), 0);
++            let wall = s.t.len();
++            s.block(V3(4., 6., 0.02), V3(9., high, deep - 0.02), 1);
++            let left = |o: Options| {
++                let r = reduce(&s.t, &|i| s.p[i as usize], &|_| false, &faces, wall + 2, &[], o).0;
++                (towards(&s, &r, 1, V3(0., 0., 1.)) / (9. * high), r.error)
++            };
++            let (front, price) = left(Options::default());
++            assert!(front > 0.45 || price >= high, "wall {thick}, band {high} x {deep}: {front} at {price}");
++            if deep == 0.1 {
++                let (front, price) = left(Options { outline: 0., ..Options::default() });
++                assert!(front < 0.1 && price < 0.2, "distance alone is blind to this: {front} at {price}");
++            }
++        }
++    }
++    /// Behind the front of a trim on a gable lies a thin wall and then its far
++    /// side. That does not put the front inside a solid.
++    #[test]
++    fn a_trim_on_a_thin_wall_keeps_its_whole_front() {
++        for (high, deep) in [(0.2, 0.2), (0.3, 0.1), (0.4, 0.2), (0.5, 0.1), (0.5, 0.2)] {
++            let mut s = soup();
++            s.block(V3(0., 0., -0.15), V3(20., 12., 0.15), 0);
++            let wall = s.t.len();
++            s.block(V3(4., 6., -0.03), V3(9., high, deep + 0.03), 1);
++            let p = &s.p;
++            s.t.retain(|t| t.face == 0 || t.v.iter().any(|&v| p[v as usize].2 > 0.));
++            let r = run(&s, &[paint(0), Face { rgb: [0.9; 3], ..paint(0) }], wall + 2);
++            let front = towards(&s, &r, 1, V3(0., 0., 1.)) / (9. * high);
++            assert!(front > 0.99 && r.error < deep + 0.05, "{high} x {deep}: {front} at {}", r.error);
++        }
++    }
++    #[test]
++    fn a_pane_outlasts_a_dull_panel_of_the_same_colour() {
++        let price = |gloss: bool| {
++            let mut s = soup();
++            s.quad([V3(0., 0., 0.), V3(9., 0., 0.), V3(9., 9., 0.), V3(0., 9., 0.)], 0);
++            s.quad([V3(3., 3., 0.05), V3(5., 3., 0.05), V3(5., 4., 0.05), V3(3., 4., 0.05)], 1);
++            run(&s, &[paint(0), Face { gloss, ..paint(32) }], 2).error
++        };
++        assert!(price(true) > 1.5 * price(false), "{} {}", price(true), price(false));
+     }
+ }

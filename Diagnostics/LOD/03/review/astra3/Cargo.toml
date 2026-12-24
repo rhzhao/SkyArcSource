@@ -1,0 +1,11 @@
+[package]
+name="audit"
+version="0.1.0"
+edition="2021"
+[dependencies]
+flate2="1"
+glam="0.29"
+bytemuck={version="1",features=["derive"]}
+
+[profile.release]
+strip="none"

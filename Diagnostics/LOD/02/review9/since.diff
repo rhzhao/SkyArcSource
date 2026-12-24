@@ -1,0 +1,418 @@
+--- review8/src/simplify.rs	2026-12-22 04:13:32
++++ review9/src/simplify.rs	2026-12-22 04:30:00
+@@ -77,8 +77,11 @@
+             .fold(0f32, f32::max) as f64;
+         // A pane shows the sky. No colour baked into a dull wall replaces that.
+         let material = if self.gloss != o.gloss { GLASS } else if self.material != o.material { 0.5 } else { 0. };
+-        // After sunset a lit window is the only thing one sees of a house.
+-        let light = f64::from((self.shine() - o.shine()).abs()) * LIGHT;
++        // After sunset a lit window is the only thing one sees of a house. At
++        // dusk its colour says whether it is lit, at night only its place: then
++        // every room may be.
++        let room = (self.glow == Glow::Rooms) != (o.glow == Glow::Rooms);
++        let light = if room { LIGHT } else { f64::from((self.shine() - o.shine()).abs()) * LIGHT };
+         (d * 2.).max(material).clamp(0.05, 1.).max(light)
+     }
+ }
+@@ -149,6 +152,8 @@
+ const LIGHT: f64 = 2.;
+ /// Contrast between a mirroring face and a dull one.
+ const GLASS: f64 = 0.8;
++/// Twice the area up to which a triangle is a line and stops no ray.
++const LINE: f64 = 1e-9;
+ /// How much sooner a tilt shows in a mirroring face than in a dull one.
+ const GLOSS: f64 = 50.;
+ /// Shadow rays fade out at 3250 m, where a pixel is about this large. No
+@@ -238,8 +243,9 @@
+     lost: Vec<f64>,
+     /// By triangle: its share of that.
+     dark: Vec<f64>,
+-    /// By part: living triangles. A ray that meets a dead one of a living
+-    /// part has met the part: its neighbours took over that place.
++    /// By part: living triangles that are more than a line. A ray that meets
++    /// a dead one of a living part has met the part: its neighbours took over
++    /// that place.
+     left: Vec<u32>,
+     /// By part: index into `small`, or u32::MAX.
+     slot: Vec<u32>,
+@@ -725,12 +731,16 @@
+     }
+     fn kill(&mut self, t: u32) {
+         self.alive[t as usize] = false;
+-        self.left[self.part[self.tris[t as usize].v[0] as usize] as usize] -= 1;
+-        self.size[t as usize] = 0.;
++        self.resize(t, 0.);
+         self.shaded(t, 0.);
+         self.count -= 1;
+         self.clock += 1;
+     }
++    fn resize(&mut self, t: u32, size: f64) {
++        let old = std::mem::replace(&mut self.size[t as usize], size);
++        let left = &mut self.left[self.part[self.tris[t as usize].v[0] as usize] as usize];
++        *left = *left + u32::from(size > LINE) - u32::from(old > LINE);
++    }
+     /// Triangle `t` now lies behind its source with this much area.
+     fn shaded(&mut self, t: u32, area: f64) {
+         self.lost[self.wall[t as usize] as usize] += area - self.dark[t as usize];
+@@ -758,7 +768,7 @@
+                     *v = b
+                 }
+             }
+-            self.size[t as usize] = area * 2.;
++            self.resize(t, area * 2.);
+             if depth > SHALLOW || self.dark[t as usize] > 0. {
+                 self.shaded(t, area);
+             }
+@@ -788,6 +798,12 @@
+         }
+         fan.retain(|&t| self.alive[t as usize]);
+         self.fan[b as usize] = fan;
++        if cfg!(test) {
++            // Every part knows how much of it is left, lines do not count.
++            let id = self.part[b as usize];
++            let mine = (0..self.tris.len()).filter(|&t| self.alive[t] && self.part[self.tris[t].v[0] as usize] == id && self.normal(self.tris[t]).len() > LINE);
++            assert_eq!(mine.count(), self.left[id as usize] as usize, "part {id}");
++        }
+         for (depth, wall) in back {
+             let due = sunk(depth, self.lost[wall as usize].max(0.));
+             assert!(due <= shadow + 1e-6, "went dark for {shadow}, not {due}");
+@@ -898,7 +914,7 @@
+             n * (1. / n.len().max(1e-30))
+         })
+         .collect();
+-    let size = local
++    let size: Vec<f64> = local
+         .iter()
+         .map(|t| {
+             let [a, b, c] = t.v.map(|i| p[i as usize]);
+@@ -919,7 +935,7 @@
+         })
+         .collect();
+     let mut left = vec![0; ids.len()];
+-    for (t, _) in local.iter().zip(&alive).filter(|x| *x.1) {
++    for (t, _) in local.iter().zip(&size).filter(|x| *x.1 > LINE) {
+         left[part[t.v[0] as usize] as usize] += 1;
+     }
+     let mut w = Work {
+@@ -1603,19 +1619,24 @@
+         }
+         assert!(most > 3., "nothing tested: {most}");
+     }
+-    /// Seen by day the two panes are nearly the same. After sunset one is lit.
+-    #[test]
+-    fn a_lit_window_goes_later_than_a_dark_one() {
++    /// Seen by day all of them are nearly the same.
++    #[test]
++    fn a_window_that_may_be_lit_goes_later() {
+         let pane = |red: f32| Face { rgb: [red, 0.13, 0.11], glow: Glow::Rooms, ..paint(37 * 4 + 1) };
+-        let error = |red: f32| {
++        let error = |wall: Face, pane: Face| {
+             let mut s = soup();
+             s.quad([V3(-9., -9., 0.), V3(9., -9., 0.), V3(9., 9., 0.), V3(-9., 9., 0.)], 0);
+             s.quad([V3(0., 0., 0.05), V3(1.2, 0., 0.05), V3(1.2, 1., 0.05), V3(0., 1., 0.05)], 1);
+-            run(&s, &[Face { rgb: [0.15, 0.13, 0.11], ..paint(43 * 4) }, pane(red)], 2).error
++            run(&s, &[wall, pane], 2).error
+         };
+-        assert!(pane(0.09).shine() == 0. && pane(0.15).shine() == 1.);
+-        let (dark, lit) = (error(0.09), error(0.15));
+-        assert!(lit > dark * 2. && lit > 1., "{dark} {lit}");
++        let (dark, lit) = (pane(0.09), pane(0.15));
++        assert!(dark.shine() == 0. && lit.shine() == 1.);
++        let wall = paint(43 * 4);
++        let plain = error(Face { rgb: dark.rgb, ..wall }, Face { glow: Glow::None, ..dark });
++        // At dusk between two rooms, at night on anything that is none.
++        for e in [error(dark, lit), error(lit, dark), error(wall, dark), error(wall, lit)] {
++            assert!(e > plain * 2. && e > 1., "{plain} {e}");
++        }
+     }
+     /// Behind the front of a trim on a gable lies a thin wall and then its far
+     /// side. That does not put the front inside a solid.
+--- review8/src/footprint.rs	2026-12-22 04:13:32
++++ review9/src/footprint.rs	2026-12-22 04:30:00
+@@ -212,8 +212,9 @@
+             }
+         } else if self.calm <= 4 {
+             self.held = off; // the last steps are still on their way
+-        } else if (off - self.held).abs() > 0.05 {
+-            (self.ease, self.calm) = (1., 0); // the world has changed
++        } else if off > 0.03 || (off - self.held).abs() > 0.05 {
++            // The world has changed, or it stopped on the wrong side.
++            (self.ease, self.calm, self.above) = (1., 0, off > 0.);
+         } else if off.abs() > 0.1 && self.calm > 300 {
+             (self.ease, self.calm) = (0.25, 0); // perhaps there is a way now
+         }
+@@ -281,6 +282,15 @@
+                 assert!((load / late[2] / 1e6).ln().abs() < 0.04, "{shake} {load}: {}", late[2]);
+             }
+         }
++        // Eight percent too many, and there is a way. (Found by the last
++        // review: that much was held for good.)
++        let mut g = Governor::new(1e6, [0.5, 2.]);
++        for k in 0..6 { g.update(if k % 2 == 0 { 1_080_000 } else { 930_000 }); }
++        let mut late = [g.tolerance; 3];
++        let from = late[2];
++        let load = |t: f32| 1.08e6 * (t / from).powf(-0.85);
++        for _ in 0..600 { late = [late[1], late[2], g.update(load(late[0]) as u64)]; }
++        assert!(load(late[2]) < 1.04e6, "{}", late[2]);
+         for bad in [0., -1., f32::NAN] {
+             let mut g = Governor::new(bad, [0.5, 2.]);
+             assert_eq!(g.update(1_000_000), 1.);
+--- review7/lod01.metal	2026-12-22 04:01:46
++++ review9/engine/lod01.metal	2026-12-22 04:30:00
+@@ -25,10 +25,13 @@
+ struct Fit {
+     float gain;                 // pixels per metre at 1 m / tolerance, as used
+     uint wanted;                // indices at the tolerance that was asked for
+-    uint again[3], picks[3], one[3]; // second round, no thread groups if it fits
+-    atomic_uint step[STEPS];    // indices after 1 to STEPS steps
++    uint again[3], picks[3], one[3], wants[3]; // second round, no thread groups if it fits
++    atomic_int step[STEPS];     // indices that each step adds to the one before
+ };
+ static float relaxed(uint k, float gain) {
++    // Tolerance zero, the source itself, has no next step. Begin far below
++    // a pixel of any view: one pixel is a gain of 500 to 3000.
++    gain = min(gain, 2e4);
+     for (uint i = 0; i < k; i++) { gain /= 1.05; }
+     return gain;
+ }
+@@ -85,34 +88,45 @@
+                       device Fit& fit [[buffer(10)]]) {
+     fit.wanted = block[c.blocks];
+     bool full = fit.wanted > c.capacity;
+-    uint n[3] = {(c.blocks + 31) / 32, (c.clusters + 31) / 32, 1};
++    uint n[4] = {(c.blocks + 31) / 32, (c.clusters + 31) / 32, 1, (c.clusters + 1023) / 1024};
+     for (uint i = 0; i < 3; i++) {
+         fit.again[i] = i || full ? (i ? 1 : n[0]) : 0;
+         fit.picks[i] = i || full ? (i ? 1 : n[1]) : 0;
+         fit.one[i] = i || full ? 1 : 0;
++        fit.wants[i] = i || full ? (i ? 1 : n[3]) : 0;
+     }
+     for (uint i = 0; i < STEPS && full; i++) { atomic_store_explicit(&fit.step[i], 0, memory_order_relaxed); }
+ }
+ // Only without room: what every step would draw, by the same comparison.
++// Coarser steps only ever accept more, so a cluster is drawn from the first
++// step that accepts it until the first that accepts its parent.
++constant uint PIECE = 32;
++static uint first(float error, float away, thread const float* gain) {
++    uint lo = 0, hi = STEPS;
++    while (lo < hi) { uint m = (lo + hi) / 2; if (fine(error, away, gain[m])) { hi = m; } else { lo = m + 1; } }
++    return lo;
++}
+ kernel void lod_want(device const Cluster* k [[buffer(0)]], constant Cut& c [[buffer(1)]],
+                      device Fit& fit [[buffer(10)]], uint b [[thread_position_in_grid]]) {
+-    if (b >= c.blocks) { return; }
++    if (b * PIECE >= c.clusters) { return; }
+     float gain[STEPS];
+-    uint n[STEPS];
+-    for (uint s = 0; s < STEPS; s++) { gain[s] = relaxed(s + 1, c.eye.w); n[s] = 0; }
+-    for (uint i = b * BLOCK; i < min((b + 1) * BLOCK, c.clusters); i++) {
++    int more[STEPS + 1];
++    for (uint s = 0; s < STEPS; s++) { gain[s] = relaxed(1, s ? gain[s - 1] : c.eye.w); }
++    for (uint s = 0; s <= STEPS; s++) { more[s] = 0; }
++    for (uint i = b * PIECE; i < min((b + 1) * PIECE, c.clusters); i++) {
+         device const Cluster& q = k[i];
+         if (q.count == 0 || !inside(q.bounds, c)) { continue; }
+-        float own = away(q.own, c), parent = away(q.parent, c);
+-        for (uint s = 0; s < STEPS && !fine(q.parentError, parent, gain[s]); s++) {
+-            if (fine(q.error, own, gain[s])) { n[s] += q.count * 3; }
+-        }
++        uint from = first(q.error, away(q.own, c), gain), to = first(q.parentError, away(q.parent, c), gain);
++        if (from < to) { more[from] += int(q.count * 3); more[to] -= int(q.count * 3); }
+     }
+-    for (uint s = 0; s < STEPS; s++) { atomic_fetch_add_explicit(&fit.step[s], n[s], memory_order_relaxed); }
++    for (uint s = 0; s < STEPS; s++) {
++        if (more[s]) { atomic_fetch_add_explicit(&fit.step[s], more[s], memory_order_relaxed); }
++    }
+ }
+ kernel void lod_choose(constant Cut& c [[buffer(1)]], device Fit& fit [[buffer(10)]]) {
+     uint s = 0;
+-    while (s + 1 < STEPS && atomic_load_explicit(&fit.step[s], memory_order_relaxed) > c.capacity) { s++; }
++    int n = atomic_load_explicit(&fit.step[0], memory_order_relaxed);
++    while (s + 1 < STEPS && uint(n) > c.capacity) { s++; n += atomic_load_explicit(&fit.step[s], memory_order_relaxed); }
+     fit.gain = relaxed(s + 1, c.eye.w);
+ }
+ kernel void lod_place(constant Cut& c [[buffer(1)]], device uint* offset [[buffer(2)]],
+--- review7/lod01_gpu.rs	2026-12-22 04:01:46
++++ review9/engine/lod01_gpu.rs	2026-12-22 04:30:00
+@@ -247,7 +247,7 @@
+             e.dispatch_thread_groups_indirect(&t.fit, 8 + at * 12, MTLSize::new(w, 1, 1));
+         };
+         for (p, n) in [(begin, 1), (pick, n), (sum, blocks), (scan, 1), (check, 1)] { run(p, n); }
+-        for (p, at, w) in [(want, 0, 32), (choose, 2, 1), (pick, 1, 32), (sum, 0, 32), (scan, 2, 1)] { again(p, at, w); }
++        for (p, at, w) in [(want, 3, 32), (choose, 2, 1), (pick, 1, 32), (sum, 0, 32), (scan, 2, 1)] { again(p, at, w); }
+         for (p, n) in [(morph, groups), (place, blocks), (copy, n), (draws, buckets)] { run(p, n); }
+         e.end_encoding();
+     }
+@@ -269,16 +269,28 @@
+     pub fn indices(&self, mirror: bool) -> *const u32 {
+         self.view[usize::from(mirror)].index.contents().cast()
+     }
+-    /// Every draw must end on a cluster boundary inside the limit.
++    /// The indices of the last frame. After it has retired.
++    pub fn chosen(&self, mirror: bool, count: u32) -> Vec<u32> {
++        assert!(count <= CAPACITY);
++        // SAFETY: in bounds, no command buffer is running.
++        unsafe { std::slice::from_raw_parts(self.indices(mirror), count as usize) }.to_vec()
++    }
++    /// Every draw must begin where its page does, end on a cluster boundary
++    /// inside the limit, and show it once.
+     pub fn draws_are_whole(&self, mirror: bool) -> (bool, u32) {
+         let t = &self.view[usize::from(mirror)];
+         let n = self.pages.borrow().len() * 2;
+         // SAFETY: the frame has retired.
+-        let (draws, offset) = unsafe {
++        let (draws, offset, bucket) = unsafe {
+             (std::slice::from_raw_parts(t.draw.contents().cast::<[u32; 5]>(), n),
+-             std::slice::from_raw_parts(t.offset.contents().cast::<u32>(), self.n.get() as usize + 1))
++             std::slice::from_raw_parts(t.offset.contents().cast::<u32>(), self.n.get() as usize + 1),
++             std::slice::from_raw_parts(self.bucket.contents().cast::<u32>(), n + 1))
+         };
+-        let good = draws.iter().all(|d| d[0] == 0 || (d[2] + d[0] <= self.limit.get() && offset.binary_search(&(d[2] + d[0])).is_ok()));
++        let good = draws.iter().zip(bucket.windows(2)).all(|(d, b)| {
++            let own = &offset[b[0] as usize..=b[1] as usize];
++            let end = d[2] + d[0];
++            d[1] == 1 && d[3..] == [0, 0] && (d[0] == 0 || (d[2] == own[0] && end <= self.limit.get() && own.binary_search(&end).is_ok()))
++        });
+         (good, draws.iter().map(|d| d[0]).sum())
+     }
+     /// How much coarser than asked the last frame was, to fit into the index
+@@ -286,8 +298,9 @@
+     pub fn fit(&self, mirror: bool) -> (f32, u32) {
+         let t = &self.view[usize::from(mirror)];
+         // SAFETY: no command buffer is running.
+-        let (gain, wanted) = unsafe { t.fit.contents().cast::<(f32, u32)>().read() };
+-        (self.gain[usize::from(mirror)].get() / gain, wanted)
++        let [used, wanted] = unsafe { t.fit.contents().cast::<[u32; 2]>().read() };
++        let (asked, used) = (self.gain[usize::from(mirror)].get(), f32::from_bits(used));
++        (if asked == used { 1. } else { asked / used }, wanted)
+     }
+     /// After the frame has retired.
+     pub fn tally(&self, mirror: bool) -> Tally {
+--- review7/lod01_runs.rs	2026-12-22 04:01:46
++++ review9/engine/lod01_runs.rs	2026-12-22 04:30:00
+@@ -349,21 +349,49 @@
+             eprintln!("OVERFLOW limit {limit} {}: drawn {count} of {wanted}, tolerance x{relaxed:.3}", ["main", "mirror"][k]);
+             assert!(whole && count <= limit);
+             assert_eq!(relaxed > 1., wanted > limit);
+-            if limit < 1_000_000 { continue }
+-            // Nothing is missing and no step was skipped.
+-            assert_eq!(count, drawn[k]);
+-            assert!(wanted <= limit || count as f32 > limit as f32 * 0.9);
+-            // The same as asking for that tolerance in the first place.
++            if limit < 1_000_000 {
++                // Clusters hold at most 384 indices, so little room is wasted.
++                assert!(limit < 1000 || count + 384 > limit);
++                continue;
++            }
++            assert_eq!(count, drawn[k], "nothing is missing");
++            let mine = gpu.chosen(mirror, count);
++            // The same as asking for that tolerance in the first place, but
++            // for clusters right on the edge, and one step less was too much.
+             gpu.limit.set(15_000_000);
+-            set(Mode::Gpu(relaxed, relaxed, false));
+-            lab.frame(&mut s, &v, false);
+-            let direct = gpu.fit(mirror).1;
+-            assert!(direct.abs_diff(count) <= count / 1000, "{direct} {count}");
++            let mut ask = |t: f32| { set(Mode::Gpu(t, t, false)); lab.frame(&mut s, &v, false); gpu.fit(mirror).1 };
++            assert!(relaxed == 1. || ask(relaxed / 1.0499) > limit);
++            let n = ask(relaxed);
++            assert!(n.abs_diff(count) <= count / 1000, "{n} {count}");
++            if n == count { assert!(gpu.chosen(mirror, count) == mine); }
+             gpu.limit.set(limit);
+             set(Mode::Gpu(1., 1., false));
+             lab.frame(&mut s, &v, false);
+         }
+     }
++    // Shapes follow the tolerance that was used, not the one asked for.
++    let mut picture = |limit: u32, t: f32| {
++        gpu.limit.set(limit);
++        set(Mode::Gpu(t, t, true));
++        let shot = lab.frame(&mut s, &v, true).2;
++        (shot, gpu.fit(false).0)
++    };
++    let (small, relaxed) = picture(6_000_001, 1.);
++    assert!(relaxed > 1.);
++    let (direct, _) = picture(15_000_000, relaxed);
++    let (plain, _) = picture(15_000_000, 1.);
++    // The mirror had room and kept its own tolerance, so compare with both.
++    let far = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(a, b)| a.abs_diff(**b) > 2).count();
++    let (near, other) = (far(&small, &direct), far(&small, &plain));
++    eprintln!("OVERFLOW shapes: {near} bytes from the same tolerance, {other} from the one asked for");
++    assert!(near * 4 < other);
++    // The source itself does not fit either, and still nothing is missing.
++    set(Mode::Gpu(0., 0., false));
++    lab.frame(&mut s, &v, false);
++    let (whole, count) = gpu.draws_are_whole(false);
++    let (_, wanted) = gpu.fit(false);
++    eprintln!("OVERFLOW source: drawn {count} of {wanted}");
++    assert!(whole && wanted > 15_000_000 && count == tally(true)[0].triangles as u32 * 3);
+ }
+ /// How smooth is the change between levels? The picture's camera stands
+ /// still while the camera that chooses the levels moves `LOD_TRAVEL` metres
+@@ -561,8 +589,12 @@
+         set(mode);
+         match mode { Mode::Gpu(t, _, _) | Mode::Lod(t, _) => t, _ => 0. }
+     }
+-    fn learn(&mut self, triangles: u64) {
+-        if let Some((g, _)) = &mut self.auto { g.update(triangles); }
++    /// What was asked for, not what fitted into the buffer: otherwise it
++    /// would ask for more and more.
++    fn learn(&mut self) {
++        if let Some((g, _)) = &mut self.auto {
++            g.update(STATE.with(|s| s.borrow().gpu.as_ref().unwrap().fit(false).1) as u64 / 3);
++        }
+     }
+ }
+ /// The whole Nora route without a cut, 60 frames per second of flight, in
+@@ -593,7 +625,7 @@
+                 let tolerance = arms[a].ready();
+                 let (cpu, gpu, _) = lab.frame(&mut s, &v, false);
+                 let [m, r] = tally(s.lod01_mirrored());
+-                arms[a].learn(m.triangles);
++                arms[a].learn();
+                 writeln!(csv, "{cond},{f},{},{tolerance:.4},{cpu:.3},{gpu:.4},{},{}", arms[a].name, m.triangles, r.triangles).unwrap();
+             }
+         }
+@@ -722,3 +754,42 @@
+         }
+     }
+ }
++/// Pictures to look at: single frames exactly as the game shows them, and
++/// with `LOD_SOFT` = n also the average of n sub-pixel shifts. The arm
++/// "truth" is that average with every shipped triangle.
++#[test]
++#[ignore = "Arc07 Metal offline pictures"]
++fn lod01_shots() {
++    let mut lab = Lab::new();
++    let dir = folder();
++    let mut s = lab.scene();
++    load(&lab.d);
++    let soft = number("LOD_SOFT", 0);
++    let decode: Vec<f32> = (0..256).map(|i| { let c = i as f32 / 255.; if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) } }).collect();
++    let encode = |x: f32| (255. * if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.powf(1. / 2.4) - 0.055 }).round() as u8;
++    for cond in list("LOD_COND", "day") {
++        lab.enter(&cond);
++        for f in list("LOD_FRAMES", "0") {
++            let f: usize = f.parse().unwrap();
++            let v = lab.view_at(f as f32 / 60.);
++            set(Mode::Today);
++            for _ in 0..3 { lab.frame(&mut s, &v, false); }
++            for arm in list("LOD_ARMS", "today,g1") {
++                let truth = arm == "truth";
++                set(if truth { Mode::Full } else { Mode::parse(&arm) });
++                let name = |end: &str| dir.join(format!("{cond}-{f:04}-{arm}{end}.png"));
++                if !truth {
++                    png(name(""), &lab.frame(&mut s, &v, true).2);
++                }
++                if soft == 0 { continue }
++                let mut sum = vec![0f32; (SIZE[0] * SIZE[1]) as usize * 3];
++                for k in 0..soft {
++                    let shot = lab.frame(&mut s, &shifted(&v, 1000 + k), true).2;
++                    for (a, c) in sum.chunks_exact_mut(3).zip(shot.chunks_exact(4)) { for j in 0..3 { a[j] += decode[c[j] as usize]; } }
++                }
++                let mean: Vec<u8> = sum.chunks_exact(3).flat_map(|c| { let e = |j: usize| encode(c[j] / soft as f32); [e(0), e(1), e(2), 255] }).collect();
++                png(name("-soft"), &mean);
++            }
++        }
++    }
++}

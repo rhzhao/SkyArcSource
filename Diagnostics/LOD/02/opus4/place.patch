@@ -1,0 +1,54 @@
+diff -ru a/sky-lod/src/appearance.rs c/sky-lod/src/appearance.rs
+--- a/sky-lod/src/appearance.rs	2026-12-22 04:32:30
++++ c/sky-lod/src/appearance.rs	2026-12-22 04:35:44
+@@ -418,7 +418,7 @@
+         let total = q.iter().map(|x| x.1).sum::<u32>() as f32;
+         let share = |k: &dyn Fn(&Face) -> f32| q.iter().map(|x| k(&faces(x.0)) * x.1 as f32).sum::<f32>() / total;
+         match of.glow {
+-            Glow::None => {}
++            Glow::None | Glow::Place => {}
+             Glow::Rooms => rgb[0] = switch(&of, rgb[0], share(&Face::shine)),
+             Glow::Lamp => {
+                 let own: [f32; 3] = std::array::from_fn(|k| share(&|f| if f.glow == Glow::Lamp { f.rgb[k] } else { 0. }));
+diff -ru a/sky-lod/src/city.rs c/sky-lod/src/city.rs
+--- a/sky-lod/src/city.rs	2026-12-22 04:32:30
++++ c/sky-lod/src/city.rs	2026-12-22 04:35:34
+@@ -56,6 +56,7 @@
+                 let glow = match k as u8 {
+                     37 | 59 if part == 3.5 => Glow::Rooms,
+                     47 | 53 if part == 3.5 => Glow::Lamp,
++                    32 | 49 if part == 3.5 => Glow::Place,
+                     _ => Glow::None,
+                 };
+                 faces.push(Face { rgb: [v[0][6], v[0][7], v[0][8]], material, normal, gloss, glow, fixed: false });
+diff -ru a/sky-lod/src/simplify.rs c/sky-lod/src/simplify.rs
+--- a/sky-lod/src/simplify.rs	2026-12-22 04:32:30
++++ c/sky-lod/src/simplify.rs	2026-12-22 04:35:37
+@@ -34,6 +34,8 @@
+     Rooms,
+     /// Lamps and light strips. Their colour is light.
+     Lamp,
++    /// Panes that only the night lights, by place.
++    Place,
+ }
+ /// Attributes that are constant over a face.
+ #[derive(Clone, Copy, Debug, PartialEq)]
+@@ -57,7 +59,7 @@
+     /// Light of its own, 0 to 1.
+     pub fn shine(&self) -> f32 {
+         match self.glow {
+-            Glow::None => 0.,
++            Glow::None | Glow::Place => 0.,
+             Glow::Lamp => 1.,
+             Glow::Rooms => {
+                 let [lo, hi] = Self::SWITCH;
+@@ -80,7 +82,8 @@
+         // After sunset a lit window is the only thing one sees of a house. At
+         // dusk its colour says whether it is lit, at night only its place: then
+         // every room may be.
+-        let room = (self.glow == Glow::Rooms) != (o.glow == Glow::Rooms);
++        let placed = |f: &Face| matches!(f.glow, Glow::Rooms | Glow::Place);
++        let room = placed(self) != placed(o);
+         let light = if room { LIGHT } else { f64::from((self.shine() - o.shine()).abs()) * LIGHT };
+         (d * 2.).max(material).clamp(0.05, 1.).max(light)
+     }

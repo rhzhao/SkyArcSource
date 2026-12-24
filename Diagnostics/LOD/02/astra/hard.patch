@@ -1,0 +1,38 @@
+--- a/sky-lod/src/simplify.rs
++++ b/sky-lod/src/simplify.rs
+@@ -202,6 +202,15 @@
+             if new.len2() > 1e-20 && old.len2() > 1e-20 && old.dot(new) < self.o.turn * l {
+                 return None;
+             }
++            // A large vertical receiver can move behind its own RT source
++            // when a thin wall collapses. Preserve its outer side, allowing
++            // coplanar simplification and removal of small trim.
++            if new.len2() >= 64. && old.len2() >= 64.
++                && old.1.abs() <= 0.01 * old.len()
++                && (pb - pa).dot(old) < -0.02 * old.len()
++            {
++                return None;
++            }
+             if new.len2() > 1e-20 {
+                 e_cross = e_cross.max(self.crossing(a, next, new));
+             }
+@@ -725,6 +734,19 @@
+     }
+     fn run(s: &Soup, faces: &[Face], target: usize) -> Reduced {
+         reduce(&s.t, &|i| s.p[i as usize], &|_| false, faces, target, &[], Options::default())
++    }
++
++    #[test]
++    fn a_thin_wall_does_not_fold_behind_its_sun_receiver() {
++        // Only vertex 0 moves. The cheap edge leads across the wall.
++        let fold = |z| {
++            let p = [V3(0., 0., 0.), V3(4., 0., 0.), V3(0., 6., 0.), V3(0., 0., z)];
++            let t = [Tri { v: [0, 1, 2], face: 0 }, Tri { v: [0, 3, 1], face: 0 }];
++            reduce(&t, &|i| p[i as usize], &|i| i != 0, &[paint(0)], 1, &[], Options::default())
++        };
++        let folded = |z| fold(z).tris.iter().any(|t| t.v == [3, 1, 2]);
++        assert!(!folded(-0.34));
++        assert!(folded(0.34));
+     }
+ 
+     #[test]

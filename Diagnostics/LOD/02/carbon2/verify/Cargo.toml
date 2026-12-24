@@ -1,0 +1,7 @@
+[package]
+name = "verify-lod02"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+sky-lod = { path = "../kit/sky-lod" }

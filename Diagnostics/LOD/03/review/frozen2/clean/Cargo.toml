@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+exclude = ["crates/sky-aero-sys"]
+members = ["crates/sky-aero", "crates/sky-world","crates/sky-sim", "apps/sky-replay", "graphics","crates/sky-view", "crates/sky-host","crates/sky-lod"]
+
+[workspace.package]
+edition = "2021"
+version = "0.8.0"
+rust-version = "1.80"
+publish = false
+
+# Match the release floating-point codegen of the replay fixtures on Apple
+# Silicon. Keep debug assertions and the rest of the workspace unoptimized.
+[profile.dev.package.sky-aero]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 8
+strip = "debuginfo"
+
+# objc 0.2.7 predates visionOS. Use the Apple message ABI on Apple targets.
+[patch.crates-io]
+objc = {path="vendor/objc-0.2.7"}
+# Sample the Metal submission for the on-device iOS performance HUD.
+wgpu-hal = {path="vendor/wgpu-hal-24.0.4"}

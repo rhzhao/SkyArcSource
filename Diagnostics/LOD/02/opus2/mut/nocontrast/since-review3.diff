@@ -1,0 +1,225 @@
+diff -ru review3/sky-lod/src/dag.rs /Volumes/SkyArcStorage/Diagnostics/LOD/02/main/kit/sky-lod/src/dag.rs
+--- review3/sky-lod/src/dag.rs	2026-12-22 03:06:30
++++ /Volumes/SkyArcStorage/Diagnostics/LOD/02/main/kit/sky-lod/src/dag.rs	2026-12-22 03:14:25
+@@ -102,6 +102,10 @@
+     /// original, at 1 they equal their replacement. Linear in distance, so
+     /// the visible error never exceeds the tolerance on the way.
+     pub fn morph(&self, eye: &Eye) -> f32 {
++        // Not even in the last ten-thousandth of the way.
++        if self.start >= SNAP {
++            return 0.;
++        }
+         let d = (0..3).map(|i| (self.sphere.c[i] - eye.p[i]).powi(2)).sum::<f32>().sqrt() - self.sphere.r;
+         let x = d.max(eye.near) / (self.error * eye.gain);
+         ((x - self.start) / (1. - self.start)).clamp(0., 1.)
+@@ -270,10 +274,10 @@
+                     f();
+                 }
+                 loop {
+-                let i = next.fetch_add(1, Ordering::Relaxed);
+-                let Some(x) = items.get(i) else { break };
+-                let r = f(x);
+-                done.lock().unwrap()[i] = Some(r);
++                    let i = next.fetch_add(1, Ordering::Relaxed);
++                    let Some(x) = items.get(i) else { break };
++                    let r = f(x);
++                    done.lock().unwrap()[i] = Some(r);
+                 }
+             });
+         }
+@@ -283,7 +287,8 @@
+ 
+ /// Would the ground, or whatever else lies below, come up through a floor
+ /// on the way, although it does not at either end? Corners travel in straight
+-/// lines and the ground is not straight.
++/// lines and the ground is not straight. Looks at four points of a face and
++/// three moments, so a narrow ridge can go unnoticed.
+ fn dips(tris: &[Tri], r: &Reduced, position: &impl Fn(u32) -> V3, near: &Near) -> bool {
+     const SPOTS: [[f64; 3]; 4] = [[0.334, 0.333, 0.333], [0.7, 0.15, 0.15], [0.15, 0.7, 0.15], [0.15, 0.15, 0.7]];
+     let up = V3(0., 1., 0.);
+@@ -937,6 +942,9 @@
+         for (i, g) in d.groups.iter().enumerate() {
+             let gain = 300.;
+             let away = |f: f32| Eye { p: [g.sphere.c[0], g.sphere.c[1] + g.sphere.r + g.error * gain * f, g.sphere.c[2]], gain, near: 1e-6 };
++            let snaps = Group { start: SNAP, ..*g };
++            assert!([0.5, 0.99992, 0.99997, 1.].iter().all(|&f| snaps.morph(&away(f)) == 0.));
++            assert!(g.start < SNAP);
+             assert!(g.morph(&away(0.9999)) > 0.999, "group {i}");
+             assert_eq!(g.morph(&away(g.start * 0.999)), 0.);
+             for c in d.clusters.iter().filter(|c| c.down == i as u32 && c.up != u32::MAX) {
+diff -ru review3/sky-lod/src/simplify.rs /Volumes/SkyArcStorage/Diagnostics/LOD/02/main/kit/sky-lod/src/simplify.rs
+--- review3/sky-lod/src/simplify.rs	2026-12-22 03:06:30
++++ /Volumes/SkyArcStorage/Diagnostics/LOD/02/main/kit/sky-lod/src/simplify.rs	2026-12-22 03:12:57
+@@ -197,8 +197,9 @@
+     /// By part: 1 when its triangles are wound outwards, -1 inwards, 0 for a
+     /// flat sheet, which has two outsides.
+     side: Vec<f64>,
+-    /// Triangles of small parts that something else covers.
+-    hidden: Vec<bool>,
++    /// Triangles of small parts: is the front seen, or covered by something
++    /// else? And does it stand for a back that is seen?
++    shown: Vec<[bool; 2]>,
+     /// By part: contrast to what covers one of its sides.
+     cover: Vec<f64>,
+     /// By part: index into `small`, or u32::MAX.
+@@ -393,16 +394,24 @@
+         let face = |t: Tri| self.faces[t.face as usize];
+         Some(self.tris.get(i as usize).map_or(1., |o| face(*o).contrast(&face(tri))))
+     }
+-    fn seen(&self, id: u32, t: Tri, sign: f64, into: &mut Seen) {
+-        if self.hidden[id as usize] {
++    fn seen(&self, shown: [bool; 2], t: Tri, sign: f64, into: &mut Seen) {
++        if shown == [false; 2] {
+             return;
+         }
+         let n = self.normal(t) * 0.5;
+         for (s, d) in into.iter_mut().zip(&self.looks) {
+             let k = n.dot(*d);
+-            s[usize::from(k < 0.)] += sign * k.abs();
++            for (side, _) in shown.iter().enumerate().filter(|x| *x.1) {
++                s[side ^ usize::from(k < 0.)] += sign * k.abs();
++            }
+         }
+     }
++    /// What triangle `kept` shows once it stands for `gone` as well, which
++    /// has the same corners.
++    fn joined(&self, kept: (Tri, [bool; 2]), gone: (Tri, [bool; 2])) -> [bool; 2] {
++        let turned = usize::from(self.normal(kept.0).dot(self.normal(gone.0)) < 0.);
++        std::array::from_fn(|i| kept.1[i] || gone.1[i ^ turned])
++    }
+     /// The larger side is the outline of a closed body and of a sheet alike.
+     fn total(s: &Seen) -> f64 {
+         s.iter().map(|s| s[0].max(s[1])).sum()
+@@ -415,19 +424,45 @@
+         if k.whole * self.o.outline <= floor {
+             return 0.;
+         }
+-        let mut now = k.now;
+-        for t in self.live(a) {
+-            let tri = self.tris[t as usize];
+-            self.seen(t, tri, -1., &mut now);
+-            if !tri.v.contains(&b) {
+-                self.seen(t, Tri { v: tri.v.map(|v| if v == a { b } else { v }), ..tri }, 1., &mut now);
+-            }
+-        }
+-        let share = (1. - Self::total(&now) / k.open).clamp(0., 1.);
++        let now = self.outline_after(a, b).unwrap_or(k.open);
++        let share = (1. - now / k.open).clamp(0., 1.);
+         // Up to a quarter is an outline that moved. From one half on the
+         // part is vanishing.
+         k.whole * share * ((share - 0.25) * 4.).clamp(0., 1.) * self.o.outline
+     }
++    /// The outline that a small part would have after a collapse.
++    fn outline_after(&self, a: u32, b: u32) -> Option<f64> {
++        let mut now = self.small.get(self.slot[self.part[a as usize] as usize] as usize)?.now;
++        // The same faces that `collapse` leaves around `b`.
++        let mut fan: Vec<(u32, Tri, [bool; 2])> = vec![];
++        for (from, t) in self.live(a).map(|t| (a, t)).chain(self.live(b).map(|t| (b, t))) {
++            let (tri, shown) = (self.tris[t as usize], self.shown[t as usize]);
++            let both = tri.v.contains(&a) && tri.v.contains(&b);
++            if both && from == b {
++                continue;
++            }
++            self.seen(shown, tri, -1., &mut now);
++            if !both {
++                fan.push((t, Tri { v: tri.v.map(|v| if v == a { b } else { v }), ..tri }, shown));
++            }
++        }
++        fan.sort_unstable_by_key(|f| f.0);
++        let key = |t: &Tri| {
++            let mut v = t.v;
++            v.sort_unstable();
++            v
++        };
++        for i in 0..fan.len() {
++            if let Some(k) = (0..i).find(|&k| key(&fan[k].1) == key(&fan[i].1)) {
++                fan[k].2 = self.joined((fan[k].1, fan[k].2), (fan[i].1, fan[i].2));
++                fan[i].2 = [false; 2];
++            }
++        }
++        for (_, tri, shown) in fan {
++            self.seen(shown, tri, 1., &mut now);
++        }
++        Some(Self::total(&now))
++    }
+     /// Nearest hit in the group and around it. Triangles outside the group
+     /// are numbered after its own, as in `facing`.
+     fn around(&self, o: V3, d: V3, limit: f64, take: &dyn Fn(u32) -> bool) -> Option<(f64, u32)> {
+@@ -569,7 +604,7 @@
+     fn outline_of(&self, list: &[u32]) -> Seen {
+         let mut s = Seen::default();
+         for &t in list.iter().filter(|&&t| self.alive[t as usize]) {
+-            self.seen(t, self.tris[t as usize], 1., &mut s);
++            self.seen(self.shown[t as usize], self.tris[t as usize], 1., &mut s);
+         }
+         s
+     }
+@@ -580,6 +615,8 @@
+         self.clock += 1;
+     }
+     fn collapse(&mut self, a: u32, b: u32, cost: f64) {
++        // Tests compare every price with what then happens.
++        let expected = if cfg!(test) { self.outline_after(a, b) } else { None };
+         self.to[a as usize] = b;
+         self.clock += 1;
+         let list = std::mem::take(&mut self.fan[a as usize]);
+@@ -610,6 +647,8 @@
+             let mut key = self.tris[t as usize].v;
+             key.sort_unstable();
+             if let Some(&(_, first)) = seen.iter().find(|(k, _)| *k == key) {
++                let of = |t: u32| (self.tris[t as usize], self.shown[t as usize]);
++                self.shown[first as usize] = self.joined(of(first), of(t));
+                 self.kill(t);
+                 self.twin[t as usize] = first;
+             } else {
+@@ -622,6 +661,9 @@
+         let k = self.slot[self.part[b as usize] as usize] as usize;
+         if k < self.small.len() {
+             self.small[k].now = self.outline_of(&self.small[k].list);
++            if let Some(e) = expected {
++                assert!((e - Self::total(&self.small[k].now)).abs() < 1e-6 * (1. + e), "priced {e}");
++            }
+         }
+     }
+ }
+@@ -739,7 +781,7 @@
+         twin: vec![u32::MAX; local.len()],
+         facing,
+         side,
+-        hidden: vec![false; local.len()],
++        shown: vec![[true, false]; local.len()],
+         cover: vec![0.; ids.len()],
+         slot: vec![u32::MAX; ids.len()],
+         small: vec![],
+@@ -768,7 +810,7 @@
+             if w.o.outline > 0. {
+                 for &t in list {
+                     let k = w.covered(t);
+-                    w.hidden[t as usize] = k.is_some();
++                    w.shown[t as usize][0] = k.is_none();
+                     w.cover[id as usize] = w.cover[id as usize].max(k.unwrap_or(0.));
+                 }
+             }
+@@ -1293,16 +1335,12 @@
+             s.block(V3(0., 0., -thick), V3(20., 12., thick), 0);
+             let wall = s.t.len();
+             s.block(V3(4., 6., 0.02), V3(9., high, deep - 0.02), 1);
+-            let left = |o: Options| {
+-                let r = reduce(&s.t, &|i| s.p[i as usize], &|_| false, &faces, wall + 2, &[], o).0;
+-                (towards(&s, &r, 1, V3(0., 0., 1.)) / (9. * high), r.error)
+-            };
+-            let (front, price) = left(Options::default());
+-            assert!(front > 0.45 || price >= high, "wall {thick}, band {high} x {deep}: {front} at {price}");
+-            if deep == 0.1 {
+-                let (front, price) = left(Options { outline: 0., ..Options::default() });
+-                assert!(front < 0.1 && price < 0.2, "distance alone is blind to this: {front} at {price}");
+-            }
++            let r = run(&s, &faces, wall + 2);
++            // Drawn from both sides, so a merged sheet counts whichever way
++            // it is wound.
++            let side = |z: f64| towards(&s, &r, 1, V3(0., 0., z)) / (9. * high);
++            let front = side(1.).max(side(-1.));
++            assert!(front > 0.45 || r.error >= high, "wall {thick}, band {high} x {deep}: {front} at {}", r.error);
+         }
+     }
+     /// Behind the front of a trim on a gable lies a thin wall and then its far

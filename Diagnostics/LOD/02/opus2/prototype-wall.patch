@@ -1,0 +1,99 @@
+--- base/sky-lod/src/simplify.rs	2026-12-22 03:17:22
++++ proto/sky-lod/src/simplify.rs	2026-12-22 03:28:05
+@@ -202,6 +202,10 @@
+     shown: Vec<[bool; 2]>,
+     /// By part: contrast to what covers one of its sides.
+     cover: Vec<f64>,
++    /// Wall of each triangle, false shadow on it so far, share of each.
++    wall: Vec<u32>,
++    gone: Vec<f64>,
++    dark: Vec<f64>,
+     /// By part: index into `small`, or u32::MAX.
+     slot: Vec<u32>,
+     small: Vec<Small>,
+@@ -305,7 +309,10 @@
+                     far = far.max(d.fold(f64::INFINITY, f64::min));
+                 }
+                 if old.len2() > 1e-20 {
+-                    e_cross = e_cross.max(sunk((pa - pb).dot(old) / old.len(), new.len() * 0.5) * self.o.retreat);
++                    let d = self.behind(t, (pa - pb).dot(old) / old.len());
++                    // What has already gone dark on the same wall counts too.
++                    let more = if d > 0.02 && proto(1) { self.gone[self.wall[t as usize] as usize] - self.dark[t as usize] } else { 0. };
++                    e_cross = e_cross.max(sunk(d, new.len() * 0.5 + more) * self.o.retreat);
+                 }
+             }
+         }
+@@ -349,6 +356,11 @@
+             e = e.max(self.fading(a, b, e));
+         }
+         Some(self.spent[a as usize] + e)
++    }
++    /// Depth behind the visible side, whichever way the part is wound.
++    fn behind(&self, t: u32, d: f64) -> f64 {
++        if !proto(0) { return d }
++        match self.side[self.part[self.tris[t as usize].v[0] as usize] as usize] { s if s < 0. => -d, s if s > 0. => d, _ => d.abs() }
+     }
+     /// Signed distance along unit `n` from `q` to the present surface around
+     /// `a`.
+@@ -611,6 +623,8 @@
+     fn kill(&mut self, t: u32) {
+         self.alive[t as usize] = false;
+         self.size[t as usize] = 0.;
++        self.gone[self.wall[t as usize] as usize] -= self.dark[t as usize];
++        self.dark[t as usize] = 0.;
+         self.count -= 1;
+         self.clock += 1;
+     }
+@@ -628,12 +642,19 @@
+                 self.kill(t);
+                 continue;
+             }
++            let old = self.normal(self.tris[t as usize]);
++            let d = self.behind(t, (self.p[a as usize] - self.p[b as usize]).dot(old) / old.len().max(1e-30));
+             for v in &mut self.tris[t as usize].v {
+                 if *v == a {
+                     *v = b
+                 }
+             }
+             self.size[t as usize] = self.normal(self.tris[t as usize]).len();
++            if d > 0.02 || self.dark[t as usize] > 0. {
++                let now = self.size[t as usize] * 0.5;
++                self.gone[self.wall[t as usize] as usize] += now - self.dark[t as usize];
++                self.dark[t as usize] = now;
++            }
+             self.fan[b as usize].push(t);
+         }
+         // Both sides of a flattened box describe the same sheet. The engine
+@@ -772,7 +793,19 @@
+         .collect();
+     let scene = Tree::new(local.iter().map(|t| t.v.map(|v| p[v as usize])));
+     let rest = Tree::new(near.iter().copied());
++    // Same part, same facing, same plane to 5 cm: one wall.
++    let mut walls: HashMap<(u32, [i32; 3], i64), u32> = HashMap::new();
++    let facing: Vec<V3> = facing;
++    let wall: Vec<u32> = local.iter().enumerate().map(|(i, t)| {
++        let n: V3 = facing[i];
++        let k = (part[t.v[0] as usize], [n.0, n.1, n.2].map(|x| (x * 16.).round() as i32), (p[t.v[0] as usize].dot(n) * 20.).round() as i64);
++        let next = walls.len() as u32;
++        *walls.entry(k).or_insert(next)
++    }).collect();
+     let mut w = Work {
++        gone: vec![0.; walls.len()],
++        dark: vec![0.; local.len()],
++        wall,
+         scene,
+         rest,
+         size,
+@@ -1044,6 +1077,12 @@
+     (area.sqrt() * (depth / BIAS).min(1.).powi(2)).min(FADE)
+ }
+ 
++/// opus2 prototype switches: bit 0 winding, bit 1 whole walls.
++fn proto(bit: u32) -> bool {
++    static P: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    P.get_or_init(|| std::env::var("PROTO").map_or(0, |v| v.parse().unwrap())) >> bit & 1 == 1
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;

@@ -1,0 +1,133 @@
+diff -ru review5/engine/lod01.rs review6/engine/lod01.rs
+--- review5/engine/lod01.rs	2026-12-22 03:47:07
++++ review6/engine/lod01.rs	2026-12-22 03:57:29
+@@ -305,6 +305,13 @@
+     /// is no room: the page then stays on the shipping path.
+     fn new(d: &DeviceRef, id: usize, s: &Source, store: &gpu::Store) -> Option<Self> {
+         let first = store.groups(s.groups.len())?;
++        let page = Self::at(d, id, s, store, first);
++        if page.is_none() {
++            store.ungroup(first, s.groups.len());
++        }
++        page
++    }
++    fn at(d: &DeviceRef, id: usize, s: &Source, store: &gpu::Store, first: u32) -> Option<Self> {
+         let facade = id != 0;
+         let mut map: HashMap<[u8; 40], u32, BuildHasherDefault<Mix>> = HashMap::default();
+         let mut bytes = Vec::<u8>::new();
+@@ -365,6 +372,7 @@
+         let late: f32 = std::env::var("LOD_EARLY").map_or(0., |v| v.parse().unwrap());
+         let groups = s.groups.iter().map(|g| Group { start: g.start.max(late), ..*g }).collect();
+         let v = filled(&bytes)?;
++        // Last, so that nothing has to be given back after it.
+         Some(Self { id, base: store.put(&ix)?, slot: first, v, m, groups, facade, clusters, dry, ix })
+     }
+ }
+diff -ru review5/engine/lod01_gpu.rs review6/engine/lod01_gpu.rs
+--- review5/engine/lod01_gpu.rs	2026-12-22 03:47:07
++++ review6/engine/lod01_gpu.rs	2026-12-22 03:57:29
+@@ -39,6 +39,9 @@
+     }
+     /// First of `n` numbers in a row, from the first run that has them.
+     pub fn take(&self, n: u64) -> Option<u64> {
++        if n == 0 {
++            return Some(0); // a page may have lost everything
++        }
+         let mut runs = self.0.lock().unwrap();
+         let k = runs.iter().position(|r| r[1] - r[0] >= n)?;
+         let first = runs[k][0];
+@@ -84,8 +87,11 @@
+     /// Takes back what a page had. The caller has waited for all frames.
+     pub fn free(&self, p: &Page) {
+         self.room.give(p.base.into(), p.ix.len() as u64);
+-        self.group.give(p.slot.into(), p.groups.len() as u64);
++        self.ungroup(p.slot, p.groups.len());
+     }
++    pub fn ungroup(&self, first: u32, n: usize) {
++        self.group.give(first.into(), n as u64);
++    }
+     /// Overwrites one triangle with nothing. Between frames only.
+     pub fn erase(&self, triangle: u32) {
+         assert!((u64::from(triangle) + 1) * 12 <= self.source.length());
+@@ -288,4 +294,6 @@
+     r.give(a[3], 30);
+     for k in [9, 0, 8, 1, 7, 2, 6] { r.give(a[k], 10); }
+     assert_eq!(*r.0.lock().unwrap(), vec![[1, 101]]);
++    r.take(100);
++    assert_eq!((r.take(1), r.take(0)), (None, Some(0)));
+ }
+diff -ru review5/engine/lod01_live.rs review6/engine/lod01_live.rs
+--- review5/engine/lod01_live.rs	2026-12-22 03:47:07
++++ review6/engine/lod01_live.rs	2026-12-22 03:57:29
+@@ -16,7 +16,9 @@
+     assert_eq!(unsafe { pthread_set_qos_class_self_np(class, 0) }, 0);
+ }
+ struct Done {
+-    page: Send1<Page>,
++    id: usize,
++    /// None when there was no room: the page stays as it ships.
++    page: Option<Send1<Page>>,
+     /// Seconds since the start, and seconds spent on this page.
+     at: f64,
+     hierarchy: f64,
+@@ -59,10 +61,9 @@
+                     let now = Instant::now();
+                     let s = Source::build(&raw, &ground, threads);
+                     let hierarchy = now.elapsed().as_secs_f64();
+-                    // Without room the page stays as it ships.
+-                    let Some(page) = Page::new(&d.0, raw.id, &s, &store).map(Send1) else { continue };
++                    let page = Page::new(&d.0, raw.id, &s, &store).map(Send1);
+                     let upload = now.elapsed().as_secs_f64() - hierarchy;
+-                    if tx.send(Done { page, at: start.elapsed().as_secs_f64(), hierarchy, upload }).is_err() { break }
++                    if tx.send(Done { id: raw.id, page, at: start.elapsed().as_secs_f64(), hierarchy, upload }).is_err() { break }
+                 }
+             });
+         }
+@@ -71,14 +72,20 @@
+     /// Between frames: put at most one finished page on the screen. Returns
+     /// its number and the milliseconds this took.
+     pub fn poll(&mut self) -> Option<(usize, f64, Done1)> {
+-        let d = self.rx.try_recv().ok()?;
++        let d = match self.rx.try_recv() {
++            Ok(d) => d,
++            Err(mpsc::TryRecvError::Empty) => return None,
++            Err(_) => { assert_eq!(self.left, 0, "a builder died"); return None }
++        };
+         let now = Instant::now();
+         self.left -= 1;
+-        let (id, tris) = (d.page.0.id, d.page.0.ix.len() / 3);
++        let id = d.id;
++        let Some(Send1(page)) = d.page else { eprintln!("no room for page {id}"); return None };
++        let tris = page.ix.len() / 3;
+         STATE.with(|s| {
+             let s = s.borrow();
+-            s.gpu.as_ref().unwrap().publish(&d.page.0);
+-            s.lod.as_ref().unwrap().pages.borrow_mut().push(Rc::new(d.page.0));
++            s.gpu.as_ref().unwrap().publish(&page);
++            s.lod.as_ref().unwrap().pages.borrow_mut().push(Rc::new(page));
+         });
+         Some((id, now.elapsed().as_secs_f64() * 1e3, Done1 { at: d.at, hierarchy: d.hierarchy, upload: d.upload, tris }))
+     }
+diff -ru review5/engine/lod01_runs.rs review6/engine/lod01_runs.rs
+--- review5/engine/lod01_runs.rs	2026-12-22 03:47:07
++++ review6/engine/lod01_runs.rs	2026-12-22 03:57:29
+@@ -550,7 +550,8 @@
+     }
+ }
+ /// The whole Nora route without a cut, 60 frames per second of flight, in
+-/// every condition. All arms draw every frame, in alternating order.
++/// every condition. All arms draw every frame. Every arm comes equally often in
++/// every place.
+ #[test]
+ #[ignore = "Arc07 Metal offline whole flight"]
+ fn lod01_tour() {
+@@ -571,7 +572,8 @@
+             set(Mode::Today);
+             lab.frame(&mut s, &v, false);
+             for k in 0..arms.len() {
+-                let a = if f / step % 2 == 0 { k } else { arms.len() - 1 - k };
++                let (n, turn) = (arms.len(), f / step);
++                let a = (if turn / n % 2 == 0 { k } else { n - 1 - k } + turn) % n;
+                 let tolerance = arms[a].ready();
+                 let (cpu, gpu, _) = lab.frame(&mut s, &v, false);
+                 let [m, r] = tally(s.lod01_mirrored());

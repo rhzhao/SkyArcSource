@@ -1,0 +1,85 @@
+--- scene.rs	2026-12-21 15:32:45
++++ /Volumes/SkyArcStorage/Diagnostics/LOD/02/main/engine/graphics/src/apple/scene.rs	2026-12-22 03:00:59
+@@ -228,7 +228,7 @@
+ pub(super) struct Targets {
+     pub(super) gp219: Option<super::gp219::Targets>,
+     image: Texture,
+-    depth: Texture,
++    pub(super) depth: Texture,
+     mirror: Texture,
+     mirror_depth: Texture,
+     cloud: Texture,
+@@ -288,6 +288,8 @@
+         z.set_texture(Some(t));
+         z.set_clear_depth(if color.is_some() { 0. } else { 1. });
+         z.set_load_action(MTLLoadAction::Clear);
++        #[cfg(all(test,target_os="macos"))]
++        let color = color.filter(|_| !super::lod01::KEEP_DEPTH.load(std::sync::atomic::Ordering::Relaxed));
+         z.set_store_action(if color.is_some() {
+             MTLStoreAction::DontCare
+         } else {
+@@ -544,6 +546,8 @@
+             #[cfg(not(all(test,target_os="macos")))]
+             b.add(&city, false)
+         }
++        #[cfg(all(test,target_os="macos"))]
++        super::lod01::dump(0,&city);
+         let mut gp219_world = [0; 5];
+         if super::gp219::active() {
+             gp219_world[0] = super::gp219::crc(&city.lights);
+@@ -1449,11 +1453,11 @@
+             let lod01 = !map && super::lod01::draw(d,e,true,&Mat4::from_cols_array(&rev.vp),
+                 Vec3::new(absolute.x,-absolute.y,absolute.z),mirror_size(t.size),
+                 |c,r|visible(&sides,&Tile{center:c,radius:r,reach:f32::INFINITY,id:0,far:0..0}),
+-                |facade,dry|&**match (facade,dry) {(true,true)=>&pipes.facade,(true,false)=>&pipes.facade_mirror,
+-                    (false,true)=>&pipes.town,(false,false)=>&pipes.mirror_land});
++                |facade,dry|if super::lod01::morphing() {&*pipes.lod01[usize::from(!facade)*2+usize::from(!dry)]} else {&**match (facade,dry) {(true,true)=>&pipes.facade,(true,false)=>&pipes.facade_mirror,
++                    (false,true)=>&pipes.town,(false,false)=>&pipes.mirror_land}});
+             #[cfg(not(all(test,target_os="macos")))]
+             let lod01 = false;
+-            for m in self.city.iter().filter(|_|!lod01) {
++            for (_page,m) in self.city.iter().enumerate().filter(|_x|{#[cfg(all(test,target_os="macos"))] {!lod01 || !super::lod01::ready(_x.0)} #[cfg(not(all(test,target_os="macos")))] {!lod01}}) {
+                 let (opaque, clipped) = if m.facade {
+                     (&pipes.facade, &pipes.facade_mirror)
+                 } else {
+@@ -1861,10 +1865,10 @@
+             #[cfg(all(test,target_os="macos"))]
+             let lod01 = !map && super::lod01::draw(d,e,false,&v.vp,absolute,t.size,
+                 |c,r|visible(&clip,&Tile{center:c,radius:r,reach:f32::INFINITY,id:0,far:0..0}),
+-                |facade,_|if facade {&*pipes.facade} else {&**town});
++                |facade,_|if super::lod01::morphing() {&*pipes.lod01[usize::from(!facade)*2]} else if facade {&*pipes.facade} else {&**town});
+             #[cfg(not(all(test,target_os="macos")))]
+             let lod01 = false;
+-            for m in self.city.iter().filter(|_|!lod01) {
++            for (_page,m) in self.city.iter().enumerate().filter(|_x|{#[cfg(all(test,target_os="macos"))] {!lod01 || !super::lod01::ready(_x.0)} #[cfg(not(all(test,target_os="macos")))] {!lod01}}) {
+                 e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
+                 subset(m, e, &m.scenery, |t| {
+                     let pass = visible(&clip, t) && range(t, detail);
+--- pipeline.rs	2026-12-21 02:07:05
++++ /Volumes/SkyArcStorage/Diagnostics/LOD/02/main/engine/graphics/src/apple/pipeline.rs	2026-12-22 02:33:04
+@@ -164,6 +164,9 @@
+     pub traffic: Pipe,
+     pub headlights: Pipe,
+     pub post: Pipe,
++    /// facade, facade_mirror, town, mirror_land with gradual shape changes.
++    #[cfg(all(test, target_os = "macos"))]
++    pub lod01: [Pipe; 4],
+ }
+ impl Programs {
+     pub fn new(d: &DeviceRef, rt: bool) -> Result<Self, String> {
+@@ -290,7 +293,15 @@
+             d.new_library_with_source(include_str!(concat!(env!("OUT_DIR"), "/post.metal")), &opt)?;
+         let pipe = |vs, fs| make(d, &shader, vs, fs, false);
+         let alpha = |vs, fs| make(d, &shader, vs, fs, true);
++        #[cfg(all(test, target_os = "macos"))]
++        let lod01 = {
++            let l = d.new_library_with_source(&super::lod01::morph_source(src), &opt)?;
++            [make(d, &l, "facade_vs", "facade_fs", false)?, make(d, &l, "facade_vs", "facade_clip_fs", false)?,
++             make(d, &l, "settlement_vs", "land_fs", false)?, make(d, &l, "settlement_vs", "mirror_land_fs", false)?]
++        };
+         let mut result = Self {
++            #[cfg(all(test, target_os = "macos"))]
++            lod01,
+             gp219: None,
+             air: pipe("air_vs", "air_fs")?,
+             skin: pipe("air_vs", "skin_fs")?,

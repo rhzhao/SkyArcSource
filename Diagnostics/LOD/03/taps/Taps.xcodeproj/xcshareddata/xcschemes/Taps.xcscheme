@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Scheme version="1.7"><BuildAction><BuildActionEntries><BuildActionEntry buildForTesting="YES"><BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="C1" BuildableName="Taps.xctest" BlueprintName="Taps" ReferencedContainer="container:Taps.xcodeproj"/></BuildActionEntry></BuildActionEntries></BuildAction>
+<TestAction buildConfiguration="Release"><Testables><TestableReference skipped="NO"><BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="C1" BuildableName="Taps.xctest" BlueprintName="Taps" ReferencedContainer="container:Taps.xcodeproj"/></TestableReference></Testables></TestAction></Scheme>

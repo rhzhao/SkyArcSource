@@ -1,0 +1,515 @@
+--- a/sky-lod/src/simplify.rs
++++ b/sky-lod/src/simplify.rs
+@@ -14,7 +14,11 @@
+ //! - corners shared with a neighbouring group are locked, which keeps
+ //!   neighbouring groups sealed at any mix of levels
+ //! - a small part may vanish early only when a larger surface lies directly
+-//!   behind it. A wall built from loose strips must not turn into a hole.
++//!   behind it. A wall built from loose strips must not turn into a hole
++//! - shadow rays keep hitting the source model. A face may not end up so far
++//!   behind its own source that it loses the sun
++//! - flattening a small part costs the outline it loses, not only the short
++//!   way its surface moved
+ use crate::appearance::Tree;
+ use crate::vec::{on_segment, on_triangle, V3};
+ use std::cmp::Ordering;
+@@ -45,7 +49,8 @@
+         let d = (0..3)
+             .map(|i| (self.rgb[i].max(0.).sqrt() - o.rgb[i].max(0.).sqrt()).abs())
+             .fold(0f32, f32::max) as f64;
+-        let material = if self.material != o.material { 0.5 } else { 0. };
++        // A pane shows the sky. No colour baked into a dull wall replaces that.
++        let material = if self.gloss != o.gloss { GLASS } else if self.material != o.material { 0.5 } else { 0. };
+         (d * 2.).max(material).clamp(0.05, 1.)
+     }
+ }
+@@ -68,6 +73,12 @@
+     /// Weight of wrong shading. A face of width w lit as if tilted by a
+     /// small angle counts like an outline that is off by w * angle * shade.
+     pub shade: f64,
++    /// Contrast of a false shadow. Rays keep hitting the source model, so a
++    /// face that ends up behind its own source loses the sun. 0 ignores it.
++    pub retreat: f64,
++    /// Price a small part by the outline it loses, as a share of what losing
++    /// all of it would cost. 0 ignores it.
++    pub outline: f64,
+     /// Remove whole small parts at once and fold their colour into the
+     /// surface behind them.
+     pub drop: bool,
+@@ -76,7 +87,7 @@
+ }
+ impl Default for Options {
+     fn default() -> Self {
+-        Self { bare: 3., turn: 0.2, shade: 0.5, drop: true, samples: 8 }
++        Self { bare: 3., turn: 0.2, shade: 0.5, retreat: 0.8, outline: 1., drop: true, samples: 8 }
+     }
+ }
+ 
+@@ -89,8 +100,37 @@
+     pub cells: bool,
+ }
+ 
++/// Contrast between a mirroring face and a dull one.
++const GLASS: f64 = 0.8;
+ /// How much sooner a tilt shows in a mirroring face than in a dull one.
+ const GLOSS: f64 = 50.;
++/// Shadow rays of the engine start this far along the ray, and this much
++/// above the surface (`town_sun`, `city_query`), metres.
++const BIAS: f64 = 0.58;
++const LIFT: f64 = 0.12;
++/// Sine and cosine of the sun's height and its strength, for every period
++/// with direct light (`period::look`: day, dusk). A new period belongs here.
++const SUNS: [(f64, f64, f64); 2] = [(0.772, 0.636, 1.), (0.146, 0.989, 0.24)];
++/// Shadow rays fade out at 3250 m, where a pixel is about this large. No
++/// tolerance beyond it needs to avoid a false shadow.
++const FADE: f64 = 2.1;
++/// Directions from which small parts are judged, (sin, cos) of the height
++/// above the horizon and how many around. Mostly low, as in flight.
++const LOOKS: [(f64, f64, usize); 2] = [(0.208, 0.978, 8), (0.574, 0.819, 4)];
++const VIEWS: usize = 12;
++/// Area seen from every direction, once for each side.
++type Seen = [[f64; 2]; VIEWS];
++
++/// Outline of a small part.
++struct Small {
++    list: Vec<u32>,
++    /// When the group was opened, summed over all directions.
++    open: f64,
++    now: Seen,
++    /// Price of losing all of it.
++    whole: f64,
++}
++
+ /// Marks a step that removes all of part `a`.
+ const WHOLE: u32 = u32::MAX;
+ #[derive(Clone, Copy, PartialEq)]
+@@ -123,10 +163,22 @@
+     spent: Vec<f64>,
+     /// Connected part of each corner and number of living triangles in it.
+     part: Vec<u32>,
+-    /// Facing of each triangle when the group was opened, unit length.
++    /// Facing of each triangle when the group was opened, unit length, then
++    /// of the triangles around the group.
+     facing: Vec<V3>,
+     count: usize,
+     faces: &'a [Face],
++    /// By part: 1 when its triangles are wound outwards, -1 inwards, 0 for a
++    /// flat sheet, which has two outsides.
++    side: Vec<f64>,
++    /// Triangles of small parts that something else covers.
++    hidden: Vec<bool>,
++    /// By part: contrast to what covers one of its sides.
++    cover: Vec<f64>,
++    /// By part: index into `small`, or u32::MAX.
++    slot: Vec<u32>,
++    small: Vec<Small>,
++    looks: [V3; VIEWS],
+     /// Everything nearby as it stood when the group was opened, own
+     /// triangles first, then terrain and neighbouring groups.
+     scene: Tree,
+@@ -222,6 +274,10 @@
+                         (on_triangle(m, x, y, z) - m).len()
+                     });
+                     far = far.max(d.fold(f64::INFINITY, f64::min));
++                }
++                // Skipped only where its size alone rules out a higher price.
++                if !self.hidden[t as usize] && (new.len() * 0.5).sqrt() * self.o.retreat > far.max(e_cross) {
++                    e_cross = e_cross.max(self.retreat(a, next, new));
+                 }
+             }
+         }
+@@ -261,7 +317,117 @@
+             }
+         }
+         e = e.max(line).max(shade * self.o.shade).max(e_cross);
++        e = e.max(self.fading(a, b, e));
+         Some(self.spent[a as usize] + e)
++    }
++    /// Signed distance along unit `n` from `q` to the present surface around
++    /// `a`. `same`: only to triangles that face the same way.
++    fn gap(&self, a: u32, q: V3, n: V3, same: bool) -> Option<f64> {
++        let mut from: Option<f64> = None;
++        for t in self.live(a) {
++            let [p, r, s] = self.tris[t as usize].v.map(|i| self.p[i as usize]);
++            let (e, f) = (r - p, s - p);
++            let m = e.cross(f);
++            let det = m.dot(n);
++            if det.abs() < 1e-12 || (same && det < 0.3 * m.len()) {
++                continue;
++            }
++            let h = (p - q).dot(m) / det;
++            let c = q + n * h - p;
++            let (u, v) = (c.cross(f).dot(m) / m.len2(), e.cross(c).dot(m) / m.len2());
++            if u >= -1e-6 && v >= -1e-6 && u + v <= 1. + 1e-6 && from.is_none_or(|k| h.abs() < k.abs()) {
++                from = Some(h);
++            }
++        }
++        from
++    }
++    /// Does another part lie against the outside of this triangle, like the
++    /// wall behind a cornice? Then nobody sees it and no sun reaches it.
++    /// Returns how much the two differ in colour.
++    fn covered(&self, t: u32) -> Option<f64> {
++        let tri = self.tris[t as usize];
++        let id = self.part[tri.v[0] as usize];
++        let n = self.facing[t as usize] * self.side[id as usize];
++        if n.len2() < 0.5 {
++            return None;
++        }
++        let [x, y, z] = tri.v.map(|i| self.p[i as usize]);
++        let q = (x + y + z) * (1. / 3.);
++        let along = |i: u32| self.facing[i as usize].dot(n);
++        let other = |i: u32| self.tris.get(i as usize).is_none_or(|t| self.part[t.v[0] as usize] != id);
++        // Something touches it, or it lies inside something: then the next
++        // surface behind it looks the other way. A thin wall shows its near
++        // side first.
++        let touch = self.scene.hit_if(q, n, 0.05, &|i| other(i) && along(i) < -0.7);
++        let inside = || self.scene.hit_if(q, -n, 0.4, &|i| other(i) && along(i).abs() > 0.7).filter(|h| along(h.1) < 0.);
++        let (_, i) = touch.or_else(inside)?;
++        let face = |t: Tri| self.faces[t.face as usize];
++        Some(self.tris.get(i as usize).map_or(1., |o| face(*o).contrast(&face(tri))))
++    }
++    /// A face behind the surface it replaces lies in the shadow of that
++    /// surface, because shadow rays still see the source. Returns the size
++    /// of the false shadow times its contrast, for the worst compass
++    /// direction of every sun height.
++    fn retreat(&self, a: u32, next: Tri, normal: V3) -> f64 {
++        let l = normal.len();
++        let [x, y, z] = next.v.map(|i| self.p[i as usize]);
++        let n = normal * (1. / l);
++        let id = self.part[a as usize] as usize;
++        let mut worst = 0f64;
++        for q in [(x + y + z) * (1. / 3.), (x + y) * 0.5, (y + z) * 0.5, (z + x) * 0.5] {
++            let Some(h) = self.gap(a, q, n, true) else { continue };
++            for side in [1., -1.] {
++                if h * side < 0.01 || self.side[id] * side < 0. {
++                    continue;
++                }
++                let up = n.1 * side;
++                // The source shades this point while the sun stands lower
++                // over the face than `reach`, as a cosine.
++                let reach = (h * side - LIFT * up) / BIAS;
++                for (sin, cos, light) in SUNS {
++                    let flat = cos * (1. - up * up).max(0.).sqrt();
++                    if reach > sin * up - flat {
++                        worst = worst.max(reach.min(sin * up + flat) * light);
++                    }
++                }
++            }
++        }
++        ((l * 0.5).sqrt() * worst * self.o.retreat).min(FADE)
++    }
++    fn seen(&self, id: u32, t: Tri, sign: f64, into: &mut Seen) {
++        if self.hidden[id as usize] {
++            return;
++        }
++        let n = self.normal(t) * 0.5;
++        for (s, d) in into.iter_mut().zip(&self.looks) {
++            let k = n.dot(*d);
++            s[usize::from(k < 0.)] += sign * k.abs();
++        }
++    }
++    /// The larger side is the outline of a closed body and of a sheet alike.
++    fn total(s: &Seen) -> f64 {
++        s.iter().map(|s| s[0].max(s[1])).sum()
++    }
++    /// Flattening a lath hardly moves its surface, yet seen from the side
++    /// most of it is gone. A row of them then turns into gaps.
++    /// Returns 0 when it cannot exceed `floor`.
++    fn fading(&self, a: u32, b: u32, floor: f64) -> f64 {
++        let Some(k) = self.small.get(self.slot[self.part[a as usize] as usize] as usize) else { return 0. };
++        if k.whole * self.o.outline <= floor {
++            return 0.;
++        }
++        let mut now = k.now;
++        for t in self.live(a) {
++            let tri = self.tris[t as usize];
++            self.seen(t, tri, -1., &mut now);
++            if !tri.v.contains(&b) {
++                self.seen(t, Tri { v: tri.v.map(|v| if v == a { b } else { v }), ..tri }, 1., &mut now);
++            }
++        }
++        let share = (1. - Self::total(&now) / k.open).clamp(0., 1.);
++        // Up to a quarter is an outline that moved. From one half on the
++        // part is vanishing.
++        k.whole * share * ((share - 0.25) * 4.).clamp(0., 1.) * self.o.outline
+     }
+     /// Moving a face through something that lies close to it swaps what is
+     /// visible: a pane sinks into its wall, terrain comes up through paving.
+@@ -284,23 +450,7 @@
+         for w in &SPOTS[..if area > 1. { 7 } else { 4 }] {
+             let q = x * w[0] + y * w[1] + z * w[2];
+             // Where was the old surface along the normal?
+-            let mut from: Option<f64> = None;
+-            for t in self.live(a) {
+-                let [p, r, s] = self.tris[t as usize].v.map(|i| self.p[i as usize]);
+-                let (e, f) = (r - p, s - p);
+-                let m = e.cross(f);
+-                let det = m.dot(n);
+-                if det.abs() < 1e-12 {
+-                    continue;
+-                }
+-                let h = (p - q).dot(m) / det;
+-                let c = q + n * h - p;
+-                let (u, v) = (c.cross(f).dot(m) / m.len2(), e.cross(c).dot(m) / m.len2());
+-                if u >= -1e-6 && v >= -1e-6 && u + v <= 1. + 1e-6 && from.is_none_or(|k| h.abs() < k.abs()) {
+-                    from = Some(h);
+-                }
+-            }
+-            let Some(h) = from.filter(|h| h.abs() > 2e-4) else { continue };
++            let Some(h) = self.gap(a, q, n, false).filter(|h| h.abs() > 2e-4) else { continue };
+             let take = |i: u32| match self.tris.get(i as usize) {
+                 Some(t) => self.alive[i as usize] && self.part[t.v[0] as usize] != id,
+                 None => true,
+@@ -394,11 +544,17 @@
+         // An open panel shows one side, a closed box about half its skin.
+         let width = (area / long.max(1e-9)).min(long);
+         let host = self.host(&live, id, (lo + hi) * 0.5, width.max(0.05) * 2.);
+-        let k = match host {
+-            Some(h) => self.faces[face as usize].contrast(&self.faces[self.tris[h as usize].face as usize]).max(0.25),
+-            None => self.o.bare,
+-        };
++        let host = host.map(|h| self.faces[face as usize].contrast(&self.faces[self.tris[h as usize].face as usize]));
++        // What presses against it from the side shows as well.
++        let k = host.map_or(self.o.bare, |k| k.max(0.25)).max(self.cover[id as usize]);
+         Some(spent + width * k)
++    }
++    fn outline_of(&self, list: &[u32]) -> Seen {
++        let mut s = Seen::default();
++        for &t in list.iter().filter(|&&t| self.alive[t as usize]) {
++            self.seen(t, self.tris[t as usize], 1., &mut s);
++        }
++        s
+     }
+     fn collapse(&mut self, a: u32, b: u32, cost: f64) {
+         let list = std::mem::take(&mut self.fan[a as usize]);
+@@ -438,6 +594,10 @@
+         fan.retain(|&t| self.alive[t as usize]);
+         self.fan[b as usize] = fan;
+         self.spent[b as usize] = self.spent[b as usize].max(cost);
++        let k = self.slot[self.part[b as usize] as usize] as usize;
++        if k < self.small.len() {
++            self.small[k].now = self.outline_of(&self.small[k].list);
++        }
+     }
+ }
+ 
+@@ -503,19 +663,50 @@
+         }
+     }
+     let part = parts(ids.len(), &local);
+-    let facing = local
+-        .iter()
+-        .map(|t| {
+-            let [a, b, c] = t.v.map(|i| p[i as usize]);
++    // Which way do the parts face? Volume against their own middle.
++    let mut middle = vec![(V3::default(), 0.); ids.len()];
++    let corners = |t: &Tri| t.v.map(|i| p[i as usize]);
++    for t in &local {
++        let m = &mut middle[part[t.v[0] as usize] as usize];
++        let [a, b, c] = corners(t);
++        *m = (m.0 + a + b + c, m.1 + 3.);
++    }
++    let mut volume = vec![(0f64, 0f64); ids.len()];
++    for t in &local {
++        let id = part[t.v[0] as usize] as usize;
++        let [a, b, c] = corners(t);
++        let n = (b - a).cross(c - a);
++        volume[id].0 += (a - middle[id].0 * (1. / middle[id].1)).dot(n) / 6.;
++        volume[id].1 += n.len() * 0.5;
++    }
++    let side = volume.iter().map(|&(v, a)| if v.abs() < 1e-3 * a.powf(1.5) { 0. } else { v.signum() }).collect();
++    let mut looks = [V3::default(); VIEWS];
++    let around = LOOKS.iter().flat_map(|&(s, c, n)| {
++        (0..n).map(move |i| {
++            let a = (i as f64 + 0.5) / n as f64 * std::f64::consts::TAU;
++            V3(c * a.cos(), s, c * a.sin())
++        })
++    });
++    looks.iter_mut().zip(around).for_each(|(l, d)| *l = d);
++    let near: Vec<[V3; 3]> = others.iter().map(|t| t.map(|p| p - origin)).collect();
++    let facing = (local.iter().map(|t| t.v.map(|i| p[i as usize])))
++        .chain(near.iter().copied())
++        .map(|[a, b, c]| {
+             let n = (b - a).cross(c - a);
+             n * (1. / n.len().max(1e-30))
+         })
+         .collect();
+-    let near: Vec<[V3; 3]> = others.iter().map(|t| t.map(|p| p - origin)).collect();
+     let scene = Tree::new(&local, &|i| p[i as usize], &near);
++    let local_count = local.len();
+     let mut w = Work {
+         scene,
+         facing,
++        side,
++        hidden: vec![false; local_count],
++        cover: vec![0.; ids.len()],
++        slot: vec![u32::MAX; ids.len()],
++        small: vec![],
++        looks,
+         spent: vec![0.; ids.len()],
+         locked: lock,
+         tris: local,
+@@ -528,6 +719,30 @@
+         o,
+     };
+     let mut heap = BinaryHeap::new();
++    // Loose parts of at most 64 triangles, by part id.
++    let mut crowd: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
++    if o.drop {
++        for (i, t) in w.tris.iter().enumerate().filter(|(i, _)| w.alive[*i]) {
++            crowd.entry(w.part[t.v[0] as usize]).or_default().push(i as u32);
++        }
++        crowd.retain(|_, l| l.len() <= 64);
++        for (&id, list) in &crowd {
++            if w.o.outline > 0. {
++                for &t in list {
++                    let k = w.covered(t);
++                    w.hidden[t as usize] = k.is_some();
++                    w.cover[id as usize] = w.cover[id as usize].max(k.unwrap_or(0.));
++                }
++            }
++            let Some(cost) = w.drop_cost(id, list) else { continue };
++            heap.push(Step { cost, a: id, b: WHOLE });
++            if w.o.outline > 0. {
++                let now = w.outline_of(list);
++                w.slot[id as usize] = w.small.len() as u32;
++                w.small.push(Small { list: list.clone(), open: Work::total(&now).max(1e-12), now, whole: cost });
++            }
++        }
++    }
+     let push = |heap: &mut BinaryHeap<Step>, w: &Work, a: u32, b: u32| {
+         if let Some(cost) = w.cost(a, b) {
+             heap.push(Step { cost, a, b });
+@@ -537,19 +752,6 @@
+         for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+             push(&mut heap, &w, t.v[a], t.v[b]);
+             push(&mut heap, &w, t.v[b], t.v[a]);
+-        }
+-    }
+-    // Loose parts of at most 64 triangles, by part id.
+-    let mut crowd: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
+-    if o.drop {
+-        for (i, t) in w.tris.iter().enumerate().filter(|(i, _)| w.alive[*i]) {
+-            crowd.entry(w.part[t.v[0] as usize]).or_default().push(i as u32);
+-        }
+-        crowd.retain(|_, l| l.len() <= 64);
+-        for (&id, list) in &crowd {
+-            if let Some(cost) = w.drop_cost(id, list) {
+-                heap.push(Step { cost, a: id, b: WHOLE });
+-            }
+         }
+     }
+     let mut error = 0f64;
+@@ -892,4 +1094,110 @@
+         assert!(r.tris.len() <= 400 && !r.tris.is_empty());
+         assert!(r.error > 0.1 && r.error < 20.);
+     }
+-}
++
++    /// Walls along a line in plan, 10 m high, without top and bottom.
++    fn walls(plan: &[(f64, f64)]) -> Soup {
++        let mut s = soup();
++        for (i, a) in plan.iter().enumerate() {
++            let b = plan[(i + 1) % plan.len()];
++            s.quad([V3(a.0, 0., a.1), V3(b.0, 0., b.1), V3(b.0, 10., b.1), V3(a.0, 10., a.1)], 0);
++        }
++        s
++    }
++    /// A chord across a bulge runs behind the source, which then takes its
++    /// sun. A chord across a hollow runs in front and stays lit.
++    #[test]
++    fn a_bulge_holds_longer_than_a_hollow() {
++        let drum = |bulge: f64| {
++            let arc = (0..=10).map(|i| {
++                let a = (i as f64 / 5. - 1.) * 0.35;
++                (30. * a.sin(), bulge * 30. * (a.cos() - 0.35f64.cos()))
++            });
++            walls(&arc.chain([(10.3, -20.), (-10.3, -20.)]).collect::<Vec<_>>())
++        };
++        let price = |s: &Soup, retreat: f64| {
++            reduce(&s.t, &|i| s.p[i as usize], &|_| false, &[paint(0)], 10, &[], Options { retreat, ..Options::default() }).error
++        };
++        let (out, hollow) = (drum(1.), drum(-1.));
++        assert!((price(&out, 0.) - price(&hollow, 0.)).abs() < 0.1, "alike by distance alone");
++        let now = Options::default().retreat;
++        assert!(price(&out, now) > 2. * price(&out, 0.), "{} {}", price(&out, now), price(&out, 0.));
++        assert!(price(&hollow, now) < 1.2 * price(&hollow, 0.), "{} {}", price(&hollow, now), price(&hollow, 0.));
++    }
++    /// Area of the faces of one kind towards `d`.
++    fn towards(s: &Soup, r: &Reduced, face: u32, d: V3) -> f64 {
++        let area = |t: &Tri| {
++            let [a, b, c] = t.v.map(|v| s.p[v as usize]);
++            (b - a).cross(c - a).dot(d) * 0.5
++        };
++        r.tris.iter().filter(|t| t.face == face).map(|t| area(t).max(0.)).sum()
++    }
++    /// A slat of an awning: long, as high as deep, open below, all by itself.
++    /// Two faces may stay as a slanted sheet, not as a flat one.
++    #[test]
++    fn a_free_slat_keeps_its_height() {
++        let mut s = soup();
++        s.block(V3(0., 3., 0.), V3(6., 0.21, 0.22), 0);
++        let p = &s.p;
++        s.t.retain(|t| t.v.iter().any(|&v| p[v as usize].1 > 3.));
++        assert_eq!(s.t.len(), 10);
++        let left = |outline: f64| {
++            let r = reduce(&s.t, &|i| s.p[i as usize], &|_| false, &[paint(0)], 2, &[], Options { outline, ..Options::default() });
++            let side = |z: f64| towards(&s, &r, 0, V3(0., 0.208, 0.978 * z));
++            (side(1.).max(side(-1.)), r.error)
++        };
++        let ((flat, cheap), (held, price)) = (left(0.), left(Options::default().outline));
++        // The whole slat shows 1.5 square metres from 12 degrees.
++        assert!(flat < 0.4 && cheap < 0.25, "{flat} {cheap}");
++        assert!(held > 1.4 && price > 1.5 * cheap, "{held} {price}");
++    }
++    /// A band just before a wall. Two faces may be too few to keep its front,
++    /// but then the price is the height that was lost. A wall as thin as a
++    /// gable is no reason to take that front for hidden.
++    #[test]
++    fn a_band_on_a_wall_does_not_lose_its_front_for_less_than_its_height() {
++        let faces = [paint(0), Face { rgb: [0.9; 3], ..paint(0) }];
++        for (thick, high, deep) in [3., 0.15].iter().flat_map(|&t| [(0.2, 0.1), (0.3, 0.2), (0.4, 0.2), (0.5, 0.1), (0.5, 0.2)].map(|(h, d)| (t, h, d))) {
++            let mut s = soup();
++            s.block(V3(0., 0., -thick), V3(20., 12., thick), 0);
++            let wall = s.t.len();
++            s.block(V3(4., 6., 0.02), V3(9., high, deep - 0.02), 1);
++            let left = |o: Options| {
++                let r = reduce(&s.t, &|i| s.p[i as usize], &|_| false, &faces, wall + 2, &[], o);
++                (towards(&s, &r, 1, V3(0., 0., 1.)) / (9. * high), r.error)
++            };
++            let (front, price) = left(Options::default());
++            assert!(front > 0.45 || price >= high, "wall {thick}, band {high} x {deep}: {front} at {price}");
++            if deep == 0.1 {
++                let (front, price) = left(Options { outline: 0., ..Options::default() });
++                assert!(front < 0.1 && price < 0.2, "distance alone is blind to this: {front} at {price}");
++            }
++        }
++    }
++    /// Behind the front of a trim on a gable lies a thin wall and then its far
++    /// side. That does not put the front inside a solid.
++    #[test]
++    fn a_trim_on_a_thin_wall_keeps_its_whole_front() {
++        for (high, deep) in [(0.2, 0.2), (0.3, 0.1), (0.4, 0.2), (0.5, 0.1), (0.5, 0.2)] {
++            let mut s = soup();
++            s.block(V3(0., 0., -0.15), V3(20., 12., 0.15), 0);
++            let wall = s.t.len();
++            s.block(V3(4., 6., -0.03), V3(9., high, deep + 0.03), 1);
++            let p = &s.p;
++            s.t.retain(|t| t.face == 0 || t.v.iter().any(|&v| p[v as usize].2 > 0.));
++            let r = run(&s, &[paint(0), Face { rgb: [0.9; 3], ..paint(0) }], wall + 2);
++            let front = towards(&s, &r, 1, V3(0., 0., 1.)) / (9. * high);
++            assert!(front > 0.99 && r.error < deep + 0.05, "{high} x {deep}: {front} at {}", r.error);
++        }
++    }
++    #[test]
++    fn a_pane_outlasts_a_dull_panel_of_the_same_colour() {
++        let price = |gloss: bool| {
++            let mut s = soup();
++            s.quad([V3(0., 0., 0.), V3(9., 0., 0.), V3(9., 9., 0.), V3(0., 9., 0.)], 0);
++            s.quad([V3(3., 3., 0.05), V3(5., 3., 0.05), V3(5., 4., 0.05), V3(3., 4., 0.05)], 1);
++            run(&s, &[paint(0), Face { gloss, ..paint(32) }], 2).error
++        };
++        assert!(price(true) > 1.5 * price(false), "{} {}", price(true), price(false));
++    }
++}

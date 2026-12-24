@@ -1,0 +1,680 @@
+//! LOD-01 laboratory hook. Test-only macOS copy, never part of a client.
+//! Loads the hierarchies built by `lodlab build`, picks clusters per view on
+//! the CPU and draws them with the engine's own, unchanged pipelines.
+use super::render::{buffer, shared};
+use crate::world::{
+    survey::{FacadeVertex, SurveyVertex},
+    Mesh, Vertex,
+};
+use glam::{Mat4, Vec3, Vec4};
+use metal::*;
+use sky_lod::{
+    city::{self, Ground},
+    dag::{self,parallel, Cluster, Eye, Group, Sphere},
+    footprint::Lens,
+    simplify::MOVED,
+    vec::V3,
+};
+use std::{cell::RefCell, collections::HashMap, hash::BuildHasherDefault, io::Write, rc::Rc};
+use std::sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc, Mutex};
+
+/// One page as the loader made it, kept for the builder.
+struct Raw {
+    id: usize,
+    v: Arc<Vec<Vertex>>,
+    i: Vec<u32>,
+}
+static KEEP: AtomicBool = AtomicBool::new(false);
+static RAW: Mutex<Vec<Arc<Raw>>> = Mutex::new(vec![]);
+
+/// Raw page: magic, counts, 44-byte vertices, u32 indices, tiles.
+pub(super) fn dump(page: usize, m: &Mesh) {
+    if KEEP.load(Relaxed) {
+        RAW.lock().unwrap().push(Arc::new(Raw { id: page, v: Arc::new(m.vertices.clone()), i: m.indices.clone() }));
+    }
+    let Some(dir) = std::env::var_os("LOD_DUMP") else { return };
+    let path = std::path::Path::new(&dir).join(format!("page{page:02}.bin"));
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+    f.write_all(b"SKYPAGE1").unwrap();
+    for n in [m.vertices.len(), m.indices.len(), m.scenery.len()] {
+        f.write_all(&(n as u32).to_le_bytes()).unwrap();
+    }
+    f.write_all(bytemuck::cast_slice(&m.vertices)).unwrap();
+    f.write_all(bytemuck::cast_slice(&m.indices)).unwrap();
+    for t in &m.scenery {
+        for v in [t.center.x, t.center.y, t.center.z, t.radius, t.reach] {
+            f.write_all(&v.to_le_bytes()).unwrap();
+        }
+        for v in [t.far.start, t.far.end] {
+            f.write_all(&v.to_le_bytes()).unwrap();
+        }
+    }
+}
+
+/// Unaligned bytes to values.
+fn collect<T: bytemuck::Pod>(b: &[u8]) -> Vec<T> {
+    b.chunks_exact(std::mem::size_of::<T>()).map(bytemuck::pod_read_unaligned).collect()
+}
+
+/// One page as stored on disk, before any GPU format.
+struct Source {
+    vertices: Arc<Vec<Vertex>>,
+    clusters: Vec<Cluster>,
+    /// Vertex ids, u32::MAX face = three source vertices.
+    tris: Vec<[u32; 4]>,
+    /// The same when fully changed into the coarser level.
+    next: Vec<[u32; 4]>,
+    spots: Vec<[f32; 3]>,
+    groups: Vec<Group>,
+    positions: Vec<[f32; 3]>,
+    sample: Vec<u32>,
+    /// Colours of the last faces in `sample`.
+    tints: Vec<[f32; 3]>,
+}
+impl Source {
+    /// First part that differs, bit for bit where it reaches the GPU.
+    fn differs(&self, o: &Self) -> Option<&'static str> {
+        let v = |s: &Self| bytemuck::cast_slice::<Vertex, u8>(&s.vertices).to_vec();
+        [
+            (v(self) == v(o), "vertices"),
+            (self.tris == o.tris, "triangles"),
+            (self.next == o.next, "changes"),
+            (self.clusters == o.clusters, "clusters"),
+            (self.groups == o.groups, "groups"),
+            (self.spots == o.spots, "spots"),
+            (self.tints == o.tints, "tints"),
+            (self.positions == o.positions, "positions"),
+            (self.sample == o.sample, "samples"),
+        ]
+        .into_iter()
+        .find_map(|(same, name)| (!same).then_some(name))
+    }
+    /// The same data without any file: straight from the loader's mesh.
+    fn build(raw: &Raw, ground: &Ground, threads: usize) -> Self {
+        let v: &[[f32; 11]] = bytemuck::cast_slice(&raw.v);
+        let height = |x: f32, z: f32| ground.height(x, z);
+        let around = |lo, hi, out: &mut Vec<[V3; 3]>| ground.near(lo, hi, out);
+        let n = city::input(v, &raw.i, Some(&height));
+        let page = dag::Page { positions: &n.positions, corners: &n.corners, face: &n.face, faces: &n.faces, around: Some(&around) };
+        let d = dag::build(&page, threads, Default::default());
+        let tri = |t: &sky_lod::simplify::Tri| {
+            let s = n.sample.get(t.face as usize).copied().unwrap_or(0);
+            if s & city::FIXED != 0 {
+                let k = (s & !city::FIXED) as usize * 3;
+                [raw.i[k], raw.i[k + 1], raw.i[k + 2], u32::MAX]
+            } else {
+                [t.v[0], t.v[1], t.v[2], t.face]
+            }
+        };
+        let mut sample = n.sample.clone();
+        sample.extend(d.base.iter().map(|&b| n.sample[b as usize]));
+        Self {
+            tris: d.tris.iter().map(tri).collect(),
+            next: d.next.iter().map(|t| [t.v[0], t.v[1], t.v[2], t.face]).collect(),
+            vertices: raw.v.clone(),
+            clusters: d.clusters,
+            spots: d.spots,
+            groups: d.groups,
+            tints: d.tints.iter().map(|t| t.rgb).collect(),
+            positions: n.positions,
+            sample,
+        }
+    }
+    fn load(id: usize) -> Self {
+        let root = std::path::PathBuf::from(std::env::var("LOD_DATA").expect("LOD_DATA"));
+        let raw = std::fs::read(root.join(format!("pages/page{id:02}.bin"))).unwrap();
+        assert_eq!(&raw[..8], b"SKYPAGE1");
+        let u = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let nv = u(&raw, 8) as usize;
+        let vertices = Arc::new(collect::<Vertex>(&raw[20..20 + nv * 44]));
+        let b = std::fs::read(root.join(format!("lod/page{id:02}.lod"))).unwrap();
+        assert_eq!(&b[..8], b"SKYLOD03");
+        let n: [usize; 9] = std::array::from_fn(|k| u(&b, 8 + 4 * k) as usize);
+        assert_eq!(n[5], id);
+        let f = |o: usize| f32::from_bits(u(&b, o));
+        let s = |o: usize| Sphere { c: [f(o), f(o + 4), f(o + 8)], r: f(o + 12) };
+        let clusters = (0..n[0])
+            .map(|k| {
+                let o = 44 + k * 72;
+                Cluster {
+                    bounds: s(o),
+                    own: s(o + 16),
+                    parent: s(o + 32),
+                    error: f(o + 48),
+                    parent_error: f(o + 52),
+                    first: u(&b, o + 56),
+                    count: u(&b, o + 60),
+                    level: u(&b, o + 64),
+                    up: u(&b, o + 68),
+                    down: u32::MAX,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let mut o = 44 + n[0] * 72;
+        let tris = collect(&b[o..o + n[1] * 16]);
+        o += n[1] * 16;
+        let next = collect(&b[o..o + n[1] * 16]);
+        o += n[1] * 16;
+        let groups = (0..n[7]).map(|k| { let o = o + k * 24; Group { sphere: s(o), error: f(o + 16), start: f(o + 20) } }).collect();
+        o += n[7] * 24;
+        let spots = collect(&b[o..o + n[8] * 12]);
+        o += n[8] * 12;
+        let positions = collect(&b[o..o + n[2] * 12]);
+        o += n[2] * 12;
+        let mut sample: Vec<u32> = collect(&b[o..o + n[3] * 4]);
+        o += n[3] * 4;
+        let extra: Vec<(u32, [f32; 3])> = collect::<[u32; 4]>(&b[o..o + n[6] * 16])
+            .into_iter()
+            .map(|t| (t[0], [t[1], t[2], t[3]].map(f32::from_bits)))
+            .collect();
+        assert_eq!(b.len(), o + n[6] * 16);
+        let tints = extra.iter().map(|t| t.1).collect();
+        sample.extend(extra.iter().map(|t| t.0));
+        Self { tints, vertices, clusters, tris, next, spots, groups, positions, sample }
+    }
+    fn rgb(&self, face: u32) -> [f32; 3] {
+        match (face as usize).checked_sub(self.sample.len() - self.tints.len()) {
+            Some(c) => self.tints[c],
+            None => self.vertices[self.sample[face as usize] as usize].paint[..3].try_into().unwrap(),
+        }
+    }
+    /// Colour a face takes on, packed for [`Morph`]. 0 when it keeps its own.
+    fn goal(&self, from: u32, to: u32) -> u32 {
+        let (a, b) = (self.rgb(from), self.rgb(to));
+        if from == to || a == b {
+            return 0;
+        }
+        let q = b.map(|c| ((c.max(0.).sqrt() * 64.).round() as u32).min(127));
+        q[0] | q[1] << 7 | q[2] << 14 | 1 << 21
+    }
+    fn corners(&self, t: &[u32; 4]) -> [Vertex; 3] {
+        [0, 1, 2].map(|k| {
+            if t[3] == u32::MAX {
+                self.vertices[t[k] as usize]
+            } else {
+                let mut v = self.vertices[self.sample[t[3] as usize] as usize];
+                if let Some(c) = (t[3] as usize).checked_sub(self.sample.len() - self.tints.len()) {
+                    v.paint[..3].copy_from_slice(&self.tints[c]);
+                }
+                Vertex { p: self.positions[t[k] as usize], ..v }
+            }
+        })
+    }
+}
+
+/// Where a vertex goes while its group changes. 12 bytes beside the vertex.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, bytemuck::Pod, bytemuck::Zeroable, Default)]
+struct Morph {
+    /// Half floats, metres.
+    step: [u16; 3],
+    /// Slot in the table of groups, 0 for one that never changes.
+    group: u16,
+    /// Three times 7 bits of display colour in 1/64, bit 21 = used.
+    tint: u32,
+}
+/// Nearest half float. Below 6e-5 it becomes zero.
+fn half(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = (b >> 16 & 0x8000) as u16;
+    let e = (b >> 23 & 255) as i32 - 112;
+    if e <= 0 {
+        return sign;
+    }
+    let m = (b & 0x7f_ffff) + 0x1000;
+    let v = ((e as u32) << 10) + (m >> 13);
+    sign | v.min(0x7bff) as u16
+}
+/// The engine's own vertex functions for the city, reading [`Morph`] first.
+/// Everything after that, and every fragment function, is the shipping text.
+pub(super) fn morph_source(src: &str) -> String {
+    let mut s = src.to_string();
+    let mut change = |from: &str, to: &str| {
+        assert_eq!(s.matches(from).count(), 1, "{from}");
+        s = s.replacen(from, to, 1);
+    };
+    change("struct MeshIn {", "struct LodMorph { metal::packed_half3 step; ushort group; uint tint; };\nstruct MeshIn {");
+    for name in ["facade_vs", "settlement_vs"] {
+        let head = format!("vertex {name}Output {name}(\n");
+        let at = src.find(&head).expect(name);
+        let end = at + src[at..].find("\n}\n").unwrap();
+        let old = &src[at..end];
+        let line = old.lines().find(|l| l.trim_start().starts_with("MeshIn ") && l.contains("unpack_survey(")).expect("vertex");
+        let var = line.trim_start().trim_start_matches("MeshIn ").split(' ').next().unwrap();
+        let new = old
+            .replacen("[[stage_in]]\n", "[[stage_in]]\n, uint lod_id [[vertex_id]]\n, device const LodMorph* lod_morph [[buffer(28)]]\n, device const float* lod_amount [[buffer(29)]]\n", 1)
+            .replacen(line, &format!("{line}
+    LodMorph lod_m = lod_morph[lod_id];
+    float lod_t = lod_amount[lod_m.group];
+    {var}.p += metal::float3(lod_m.step) * lod_t;
+    if (lod_m.tint != 0u) {{
+        metal::float3 lod_b = metal::float3(metal::uint3(lod_m.tint, lod_m.tint >> 7, lod_m.tint >> 14) & 127u) / 64.;
+        metal::float3 lod_c = metal::mix(metal::sqrt(metal::max({var}.c.xyz, 0.)), lod_b, lod_t);
+        {var}.c.xyz = metal::select({var}.c.xyz, lod_c * lod_c, lod_t > 0.);
+    }}"), 1);
+        assert!(new.len() > old.len() + 400);
+        change(old, &new);
+    }
+    s
+}
+
+#[derive(Default)]
+struct Mix(u64);
+impl std::hash::Hasher for Mix {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 29)
+    }
+    fn write(&mut self, b: &[u8]) {
+        for c in b.chunks(8) {
+            let mut w = [0; 8];
+            w[..c.len()].copy_from_slice(c);
+            self.0 = (self.0.rotate_left(23) ^ u64::from_le_bytes(w)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+}
+
+struct Page {
+    id: usize,
+    /// Start of its index lists and of its group slots on the GPU.
+    base: u32,
+    slot: u32,
+    v: Buffer,
+    /// One [`Morph`] per vertex.
+    m: Buffer,
+    groups: Vec<Group>,
+    facade: bool,
+    clusters: Vec<Cluster>,
+    /// Entirely above the water and static, as `MirrorFlags` decides per tile.
+    dry: Vec<bool>,
+    ix: Vec<u32>,
+    mesh: Option<mesh::Lets>,
+}
+impl Page {
+    /// Any thread. Nothing is visible before `Gpu::publish`.
+    fn new(d: &DeviceRef, id: usize, s: &Source, store: &gpu::Store) -> Self {
+        let first = store.groups(s.groups.len());
+        let facade = id != 0;
+        let mut map: HashMap<[u8; 40], u32, BuildHasherDefault<Mix>> = HashMap::default();
+        let mut bytes = Vec::<u8>::new();
+        let mut moves = Vec::<Morph>::new();
+        let mut up = vec![0u16; s.tris.len()];
+        for c in s.clusters.iter().filter(|c| c.up != u32::MAX) {
+            up[c.first as usize..(c.first + c.count) as usize].fill((first + c.up) as u16);
+        }
+        let stride = if facade { 24 } else { 28 };
+        let mut ix = Vec::with_capacity(s.tris.len() * 3);
+        for ((t, next), group) in s.tris.iter().zip(&s.next).zip(up) {
+            for (k, v) in s.corners(t).into_iter().enumerate() {
+                let mut key = [0; 40];
+                if facade {
+                    key[..24].copy_from_slice(bytemuck::bytes_of(&FacadeVertex::encode(&v)));
+                } else {
+                    key[..28].copy_from_slice(bytemuck::bytes_of(&SurveyVertex::quantize(&v)));
+                }
+                let mut m = Morph::default();
+                if group != 0 && t[3] != u32::MAX {
+                    let end = if next[k] >= MOVED { s.spots[(next[k] - MOVED) as usize] } else { s.positions[next[k] as usize] };
+                    m = Morph { step: std::array::from_fn(|i| half(end[i] - v.p[i])), group, tint: s.goal(t[3], next[3]) };
+                    if m.step.iter().all(|h| h & 0x7fff == 0) && m.tint == 0 {
+                        m = Morph::default(); // shared by neighbours of any group
+                    }
+                }
+                key[28..].copy_from_slice(bytemuck::bytes_of(&m));
+                let next = map.len() as u32;
+                ix.push(*map.entry(key).or_insert_with(|| {
+                    bytes.extend_from_slice(&key[..stride]);
+                    moves.push(m);
+                    next
+                }));
+            }
+        }
+        let mut clusters = s.clusters.clone();
+        let dry: Vec<bool> = s
+            .clusters
+            .iter()
+            .map(|c| {
+                s.tris[c.first as usize..(c.first + c.count) as usize].iter().all(|t| {
+                    s.corners(t).iter().all(|v| {
+                        v.p[1] > 1. && matches!(v.part, 0. | 1. | 3. | 3.5 | 7. | 8. | 9. | 85. | 86. | 89. | 90.)
+                    })
+                })
+            })
+            .collect();
+        // Dry ones first, otherwise in build order. One draw per clip state.
+        let mut order: Vec<usize> = (0..clusters.len()).collect();
+        order.sort_by_key(|&i| !dry[i]);
+        clusters = order.iter().map(|&i| clusters[i]).collect();
+        let dry = order.iter().map(|&i| dry[i]).collect();
+        let m = buffer(d, bytemuck::cast_slice(&moves)).unwrap();
+        // Experiment: begin the change of shape later than the builder says.
+        let late: f32 = std::env::var("LOD_EARLY").map_or(0., |v| v.parse().unwrap());
+        let groups = s.groups.iter().map(|g| Group { start: g.start.max(late), ..*g }).collect();
+        let mesh = MESH.load(Relaxed).then(|| mesh::Lets::new(d, &clusters, &ix));
+        Self { id, mesh, base: store.put(&ix), slot: first, v: buffer(d, &bytes).unwrap(), m, groups, facade, clusters, dry, ix }
+    }
+}
+
+#[derive(Default)]
+struct Lod {
+    pages: RefCell<Vec<Rc<Page>>>,
+}
+// Metal buffers may be created and handed over by any thread.
+struct Send1<T>(T);
+unsafe impl<T> Send for Send1<T> {}
+unsafe impl<T> Sync for Send1<T> {}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Mode {
+    /// Shipping behaviour.
+    Today,
+    /// Shipping meshes, but no detail is removed by distance.
+    Full,
+    /// Hierarchy with a tolerance in rendered pixels for main and mirror.
+    /// Zero selects the untouched source triangles.
+    Lod(f32, f32),
+    /// The same choice made by compute shaders.
+    Gpu(f32, f32, Way),
+}
+/// How the chosen clusters reach the rasteriser.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Way {
+    /// Shapes change gradually instead of switching.
+    pub morph: bool,
+    /// Mesh shaders read the clusters in place. No index list per frame.
+    pub mesh: bool,
+}
+impl Mode {
+    fn parse(s: &str) -> Self {
+        match s {
+            // "norays" also turns the ray queries off, see `lod01_time`.
+            "today" | "norays" => Self::Today,
+            "full" => Self::Full,
+            // g: index list, m: with gradual changes, s: mesh shaders, w: both.
+            _ if s.starts_with(['g', 'm', 's', 'w']) => match Self::parse(&s[1..]) {
+                Self::Lod(a, b) => Self::Gpu(a, b, Way { morph: s.starts_with(['m', 'w']), mesh: s.starts_with(['s', 'w']) }),
+                _ => panic!("{s}"),
+            },
+            _ => match s.split_once('/') {
+                Some((a, b)) => Self::Lod(a.parse().unwrap(), b.parse().unwrap()),
+                None => Self::Lod(s.parse().unwrap(), s.parse().unwrap()),
+            },
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Tally {
+    pub clusters: u64,
+    pub triangles: u64,
+    pub ms: f64,
+}
+#[derive(Default)]
+struct State {
+    lod: Option<Rc<Lod>>,
+    gpu: Option<Rc<gpu::Gpu>>,
+    mode: Option<Mode>,
+    /// Added to the eye for the choice of clusters only.
+    lag: Vec3,
+    ring: Vec<Option<Buffer>>,
+    turn: usize,
+    last: [usize; 2],
+    tally: [Tally; 2],
+}
+thread_local! {
+    static STATE: RefCell<State> = RefCell::default();
+    static RAYS: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+fn set(mode: Mode) {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.mode = Some(mode);
+        s.tally = Default::default();
+    });
+}
+/// First of four pipelines to use instead of the shipping ones.
+pub(super) fn own_pipes() -> Option<usize> {
+    let Mode::Gpu(_, _, w) = mode() else { return None };
+    match (w.mesh, w.morph) {
+        (false, false) => None,
+        (false, true) => Some(0),
+        (true, false) => Some(4),
+        (true, true) => Some(8),
+    }
+}
+/// Passes must bind their inputs for mesh shaders too.
+pub(super) fn meshing() -> bool {
+    matches!(mode(), Mode::Gpu(_, _, w) if w.mesh)
+}
+/// Set before the scene is loaded: prepare pages and pipelines for this.
+pub(super) static MESH: AtomicBool = AtomicBool::new(false);
+pub(super) const PAIRS: [(&str, &str); 4] =
+    [("facade_vs", "facade_fs"), ("facade_vs", "facade_clip_fs"), ("settlement_vs", "land_fs"), ("settlement_vs", "mirror_land_fs")];
+pub(super) use mesh::{mesh_pipe, mesh_source};
+pub(super) fn mode() -> Mode {
+    STATE.with(|s| s.borrow().mode.unwrap_or(Mode::Today))
+}
+
+/// Draws the whole city for one view. False: caller runs the shipping code.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw(
+    d: &DeviceRef,
+    e: &RenderCommandEncoderRef,
+    mirror: bool,
+    vp: &Mat4,
+    eye: Vec3,
+    size: [u32; 2],
+    seen: impl Fn(Vec3, f32) -> bool,
+    pipe: impl Fn(bool, bool) -> *const RenderPipelineStateRef,
+) -> bool {
+    if let Mode::Gpu(..) = mode() {
+        STATE.with(|s| {
+            let s = s.borrow();
+            s.gpu.as_ref().unwrap().draw(e, s.lod.as_ref().unwrap(), mirror, meshing(), pipe);
+        });
+        return true;
+    }
+    let Mode::Lod(main, reflected) = mode() else { return false };
+    let tau = if mirror { reflected } else { main };
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let lod = s.lod.clone().expect("hierarchy not loaded");
+        let now = std::time::Instant::now();
+        let lens = Lens {
+            cot: vp.row(1).truncate().length(),
+            width: size[0] as f32,
+            pixels: size[1] as f32,
+            output: size[1] as f32,
+        };
+        let eye = Eye {
+            p: (eye + s.lag).to_array(),
+            gain: if tau == 0. { f32::INFINITY } else { lens.scale() / tau },
+            near: 0.55,
+        };
+        let takes = |c: &Cluster| eye.takes(c);
+        // page, dry, first index, count
+        let mut runs = vec![];
+        let mut chosen: Vec<(usize, usize)> = vec![];
+        let mut total = 0u64;
+        let pages = lod.pages.borrow();
+        for (n, page) in pages.iter().enumerate() {
+            for dry in [true, false] {
+                let first = total;
+                for (k, c) in page.clusters.iter().enumerate() {
+                    if page.dry[k] == dry && takes(c) && seen(Vec3::from(c.bounds.c), c.bounds.r) {
+                        chosen.push((n, k));
+                        total += u64::from(c.count) * 3;
+                    }
+                }
+                if total > first {
+                    runs.push((n, dry, first, total - first));
+                }
+            }
+        }
+        // Six buffers: three frames in flight, two views.
+        if s.ring.is_empty() {
+            s.ring.resize_with(6, || None);
+        }
+        let slot = s.turn % 6;
+        s.turn += 1;
+        let bytes = total.max(1) * 4;
+        if s.ring[slot].as_ref().is_none_or(|b| b.length() < bytes) {
+            s.ring[slot] = Some(shared(d, bytes * 5 / 4).unwrap());
+        }
+        let ib = s.ring[slot].as_ref().unwrap();
+        // SAFETY: this slot is not read by any unfinished command buffer.
+        let out = unsafe { std::slice::from_raw_parts_mut(ib.contents().cast::<u32>(), total as usize) };
+        let mut o = 0;
+        for &(n, k) in &chosen {
+            let c = &pages[n].clusters[k];
+            let src = &pages[n].ix[c.first as usize * 3..(c.first + c.count) as usize * 3];
+            out[o..o + src.len()].copy_from_slice(src);
+            o += src.len();
+        }
+        assert_eq!(o as u64, total);
+        for (n, dry, first, count) in runs {
+            let page = &pages[n];
+            // SAFETY: the pipelines outlive this encoder.
+            e.set_render_pipeline_state(unsafe { &*pipe(page.facade, dry || !mirror) });
+            e.set_vertex_buffer(0, Some(&page.v), 0);
+            e.draw_indexed_primitives(MTLPrimitiveType::Triangle, count, MTLIndexType::UInt32, ib, first * 4);
+        }
+        s.last[usize::from(mirror)] = slot;
+        s.tally[usize::from(mirror)] =
+            Tally { clusters: chosen.len() as u64, triangles: total / 3, ms: now.elapsed().as_secs_f64() * 1e3 };
+        true
+    })
+}
+
+/// Shipping path: count what its tile test lets through.
+pub(super) fn count(mirror: bool, pass: bool, triangles: u32) -> bool {
+    if pass {
+        STATE.with(|s| s.borrow_mut().tally[usize::from(mirror)].triangles += u64::from(triangles));
+    }
+    pass
+}
+pub(super) fn ray_trial() -> bool {
+    RAYS.get().is_some()
+}
+/// Compute part of [`Mode::Gpu`]. Call between encoders. The mirror entry is
+/// None when no mirror is drawn this frame.
+pub(super) fn select(cmd: &CommandBufferRef, origin: Vec3, main: (Mat4, Vec3, [u32; 2], [Vec4; 4]), mirror: Option<(Mat4, Vec3, [u32; 2], [Vec4; 4])>) {
+    let Mode::Gpu(a, b, way) = mode() else { return };
+    STATE.with(|s| {
+        let s = s.borrow();
+        let g = s.gpu.as_ref().unwrap();
+        for (k, view, tau) in [(false, Some(main), a), (true, mirror, b)] {
+            if let Some((vp, eye, size, sides)) = view {
+                g.select(cmd, k, way.mesh, gpu::gain(&vp, size, tau), eye + s.lag, origin, &sides);
+            }
+        }
+    });
+}
+/// Index lists of the last CPU and the last GPU choice, main view.
+fn lists(mirror: bool) -> bool {
+    STATE.with(|s| {
+        let s = s.borrow();
+        let k = usize::from(mirror);
+        let n = s.tally[k].triangles as usize * 3;
+        let a = s.ring[s.last[k]].as_ref().unwrap().contents().cast::<u32>();
+        let b = s.gpu.as_ref().unwrap().indices(mirror);
+        // SAFETY: both frames retired, both buffers hold at least n values.
+        unsafe { std::slice::from_raw_parts(a, n) == std::slice::from_raw_parts(b, n) }
+    })
+}
+/// What the last retired frame drew.
+fn tally(mirrored: bool) -> [Tally; 2] {
+    STATE.with(|s| {
+        let s = s.borrow();
+        match s.mode {
+            Some(Mode::Gpu(..)) => {
+                let g = s.gpu.as_ref().unwrap();
+                [g.tally(false, meshing()), if mirrored { g.tally(true, meshing()) } else { Tally::default() }]
+            }
+            _ => s.tally,
+        }
+    })
+}
+
+/// Replaces a page of the static ray-tracing structure when an error is set.
+pub(super) fn ray_mesh(page: usize) -> Option<Mesh> {
+    let error = RAYS.get()?;
+    let s = Source::load(page);
+    let mut m = Mesh::default();
+    for c in s.clusters.iter().filter(|c| c.error <= error && c.parent_error > error) {
+        for t in &s.tris[c.first as usize..(c.first + c.count) as usize] {
+            for v in s.corners(t) {
+                m.indices.push(m.vertices.len() as u32);
+                m.vertices.push(v);
+            }
+        }
+    }
+    Some(m)
+}
+
+/// Is this page drawn from its hierarchy? Otherwise the caller draws it the
+/// shipping way, whatever the others do.
+pub(super) fn ready(page: usize) -> bool {
+    STATE.with(|s| s.borrow().lod.as_ref().is_some_and(|l| l.pages.borrow().iter().any(|p| p.id == page)))
+}
+fn open(d: &DeviceRef, triangles: u64) -> (Rc<Lod>, Rc<gpu::Gpu>) {
+    let (lod, gpu) = (Rc::new(Lod::default()), Rc::new(gpu::Gpu::new(d, triangles)));
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.lod = Some(lod.clone());
+        s.gpu = Some(gpu.clone());
+    });
+    (lod, gpu)
+}
+fn report(lod: &Lod, what: &str, time: std::time::Duration) {
+    let p = lod.pages.borrow();
+    let sum = |f: &dyn Fn(&Page) -> u64| p.iter().map(|p| f(p)).sum::<u64>();
+    eprintln!(
+        "LOD {what}: pages {} clusters {} groups {} vertices {:.1} MB changes {:.1} MB indices {:.1} MB in {time:?}",
+        p.len(), sum(&|p| p.clusters.len() as u64), sum(&|p| p.groups.len() as u64), sum(&|p| p.v.length()) as f64 / 1e6,
+        sum(&|p| p.m.length()) as f64 / 1e6, sum(&|p| p.ix.len() as u64 * 4) as f64 / 1e6
+    );
+    if MESH.load(Relaxed) {
+        let m = |f: &dyn Fn(&mesh::Lets) -> u64| p.iter().filter_map(|p| p.mesh.as_ref()).map(f).sum::<u64>();
+        eprintln!(
+            "LOD small meshes: {} with {} vertices, {:.1} MB in all",
+            m(&|l| l.lets.length() / 16), m(&|l| l.vertices.length() / 4), m(&mesh::Lets::bytes) as f64 / 1e6
+        );
+    }
+}
+fn load(d: &DeviceRef) {
+    let now = std::time::Instant::now();
+    let ids: Vec<usize> = (0..23).collect();
+    let sources = parallel(&ids, 12, |&i| Source::load(i));
+    let (lod, gpu) = open(d, sources.iter().map(|s| s.tris.len() as u64).sum());
+    let work: Vec<_> = ids.iter().zip(&sources).collect();
+    let (device, store) = (Send1(d), gpu.store.clone());
+    let device = &device;
+    for p in parallel(&work, 12, |&(&i, s)| Send1(Page::new(device.0, i, s, &store))) {
+        gpu.publish(&p.0);
+        lod.pages.borrow_mut().push(Rc::new(p.0));
+    }
+    report(&lod, "loaded", now.elapsed());
+}
+
+#[test]
+#[ignore = "writes the shipped city pages for the offline LOD laboratory"]
+fn lod01_dump() {
+    let mut city = crate::world::map_settlements(true, Default::default(), Some(127));
+    let mut n = 0;
+    crate::world::kovik::districts(&mut city, |m| {
+        n += 1;
+        dump(n, &m);
+    });
+    dump(0, &city);
+    dump(99, &crate::world::terrain_for(Default::default()).0);
+    eprintln!("{n} district pages, base {} triangles", city.indices.len() / 3);
+}
+
+#[path = "lod01_gpu.rs"]
+mod gpu;
+#[path = "lod01_mesh.rs"]
+mod mesh;
+#[path = "lod01_live.rs"]
+mod live;
+#[path = "lod01_runs.rs"]
+mod runs;

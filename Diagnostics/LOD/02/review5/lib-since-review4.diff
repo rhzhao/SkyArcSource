@@ -1,0 +1,578 @@
+diff -ru review4/src/appearance.rs review5/src/appearance.rs
+--- review4/src/appearance.rs	2026-12-22 03:14:27
++++ review5/src/appearance.rs	2026-12-22 03:47:07
+@@ -5,7 +5,7 @@
+ //! outside. Whatever the old geometry showed there is averaged into the new
+ //! face. Areas covered by another new face are skipped, because that face
+ //! already represents them.
+-use crate::simplify::{Face, Tri};
++use crate::simplify::{Face, Glow, Tri};
+ use crate::vec::V3;
+ 
+ const LEAF: usize = 4;
+@@ -248,6 +248,17 @@
+     pub rgb: [f32; 3],
+ }
+ 
++/// The red closest to `red` that makes a pane shine as much as `share` of
++/// it did.
++fn switch(pane: &Face, red: f32, share: f32) -> f32 {
++    let at = |k: i32| (k as f32 / STEPS).powi(2);
++    let shine = |k: i32| Face { rgb: [at(k), 0., 0.], ..*pane }.shine();
++    let far = |k: i32| (shine(k) - share).abs();
++    let least = (0..=STEPS as i32).map(far).fold(f32::INFINITY, f32::min);
++    let fits = (0..=STEPS as i32).filter(|&k| far(k) <= least + 0.02);
++    at(fits.min_by(|&a, &b| (at(a) - red).abs().total_cmp(&(at(b) - red).abs())).unwrap())
++}
++
+ /// Display steps per channel. Coarse enough that corners can be shared.
+ const STEPS: f32 = 64.;
+ 
+@@ -381,7 +392,7 @@
+         if seen.iter().any(|q| !q.is_empty() && dot(look(q).0, least) < 0.5 * dot(least, least)) {
+             continue;
+         }
+-        let mut kinds: Vec<(u8, u32, u32)> = vec![];
++        let mut kinds: Vec<(u16, u32, u32)> = vec![];
+         for &(f, w) in q {
+             let m = faces(f).material;
+             match kinds.iter_mut().find(|k| k.0 == m) {
+@@ -398,10 +409,22 @@
+         } else {
+             kinds.iter().find(|k| k.1 == best).unwrap().2
+         };
+-        let rgb = rgb.map(|c| {
++        let mut rgb = rgb.map(|c| {
+             let q = (c.max(0.).sqrt() * STEPS).round() / STEPS;
+             q * q
+         });
++        // Light of its own does not follow from a mean colour.
++        let of = faces(base);
++        let total = q.iter().map(|x| x.1).sum::<u32>() as f32;
++        let share = |k: &dyn Fn(&Face) -> f32| q.iter().map(|x| k(&faces(x.0)) * x.1 as f32).sum::<f32>() / total;
++        match of.glow {
++            Glow::None => {}
++            Glow::Rooms => rgb[0] = switch(&of, rgb[0], share(&Face::shine)),
++            Glow::Lamp => {
++                let own: [f32; 3] = std::array::from_fn(|k| share(&|f| if f.glow == Glow::Lamp { f.rgb[k] } else { 0. }));
++                rgb = own.map(|c| ((c.max(0.).sqrt() * STEPS).round() / STEPS).powi(2));
++            }
++        }
+         out.push(Tint { tri: i as u32, base, rgb });
+     }
+     out
+@@ -411,8 +434,8 @@
+ mod tests {
+     use super::*;
+ 
+-    fn face(rgb: [f32; 3], material: u8) -> Face {
+-        Face { rgb, material, normal: [0; 3], gloss: false, fixed: false }
++    fn face(rgb: [f32; 3], material: u16) -> Face {
++        Face { rgb, material, normal: [0; 3], gloss: false, glow: Glow::None, fixed: false }
+     }
+     fn whole(t: &[Tri], p: &[V3]) -> Tree {
+         Tree::new(t.iter().map(|t| t.v.map(|v| p[v as usize])))
+@@ -437,7 +460,7 @@
+         let p = [V3(0., 0., -0.2), V3(1., 0., -0.2), V3(0., 1., -0.2), V3(0., 0., -0.1), V3(1., 0., -0.1), V3(0., 1., -0.1), V3(0., 0., 0.), V3(1., 0., 0.), V3(0., 1., 0.)];
+         let t = [Tri { v: [0, 1, 2], face: 0 }, Tri { v: [3, 4, 5], face: 1 }];
+         let new = [Tri { v: [6, 7, 8], face: 0 }, t[1]];
+-        let f = [[1.; 3], [0.; 3]].map(|rgb| Face { rgb, material: 0, normal: [0; 3], gloss: false, fixed: false });
++        let f = [[1.; 3], [0.; 3]].map(|rgb| Face { rgb, material: 0, normal: [0; 3], gloss: false, glow: Glow::None, fixed: false });
+         let got = bake(&t, &|i| i == 0, &new, &|i| i == 0, &|i| p[i as usize], &|i| f[i as usize], &whole(&t, &p), &Tree::default(), 0.2, 8);
+         assert!(got.iter().any(|t| t.tri == 0 && t.rgb[0] < 0.1), "{got:?}");
+     }
+@@ -447,6 +470,31 @@
+         let tree = Tree::new([p].into_iter());
+         for h in [1., 1e3, 1e6] {
+             assert!(tree.hit(V3(0., 0.5, h), V3(0., 0., -1.), 2. * h).is_some(), "{h}");
++        }
++    }
++    #[test]
++    fn a_dark_pane_stays_dark_when_it_takes_in_its_frame() {
++        let pane = Face { glow: Glow::Rooms, ..face([0.08, 0.2, 0.2], 37) };
++        let lit = Face { rgb: [0.17, 0.2, 0.2], ..pane };
++        assert!(pane.shine() == 0. && lit.shine() == 1.);
++        // Whatever colour comes in, light comes only from lit rooms.
++        for red in [0.02f32, 0.08, 0.12, 0.3, 0.6] {
++            assert_eq!(Face { rgb: [switch(&pane, red, 0.), 0., 0.], ..pane }.shine(), 0., "{red}");
++            assert!(Face { rgb: [switch(&pane, red, 1.), 0., 0.], ..pane }.shine() > 0.98, "{red}");
++            let half = Face { rgb: [switch(&pane, red, 0.5), 0., 0.], ..pane }.shine();
++            assert!((half - 0.5).abs() < 0.1, "{red}: {half}");
++        }
++        assert!((switch(&pane, 0.02, 0.) - 0.02).abs() < 0.005 && (switch(&pane, 0.6, 1.) - 0.6).abs() < 0.02);
++        // The same through the whole step: a pane with a bright frame before it.
++        let (p, t, _) = wall();
++        for (glass, bright) in [(pane, false), (lit, true)] {
++            let f = [glass, face([0.9; 3], 1)];
++            let got = bake(&t, &|_| true, &t[..2], &|_| false, &|i| p[i as usize], &|i| f[i as usize], &whole(&t, &p), &Tree::default(), 2., 256);
++            assert_eq!(got.len(), 2);
++            for g in got {
++                assert_eq!(Face { rgb: g.rgb, ..glass }.shine() > 0.5, bright, "{g:?}");
++                assert!(g.rgb[1] > 0.3, "the frame still shows");
++            }
+         }
+     }
+     #[test]
+diff -ru review4/src/city.rs review5/src/city.rs
+--- review4/src/city.rs	2026-12-22 03:14:27
++++ review5/src/city.rs	2026-12-22 03:47:07
+@@ -1,6 +1,6 @@
+ //! SkyArc city pages as the hierarchy wants them: which triangles may be
+ //! reduced, which faces look the same, and where the terrain is.
+-use crate::simplify::Face;
++use crate::simplify::{Face, Glow};
+ use crate::vec::V3;
+ use std::collections::HashMap;
+ 
+@@ -39,7 +39,7 @@
+         // road coordinates, other parts are animated, emissive or smooth.
+         let flat = v[0][3..] == v[1][3..] && v[0][3..] == v[2][3..];
+         let free = flat
+-            && k.fract() == 0. && (0. ..=127.).contains(&k)
++            && (k * 4.).fract() == 0. && (0. ..=127.).contains(&k)
+             && matches!(part, 1. | 3. | 3.5 | 8. | 9.)
+             && !(part == 3.5 && (24. ..=27.).contains(&k))
+             // Paving lies centimetres above terrain that changes its own
+@@ -50,15 +50,20 @@
+             let key = ([v[0][6], v[0][7], v[0][8]].map(f32::to_bits), k.to_bits(), part.to_bits(), normal);
+             *map.entry(key).or_insert_with(|| {
+                 // Different part families never blend into each other cheaply.
+-                let material = (k as u8) ^ ((part * 2.) as u8).wrapping_mul(31).wrapping_sub(217);
++                let material = (k * 4.) as u16 | ((part * 2.) as u16) << 9;
+                 // Families that call facade_glass or window_sky in the shaders.
+                 let gloss = part == 8. || (part == 3.5 && matches!(k as u8, 1..=5 | 32 | 37 | 54..=60 | 63));
+-                faces.push(Face { rgb: [v[0][6], v[0][7], v[0][8]], material, normal, gloss, fixed: false });
++                let glow = match k as u8 {
++                    37 | 59 if part == 3.5 => Glow::Rooms,
++                    47 | 53 if part == 3.5 => Glow::Lamp,
++                    _ => Glow::None,
++                };
++                faces.push(Face { rgb: [v[0][6], v[0][7], v[0][8]], material, normal, gloss, glow, fixed: false });
+                 sample.push(t[0]);
+                 faces.len() as u32 - 1
+             })
+         } else {
+-            faces.push(Face { rgb: [0.1; 3], material: 255, normal: [0; 3], gloss: false, fixed: true });
++            faces.push(Face { rgb: [0.1; 3], material: 255, normal: [0; 3], gloss: false, glow: Glow::None, fixed: true });
+             sample.push(n as u32 | FIXED);
+             faces.len() as u32 - 1
+         };
+diff -ru review4/src/dag.rs review5/src/dag.rs
+--- review4/src/dag.rs	2026-12-22 03:14:27
++++ review5/src/dag.rs	2026-12-22 03:47:07
+@@ -102,7 +102,6 @@
+     /// original, at 1 they equal their replacement. Linear in distance, so
+     /// the visible error never exceeds the tolerance on the way.
+     pub fn morph(&self, eye: &Eye) -> f32 {
+-        // Not even in the last ten-thousandth of the way.
+         if self.start >= SNAP {
+             return 0.;
+         }
+@@ -113,8 +112,10 @@
+ }
+ /// A step begins no earlier than this fraction of its switching distance.
+ const EARLY: f32 = 0.8;
+-/// Start of a change that is not gradual at all.
+-pub const SNAP: f32 = 0.9999;
++/// Start of a change that is not gradual at all: it happens at the switch.
++pub const SNAP: f32 = 1.;
++/// Steps are stored as half floats. Largest error per metre of the step.
++const HALF: f64 = 1. / 2048.;
+ /// An error is at least this much larger than those below it. Leaves room
+ /// for a gradual change between two switches.
+ const GROWTH: f32 = 1.25;
+@@ -396,7 +397,7 @@
+     }
+     let mut faces: Vec<Face> = page.faces.to_vec();
+     // Same colour and material: same face, so that corners can be shared.
+-    let mut known: HashMap<([u32; 3], u8, [i8; 3]), u32> = HashMap::new();
++    let mut known: HashMap<([u32; 3], u16, [i8; 3]), u32> = HashMap::new();
+     for level in 1..=24u32 {
+         if live.len() < 2 {
+             break;
+@@ -529,10 +530,15 @@
+             let id = dag.groups.len() as u32;
+             let old: Vec<Sphere> = g.iter().map(|&i| dag.clusters[live[i].index].own).collect();
+             let sphere = enclose_spheres(&old);
++            // A corner may glide far within its plane, which costs nothing in
++            // shape, but it must also arrive where the replacement has it.
++            let end = |v: u32| if v >= MOVED { r.spots[(v - MOVED) as usize] } else { position(v) };
++            let source = g.iter().flat_map(|&i| &live[i].tris);
++            let step = source.zip(&r.next).flat_map(|(t, n)| [0, 1, 2].map(|k| (end(n[k]) - position(t.v[k])).len())).fold(0., f64::max);
+             let worst = g.iter().map(|&i| dag.clusters[live[i].index].error).fold(0f32, f32::max);
+             // Distances add up along the chain. Strictly larger than the
+             // children, so that a threshold can never select both.
+-            let error = (worst + r.error as f32).max(worst * GROWTH + 1e-5);
++            let error = (worst + (r.error + step * HALF) as f32).max(worst * GROWTH + 1e-5);
+             errors.push(error);
+             dag.groups.push(Group { sphere, error, start: if *dips { SNAP } else { (worst / error).max(EARLY) } });
+             inherit(&mut dag, g.iter().map(|&i| live[i].index), r, &position);
+@@ -661,7 +667,7 @@
+             }
+         }
+         for (i, g) in self.groups.iter().enumerate() {
+-            if up.get(&(i as u32)) != Some(&(g.sphere, g.error)) || !(g.start >= EARLY && g.start < 1.) {
++            if up.get(&(i as u32)) != Some(&(g.sphere, g.error)) || !(g.start >= EARLY && g.start <= SNAP) {
+                 return Err(format!("group {i} differs from its clusters"));
+             }
+         }
+@@ -683,6 +689,7 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use crate::simplify::Glow;
+     use std::collections::HashSet;
+ 
+     /// Rolling terrain with boxes on it, welded.
+@@ -704,8 +711,8 @@
+             }
+         }
+         let faces = vec![
+-            Face { rgb: [0.1, 0.3, 0.1], material: 0, normal: [0; 3], gloss: false, fixed: false },
+-            Face { rgb: [0.6; 3], material: 32, normal: [0; 3], gloss: false, fixed: false },
++            Face { rgb: [0.1, 0.3, 0.1], material: 0, normal: [0; 3], gloss: false, glow: Glow::None, fixed: false },
++            Face { rgb: [0.6; 3], material: 32, normal: [0; 3], gloss: false, glow: Glow::None, fixed: false },
+         ];
+         let (ids, unique) = weld(&p);
+         (unique, ids, face, faces)
+@@ -808,7 +815,7 @@
+             p.extend([[x, y, 0.], [x + 1., y, 0.], [x + 1., y + 1., 0.], [x, y + 1., 0.]]);
+             c.extend([n, n + 1, n + 2, n, n + 2, n + 3]);
+         }
+-        let faces = [Face { rgb: [0.5; 3], material: 1, normal: [0; 3], gloss: false, fixed: false }];
++        let faces = [Face { rgb: [0.5; 3], material: 1, normal: [0; 3], gloss: false, glow: Glow::None, fixed: false }];
+         let page = Page { positions: &p, corners: &c, face: &vec![0; 800], faces: &faces, around: None };
+         (build(&page, 2, Options::default()), p)
+     }
+diff -ru review4/src/footprint.rs review5/src/footprint.rs
+--- review4/src/footprint.rs	2026-12-22 03:14:27
++++ review5/src/footprint.rs	2026-12-22 03:47:07
+@@ -172,17 +172,32 @@
+     /// Finest and coarsest tolerance in pixels.
+     pub range: [f32; 2],
+     pub tolerance: f32,
++    /// 1 on the way to the target, smaller each time it was overshot.
++    ease: f32,
++    above: bool,
+ }
+ impl Governor {
+     pub fn new(target: f32, range: [f32; 2]) -> Self {
+-        Self { target, range, tolerance: 1f32.clamp(range[0], range[1]) }
++        Self { target, range, tolerance: 1f32.clamp(range[0], range[1]), ease: 1., above: false }
+     }
+     /// Call once per frame with the triangles of the last finished frame.
+     pub fn update(&mut self, triangles: u64) -> f32 {
++        if self.target <= 0. || !self.target.is_finite() {
++            return self.tolerance;
++        }
+         // Twice the tolerance is a little less than half the triangles.
+         let off = (triangles.max(1) as f32 / self.target).ln();
++        // The count answers late and in steps. Going back and forth over the
++        // target means there is nothing in between: come to rest.
++        if off.abs() > 0.03 && (off > 0.) != self.above {
++            self.above = off > 0.;
++            self.ease *= 0.5;
++        }
++        // Far off means that the world has changed: go again. A little off
++        // for long: try again, slowly.
++        self.ease = (self.ease * match off.abs() { 0.25.. => 1.1, 0.1.. => 1.01, _ => 1. }).min(1.);
+         // Leave small differences alone, or it would never come to rest.
+-        let step = if off.abs() < 0.03 { 0. } else { (off * 0.15).clamp(-0.02, 0.02) };
++        let step = if off.abs() < 0.03 || self.ease < 0.05 { 0. } else { (off * 0.15).clamp(-0.02, 0.02) * self.ease };
+         self.tolerance = (self.tolerance * step.exp()).clamp(self.range[0], self.range[1]);
+         self.tolerance
+     }
+@@ -211,6 +226,32 @@
+         assert!(there(seen[299], 2.4e6) && there(seen[599], 4.8e6), "{} {}", seen[299], seen[599]);
+         assert_eq!(seen[298], seen[299]);
+         assert_eq!(seen[899], 0.5, "nothing to save: finest");
++    }
++
++    #[test]
++    fn the_governor_rests_when_nothing_fits() {
++        // Around the target the load only knows two values.
++        for (low, high) in [(0.93, 1.08), (0.85, 1.2)] {
++            let mut g = Governor::new(1e6, [0.5, 2.]);
++            let mut late = [1f32; 3];
++            let mut seen = vec![];
++            for _ in 0..900 {
++                let load = 1e6 * if late[0] > 1.1 { low } else { high };
++                late = [late[1], late[2], g.update(load as u64)];
++                seen.push(late[2]);
++            }
++            let turns = seen[600..].windows(2).filter(|t| (t[0] > 1.1) != (t[1] > 1.1)).count();
++            assert!(turns <= if high < 1.1 { 0 } else { 6 }, "{low} {high}: {turns} turns");
++            // And it wakes up when the world changes.
++            for _ in 0..400 {
++                late = [late[1], late[2], g.update((3e6 * late[0].powf(-0.85)) as u64)];
++            }
++            assert_eq!(late[2], 2.);
++        }
++        for bad in [0., -1., f32::NAN] {
++            let mut g = Governor::new(bad, [0.5, 2.]);
++            assert_eq!(g.update(1_000_000), 1.);
++        }
+     }
+ 
+     fn duo() -> Lens {
+diff -ru review4/src/simplify.rs review5/src/simplify.rs
+--- review4/src/simplify.rs	2026-12-22 03:14:27
++++ review5/src/simplify.rs	2026-12-22 03:47:07
+@@ -24,22 +24,48 @@
+ use std::cmp::Ordering;
+ use std::collections::{BinaryHeap, HashMap};
+ 
++/// Faces that shine by themselves once the sun is down.
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub enum Glow {
++    #[default]
++    None,
++    /// Panes of single rooms. Their red says whether somebody is in: the
++    /// shader reads it as a switch, not as a colour.
++    Rooms,
++    /// Lamps and light strips. Their colour is light.
++    Lamp,
++}
+ /// Attributes that are constant over a face.
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub struct Face {
+     /// Linear RGB as stored by the engine.
+     pub rgb: [f32; 3],
+-    pub material: u8,
++    pub material: u16,
+     /// Packed facing used by procedural window courses, 0 when unused.
+     pub normal: [i8; 3],
+     /// Mirrors its surroundings. The picture in a pane turns twice as far as
+     /// the pane, so it must stay in its plane until it is dropped.
+     pub gloss: bool,
++    pub glow: Glow,
+     /// Geometry that must never change, such as road ribbons with UVs.
+     pub fixed: bool,
+ }
+ 
+ impl Face {
++    /// Red below which a room is dark, and above which it is fully lit.
++    const SWITCH: [f32; 2] = [0.103, 0.131];
++    /// Light of its own, 0 to 1.
++    pub fn shine(&self) -> f32 {
++        match self.glow {
++            Glow::None => 0.,
++            Glow::Lamp => 1.,
++            Glow::Rooms => {
++                let [lo, hi] = Self::SWITCH;
++                let t = ((self.rgb[0] - lo) / (hi - lo)).clamp(0., 1.);
++                t * t * (3. - 2. * t)
++            }
++        }
++    }
+     /// 0 when nobody could see the seam, 1 for a hard contrast.
+     fn contrast(&self, o: &Face) -> f64 {
+         if self == o {
+@@ -202,6 +228,12 @@
+     shown: Vec<[bool; 2]>,
+     /// By part: contrast to what covers one of its sides.
+     cover: Vec<f64>,
++    /// The wall each triangle belongs to: same part, same plane.
++    wall: Vec<u32>,
++    /// By wall: area that has moved behind its source so far.
++    lost: Vec<f64>,
++    /// By triangle: its share of that.
++    dark: Vec<f64>,
+     /// By part: index into `small`, or u32::MAX.
+     slot: Vec<u32>,
+     small: Vec<Small>,
+@@ -305,7 +337,10 @@
+                     far = far.max(d.fold(f64::INFINITY, f64::min));
+                 }
+                 if old.len2() > 1e-20 {
+-                    e_cross = e_cross.max(sunk((pa - pb).dot(old) / old.len(), new.len() * 0.5) * self.o.retreat);
++                    let depth = (pa - pb).dot(old) / old.len();
++                    // A wall cut up by its windows goes dark as a whole.
++                    let beside = self.lost[self.wall[t as usize] as usize] - self.dark[t as usize];
++                    e_cross = e_cross.max(sunk(depth, new.len() * 0.5 + beside) * self.o.retreat);
+                 }
+             }
+         }
+@@ -611,9 +646,15 @@
+     fn kill(&mut self, t: u32) {
+         self.alive[t as usize] = false;
+         self.size[t as usize] = 0.;
++        self.shaded(t, 0.);
+         self.count -= 1;
+         self.clock += 1;
+     }
++    /// Triangle `t` now lies behind its source with this much area.
++    fn shaded(&mut self, t: u32, area: f64) {
++        self.lost[self.wall[t as usize] as usize] += area - self.dark[t as usize];
++        self.dark[t as usize] = area;
++    }
+     fn collapse(&mut self, a: u32, b: u32, cost: f64) {
+         // Tests compare every price with what then happens.
+         let expected = if cfg!(test) { self.outline_after(a, b) } else { None };
+@@ -628,12 +669,17 @@
+                 self.kill(t);
+                 continue;
+             }
++            let old = self.normal(self.tris[t as usize]);
++            let depth = (self.p[a as usize] - self.p[b as usize]).dot(old) / old.len().max(1e-30);
+             for v in &mut self.tris[t as usize].v {
+                 if *v == a {
+                     *v = b
+                 }
+             }
+             self.size[t as usize] = self.normal(self.tris[t as usize]).len();
++            if depth > SHALLOW || self.dark[t as usize] > 0. {
++                self.shaded(t, self.size[t as usize] * 0.5);
++            }
+             self.fan[b as usize].push(t);
+         }
+         // Both sides of a flattened box describe the same sheet. The engine
+@@ -772,7 +818,21 @@
+         .collect();
+     let scene = Tree::new(local.iter().map(|t| t.v.map(|v| p[v as usize])));
+     let rest = Tree::new(near.iter().copied());
++    // Same part, same facing, same plane to 5 cm: one wall.
++    let mut walls: HashMap<(u32, [i32; 3], i64), u32> = HashMap::new();
++    let facing: Vec<V3> = facing;
++    let wall: Vec<u32> = (local.iter().zip(&facing))
++        .map(|(t, n)| {
++            let flat = (p[t.v[0] as usize].dot(*n) * 20.).round() as i64;
++            let key = (part[t.v[0] as usize], [n.0, n.1, n.2].map(|x| (x * 16.).round() as i32), flat);
++            let next = walls.len() as u32;
++            *walls.entry(key).or_insert(next)
++        })
++        .collect();
+     let mut w = Work {
++        lost: vec![0.; walls.len()],
++        dark: vec![0.; local.len()],
++        wall,
+         scene,
+         rest,
+         size,
+@@ -1029,16 +1089,19 @@
+     best
+ }
+ 
++/// Metres behind the source at which nothing is shaded yet.
++const SHALLOW: f64 = 0.02;
+ /// Shadow rays meet the untouched source. A surface that moves back behind it
+ /// is shaded by its own original wherever the sun stands low enough. Rays skip
+ /// their first `BIAS` metres (`city_query`), so the share of sun heights for
+ /// which that happens grows with the depth, and so does the light that is lost
+ /// there. The price starts long before a single step casts a shadow, because
+ /// steps add up, also from level to level. It holds for any time of day.
+-/// Returns the visible size of the false shadow.
++/// `area` is all that has gone back on the same wall. Averaged over the sun's
++/// heights, not an upper bound. Returns the visible size of the false shadow.
+ fn sunk(depth: f64, area: f64) -> f64 {
+     const BIAS: f64 = 0.58;
+-    if depth <= 0.02 {
++    if depth <= SHALLOW {
+         return 0.;
+     }
+     (area.sqrt() * (depth / BIAS).min(1.).powi(2)).min(FADE)
+@@ -1048,8 +1111,8 @@
+ mod tests {
+     use super::*;
+ 
+-    fn paint(k: u8) -> Face {
+-        Face { rgb: [0.2; 3], material: k, normal: [0; 3], gloss: false, fixed: false }
++    fn paint(k: u16) -> Face {
++        Face { rgb: [0.2; 3], material: k, normal: [0; 3], gloss: false, glow: Glow::None, fixed: false }
+     }
+     struct Soup {
+         p: Vec<V3>,
+@@ -1342,6 +1405,93 @@
+             let front = side(1.).max(side(-1.));
+             assert!(front > 0.45 || r.error >= high, "wall {thick}, band {high} x {deep}: {front} at {}", r.error);
+         }
++    }
++    /// Sheets in both windings, stacked copies, random triangles and a wall
++    /// that covers some of them. `collapse` asserts that the outline that was
++    /// priced is the one that follows. (Found by the review of round 3.)
++    #[test]
++    fn what_was_priced_is_what_happens() {
++        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
++        let mut dice = |n: usize| {
++            seed ^= seed << 13;
++            seed ^= seed >> 7;
++            seed ^= seed << 17;
++            (seed % n as u64) as usize
++        };
++        let mut removed = 0;
++        for round in 0..1500 {
++            let flat = dice(3) == 0;
++            let mut p: Vec<V3> = (0..4 + dice(6)).map(|_| V3(dice(4) as f64, dice(4) as f64, if flat { 0.1 } else { dice(3) as f64 * 0.3 })).collect();
++            p.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.total_cmp(&b.2)));
++            p.dedup();
++            let mut t = vec![];
++            for _ in 0..3 + dice(20) {
++                let v = [0; 3].map(|_| dice(p.len()) as u32);
++                if v[0] == v[1] || v[1] == v[2] || v[0] == v[2] {
++                    continue;
++                }
++                let face = 1 + dice(2) as u32;
++                t.push(Tri { v, face });
++                for _ in 0..dice(4) {
++                    let k = dice(3);
++                    let mut v = [v[k], v[(k + 1) % 3], v[(k + 2) % 3]];
++                    if dice(2) == 0 {
++                        v.swap(0, 1);
++                    }
++                    t.push(Tri { v, face });
++                }
++            }
++            let b = p.len() as u32;
++            p.extend([V3(-9., -9., 0.), V3(19., -9., 0.), V3(19., 19., 0.), V3(-9., 19., 0.)]);
++            t.extend([[b, b + 1, b + 2], [b, b + 2, b + 3]].map(|v| Tri { v, face: 0 }));
++            for i in (1..t.len()).rev() {
++                t.swap(i, dice(i + 1));
++            }
++            let faces = [paint(0), paint(1), paint(2)];
++            let r = reduce(&t, &|i| p[i as usize], &|_| false, &faces, 1 + round % 3, &[], Options { bare: 1., ..Options::default() }).0;
++            removed += t.len() - r.tris.len();
++        }
++        assert!(removed > 10_000, "{removed}");
++    }
++    /// A front cut into small pieces by its windows. Every piece alone would
++    /// be a small false shadow, together they are the whole wall. (Found by
++    /// the cross-check of the merged version.)
++    #[test]
++    fn a_wall_of_small_pieces_goes_dark_as_one() {
++        const DEEP: f64 = 0.27;
++        let faces = [paint(0), Face { rgb: [0.03; 3], ..paint(32) }];
++        let mut most = 0f64;
++        for (cols, rows) in [(4, 3), (8, 6)] {
++            let mut s = soup();
++            for i in 0..cols {
++                for j in 0..rows {
++                    // A pier, its reveals and the window beside it.
++                    let (x, y) = (i as f64 * 1.2, j as f64 * 1.5);
++                    let mut strip = |x0: f64, z0: f64, x1: f64, z1: f64, face: u32| s.quad([V3(x0, y, z0), V3(x1, y, z1), V3(x1, y + 1.5, z1), V3(x0, y + 1.5, z0)], face);
++                    strip(x, 0., x + 0.7, 0., 0);
++                    strip(x + 0.7, 0., x + 0.7, -DEEP, 0);
++                    strip(x + 0.7, -DEEP, x + 1.2, -DEEP, 1);
++                    strip(x + 1.2, -DEEP, x + 1.2, 0., 0);
++                }
++            }
++            for part in [2, 4, 8, 16] {
++                let r = run(&s, &faces, s.t.len() / part);
++                // Everything that looks at the street and has gone back.
++                let mut dark = 0.;
++                for t in r.tris.iter().filter(|t| t.face == 0) {
++                    let [a, b, c] = t.v.map(|v| s.p[v as usize]);
++                    let n = (b - a).cross(c - a);
++                    let back = -a.2.min(b.2).min(c.2);
++                    if n.2 > 0.8 * n.len() && back > 0.99 * DEEP {
++                        dark += n.len() * 0.5;
++                    }
++                }
++                most = most.max(dark);
++                let due = sunk(DEEP, dark);
++                assert!(r.error >= due * 0.9, "{cols}x{rows}/{part}: {dark} m2 went dark for {}, not {due}", r.error);
++            }
++        }
++        assert!(most > 5., "nothing tested: {most}");
+     }
+     /// Behind the front of a trim on a gable lies a thin wall and then its far
+     /// side. That does not put the front inside a solid.

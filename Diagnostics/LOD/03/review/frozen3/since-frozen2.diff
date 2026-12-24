@@ -1,0 +1,795 @@
+diff -ru review/frozen2/clean/crates/sky-lod/src/city.rs review/frozen3/clean/crates/sky-lod/src/city.rs
+--- review/frozen2/clean/crates/sky-lod/src/city.rs	2026-12-22 04:37:13
++++ review/frozen3/clean/crates/sky-lod/src/city.rs	2026-12-22 10:25:26
+@@ -41,7 +41,8 @@
+         let free = flat
+             && (k * 4.).fract() == 0. && (0. ..=127.).contains(&k)
+             && matches!(part, 1. | 3. | 3.5 | 8. | 9.)
+-            && !(part == 3.5 && (24. ..=27.).contains(&k))
++            // 51 and 52 are the running water of the fountains.
++            && !(part == 3.5 && ((24. ..=27.).contains(&k) || k == 51. || k == 52.))
+             // Paving lies centimetres above terrain that changes its own
+             // level of detail while flying. Any reduction lets grass through.
+             && !ground.is_some_and(|h| hugs(v, h));
+diff -ru review/frozen2/clean/graphics/src/apple/distant.rs review/frozen3/clean/graphics/src/apple/distant.rs
+--- review/frozen2/clean/graphics/src/apple/distant.rs	2026-12-22 10:04:26
++++ review/frozen3/clean/graphics/src/apple/distant.rs	2026-12-22 10:31:17
+@@ -14,19 +14,24 @@
+ use foreign_types::ForeignType;
+ use metal::*;
+ use sky_lod::footprint::Governor;
+-use std::{cell::{Cell, RefCell}, io::Read, path::PathBuf, sync::mpsc, time::Instant};
++use std::{cell::{Cell, RefCell}, io::{BufRead, Read}, path::PathBuf, sync::{atomic::{AtomicBool, Ordering::Relaxed}, mpsc}, time::Instant};
+ 
+-pub(super) const PAGES: usize = 23;
+-const MAGIC: &[u8; 8] = b"SKYFAR01";
++const MAGIC: &[u8; 8] = b"SKYFAR03";
+ pub(super) const NONE: u32 = u32::MAX;
+ /// Automatic: main view triangles to stay below, and tolerance in pixels.
+ const TARGET: f32 = 3.0e6;
+-const RANGE: [f32; 2] = [0.5, 1.5];
++const RANGE: [f32; 2] = [0.5, 1.];
++/// Lit windows are small and bright, and at night there is time to spare.
++const NIGHT: f32 = 0.5;
++/// Trials, captures and gauges measure the shipping meshes and nothing else:
++/// no file is opened, no room is made, no thread runs. Set before the scene.
++pub(super) static WANTED: AtomicBool = AtomicBool::new(true);
++/// How many pages are unpacked at a time. A phone is busy enough.
++const THREADS: usize = if cfg!(target_os = "ios") { 2 } else { 4 };
+ /// The mirror may deviate this much more, in its own pixels: waves blur it.
+-/// Over 21 views by day, dusk and night this changed the picture by 0.004 rms.
++/// Over 21 views by day, dusk and night, with and without ray tracing, the mean
++/// error grew by less than 0.01 of 255 steps.
+ const REFLECTED: f32 = 2.;
+-/// Every so many vertices the file knows one, to recognize its page.
+-pub(super) const SAMPLE: usize = 997;
+ /// Near plane. Nothing is judged closer than this.
+ const NEAR: f32 = 0.55;
+ 
+@@ -63,11 +68,10 @@
+ #[derive(Default)]
+ pub(super) struct Pack {
+     pub page: u32,
+-    /// Shape of the shipping mesh that this belongs to.
++    /// The shipping mesh that this was made from, to the last bit.
+     pub vertices: u32,
+     pub indices: u32,
+-    pub crc: u32,
+-    pub samples: Vec<[f32; 3]>,
++    pub crc: [u32; 2],
+     /// Sphere at which the error is judged, and the error in metres.
+     pub groups: Vec<[f32; 5]>,
+     /// Entirely above the water first. `dry` of them.
+@@ -79,10 +83,14 @@
+     pub extra: Vec<u8>,
+     pub index: Vec<u32>,
+ }
+-pub(super) fn crc(indices: &[u32]) -> u32 {
+-    let mut c = flate2::Crc::new();
+-    c.update(bytemuck::cast_slice(indices));
+-    c.sum()
++/// Of places, normals, colours and materials, and of the triangles. The phone
++/// and the Mac build the same city to the last bit.
++pub(super) fn crc(vertices: &[crate::world::Vertex], indices: &[u32]) -> [u32; 2] {
++    [bytemuck::cast_slice(vertices), bytemuck::cast_slice(indices)].map(|b| {
++        let mut c = flate2::Crc::new();
++        c.update(b);
++        c.sum()
++    })
+ }
+ const HEAD: usize = 8 + 12 * 4;
+ impl Pack {
+@@ -91,12 +99,11 @@
+     #[cfg(any(test, target_os = "macos"))]
+     pub fn write(&self) -> Vec<u8> {
+         let mut out = MAGIC.to_vec();
+-        for n in [self.page, self.vertices, self.indices, self.crc, self.samples.len() as u32, self.groups.len() as u32,
++        for n in [self.page, self.vertices, self.indices, self.crc[0], self.crc[1], self.groups.len() as u32,
+             self.batches.len() as u32, self.dry, self.clusters.len() as u32, self.stride, (self.extra.len() / self.stride as usize) as u32, self.index.len() as u32] {
+             out.extend(n.to_le_bytes());
+         }
+         let mut body: Vec<u8> = vec![];
+-        body.extend(bytemuck::cast_slice::<_, u8>(&self.samples));
+         body.extend(bytemuck::cast_slice::<_, u8>(&self.groups));
+         body.extend(bytemuck::cast_slice::<_, u8>(&self.batches));
+         for (s, end) in &self.clusters {
+@@ -124,82 +131,113 @@
+         e.finish().unwrap()
+     }
+ }
+-/// A file that belongs to a mesh of this scene, not unpacked yet.
++/// The head of a file that belongs to a mesh of this scene. The rest stays on
++/// disk until somebody wants to see it.
+ pub(super) struct Sealed {
+-    bytes: Vec<u8>,
++    path: PathBuf,
+     n: [usize; 12],
+ }
+ impl Sealed {
+-    pub fn parse(bytes: Vec<u8>) -> Option<Self> {
+-        if bytes.len() < HEAD || &bytes[..8] != MAGIC {
++    pub fn open(path: PathBuf) -> Option<Self> {
++        let mut head = [0; HEAD];
++        let mut f = std::fs::File::open(&path).ok()?;
++        f.read_exact(&mut head).ok()?;
++        let n = Self::parse(&head, f.metadata().ok()?.len())?;
++        Some(Self { path, n })
++    }
++    fn parse(head: &[u8; HEAD], bytes: u64) -> Option<[usize; 12]> {
++        if &head[..8] != MAGIC {
+             return None;
+         }
+-        let n: [usize; 12] = std::array::from_fn(|k| u32::from_le_bytes(bytes[8 + k * 4..12 + k * 4].try_into().unwrap()) as usize);
+-        // Samples are looked up in the shipping vertices.
+-        (n[4] == n[1].div_ceil(SAMPLE)).then_some(Self { bytes, n })
++        let n: [usize; 12] = std::array::from_fn(|k| u32::from_le_bytes(head[8 + k * 4..12 + k * 4].try_into().unwrap()) as usize);
++        let [_, vertices, _, _, _, groups, batches, dry, clusters, stride, more, indices] = n;
++        // Deflate packs a thousandfold at best. No room is made for more.
++        let body = [(groups, 20), (batches, 32), (clusters, 20), (more, stride), (indices, 1)]
++            .iter()
++            .try_fold(0usize, |sum, &(n, size)| sum.checked_add(n.checked_mul(size)?))?;
++        (vertices > 0 && body as u64 / 1032 <= bytes && matches!(stride, 24 | 28) && batches > 0 && dry <= batches && batches <= clusters && indices % 3 == 0)
++            .then_some(n)
+     }
+     /// Room for vertices that the shipping mesh does not have.
+     pub fn extra(&self) -> u64 {
+         (self.n[9] * self.n[10]) as u64
+     }
++    /// Whatever was edited, moved or painted since the file was made: this
++    /// page stays with its own mesh until there is a new file.
+     pub fn matches(&self, page: usize, vertices: &[crate::world::Vertex], indices: &[u32]) -> bool {
+-        self.n[..4] == [page, vertices.len(), indices.len(), crc(indices) as usize]
++        self.n[..3] == [page, vertices.len(), indices.len()] && self.n[3..5] == crc(vertices, indices).map(|c| c as usize)
+     }
+-    /// None when the file is damaged or was made from other vertices. Floats
+-    /// may differ in the last bits between machines, a millimetre may not.
+-    pub fn unpack(&self, same: impl Fn(usize) -> [f32; 3], extra: &mut [u8], index: &mut [u32]) -> Option<(Vec<[f32; 5]>, Vec<Batch>, Vec<([f32; 4], u32)>)> {
+-        let [_, vertices, _, _, samples, groups, batches, dry, clusters, stride, more, indices] = self.n;
+-        assert!(extra.len() == stride * more && index.len() == indices);
+-        let mut body = vec![];
+-        flate2::read::DeflateDecoder::new(&self.bytes[HEAD..]).read_to_end(&mut body).ok()?;
+-        let mut at = 0;
+-        let mut take = |n: usize| {
+-            let s = body.get(at..at + n);
+-            at += n;
+-            s
+-        };
+-        let floats = |b: &[u8]| -> Vec<f32> { b.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect() };
+-        let known = floats(take(samples * 12)?);
+-        for (k, p) in known.chunks_exact(3).enumerate() {
+-            let q = same(k * SAMPLE);
+-            if (0..3).any(|i| (p[i] - q[i]).abs() > 1e-3) {
+-                return None;
+-            }
++    /// None when the file is damaged. Reads as it goes: besides what it
++    /// returns only one column of the vertices is ever in memory.
++    pub fn unpack(&self, extra: &mut [u8], index: &mut [u32]) -> Option<Shape> {
++        let mut f = std::fs::File::open(&self.path).ok()?;
++        std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(HEAD as u64)).ok()?;
++        unpack(&self.n, std::io::BufReader::with_capacity(1 << 16, f), extra, index)
++    }
++}
++/// Groups, batches and clusters.
++type Shape = (Vec<[f32; 5]>, Vec<Batch>, Vec<([f32; 4], u32)>);
++fn unpack(n: &[usize; 12], packed: impl BufRead, extra: &mut [u8], index: &mut [u32]) -> Option<Shape> {
++    let [_, vertices, _, _, _, groups, batches, _, clusters, stride, more, indices] = *n;
++    assert!(extra.len() == stride * more && index.len() == indices);
++    let mut body = std::io::BufReader::with_capacity(1 << 16, flate2::bufread::DeflateDecoder::new(packed));
++    fn rows<T: bytemuck::Pod>(body: &mut impl Read, n: usize) -> Option<Vec<T>> {
++        let mut v = vec![T::zeroed(); n];
++        body.read_exact(bytemuck::cast_slice_mut(&mut v)).ok()?;
++        Some(v)
++    }
++    let g: Vec<[f32; 5]> = rows(&mut body, groups)?;
++    let b: Vec<Batch> = rows(&mut body, batches)?;
++    let c: Vec<([f32; 4], u32)> = rows::<[u32; 5]>(&mut body, clusters)?
++        .into_iter()
++        .map(|[x, y, z, r, end]| ([x, y, z, r].map(f32::from_bits), end))
++        .collect();
++    let mut column = vec![0u8; more];
++    for k in 0..stride {
++        body.read_exact(&mut column).ok()?;
++        for (v, &b) in column.iter().enumerate() {
++            extra[v * stride + k] = b;
+         }
+-        let g: Vec<[f32; 5]> = floats(take(groups * 20)?).chunks_exact(5).map(|g| g.try_into().unwrap()).collect();
+-        let b: Vec<Batch> = take(batches * 32)?.chunks_exact(32).map(bytemuck::pod_read_unaligned).collect();
+-        let c: Vec<([f32; 4], u32)> = take(clusters * 20)?
+-            .chunks_exact(20)
+-            .map(|c| (floats(&c[..16]).try_into().unwrap(), u32::from_le_bytes(c[16..].try_into().unwrap())))
+-            .collect();
+-        for (k, column) in take(stride * more)?.chunks_exact(more.max(1)).enumerate() {
+-            for (v, &b) in column.iter().enumerate() {
+-                extra[v * stride + k] = b;
+-            }
++    }
++    let mut last = 0u32;
++    let mut done = 0;
++    let (mut z, mut shift) = (0u32, 0);
++    loop {
++        let some = body.fill_buf().ok()?;
++        if some.is_empty() {
++            break;
+         }
+-        let mut rest = body.get(at..)?.iter();
+-        let mut last = 0u32;
+-        for i in index.iter_mut() {
+-            let (mut z, mut shift) = (0u32, 0);
+-            loop {
+-                let b = *rest.next()?;
+-                z |= u32::from(b & 127) << shift;
+-                if b < 128 { break; }
++        let n = some.len();
++        for &b in some {
++            z |= u32::from(b & 127) << shift;
++            if b >= 128 {
+                 shift += 7;
+                 if shift > 28 { return None; }
++                continue;
+             }
+             last = last.wrapping_add((z >> 1) ^ (z & 1).wrapping_neg());
+-            *i = last;
++            *index.get_mut(done)? = last;
++            done += 1;
++            (z, shift) = (0, 0);
+         }
+-        // Nothing the GPU follows may lead outside.
+-        let good = rest.next().is_none()
+-            && dry <= batches
+-            && index.iter().all(|&i| (i as usize) < vertices + more)
+-            && c.windows(2).all(|w| w[0].1 <= w[1].1)
+-            && c.last().map_or(0, |c| c.1 as usize) * 3 == indices
+-            && b.iter().all(|b| b.n > 0 && (b.first as usize + b.n as usize) <= clusters && [b.down, b.up].iter().all(|&g| g == NONE || (g as usize) < groups));
+-        good.then_some((g, b, c))
++        body.consume(n);
+     }
++    // Nothing the GPU follows may lead outside, and nothing is left out:
++    // batch after batch, cluster after cluster, triangle after triangle.
++    let mut next = 0;
++    let good = done == indices
++        && shift == 0
++        && index.iter().all(|&i| (i as usize) < vertices + more)
++        && c[0].1 > 0
++        && c.windows(2).all(|w| w[0].1 < w[1].1)
++        && c.last().map_or(0, |c| c.1 as usize) * 3 == indices
++        && b.iter().all(|b| {
++            let follows = b.first as usize == next && b.n > 0;
++            next += b.n as usize;
++            follows && [b.down, b.up].iter().all(|&g| g == NONE || (g as usize) < groups)
++        })
++        && next == clusters;
++    good.then_some((g, b, c))
+ }
+ 
+ pub(super) struct Page {
+@@ -321,9 +359,15 @@
+ }
+ 
+ /// Unpacks on its own threads while the city is already drawn the shipping
+-/// way. A page changes over between two frames, when all of it is there.
++/// way, and not before somebody wants to see it. A page changes over between
++/// two frames, when all of it is there.
+ pub(super) struct Distant {
+     pages: Vec<Page>,
++    device: Device,
++    /// Not begun yet.
++    waiting: Vec<Job>,
++    /// The last frame asked for it.
++    on: bool,
+     arriving: Option<mpsc::Receiver<Option<Page>>>,
+     pub expected: usize,
+     governor: RefCell<Governor>,
+@@ -343,9 +387,11 @@
+     pub tolerance: f32,
+     /// City triangles, main view and mirror.
+     pub triangles: u32,
+-    /// Pages unpacked and pages in the package.
++    /// Pages unpacked, and how many there will be.
+     pub ready: usize,
+     pub expected: usize,
++    /// Asked for by the last frame.
++    pub on: bool,
+ }
+ pub(super) struct Job {
+     pub page: usize,
+@@ -355,58 +401,64 @@
+     /// Bytes of the shipping vertices.
+     pub shipping: usize,
+ }
+-fn unpack(d: &DeviceRef, j: &Job) -> Option<Page> {
+-    let index = shared(d, (j.file.n[11].max(1) * 4) as u64).ok()?;
++fn unpack_page(d: &DeviceRef, j: &Job) -> Option<Page> {
+     let extra = j.file.extra() as usize;
+-    if j.stride != j.file.n[9] || j.shipping + extra > j.v.length() as usize {
++    // Without room behind the vertices the page stays as it is.
++    if j.stride != j.file.n[9] || j.shipping != j.stride * j.file.n[1] || j.shipping + extra > j.v.length() as usize {
+         return None;
+     }
++    let index = shared(d, (j.file.n[11].max(1) * 4) as u64).ok()?;
+     let base = j.v.contents().cast::<u8>();
+-    // SAFETY: the shipping part is finished and never written again.
+-    let same = |k: usize| unsafe { base.add(k * j.stride).cast::<[f32; 3]>().read_unaligned() };
+     // SAFETY: only this thread knows `index`, and no draw reaches behind the
+     // shipping vertices before the page is handed over.
+     let (more, list) = unsafe {
+         (std::slice::from_raw_parts_mut(base.add(j.shipping), extra), std::slice::from_raw_parts_mut(index.contents().cast::<u32>(), j.file.n[11]))
+     };
+-    let (groups, batches, clusters) = j.file.unpack(same, more, list)?;
++    let (groups, batches, clusters) = j.file.unpack(more, list)?;
+     Some(Page { page: j.page, v: j.v.clone(), index, groups, batches, dry: j.file.n[7], clusters })
+ }
+ impl Distant {
+     /// The file for one page of the city, if the package has one.
+     pub fn sealed(page: usize) -> Option<Sealed> {
+-        let dir = std::env::var_os("SKYARC_FAR").map(PathBuf::from).or_else(|| {
++        if !WANTED.load(Relaxed) {
++            return None;
++        }
++        let elsewhere = cfg!(target_os = "macos").then(|| std::env::var_os("SKYARC_FAR")).flatten().filter(|s| !s.is_empty());
++        let dir = elsewhere.map(PathBuf::from).or_else(|| {
+             let exe = std::env::current_exe().ok()?;
+             let dir = exe.parent()?;
+             Some(if cfg!(target_os = "macos") { dir.join("../Resources/far") } else { dir.join("far") })
+         })?;
+-        Sealed::parse(std::fs::read(dir.join(format!("page{page:02}.far"))).ok()?)
++        Sealed::open(dir.join(format!("page{page:02}.far")))
+     }
+-    pub fn start(d: &DeviceRef, jobs: Vec<Job>) -> Self {
+-        let expected = jobs.len();
+-        let arriving = (expected > 0).then(|| {
+-            let (tx, rx) = mpsc::channel();
+-            let jobs = std::sync::Arc::new(std::sync::Mutex::new(jobs));
+-            for _ in 0..4.min(expected) {
+-                let (tx, jobs, d) = (tx.clone(), jobs.clone(), d.to_owned());
+-                std::thread::Builder::new()
+-                    .name("skyarc-distant".into())
+-                    .spawn(move || loop {
+-                        let Some(j) = jobs.lock().unwrap().pop() else { break };
+-                        if tx.send(unpack(&d, &j)).is_err() {
+-                            break;
+-                        }
+-                    })
+-                    .expect("thread");
+-            }
+-            rx
+-        });
++    pub fn new(d: &DeviceRef, waiting: Vec<Job>) -> Self {
+         Self {
+-            pages: vec![], arriving, expected, governor: Governor::new(TARGET, RANGE).into(), work: Default::default(), last: Default::default(), tolerance: 0f32.into(), learning: false.into(), learnt: 0.into(),
++            pages: vec![], device: d.to_owned(), expected: waiting.len(), waiting, on: false, arriving: None,
++            governor: Governor::new(TARGET, RANGE).into(), work: Default::default(), last: Default::default(), tolerance: 0f32.into(), learning: false.into(), learnt: 0.into(),
+         }
+     }
+-    /// Between frames.
+-    pub fn poll(&mut self) {
++    fn start(&mut self) {
++        let (tx, rx) = mpsc::channel();
++        let jobs = std::sync::Arc::new(std::sync::Mutex::new(std::mem::take(&mut self.waiting)));
++        for _ in 0..THREADS.min(self.expected) {
++            let (tx, jobs, d) = (tx.clone(), jobs.clone(), self.device.clone());
++            // Fewer threads take longer, without any the city stays as it is.
++            let _ = std::thread::Builder::new()
++                .name("skyarc-distant".into())
++                .spawn(move || loop {
++                    let Some(j) = jobs.lock().unwrap().pop() else { break };
++                    if tx.send(unpack_page(&d, &j)).is_err() {
++                        break;
++                    }
++                });
++        }
++        self.arriving = Some(rx);
++    }
++    /// Between frames. True when there is something new to see. Pages of the
++    /// city that were uploaded again since are let go.
++    pub fn poll(&mut self, city: &[Geometry]) -> bool {
++        self.pages.retain(|p| city.get(p.page).is_some_and(|m| p.fits(m)));
++        let before = self.pages.len();
+         while let Some(rx) = &self.arriving {
+             match rx.try_recv() {
+                 Ok(Some(p)) => self.pages.push(p),
+@@ -420,14 +472,17 @@
+                 }
+             }
+         }
++        self.on && self.pages.len() > before
+     }
+-    #[cfg(all(test, target_os = "macos"))]
+-    pub fn wait(&mut self) {
+-        while self.arriving.is_some() {
+-            self.poll();
+-            std::thread::yield_now();
+-        }
++    /// Threads are at work.
++    pub fn busy(&self) -> bool {
++        self.arriving.is_some()
+     }
++    /// Another flight: what was learnt over the sea does not hold downtown.
++    pub fn forget(&self) {
++        self.governor.replace(Governor::new(TARGET, RANGE));
++        self.learnt.take();
++    }
+     /// Drawn from here, so not the shipping way. A page of the city that was
+     /// uploaded again goes back to the shipping way at once.
+     pub fn has(&self, page: usize, m: &Geometry) -> bool {
+@@ -439,12 +494,16 @@
+     }
+     pub fn readout(&self) -> Readout {
+         let [a, b] = self.tally();
+-        Readout { gpu_ms: 0., tolerance: self.tolerance(), triangles: a.triangles + b.triangles, ready: self.pages.len(), expected: self.expected }
++        Readout { gpu_ms: 0., tolerance: self.tolerance(), triangles: a.triangles + b.triangles, ready: self.pages.len(), expected: if self.busy() || !self.waiting.is_empty() { self.expected } else { self.pages.len() }, on: self.on }
+     }
+     /// Tolerance of this frame. Call once per frame, before drawing.
+-    pub fn begin(&self, detail: Detail) -> Option<f32> {
++    pub fn begin(&mut self, detail: Detail, night: bool) -> Option<f32> {
+         self.last.take();
+-        let t = self.steer(detail);
++        self.on = detail != Detail::Off;
++        if self.on && !self.waiting.is_empty() {
++            self.start();
++        }
++        let t = self.steer(detail, if night { NIGHT } else { RANGE[1] });
+         self.tolerance.set(t.unwrap_or(0.));
+         t
+     }
+@@ -452,7 +511,12 @@
+     pub fn tolerance(&self) -> f32 {
+         self.tolerance.get()
+     }
+-    fn steer(&self, detail: Detail) -> Option<f32> {
++    fn steer(&self, detail: Detail, most: f32) -> Option<f32> {
++        // What was seen before a change of setting says nothing afterwards.
++        if detail != Detail::Auto {
++            self.learnt.take();
++            self.learning.take();
++        }
+         if self.pages.is_empty() {
+             return None;
+         }
+@@ -463,6 +527,8 @@
+                 // It learns from its own frames only.
+                 let (mut g, last) = (self.governor.borrow_mut(), self.learnt.take());
+                 self.learning.set(true);
++                g.range[1] = most;
++                g.tolerance = g.tolerance.min(most);
+                 Some(if last > 0 { g.update(last.into()) } else { g.tolerance })
+             }
+         }
+@@ -496,7 +562,8 @@
+             }
+         }
+         t.micros = now.elapsed().as_secs_f32() * 1e6;
+-        if !mirror && self.learning.take() {
++        // Half a city says nothing about the whole.
++        if !mirror && self.learning.take() && !self.busy() {
+             self.learnt.set(t.triangles);
+         }
+         let mut last = self.last.get();
+@@ -512,7 +579,7 @@
+     /// Three levels over a strip of ground: 8 groups of 2 clusters are made
+     /// into 4, those into 2, those into 1.
+     fn strip() -> Pack {
+-        let mut p = Pack { stride: 24, vertices: 5000, indices: 3, crc: 7, page: 1, ..Default::default() };
++        let mut p = Pack { stride: 24, vertices: 5000, indices: 3, crc: [7, 8], page: 1, ..Default::default() };
+         let sphere = |a: f32, b: f32| [(a + b) * 50., 0., 0., (b - a) * 50. + 1.];
+         // Group k of level l covers 2^l..: its error doubles each level.
+         let group = |l: u32, k: u32| (0..l).map(|l| 8 >> l).sum::<u32>() + k;
+@@ -536,7 +603,6 @@
+             }
+         }
+         p.dry = p.batches.len() as u32;
+-        p.samples = (0..6).map(|k| [k as f32, 1., 2.]).collect();
+         p.extra = (0..48).collect();
+         p
+     }
+@@ -595,34 +661,71 @@
+         let (wet, n, runs) = see(&p, &mut w, &ALL, f32::INFINITY);
+         assert_eq!((wet, n, runs), (1, 16, 2));
+     }
++    fn head(b: &[u8]) -> Option<[usize; 12]> {
++        Sealed::parse(b.get(..HEAD)?.try_into().unwrap(), b.len() as u64)
++    }
+     /// What comes back is what was written. A damaged file or one of another
+     /// city never reaches the GPU.
+     #[test]
+     fn only_whole_and_fitting_files_open() {
+         let p = strip();
+         let bytes = p.write();
+-        let open = |b: &[u8], q: f32| {
+-            let f = Sealed::parse(b.to_vec())?;
+-            if f.n[..4] != [1, 5000, 3, 7] || f.n[4..] != Sealed::parse(bytes.clone()).unwrap().n[4..] { return None; }
+-            let (mut e, mut i) = (vec![0; f.extra() as usize], vec![0; f.n[11]]);
+-            f.unpack(|k| [(k / SAMPLE) as f32 + q, 1., 2.], &mut e, &mut i).map(|o| (o, e, i))
++        let open = |b: &[u8]| {
++            let n = head(b)?;
++            if n != head(&bytes).unwrap() { return None; }
++            let (mut e, mut i) = (vec![0; n[9] * n[10]], vec![0; n[11]]);
++            unpack(&n, &b[HEAD..], &mut e, &mut i).map(|o| (o, e, i))
+         };
+-        let ((g, b, c), e, i) = open(&bytes, 0.0005).unwrap();
++        let ((g, b, c), e, i) = open(&bytes).unwrap();
+         assert!(g == p.groups && b == p.batches && c == p.clusters && e == p.extra && i == p.index);
+-        assert!(open(&bytes, 0.01).is_none(), "other vertices");
+-        for n in 0..bytes.len() { assert!(open(&bytes[..n], 0.).is_none(), "cut at {n}"); }
++        for n in 0..bytes.len() { assert!(open(&bytes[..n]).is_none(), "cut at {n}"); }
+         let mut wrong = strip();
+         wrong.index[4] = 5002; // two extra vertices: 5001 is the last
+-        assert!(open(&wrong.write(), 0.).is_none());
++        assert!(open(&wrong.write()).is_none());
+         wrong.index[4] = 5001;
+-        assert!(open(&wrong.write(), 0.).is_some());
++        assert!(open(&wrong.write()).is_some());
+         wrong.batches[3].up = 99;
+-        assert!(open(&wrong.write(), 0.).is_none());
++        assert!(open(&wrong.write()).is_none());
+         let mut wrong = strip();
+         wrong.batches[3].n = 0;
+-        assert!(open(&wrong.write(), 0.).is_none(), "nothing to draw");
++        assert!(open(&wrong.write()).is_none(), "nothing to draw");
+         let mut wrong = strip();
+-        wrong.samples.push([6., 1., 2.]);
+-        assert!(Sealed::parse(wrong.write()).is_none(), "a sample behind the last vertex");
++        wrong.batches[3].first += 1;
++        assert!(open(&wrong.write()).is_none(), "a cluster twice, another never");
++        let mut wrong = strip();
++        wrong.clusters[4].1 = wrong.clusters[3].1;
++        assert!(open(&wrong.write()).is_none(), "a cluster without triangles");
++        let mut wrong = strip();
++        wrong.batches.clear();
++        wrong.dry = 0;
++        assert!(head(&wrong.write()).is_none(), "a page without anything to draw");
++        // The highest bit of every number in the head.
++        for k in 5..12 {
++            let mut b = bytes.clone();
++            b[8 + k * 4 + 3] ^= 128;
++            assert!(head(&b).is_none(), "asks for too much, {k}");
++        }
++    }
++    /// One vertex moved under water, one repainted, one triangle turned: the
++    /// file is of another city.
++    #[test]
++    fn any_edit_leaves_the_old_file_behind() {
++        let mut v = vec![<crate::world::Vertex as bytemuck::Zeroable>::zeroed(); 4000];
++        for (k, v) in v.iter_mut().enumerate() { v.p = [k as f32, 20., 0.]; }
++        let mut i: Vec<u32> = (0..3999).collect();
++        let mut p = strip();
++        (p.vertices, p.indices, p.crc) = (4000, 3999, crc(&v, &i));
++        let f = Sealed { path: PathBuf::new(), n: head(&p.write()).unwrap() };
++        assert!(f.matches(1, &v, &i) && !f.matches(2, &v, &i));
++        v[1234].p[1] = -20.;
++        assert!(!f.matches(1, &v, &i));
++        v[1234].p[1] = 20.;
++        v[77].paint[3] = 1.;
++        assert!(!f.matches(1, &v, &i));
++        v[77].paint[3] = 0.;
++        i.swap(5, 6);
++        assert!(!f.matches(1, &v, &i));
++        i.swap(5, 6);
++        assert!(f.matches(1, &v, &i) && !f.matches(1, &v[..3999], &i));
+     }
+ }
+diff -ru review/frozen2/clean/graphics/src/apple/geometry.rs review/frozen3/clean/graphics/src/apple/geometry.rs
+--- review/frozen2/clean/graphics/src/apple/geometry.rs	2026-12-22 10:04:26
++++ review/frozen3/clean/graphics/src/apple/geometry.rs	2026-12-22 10:31:17
+@@ -128,15 +128,21 @@
+             None
+         };
+         let (mut gp_v,mut gp_i)=(0u32,0u32);
+-        let v = if facade {
+-            pack(d,&m.vertices,FacadeVertex::encode,&mut gp_v,spare)?
++        let mut fill = |spare: u64| if facade {
++            pack(d,&m.vertices,FacadeVertex::encode,&mut gp_v,spare)
+         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
+-            pack(d,&m.vertices,SurveyVertex::quantize,&mut gp_v,spare)?
++            pack(d,&m.vertices,SurveyVertex::quantize,&mut gp_v,spare)
+         } else {
+             gp_v=if m.vertices.is_empty(){super::gp219::crc(&[0u32])}else{gp219_input[0]};
+-            assert_eq!(spare, 0);
+-            store(d, &m.vertices)?
++            store(d, &m.vertices)
+         };
++        // The coarser versions are an extra. Without room for them the page
++        // is made as ever, and distant.rs leaves it alone.
++        let (v, spare) = match fill(spare) {
++            Err(_) if spare > 0 => (fill(0)?, 0),
++            v => (v?, spare),
++        };
++        let spare = if facade || !m.tiles.is_empty() || !m.scenery.is_empty() { spare } else { 0 };
+         drop(m.vertices);
+         let (i, index_type) = if count <= 65536 {
+             (pack(d,&m.indices,|&i| i as u16,&mut gp_i,0)?, MTLIndexType::UInt16)
+diff -ru review/frozen2/clean/graphics/src/apple/mod.rs review/frozen3/clean/graphics/src/apple/mod.rs
+--- review/frozen2/clean/graphics/src/apple/mod.rs	2026-12-22 10:04:26
++++ review/frozen3/clean/graphics/src/apple/mod.rs	2026-12-22 10:31:17
+@@ -315,6 +315,10 @@
+         solar219::init(&args, trial.is_some() && lab218::arm() == lab218::Arm::A);
+         let trial=if v3::init(&args,trial.is_some()){trial}else{None};
+         let drone = trial.is_none() && args.iter().any(|s| s == "--drone");
++        // Trials, captures and gauges keep the shipping meshes they were made
++        // with, and nothing else may run beside them.
++        let plain = trial.is_some() || args.iter().any(|s| matches!(s.as_str(), "--verify" | "--verify-tour" | "--duo" | "--map-cut219"));
++        distant::WANTED.store(!plain, std::sync::atomic::Ordering::Relaxed);
+         let arc49 = cfg!(feature = "arc49") && !drone && trial.as_ref().map_or_else(
+             || args.iter().any(|s| s == "--arc49"), |t| t.inspecting_arc49());
+         let mut c = Self {
+@@ -356,8 +360,7 @@
+             preview: None,
+             toast: None,
+         };
+-        // Trials and captures keep the shipping meshes they were made with.
+-        if c.trial.is_none() && !c.verify {
++        if !plain {
+             #[cfg(target_os = "ios")]
+             let n = host::distant_default(None);
+             #[cfg(not(target_os = "ios"))]
+@@ -388,6 +391,7 @@
+         }
+         self.active = on;
+         self.frames = 0;
++        self.gpu.readout();
+         self.last_fps = Instant::now();
+         if cfg!(target_os = "ios") {
+             self.gpu.foreground(on);
+@@ -566,6 +570,9 @@
+                     s.paused = !s.paused;
+                     self.ui.paused = s.paused;
+                     self.last = Instant::now();
++                    self.frames = 0;
++                    self.last_fps = self.last;
++                    self.gpu.readout();
+                     if s.paused {
+                         self.release_controls()
+                     }
+@@ -627,6 +634,8 @@
+         }
+         self.ui.mode = 2;
+         self.frames = 0;
++        self.gpu.start_over();
++        self.ui.far = Default::default();
+         self.last_fps = Instant::now();
+         self.ui.fps = 0;
+         self.ui.paused = false;
+@@ -1140,7 +1149,7 @@
+             quality: self.ui.quality,
+             preview: self.preview.is_some(),
+             map: self.ui.mode == 1,
+-            detail: self.ui.detail,
++            detail: if self.trial.is_some() || self.verify { Default::default() } else { self.ui.detail },
+             rays: self.gpu.supports_rt()
+                 && self.rt
+                 && self.ui.quality != 0
+@@ -1290,7 +1299,11 @@
+             }
+         }
+         if !self.redraw {
+-            self.frames += 1
++            self.frames += 1;
++            // Paused, the numbers would stay those of the frame before.
++            if !fly && self.ui.mode == 2 && self.gpu.changed_over(&mut self.ui.far) {
++                self.dirty = true;
++            }
+         }
+     }
+ }
+diff -ru review/frozen2/clean/graphics/src/apple/render.rs review/frozen3/clean/graphics/src/apple/render.rs
+--- review/frozen2/clean/graphics/src/apple/render.rs	2026-12-22 10:04:26
++++ review/frozen3/clean/graphics/src/apple/render.rs	2026-12-22 10:31:17
+@@ -324,6 +324,8 @@
+     no_fx: bool,
+     /// GPU seconds and number of finished frames since the last readout.
+     spent: (f64, u32),
++    /// Until when that is counted. Frames overlap on the GPU.
++    counted: f64,
+ }
+ impl Renderer {
+     pub fn new(layer: MetalLayer) -> Result<Self, String> {
+@@ -382,6 +384,7 @@
+             submitted: VecDeque::new(),
+             no_fx: false,
+             spent: (0., 0),
++            counted: 0.,
+         })
+     }
+     pub(super) fn abort_v3(&mut self,why:&str) {
+@@ -440,8 +443,9 @@
+                     // SAFETY: plain properties of a finished command buffer.
+                     let (a, b): (f64, f64) = unsafe { (msg_send![&**c, GPUStartTime], msg_send![&**c, GPUEndTime]) };
+                     if a > 0. && b > a {
+-                        self.spent.0 += b - a;
++                        self.spent.0 += (b - a.max(self.counted)).max(0.);
+                         self.spent.1 += 1;
++                        self.counted = self.counted.max(b);
+                     }
+                 }
+                 _ => break,
+@@ -487,6 +491,24 @@
+     }
+     /// Mean GPU milliseconds per frame since the last call, and what the far
+     /// city looks like right now.
++    /// Other pages or another setting than the numbers on the screen tell?
++    pub fn changed_over(&self, shown: &mut super::distant::Readout) -> bool {
++        let Some(s) = &self.scene else { return false };
++        let r = super::distant::Readout { gpu_ms: shown.gpu_ms, ..s.distant.readout() };
++        let other = (r.on, r.ready, r.expected, r.tolerance > 0.) != (shown.on, shown.ready, shown.expected, shown.tolerance > 0.)
++            || (r.tolerance - shown.tolerance).abs() > 0.05;
++        if other {
++            *shown = r;
++        }
++        other
++    }
++    /// Another flight begins: the menu and the map before it do not count.
++    pub fn start_over(&mut self) {
++        self.spent = (0., 0);
++        if let Some(s) = &self.scene {
++            s.distant.forget();
++        }
++    }
+     pub fn readout(&mut self) -> super::distant::Readout {
+         let (s, n) = std::mem::take(&mut self.spent);
+         let mut r = self.scene.as_ref().map(|s| s.distant.readout()).unwrap_or_default();
+diff -ru review/frozen2/clean/graphics/src/apple/scene.rs review/frozen3/clean/graphics/src/apple/scene.rs
+--- review/frozen2/clean/graphics/src/apple/scene.rs	2026-12-22 10:04:26
++++ review/frozen3/clean/graphics/src/apple/scene.rs	2026-12-22 10:31:17
+@@ -556,7 +556,7 @@
+             let stride = geometry::SURVEY_STRIDE as usize;
+             distant.push(super::distant::Job { page: 0, file, v: pages[0].v.clone(), stride, shipping: count * stride });
+         }
+-        let distant = super::distant::Distant::start(d, distant);
++        let distant = super::distant::Distant::new(d, distant);
+         let (terrain, heights) = world::terrain_for(bake);
+         super::lab218::digest_mesh(3, &terrain);
+         if let Some(b) = builder.as_mut() {
+@@ -855,9 +855,13 @@
+         ids
+     }
+     pub fn streaming(&self) -> bool {
+-        self.stream.pending()
++        self.stream.pending() || self.distant.busy()
+     }
+     pub fn pump(&mut self, d: &DeviceRef) -> bool {
++        // A paused picture changes over as well.
++        if self.distant.poll(&self.city) {
++            return true;
++        }
+         let Some((focus, drift)) = self.settle_at else {
+             return false;
+         };
+@@ -1400,8 +1404,8 @@
+             pass("Planar placeholder",Some(&t.mirror),None).end_encoding();
+         }
+         // Everything that is not a flight keeps the shipping meshes.
+-        self.distant.poll();
+-        let far = self.distant.begin(if map || v.map || v.preview { Default::default() } else { v.detail });
++        self.distant.poll(&self.city);
++        let far = self.distant.begin(if map || v.map || v.preview { Default::default() } else { v.detail }, night);
+         let sharp = |vp: &Mat4, size: [u32; 2]| 0.5 * vp.row(1).truncate().length() * size[1] as f32;
+         if self.planar_encoded {
+             let rev = u.mirror();
+diff -ru review/frozen2/clean/graphics/src/apple/ui.rs review/frozen3/clean/graphics/src/apple/ui.rs
+--- review/frozen2/clean/graphics/src/apple/ui.rs	2026-12-22 10:04:26
++++ review/frozen3/clean/graphics/src/apple/ui.rs	2026-12-22 10:31:17
+@@ -2037,10 +2037,12 @@
+         (
+             if s.far.tolerance > 0. {
+                 format!("远处 {:.2}px {:.1}M", s.far.tolerance, s.far.triangles as f32 / 1e6)
++            } else if !s.far.on {
++                "远处 关闭".into()
+             } else if s.far.ready < s.far.expected {
+                 format!("远处 载入 {}/{}", s.far.ready, s.far.expected)
+             } else {
+-                "远处 关闭".into()
++                "远处 无数据".into()
+             },
+             if s.far.tolerance > 0. { SEA } else { SECONDARY },
+         ),
+diff -ru review/frozen2/clean/platform/Apple/build-native.sh review/frozen3/clean/platform/Apple/build-native.sh
+--- review/frozen2/clean/platform/Apple/build-native.sh	2026-12-22 10:04:26
++++ review/frozen3/clean/platform/Apple/build-native.sh	2026-12-22 10:31:17
+@@ -76,6 +76,8 @@
+ if [[ -n "${SKYARC_FAR_DATA:-}" ]]; then
+   if [[ "$platform" == MacOSX ]]; then res="$contents/Resources/far"; else res="$app/far"; fi
+   mkdir -p "$res"; cp "$SKYARC_FAR_DATA"/page*.far "$res/"
++else
++  echo "Note: SKYARC_FAR_DATA is not set, this package has no coarser city." >&2
+ fi
+ if [[ "$platform" != iPhoneOS ]];then
+  xattr -cr "$app"

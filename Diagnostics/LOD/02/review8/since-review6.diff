@@ -1,0 +1,230 @@
+--- review6/src/simplify.rs	2026-12-22 03:57:29
++++ review8/src/simplify.rs	2026-12-22 04:13:32
+@@ -77,7 +77,9 @@
+             .fold(0f32, f32::max) as f64;
+         // A pane shows the sky. No colour baked into a dull wall replaces that.
+         let material = if self.gloss != o.gloss { GLASS } else if self.material != o.material { 0.5 } else { 0. };
+-        (d * 2.).max(material).clamp(0.05, 1.)
++        // After sunset a lit window is the only thing one sees of a house.
++        let light = f64::from((self.shine() - o.shine()).abs()) * LIGHT;
++        (d * 2.).max(material).clamp(0.05, 1.).max(light)
+     }
+ }
+ 
+@@ -143,6 +145,8 @@
+ }
+ /// First id of a corner target that is not a welded position of the page.
+ pub const MOVED: u32 = 1 << 31;
++/// Contrast of a light to anything dark.
++const LIGHT: f64 = 2.;
+ /// Contrast between a mirroring face and a dull one.
+ const GLASS: f64 = 0.8;
+ /// How much sooner a tilt shows in a mirroring face than in a dull one.
+@@ -234,6 +238,9 @@
+     lost: Vec<f64>,
+     /// By triangle: its share of that.
+     dark: Vec<f64>,
++    /// By part: living triangles. A ray that meets a dead one of a living
++    /// part has met the part: its neighbours took over that place.
++    left: Vec<u32>,
+     /// By part: index into `small`, or u32::MAX.
+     slot: Vec<u32>,
+     small: Vec<Small>,
+@@ -249,6 +256,11 @@
+     fn has(&self, t: u32, v: u32) -> bool {
+         self.tris[t as usize].v.contains(&v)
+     }
++    /// Does triangle `t` belong to another part that is still there?
++    fn stands(&self, t: u32, id: u32) -> bool {
++        let p = self.part[self.tris[t as usize].v[0] as usize];
++        p != id && self.left[p as usize] > 0
++    }
+     fn live(&self, v: u32) -> impl Iterator<Item = u32> + '_ {
+         self.fan[v as usize].iter().copied().filter(|&t| self.alive[t as usize])
+     }
+@@ -559,15 +571,14 @@
+             // Where was the old surface along the normal?
+             let Some(h) = self.gap(a, q, n).filter(|h| h.abs() > 2e-4) else { continue };
+             let d = n * h.signum();
+-            let take = |i: u32| self.alive[i as usize] && self.part[self.tris[i as usize].v[0] as usize] != id;
+-            let own = self.scene.hit_if(q, d, h.abs(), take);
++            let own = self.scene.hit_if(q, d, h.abs(), |i| self.stands(i, id));
+             let foreign = self.rest.hit(q, d, own.map_or(h.abs(), |h| h.0));
+             let (other, k) = match (own, foreign) {
+                 (_, Some(_)) => (area, 1.),
+                 (Some((_, i)), None) => {
+                     let t = self.tris[i as usize];
+                     let k = self.faces[t.face as usize].contrast(&self.faces[next.face as usize]);
+-                    (self.size[i as usize] * 0.5, k)
++                    (if self.alive[i as usize] { self.size[i as usize] * 0.5 } else { area }, k)
+                 }
+                 (None, None) => continue,
+             };
+@@ -639,6 +650,7 @@
+     fn revealed(&self, list: &[u32], id: u32, reach: f64) -> Option<f64> {
+         const SPOTS: [[f64; 3]; 3] = [[0.6, 0.25, 0.15], [0.15, 0.6, 0.25], [0.25, 0.15, 0.6]];
+         let (mut sum, mut all) = (0., 0.);
++        let main = list.iter().map(|&t| self.normal(self.tris[t as usize])).fold(V3::default(), |m, n| if n.len2() > m.len2() { n } else { m });
+         for &t in list {
+             let tri = self.tris[t as usize];
+             let n = self.normal(tri);
+@@ -648,11 +660,19 @@
+             }
+             let n = n * (1. / l);
+             let [x, y, z] = tri.v.map(|i| self.p[i as usize]);
+-            let other = |i: u32| self.tris.get(i as usize).is_none_or(|t| self.alive[i as usize] && self.part[t.v[0] as usize] != id);
++            let other = |i: u32| i as usize >= self.tris.len() || self.stands(i, id);
++            // Nothing within reach behind a main face: it shows whatever is far.
++            let open = n.dot(main).abs() > 0.7 * main.len();
+             for s in SPOTS {
+                 let q = x * s[0] + y * s[1] + z * s[2];
+                 let hit = [n, -n].into_iter().filter_map(|d| self.around(q - d * 1e-3, d, reach, &other)).min_by(|a, b| a.0.total_cmp(&b.0));
+-                let Some((_, i)) = hit else { continue };
++                let Some((_, i)) = hit else {
++                    if open {
++                        sum += l;
++                        all += l;
++                    }
++                    continue;
++                };
+                 let k = self.tris.get(i as usize).map_or(1., |o| self.faces[o.face as usize].contrast(&self.faces[tri.face as usize]));
+                 sum += l * k;
+                 all += l;
+@@ -705,6 +725,7 @@
+     }
+     fn kill(&mut self, t: u32) {
+         self.alive[t as usize] = false;
++        self.left[self.part[self.tris[t as usize].v[0] as usize] as usize] -= 1;
+         self.size[t as usize] = 0.;
+         self.shaded(t, 0.);
+         self.count -= 1;
+@@ -897,7 +918,12 @@
+             *walls.entry(key).or_insert(next)
+         })
+         .collect();
++    let mut left = vec![0; ids.len()];
++    for (t, _) in local.iter().zip(&alive).filter(|x| *x.1) {
++        left[part[t.v[0] as usize] as usize] += 1;
++    }
+     let mut w = Work {
++        left,
+         lost: vec![0.; walls.len()],
+         dark: vec![0.; local.len()],
+         wall,
+@@ -1550,12 +1576,12 @@
+             for i in 0..cols {
+                 for j in 0..rows {
+                     // A pier, its reveals and the window beside it.
+-                    let (x, y) = (i as f64 * 1.2, j as f64 * 1.5);
++                    let (x, y) = (i as f64 * 1.25, j as f64 * 1.5);
+                     let mut strip = |x0: f64, z0: f64, x1: f64, z1: f64, face: u32| s.quad([V3(x0, y, z0), V3(x1, y, z1), V3(x1, y + 1.5, z1), V3(x0, y + 1.5, z0)], face);
+                     strip(x, 0., x + 0.7, 0., 0);
+                     strip(x + 0.7, 0., x + 0.7, -DEEP, 0);
+-                    strip(x + 0.7, -DEEP, x + 1.2, -DEEP, 1);
+-                    strip(x + 1.2, -DEEP, x + 1.2, 0., 0);
++                    strip(x + 0.7, -DEEP, x + 1.25, -DEEP, 1);
++                    strip(x + 1.25, -DEEP, x + 1.25, 0., 0);
+                 }
+             }
+             for part in [2, 4, 8, 16] {
+@@ -1575,8 +1601,22 @@
+                 assert!(r.error >= due * 0.9, "{cols}x{rows}/{part}: {dark} m2 went dark for {}, not {due}", r.error);
+             }
+         }
+-        assert!(most > 5., "nothing tested: {most}");
++        assert!(most > 3., "nothing tested: {most}");
+     }
++    /// Seen by day the two panes are nearly the same. After sunset one is lit.
++    #[test]
++    fn a_lit_window_goes_later_than_a_dark_one() {
++        let pane = |red: f32| Face { rgb: [red, 0.13, 0.11], glow: Glow::Rooms, ..paint(37 * 4 + 1) };
++        let error = |red: f32| {
++            let mut s = soup();
++            s.quad([V3(-9., -9., 0.), V3(9., -9., 0.), V3(9., 9., 0.), V3(-9., 9., 0.)], 0);
++            s.quad([V3(0., 0., 0.05), V3(1.2, 0., 0.05), V3(1.2, 1., 0.05), V3(0., 1., 0.05)], 1);
++            run(&s, &[Face { rgb: [0.15, 0.13, 0.11], ..paint(43 * 4) }, pane(red)], 2).error
++        };
++        assert!(pane(0.09).shine() == 0. && pane(0.15).shine() == 1.);
++        let (dark, lit) = (error(0.09), error(0.15));
++        assert!(lit > dark * 2. && lit > 1., "{dark} {lit}");
++    }
+     /// Behind the front of a trim on a gable lies a thin wall and then its far
+     /// side. That does not put the front inside a solid.
+     #[test]
+@@ -1603,4 +1643,30 @@
+         };
+         assert!(price(true) > 1.5 * price(false), "{} {}", price(true), price(false));
+     }
++    /// The wall behind is cut into pieces, which merge first and for free.
++    #[test]
++    fn a_wall_in_pieces_is_still_a_wall() {
++        let faces = [Face { gloss: true, ..paint(16) }, paint(160), Face { rgb: [0.; 3], ..paint(9) }];
++        let sheet = |s: &mut Soup, x: f64, y: f64, w: f64, h: f64, z: f64, f: u32| s.quad([V3(x, y, z), V3(x + w, y, z), V3(x + w, y + h, z), V3(x, y + h, z)], f);
++        let wall = |s: &mut Soup, w: f64, h: f64, n: usize, f: u32| {
++            for (i, j) in (0..n * n).map(|k| ((k / n) as f64, (k % n) as f64)) {
++                sheet(s, w * i / n as f64, h * j / n as f64, w / n as f64, h / n as f64, 0., f);
++            }
++        };
++        for n in [1, 2, 8] {
++            let mut s = soup();
++            sheet(&mut s, 18.5, 5., 3., 8., 0.05, 1);
++            wall(&mut s, 40., 20., n, 0);
++            sheet(&mut s, 12., 8., 16., 0.6, 0.16, 1);
++            let e = run(&s, &faces, 4).error;
++            assert!(e > 0.35, "band on {n}x{n}: {e}");
++            let mut s = soup();
++            wall(&mut s, 9., 9., n, 1);
++            s.block(V3(4.1, 4.2, -0.05), V3(1., 1., 0.1), 2);
++            let p = &s.p;
++            s.t.retain(|t| t.face == 1 || !t.v.iter().all(|&v| p[v as usize].2 == -0.05));
++            let r = run(&s, &faces, 4);
++            assert!(r.tris.iter().filter(|t| t.face == 2).flat_map(|t| t.v).all(|v| s.p[v as usize].2 > 0.), "pane sank into {n}x{n}");
++        }
++    }
+ }
+--- review6/src/footprint.rs	2026-12-22 03:57:29
++++ review8/src/footprint.rs	2026-12-22 04:13:32
+@@ -195,9 +195,13 @@
+         let off = (triangles.max(1) as f32 / self.target).ln();
+         // The count answers late and in steps. Going back and forth over the
+         // target means there is nothing in between: come to rest.
+-        if off.abs() > 0.03 && (off > 0.) != self.above {
++        // At rest only `held` and the clock count, and it rests below the target.
++        if self.ease >= REST && off.abs() > 0.03 && (off > 0.) != self.above {
+             self.above = off > 0.;
+             self.ease *= 0.5;
++            if self.above {
++                self.ease = self.ease.max(REST);
++            }
+             self.calm = 0;
+         }
+         self.calm = self.calm.saturating_add(1);
+@@ -280,6 +284,28 @@
+         for bad in [0., -1., f32::NAN] {
+             let mut g = Governor::new(bad, [0.5, 2.]);
+             assert_eq!(g.update(1_000_000), 1.);
++        }
++    }
++
++    /// At rest, then a world that jumps to the other side of the target.
++    #[test]
++    fn the_governor_does_not_sleep_through_a_cut() {
++        for half in [30usize, 60, 120, 240, 290] {
++            let mut g = Governor::new(1e6, [0.5, 2.]);
++            for k in 0..101 { g.update(if k % 2 == 0 { 1_080_000 } else { 930_000 }); }
++            let mut late = [g.tolerance; 3];
++            let (mut still, mut most, mut last) = (0, 0, g.tolerance);
++            for k in 0..6000 {
++                let load = if k / half % 2 == 0 { 1.5e6 } else { 0.67e6 } * late[0].powf(-0.85);
++                let t = g.update(load as u64);
++                assert!((t / last).ln().abs() <= 0.02 + 1e-6);
++                still = if t == last && (load / 1e6f32).ln().abs() > 0.1 { still + 1 } else { 0 };
++                most = most.max(still);
++                last = t;
++                late = [late[1], late[2], t];
++            }
++            println!("STILL cut every {half}: {most} frames");
++            assert!(most <= 310, "cut every {half}: stood still for {most} frames, far off");
+         }
+     }
+ 

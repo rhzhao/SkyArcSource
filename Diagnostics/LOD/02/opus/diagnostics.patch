@@ -1,0 +1,78 @@
+--- a/engine-hook/lod01_runs.rs
++++ b/engine-hook/lod01_runs.rs
+@@ -156,6 +156,9 @@
+                 for (i, c) in f.chunks_exact(4).enumerate() { for j in 0..3 { let x = f64::from(c[j]); a[i * 3 + j] += x; b[i * 3 + j] += x * x; } }
+             }
+             let k = few as f64;
++            // Extra output: mean over the shifts, without edge noise.
++            let mean: Vec<u8> = a.chunks_exact(3).flat_map(|c| [0, 1, 2, 3].map(|j: usize| if j == 3 { 255 } else { (c[j] / k).round() as u8 })).collect();
++            png(dir.join(format!("{serial}-{}-mean.png", arm.replace('/', "_"))), &mean);
+             let var = a.iter().zip(&b).map(|(a, b)| (b / k - (a / k).powi(2)).max(0.)).sum::<f64>() / a.len() as f64;
+             let e = (err / k).sqrt();
+             let [m, r] = tally(s.lod01_mirrored());
+@@ -300,3 +303,27 @@
+         assert!(limit < 1000 || a.1 + 384 > limit.min(all));
+     }
+ }
++
++/// Diagnosis only: the same view with another static ray structure.
++#[test]
++#[ignore = "Arc07 Metal offline ray structure pictures"]
++fn lod01_ray_pictures() {
++    let mut lab = Lab::new();
++    let dir = folder();
++    let mut loaded = false;
++    for r in list("LOD_RAYS", "today,1") {
++        RAYS.set((r != "today").then(|| r.parse().unwrap()));
++        let mut s = lab.scene();
++        RAYS.set(None);
++        if !std::mem::replace(&mut loaded, true) { load(&lab.d); }
++        for p in list("LOD_POINTS", "325") {
++            let v = lab.view(p.parse().unwrap());
++            for arm in list("LOD_ARMS", "today,1") {
++                set(Mode::parse(&arm));
++                for _ in 0..3 { lab.frame(&mut s, &v, false); }
++                let v = View { rays: r != "none", ..v };
++                png(dir.join(format!("{p}-{arm}_r{r}.png")), &lab.frame(&mut s, &v, true).2);
++            }
++        }
++    }
++}
+--- a/lab/src/main.rs
++++ b/lab/src/main.rs
+@@ -176,7 +176,7 @@
+         let n = input(&r, Some(&height));
+         let now = Instant::now();
+         let page = Page { positions: &n.positions, corners: &n.corners, face: &n.face, faces: &n.faces, around: Some(&around) };
+-        let d = build(&page, threads, Options::default());
++        let d = build(&page, threads, options());
+         let s = now.elapsed().as_secs_f64();
+         d.check().unwrap();
+         println!("{id},0,0,{},{},0,0,0,0,{s:.2}", d.clusters.iter().filter(|c| c.level == 0).count(), n.face.len());
+@@ -272,7 +272,7 @@
+         let height = |x: f32, z: f32| ground.height(x, z);
+         let n = input(&r, Some(&height));
+         let around = |lo, hi, out: &mut Vec<[V3; 3]>| ground.near(lo, hi, out);
+-        let d = build(&Page { positions: &n.positions, corners: &n.corners, face: &n.face, faces: &n.faces, around: Some(&around) }, 18, Options::default());
++        let d = build(&Page { positions: &n.positions, corners: &n.corners, face: &n.face, faces: &n.faces, around: Some(&around) }, 18, options());
+         let p = |v: u32| V3::of(n.positions[v as usize]);
+         let source: Vec<[V3; 3]> = n.corners.chunks_exact(3).map(|c| [p(c[0]), p(c[1]), p(c[2])]).collect();
+         for e in [0.25f32, 0.5, 1., 2.] {
+@@ -316,6 +316,17 @@
+     }
+ }
+ 
++/// LOD_OPT="retreat=0.8,outline=0" for experiments.
++fn options() -> Options {
++    let mut o = Options::default();
++    for t in std::env::var("LOD_OPT").unwrap_or_default().split(',').filter(|t| !t.is_empty()) {
++        let (k, v) = t.split_once('=').unwrap();
++        let v: f64 = v.parse().unwrap();
++        match k { "retreat" => o.retreat = v, "outline" => o.outline = v, "shade" => o.shade = v, "bare" => o.bare = v, _ => panic!("{k}") }
++    }
++    o
++}
++
+ fn main() {
+     let a: Vec<String> = std::env::args().skip(1).collect();
+     let dir = PathBuf::from(&a[1]);
