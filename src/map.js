@@ -1,0 +1,62 @@
+import {ground} from './world.js'
+import {gates} from './physics.js'
+let chart
+export function compassMap(){
+  if(chart)return chart
+  const map=document.createElement('canvas')
+  map.width=map.height=512
+  const c=map.getContext('2d')
+  for(let y=0;y<512;y++)for(let x=0;x<512;x++){
+    const h=ground((x-256)*64,(y-256)*64)
+    const side=ground((x-256)*64-64,(y-256)*64-64)
+    c.fillStyle=h<=0?'#102d43':h<55?'#537c74':h<400?'#315d53':h<800?'#486a5d':h<1150?'#787865':h<1600?'#8f938b':'#c9d5d6'
+    c.fillRect(x,y,1,1)
+    if(h>0){
+      c.globalAlpha=Math.min(.35,Math.abs(side-h)*.0025)
+      c.fillStyle=side>h?'#020920':'#ffebc9'
+      c.fillRect(x,y,1,1);c.globalAlpha=1
+    }
+  }
+  c.fillStyle='#e5eaec';c.fillRect(273,327,2.4,51)
+  c.fillStyle='#adb7bd'
+  for(let j=-6;j<7;j++)for(let i=-4;i<5;i++){
+    if(Math.hypot(i/5,j/7)<1)c.fillRect(295+i*3.6,209+j*3.9,2.7,3)
+  }
+  chart=map
+  return map
+}
+export function mapView(canvas,flight,history){
+  const ctx=canvas.getContext('2d'),size=1024
+  canvas.width=canvas.height=size
+  ctx.drawImage(compassMap(),0,0,size,size)
+  ctx.fillStyle='#02132639';ctx.fillRect(0,0,size,size)
+  ctx.strokeStyle='#dfefff35';ctx.lineWidth=1.3
+  for(let i=0;i<=size;i+=128){
+    ctx.beginPath();ctx.moveTo(i,0);ctx.lineTo(i,size);ctx.moveTo(0,i);ctx.lineTo(size,i);ctx.stroke()
+  }
+  ctx.strokeStyle='#ffcc7fbb';ctx.setLineDash([8,7]);ctx.strokeRect(31,31,962,962);ctx.setLineDash([])
+  ctx.fillStyle='#f1f8ff';ctx.font='500 23px system-ui'
+  ctx.fillText('↑ N',52,75)
+  ctx.fillText('4 km',830,968)
+  ctx.fillRect(806,979,125,4)
+  ctx.save()
+  ctx.shadowColor='#021323';ctx.shadowBlur=9
+  ctx.font='600 27px system-ui'
+  for(const [name,x,y] of [['雪岭海湾',310,471],['港湾新城',640,432],['海岛机场',570,723],['峡湾航道',326,658]])ctx.fillText(name,x,y)
+  ctx.restore()
+  ctx.translate(512,512)
+  if(flight.route===3){
+    gates.forEach(([x,,z],i)=>{
+      ctx.beginPath();ctx.arc(x/32,z/32,8,0,Math.PI*2)
+      ctx.lineWidth=3;ctx.strokeStyle=i<flight.gate?'#6bccab':'#fada74';ctx.stroke()
+    })
+  }
+  ctx.beginPath()
+  for(const [x,z] of history)ctx.lineTo(x/32,z/32)
+  ctx.lineTo(flight.p.x/32,flight.p.z/32)
+  ctx.strokeStyle='#ffc04b';ctx.lineWidth=3.2;ctx.stroke()
+  ctx.translate(flight.p.x/32,flight.p.z/32);ctx.rotate(flight.heading)
+  ctx.beginPath();ctx.moveTo(0,-24);ctx.lineTo(-15,17);ctx.lineTo(0,10);ctx.lineTo(15,17);ctx.closePath()
+  ctx.strokeStyle='#1d2433';ctx.lineWidth=6;ctx.stroke()
+  ctx.fillStyle='#ffc04b';ctx.fill()
+}

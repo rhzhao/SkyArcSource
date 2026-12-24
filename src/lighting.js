@@ -1,0 +1,102 @@
+import * as T from 'three'
+import tile from '../assets/noise.bin'
+import mask from '../assets/shadow.bin'
+export function tex(data,n,format=T.RGBAFormat,repeat=false){
+  const t=new T.DataTexture(data,n,n,format)
+  t.wrapS=t.wrapT=repeat?T.RepeatWrapping:T.ClampToEdgeWrapping
+  t.magFilter=T.LinearFilter;t.minFilter=T.LinearMipmapLinearFilter
+  t.generateMipmaps=true;t.needsUpdate=true
+  return t
+}
+export const skies=[
+  {name:'金色时分',sun:[-.36,.136,-.96],deep:[.085,.28,.49],horizon:[.84,.86,.87],radiance:[1,.68,.33],warm:[1,.828,.64],strength:1,air:.98},
+  {name:'晴空正午',sun:[-.49,.77,-.63],deep:[.039,.3,.60],horizon:[.77,.865,.95],radiance:[1,.94,.87],warm:[1,.976,.925],strength:.64,air:.81},
+  {name:'蓝调暮色',sun:[-.32,.069,-.96],deep:[.068,.122,.315],horizon:[.835,.59,.555],radiance:[1,.39,.13],warm:[1,.59,.34],strength:1.12,air:1.21}
+]
+export class Lighting{
+  constructor(){
+    this.u={uCityDepth:{value:null},uCityMatrix:{value:new T.Matrix4()},uShadowOn:{value:0},uLightMatrix:{value:new T.Matrix4()},uOcclusion:{value:null},uTime:{value:0},uNoise:{value:tex(tile,512,T.RGBAFormat,true)},uShade:{value:tex(mask,1024,T.RedFormat)},
+      uPlane:{value:new T.Vector3()},uClouds:{value:1}}
+    this.set(0)
+  }
+  set(index){
+    this.index=index
+    for(const [name,v] of Object.entries(skies[index])){
+      if(name==='name')continue
+      const key='u'+name[0].toUpperCase()+name.slice(1)
+      const entry=this.u[key]??={value:0}
+      entry.value=Array.isArray(v)?new T.Vector3(...v):v
+    }
+    this.u.uSun.value.normalize()
+  }
+  material(vertexShader,fragmentShader,uniforms={},options={}){
+    return new T.ShaderMaterial({vertexShader,fragmentShader:common+fragmentShader,uniforms:{...this.u,...uniforms},side:T.DoubleSide,...options})
+  }
+}
+export const common=`
+uniform float uTime,uStrength,uAir,uClouds;
+uniform vec3 uDeep,uHorizon,uRadiance,uSun,uWarm,uPlane;
+uniform sampler2D uNoise,uShade;
+float sat(float x){return clamp(x,0.,1.);}
+float pow5(float a){return a*a*a*a*a;}
+float noise(vec2 p){return texture2D(uNoise,p).r;}
+float shade(vec3 p){return texture2D(uShade,p.xz/32768.+.5).r;}
+vec3 horizon(vec3 rd){
+  float d=max(0.,dot(rd,uSun));
+  vec3 c=mix(uHorizon,vec3(1.,.915,.76),.35*uStrength*d*d);
+  c+=uRadiance*(.14*pow5(d)+.065*d*d)*uStrength;
+  return c;
+}
+vec3 air(vec3 col,vec3 p){
+  vec3 ray=p-cameraPosition;
+  float dist=length(ray);vec3 d=ray/max(dist,.0001);
+  float dust=uAir*(.65+.85*exp(-max(0.,p.y)*.00155));
+  float fog=1.-exp(-pow(max(0.,dist*.000096*dust),1.25));
+  vec3 haze=mix(vec3(.346,.539,.727)*(.93+.08*uWarm.b),horizon(d),smoothstep(1200.,14400.,dist));
+  haze+=uRadiance*(.42*pow5(max(0.,dot(d,uSun))))*uStrength*(1.-smoothstep(3000.,15500.,dist));
+  return mix(mix(col,haze,sat(fog)),horizon(d),smoothstep(11700.,16500.,dist));
+}
+vec3 atmosphere(vec3 d){
+  float a=max(0.,dot(uSun,d));
+  vec3 c=mix(horizon(d),uDeep,1.-exp(-max(0.,d.y)*5.1));
+  c+=uRadiance*(.105*pow(a,14.)+.19*pow(a,72.)+.44*pow(a,650.))*uStrength;
+  c+=vec3(1.,.98,.76)*smoothstep(.99981,.99991,a)*1.6;
+  return c;
+}
+uniform sampler2D uCityDepth;
+uniform mat4 uCityMatrix;
+float cityShade(vec3 p){
+  if(any(greaterThan(abs(p.xz-vec2(2530.,-3000.)),vec2(1960.,2860.))))return 0.;
+  vec3 l=(uCityMatrix*vec4(p,1.)).xyz*.5+.5;
+  if(any(greaterThan(abs(l-.5),vec3(.497))))return 0.;
+  float s=0.;
+  for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){
+    float front=texture2D(uCityDepth,l.xy+vec2(float(i),float(j))*.00055).r;
+    s+=smoothstep(.00081,.0017,l.z-front);
+  }
+  return s/9.;
+}
+uniform sampler2D uOcclusion;
+uniform float uShadowOn;
+uniform mat4 uLightMatrix;
+float castShadow(vec3 p){
+  if(uShadowOn<.5)return 0.;
+  vec3 l=(uLightMatrix*vec4(p,1.)).xyz*.5+.5;
+  if(any(greaterThan(abs(l-.5),vec3(.497))))return 0.;
+  float shade=0.;
+  for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){
+    float front=texture2D(uOcclusion,l.xy+vec2(float(i),float(j))*.00138).r;
+    shade+=smoothstep(.00085,.0023,l.z-front);
+  }
+  return shade/9.;
+}
+float planeShadow(vec3 p){
+  float dy=uPlane.y-p.y;
+  vec2 q=p.xz-uPlane.xz+uSun.xz*dy/uSun.y;
+  return castShadow(p)*.61+(1.-smoothstep(1.8,6.+dy*.08,length(q)))*.15*(1.-smoothstep(6.,125.,dy))*step(-.1,dy);
+}
+`
+export const pass=`
+varying vec3 vP;
+void main(){vP=(modelMatrix*vec4(position,1.)).xyz;gl_Position=projectionMatrix*viewMatrix*vec4(vP,1.);}
+`

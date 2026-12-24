@@ -1,0 +1,12 @@
+import {clamp} from './physics.js'
+export function groundSource(bytes) {
+  const grid=new Uint16Array(bytes.buffer,bytes.byteOffset,1025*1025)
+  const node=(x,z)=>grid[clamp(x,0,1024)+clamp(z,0,1024)*1025]/16-256
+  function ground(x,z) {
+    const i=x/32+512,j=z/32+512,a=Math.floor(i),b=Math.floor(j),s=i-a,t=j-b
+    const h=node(a+1,b)*s+node(a,b+1)*t
+    // Same triangle diagonal as the near terrain patch, including non-grid points.
+    return s+t<1?h+(1-s-t)*node(a,b):node(a+1,b)*(1-t)+node(a,b+1)*(1-s)+(s+t-1)*node(a+1,b+1)
+  }
+  return {node,ground,floor:(x,z)=>Math.max(0,ground(x,z))}
+}
