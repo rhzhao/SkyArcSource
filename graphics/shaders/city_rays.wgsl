@@ -74,6 +74,16 @@ struct CityHit { d:f32, face:vec3f, color:vec4f }
 fn city_ray(p:vec3f,ray:vec3f,limit:f32)->CityHit{
  return city_query(p,ray,limit,false);
 }
+// gpu/city_bounds.rs turns this on when it makes the scene text.
+const CITY_BOUNDS:bool=false;
+// For every cell a walk can still reach. x: end when the rest of the ray stays
+// above. y: end when a falling ray is below. Zeros: no table, no bound.
+fn city_bounds_at(cell:vec2i,step:vec2i)->vec2f{
+ let c=clamp(cell,vec2i(0),vec2i(767))/vec2i(12);
+ let quadrant=select(0,1,step.x>0)+select(0,2,step.y>0);
+ let v=blocks[arrayLength(&blocks)-16384u+u32(4*(c.x+64*c.y)+quadrant)].xy;
+ return select(vec2f(1e9,-1e9),v,v.x>v.y);
+}
 fn city_query(p:vec3f,ray:vec3f,limit:f32,shadow:bool)->CityHit{
  var hit=CityHit(limit,vec3f(0.),vec4f(0.));
  let uv=(p.xz+24576.)/64.;
@@ -81,9 +91,15 @@ fn city_query(p:vec3f,ray:vec3f,limit:f32,shadow:bool)->CityHit{
  let step=select(vec2i(-1),vec2i(1),ray.xz>=vec2f(0.));
  let delta=64./max(abs(ray.xz),vec2f(.000001));
  var next=delta*select(fract(uv),1.-fract(uv),step>vec2i(0));
+ var bounds=vec2f(1e9,-1e9);
+ if CITY_BOUNDS {
+   bounds=city_bounds_at(cell,step);
+   if ray.y>=0. {bounds.y=-1e9;}
+ }
  var start=0.;
  for(var k=0;k<27;k++){
    if any(cell<vec2i(0)) || any(cell>=vec2i(768)) || start>=hit.d { break; }
+   if CITY_BOUNDS && (p.y+min(ray.y*start,ray.y*hit.d)>=bounds.x || p.y+ray.y*start<bounds.y) { break; }
    let h=blocks[u32(cell.x+cell.y*768)];
    let end=min(hit.d,min(next.x,next.y));
    if h.y>0. && p.y+min(ray.y*start,ray.y*end)<h.z {

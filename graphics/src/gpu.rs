@@ -2,6 +2,7 @@
 mod benchmark;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
+mod city_bounds;
 mod crowns;
 mod flight_rays;
 mod mixsets;
@@ -948,17 +949,6 @@ impl Renderer {
     fn build_with(gpu: &Gpu, size: [u32; 2], samples: u32, bake: world::lighting::Bake, _drone: bool, atlas:Option<u8>, twilight_policy: TwilightPolicy) -> Self {
         let night_only = bake == world::lighting::Bake::Night;
         let d = &gpu.device;
-        let shader = d.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("Arc daylight"),
-            source: w::ShaderSource::Wgsl(scene_source()),
-        });
-        // The night renderer, shared with twilight, keeps the scene module.
-        let city_pages = (!night_only).then(|| {
-            d.create_shader_module(w::ShaderModuleDescriptor {
-                label: Some("City pages"),
-                source: w::ShaderSource::Wgsl(pages::source(&scene_source()).into()),
-            })
-        });
         let (msaa, depth) = targets(gpu, size, samples);
         let shadow = view(&attachment(
             d,
@@ -1001,8 +991,21 @@ impl Renderer {
         };
         let land = Geometry::upload(d, terrain);
         let vessels = city.vessels.clone();
-        let (blocks,street,avenues,base)=Self::upload_city(d,city);
+        let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
+        let (blocks,street,avenues,base)=Self::upload_city(d,city,grid);
         places.insert(0, base);
+        // Both variants use the same scene text and validated grid. Night
+        // shares twilight's renderer and needs no page variant.
+        let city_pages = (!night_only).then(|| {
+            d.create_shader_module(w::ShaderModuleDescriptor {
+                label: Some("City pages"),
+                source: w::ShaderSource::Wgsl(pages::source(&scene).into()),
+            })
+        });
+        let shader = d.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("Arc daylight"),
+            source: w::ShaderSource::Wgsl(scene),
+        });
         let (indices, patches) = world::water::grid();
         let grid = array(d, "water rings", &indices, w::BufferUsages::INDEX);
         let height = bytes_map(
@@ -1501,13 +1504,14 @@ impl Renderer {
             ),
         }
     }
-    fn upload_city(d:&w::Device,city:Mesh)->(w::Buffer,u32,Option<w::Buffer>,Geometry){
+    fn upload_city(d:&w::Device,city:Mesh,grid:city_bounds::Prepared)->(w::Buffer,u32,Option<w::Buffer>,Geometry){
         let blocks = array(
             d,
             "City reflection grid",
-            &city.reflection_grid(),
+            grid.records(),
             w::BufferUsages::STORAGE,
         );
+        drop(grid);
         let street = u32::try_from(city.street_trees.len()).unwrap();
         let avenues = (street > 0).then(|| {
             array(
