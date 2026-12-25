@@ -1114,13 +1114,13 @@ impl Renderer {
              scene.matches("textureSampleLevel(reflected,").count()!=SCENE.matches("textureSampleLevel(reflected,").count() {
             None
         } else {
-            mirror_window::Filter::from_env(heights)
+            mirror_window::Filter::from_env(heights, &scene, samples)
         };
         let land = Geometry::upload(d, terrain);
         let vessels = city.vessels.clone();
         let switches = city_switches::Switches::from_env();
         let city_grid = switches.grid(city.reflection_grid(), scene_base);
-        let tree_cull = tree_cull::Control::new(d, &city.street_trees);
+        let tree_cull = tree_cull::Control::new(d, &city.street_trees, &scene);
         let (blocks,street,avenues,base)=Self::upload_city(d,city,city_grid.upload());
         places.insert(0, base);
         let (indices, patches) = world::water::grid();
@@ -2439,7 +2439,7 @@ impl Renderer {
         // reject covered fragments before they sample shadows or clouds.
         p.set_pipeline(&self.trees);
         // Main image only. Shadows and reflections select their own trees.
-        let mut grove = self.tree_cull.begin(&main_planes, s.p, eye);
+        let mut grove = self.tree_cull.begin(&main_planes, s.p, eye, u.climate[0]);
         if let Some(avenues) = &self.avenues {
             if !grove.street(&gpu.queue, &mut p, self.street) {
                 p.set_vertex_buffer(0, avenues.slice(..));

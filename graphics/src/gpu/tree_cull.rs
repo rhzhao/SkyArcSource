@@ -17,7 +17,8 @@
 //!
 //! Read once. Unset means the original commands and no extra memory.
 //!   SKY259_B04_STREET   0 | off, 1 | cull, tests also: fault
-//!   SKY259_B04_FOREST   0 | off, 1 | cull, tests also: fault
+//!   SKY259_B04_FOREST   0 | off, 1 | cull: r2, new: lab9,
+//!                       tests also: fault, new-fault
 //!   SKY259_B04_SORT     1: order each tier of a tile by 128 m cells at upload
 //!   SKY259_B04_BRIDGE   vertices worth one draw call, default 1536
 //! `off` prepares everything and then issues the original commands.
@@ -39,6 +40,7 @@ const MARGIN: f32 = 0.5;
 const SLACK: f32 = 1.;
 /// Wind moves a tip by at most 0.89 m at the highest weather level, 2.
 const SWAY: f32 = 1.;
+const WEATHER: f32 = 2.;
 /// Not calibrated on a GPU.
 const BRIDGE: u32 = 1536;
 const STRIDE: usize = std::mem::size_of::<Vertex>();
@@ -46,10 +48,26 @@ const STRIDE: usize = std::mem::size_of::<Vertex>();
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
     Off,
+    /// The plan of r2.
     Cull,
+    /// Forest only: the cover of stage8, with the checks of `usual`.
+    New,
     /// A view that is 60 m too narrow. An image comparison must notice it.
     #[cfg(test)]
     Fault,
+    /// As `Fault`, for the new cover.
+    #[cfg(test)]
+    NewFault,
+}
+impl Mode {
+    fn is_new(self) -> bool {
+        match self {
+            Self::New => true,
+            #[cfg(test)]
+            Self::NewFault => true,
+            _ => false,
+        }
+    }
 }
 
 fn parse(value: &str) -> Option<Mode> {
@@ -58,6 +76,9 @@ fn parse(value: &str) -> Option<Mode> {
         "1" | "cull" => Some(Mode::Cull),
         #[cfg(test)]
         "fault" => Some(Mode::Fault),
+        "new" => Some(Mode::New),
+        #[cfg(test)]
+        "new-fault" => Some(Mode::NewFault),
         _ => None,
     }
 }
@@ -81,20 +102,52 @@ fn setup() -> Setup {
             }
             mode.filter(|m| *m!=Mode::Off)
         };
-        let forest=mode("SKY259_B04_FOREST");
+        let street = mode("SKY259_B04_STREET");
+        let forest = mode("SKY259_B04_FOREST");
+        assert!(!street.is_some_and(Mode::is_new), "SKY259_B04_STREET has no new cover");
+        let sort = std::env::var("SKY259_B04_SORT").is_ok_and(|v| v == "1");
+        assert!(!(sort && forest.is_some_and(Mode::is_new)), "SKY259_B04_SORT is for r2 only");
         let s = Setup {
-            street: mode("SKY259_B04_STREET"),
+            street,
             forest,
-            sort: forest==Some(Mode::Cull) && std::env::var("SKY259_B04_SORT").is_ok_and(|v| v == "1"),
-            bridge: std::env::var("SKY259_B04_BRIDGE")
-                .ok()
-                .and_then(|t| t.parse().ok())
-                .unwrap_or(BRIDGE),
+            sort: sort && forest == Some(Mode::Cull),
+            bridge: std::env::var("SKY259_B04_BRIDGE").map_or(BRIDGE, |t| {
+                t.parse().unwrap_or_else(|_| panic!("unknown SKY259_B04_BRIDGE={t:?}"))
+            }),
         };
         if s.street.is_some() || s.forest.is_some() {
             eprintln!("SKY259_B04 {s:?}");
         }
         s
+    })
+}
+
+/// Parts of the scene shader that the bounds rest on: from, up to, CRC-32 as in
+/// `cksum -o 3`. Compared with the text that is really compiled.
+const RULES: [(&str, &str, u32); 3] = [
+    ("@vertex fn grove_vs(", "@fragment fn tree_fs(", 3335223263),
+    ("fn grove_reach(", "\n// Filter the very same side", 263925096),
+    ("fn rotate(", "\n", 1615996131),
+];
+fn known(scene: &str) -> bool {
+    RULES.iter().all(|&(from, to, sum)| {
+        let mut found = scene.match_indices(from);
+        let (Some((at, _)), None) = (found.next(), found.next()) else {
+            return false;
+        };
+        let text = &scene[at..];
+        text.find(to).is_some_and(|end| crc(&text.as_bytes()[..end]) == sum)
+    })
+}
+fn crc(text: &[u8]) -> u32 {
+    !text.iter().fold(!0u32, |sum, &byte| {
+        (0..8).fold(sum ^ u32::from(byte), |s, _| {
+            if s & 1 == 1 {
+                (s >> 1) ^ 0xedb88320
+            } else {
+                s >> 1
+            }
+        })
     })
 }
 
@@ -339,6 +392,59 @@ impl Clusters {
         planner.plan(cards, bridge, items);
         planner.runs(list.iter().map(|c| c.end.min(trees)), emit);
     }
+
+    /// Bounds that a draw of `cards` x `trees` has to test. 0: they do not cover
+    /// it, and it has to stay whole.
+    fn used(&self, [cards, trees]: [u32; 2]) -> usize {
+        if matches!(cards, 12 | 24) && self.0.last().is_some_and(|c| c.end >= trees) {
+            self.0.partition_point(|c| c.end < trees) + 1
+        } else {
+            0
+        }
+    }
+
+    /// The new cover: one pass, no memory. A box joins the open draw unless that
+    /// draw would then ask for more than `waste` vertices that no box needs.
+    ///
+    /// Let O be the vertices offered, A those needed by the boxes and k > 0 the
+    /// number of draws. Then no more than min(O, A + k * waste) are sent, and
+    /// (k - 1) * waste <= 2 * (O - A). Extra draws only come with savings.
+    fn stretch(
+        &self,
+        [cards, trees]: [u32; 2],
+        view: &View,
+        waste: u32,
+        mut emit: impl FnMut(u32, Range<u32>),
+    ) {
+        let used = self.used([cards, trees]);
+        if used == 0 {
+            return emit(cards, 0..trees);
+        }
+        // The open draw: its trees, vertices per tree, and vertices needed.
+        let (mut run, mut most, mut asked) = (0..0u32, 0u32, 0u32);
+        let mut from = 0u32;
+        for c in &self.0[..used] {
+            let part = from..c.end.min(trees);
+            from = part.end;
+            let need = c.cards(view).min(cards);
+            if need == 0 {
+                continue;
+            }
+            let own = need * (part.end - part.start);
+            let joint = most.max(need) * (part.end - run.start);
+            if most > 0 && joint - (asked + own) <= waste {
+                (run.end, most, asked) = (part.end, most.max(need), asked + own);
+                continue;
+            }
+            if most > 0 {
+                emit(most, run);
+            }
+            (run, most, asked) = (part, need, own);
+        }
+        if most > 0 {
+            emit(most, run);
+        }
+    }
 }
 
 /// The street trees of one city, in their original order, and an index of them
@@ -421,6 +527,14 @@ struct View {
     eye: Vec3,
     margin: f32,
 }
+impl View {
+    fn usual(&self, weather: f32) -> bool {
+        self.eye.is_finite()
+            && self.origin.is_finite()
+            && self.planes.iter().all(|p| p.is_finite())
+            && (0.0..=WEATHER).contains(&weather)
+    }
+}
 
 /// One group of the main image. Index 0 is the original submission, 1 is ours.
 /// Vertices are shader invocations asked for.
@@ -429,6 +543,9 @@ pub(super) struct Count {
     pub(super) draws: [u64; 2],
     pub(super) vertices: [u64; 2],
     pub(super) upload: u64,
+    /// Bounds tested, and offered tiles that fell back to the original draw.
+    pub(super) boxes: u64,
+    pub(super) whole: u64,
 }
 impl Count {
     fn offer(&mut self, cards: u32, trees: u32) {
@@ -445,6 +562,8 @@ impl Count {
             self.vertices[k] += o.vertices[k];
         }
         self.upload += o.upload;
+        self.boxes += o.boxes;
+        self.whole += o.whole;
     }
 }
 
@@ -452,6 +571,8 @@ impl Count {
 pub(super) struct Control {
     modes: Cell<[Mode; 2]>,
     bridge: u32,
+    /// Whether the bounds fit the shader of this renderer.
+    shader: bool,
     street: Option<(Street, w::Buffer)>,
     scratch: RefCell<Scratch>,
     last: Cell<[Count; 2]>,
@@ -460,7 +581,8 @@ pub(super) struct Control {
 }
 
 impl Control {
-    pub(super) fn new(d: &w::Device, trees: &[Vertex]) -> Self {
+    /// `scene` is the text that the tree pipeline is compiled from.
+    pub(super) fn new(d: &w::Device, trees: &[Vertex], scene: &str) -> Self {
         let setup = setup();
         let mut scratch = Scratch::default();
         let street = setup.street.and_then(|_| Street::new(trees)).map(|s| {
@@ -481,9 +603,14 @@ impl Control {
         if setup.street.is_some() && street.is_none() {
             eprintln!("SKY259_B04_STREET: no usable street trees, the original path stays");
         }
+        let shader = setup.forest.is_some() && known(scene);
+        if setup.forest.is_some_and(Mode::is_new) && !shader {
+            eprintln!("SKY259_B04_FOREST: another tree shader, new keeps the original draws");
+        }
         Self {
             modes: Cell::new([setup.street, setup.forest].map(|m| m.unwrap_or(Mode::Off))),
             bridge: setup.bridge,
+            shader,
             street,
             scratch: RefCell::new(scratch),
             last: Default::default(),
@@ -509,12 +636,17 @@ impl Control {
     }
 
     /// `origin` and `eye` as in the frame uniforms, planes relative to `origin`.
-    pub(super) fn begin(&self, planes: &[Vec4; 4], origin: Vec3, eye: Vec3) -> Pass<'_> {
-        Pass {
-            control: self,
-            view: View { planes: *planes, origin, eye, margin: MARGIN },
-            counts: Default::default(),
-        }
+    /// `weather` is the wind level of the frame uniforms.
+    pub(super) fn begin(
+        &self,
+        planes: &[Vec4; 4],
+        origin: Vec3,
+        eye: Vec3,
+        weather: f32,
+    ) -> Pass<'_> {
+        let view = View { planes: *planes, origin, eye, margin: MARGIN };
+        let usual = self.shader && view.usual(weather);
+        Pass { control: self, view, usual, counts: Default::default() }
     }
 }
 
@@ -529,13 +661,15 @@ impl Drop for Control {
             let c = self.sum.get()[k];
             let mean = |v: u64| v as f64 / n as f64;
             eprintln!(
-                "SKY259_B04 {name} last mode {:?}: {n} frames, mean draws {:.1} -> {:.1}, vertices {:.0} -> {:.0}, upload {:.0} B",
+                "SKY259_B04 {name} last mode {:?}: {n} frames, mean draws {:.1} -> {:.1}, vertices {:.0} -> {:.0}, upload {:.0} B, boxes {:.1}, whole tiles {}",
                 self.modes.get()[k],
                 mean(c.draws[0]),
                 mean(c.draws[1]),
                 mean(c.vertices[0]),
                 mean(c.vertices[1]),
-                mean(c.upload)
+                mean(c.upload),
+                mean(c.boxes),
+                c.whole
             );
         }
     }
@@ -545,13 +679,15 @@ impl Drop for Control {
 pub(super) struct Pass<'a> {
     control: &'a Control,
     view: View,
+    /// Shader, wind and camera are those that the bounds were derived for.
+    usual: bool,
     counts: [Count; 2],
 }
 
 fn margin(mode: Mode) -> f32 {
     match mode {
         #[cfg(test)]
-        Mode::Fault => -60.,
+        Mode::Fault | Mode::NewFault => -60.,
         _ => MARGIN,
     }
 }
@@ -601,19 +737,27 @@ impl Pass<'_> {
         mut draw: impl FnMut(Range<u32>, Range<u32>),
     ) {
         let mode = self.control.modes.get()[1];
+        let whole = [vertices.end, instances.end];
         let count = &mut self.counts[1];
-        count.offer(vertices.end, instances.end);
+        count.offer(whole[0], whole[1]);
+        let select = mode != Mode::Off && (self.usual || !mode.is_new());
+        let boxes = if select { clusters.used(whole) } else { 0 };
+        count.boxes += boxes as u64;
+        count.whole += u64::from(mode != Mode::Off && boxes == 0);
         let mut emit = |cards: u32, trees: Range<u32>| {
             count.send(cards, &trees);
             draw(0..cards, trees);
         };
-        if mode == Mode::Off {
-            return emit(vertices.end, instances);
+        if !select {
+            return emit(whole[0], instances);
         }
         self.view.margin = margin(mode);
+        let bridge = self.control.bridge;
+        if mode.is_new() {
+            return clusters.stretch(whole, &self.view, bridge, emit);
+        }
         let mut scratch = self.control.scratch.borrow_mut();
-        let whole = [vertices.end, instances.end];
-        clusters.walk(&mut scratch.planner, whole, &self.view, self.control.bridge, emit);
+        clusters.walk(&mut scratch.planner, whole, &self.view, bridge, emit);
     }
 
     pub(super) fn finish(self) {
@@ -1149,6 +1293,690 @@ mod tests {
                         micros[i + 1] / 8.
                     );
                 }
+            }
+        }
+    }
+
+    /// lab9: one switch for the original, the r2 plan and the new cover.
+    mod lab9 {
+        use super::*;
+        use crate::world::grove::ranges;
+
+        type Draws = Vec<(u32, Range<u32>)>;
+        fn old(c: &Clusters, whole: [u32; 2], view: &View, bridge: u32) -> Draws {
+            let mut out = vec![];
+            c.walk(&mut Planner::default(), whole, view, bridge, |n, ix| out.push((n, ix)));
+            out
+        }
+        fn new(c: &Clusters, whole: [u32; 2], view: &View, bridge: u32) -> Draws {
+            let mut out = vec![];
+            c.stretch(whole, view, bridge, |n, ix| out.push((n, ix)));
+            out
+        }
+        fn sent(draws: &Draws) -> u64 {
+            draws.iter().map(|(n, ix)| u64::from(*n) * u64::from(ix.end - ix.start)).sum()
+        }
+
+        /// Trees that lose a visible card. Checks the order and the limits.
+        fn bad(
+            stems: &[Vertex],
+            draws: &Draws,
+            [cards, trees]: [u32; 2],
+            (view, vp): (&View, &Mat4),
+            wind: f32,
+        ) -> usize {
+            let mut given = vec![0; trees as usize];
+            let mut at = 0;
+            for (n, ix) in draws {
+                assert!(ix.start >= at && ix.start < ix.end && ix.end <= trees);
+                assert!([6, 12, 24].contains(n) && *n <= cards);
+                at = ix.end;
+                given[ix.start as usize..ix.end as usize].fill(*n);
+            }
+            stems
+                .iter()
+                .zip(&given)
+                .filter(|(v, &n)| needed(v, view, vp, wind).min(cards) > n)
+                .count()
+        }
+
+        /// The limits stated at `stretch`, and that r2 never plans a dearer cover.
+        fn within_budget(c: &Clusters, whole: [u32; 2], view: &View, waste: u32) {
+            let [cards, trees] = whole;
+            let offered = u64::from(cards) * u64::from(trees);
+            let (mut from, mut asked) = (0, 0);
+            for b in &c.0[..c.used(whole)] {
+                let end = b.end.min(trees);
+                asked += u64::from(b.cards(view).min(cards)) * u64::from(end - from);
+                from = end;
+            }
+            let draws = new(c, whole, view, waste);
+            let (n, k, waste) = (sent(&draws), draws.len() as u64, u64::from(waste));
+            assert!(asked <= n && n <= offered.min(asked + k * waste));
+            assert!(k == 0 || (k - 1) * waste <= 2 * (offered - asked));
+            let r2 = old(c, whole, view, waste as u32);
+            assert!(sent(&r2) + r2.len() as u64 * waste <= n + k * waste);
+        }
+
+        fn tier(v: &Vertex) -> u8 {
+            match v.n[0] {
+                h if h >= 12. => 0,
+                h if h < 4. => 2,
+                _ => 1,
+            }
+        }
+        /// Puts the tiers in order again and returns their ends.
+        fn retier(stems: &mut [Vertex]) -> [u32; 2] {
+            stems.sort_by_key(tier);
+            [1, 2].map(|k| stems.iter().filter(|v| tier(v) < k).count() as u32)
+        }
+
+        #[test]
+        fn three_arms_at_every_distance() {
+            let mut dice = Dice(909);
+            let (mut offered, mut asked, mut narrow) = (0, [0; 2], 0);
+            for k in 0..200 {
+                let at = Vec3::new(dice.span(-20000., 20000.), 40., dice.span(-20000., 20000.));
+                let (mut stems, tiers) = stand(&mut dice, at, 1500);
+                let c = clusters(&mut stems, tiers, false);
+                let far = [700., 1500., 3000., 6500.][k % 4];
+                let origin = at
+                    + Vec3::new(dice.span(-far, far), dice.span(-20., 900.), dice.span(-far, far));
+                let eye = Vec3::new(dice.span(-20., 20.), dice.span(-5., 9.), dice.span(-20., 20.));
+                let (yaw, pitch) = (dice.span(-3.1, 3.1), dice.span(-1.5, 0.4));
+                let (mut v, vp) = view(origin, eye, yaw, pitch, MARGIN);
+                let wind = if k % 2 == 0 { 1. } else { -1. };
+                for whole in [[24, 1500], [12, tiers[1]], [12, tiers[0]], [24, 777]] {
+                    for bridge in [BRIDGE, 0, 90, u32::MAX] {
+                        let arms = [old, new].map(|arm| arm(&c, whole, &v, bridge));
+                        for (n, draws) in asked.iter_mut().zip(&arms) {
+                            assert_eq!(bad(&stems, draws, whole, (&v, &vp), wind), 0, "{k} {whole:?}");
+                            *n += sent(draws);
+                        }
+                        offered += u64::from(whole[0]) * u64::from(whole[1]);
+                        within_budget(&c, whole, &v, bridge);
+                    }
+                }
+                v.margin = margin(Mode::NewFault);
+                let draws = new(&c, [24, 1500], &v, 0);
+                narrow += bad(&stems, &draws, [24, 1500], (&v, &vp), wind);
+            }
+            assert!(narrow > 0, "the narrow view must lose trees");
+            assert!(asked.iter().all(|&n| n > 0 && n < offered), "{asked:?} {offered}");
+        }
+
+        /// Nothing to leave out: one draw, the original one.
+        #[test]
+        fn a_tile_in_full_view_costs_one_draw() {
+            let mut stems: Vec<_> = (0..1000)
+                .map(|k| tree(Vec3::new((k % 25) as f32, 0., -60. - (k / 25) as f32), 20., 4., 1.))
+                .collect();
+            let c = clusters(&mut stems, [1000, 1000], false);
+            let (v, _) = view(Vec3::new(12., 10., 0.), Vec3::ZERO, 0., 0., MARGIN);
+            assert_eq!(new(&c, [24, 1000], &v, 0), [(24, 0..1000)]);
+            assert_eq!(new(&c, [12, 1000], &v, 0), [(12, 0..1000)]);
+            assert_eq!(c.used([24, 1000]), 8);
+            assert_eq!(new(&Clusters::default(), [24, 1000], &v, 0), [(24, 0..1000)]);
+        }
+
+        /// Trees grow, are cut and grow again. Bounds made before that lose some,
+        /// bounds made with the new shapes do not, and without any the draw is whole.
+        #[test]
+        fn trees_that_change_shape_need_new_bounds() {
+            let mut dice = Dice(31);
+            let (mut stale, mut fresh) = (0, 0);
+            for _ in 0..25 {
+                let at = Vec3::new(dice.span(-9000., 9000.), 40., dice.span(-9000., 9000.));
+                let (mut stems, tiers) = stand(&mut dice, at, 900);
+                let mut c = clusters(&mut stems, tiers, false);
+                for scale in [1.5, 1.7, 0.3, 2.4, 1.3] {
+                    for v in &mut stems {
+                        let h = (v.n[0] * scale).clamp(0.75, 40.);
+                        v.n[1] *= h / v.n[0];
+                        v.n[0] = h;
+                    }
+                    let mut views = vec![];
+                    for far in [500., 1200., 2600.] {
+                        let place = Vec3::new(dice.span(-far, far), dice.span(0., 500.), dice.span(-far, far));
+                        let origin = at + Vec3::new(512., 0., 512.) + place;
+                        views.push(view(origin, Vec3::ZERO, dice.span(-3.1, 3.1), dice.span(-0.9, 0.2), MARGIN));
+                    }
+                    let whole = [24, 900];
+                    for (v, vp) in &views {
+                        stale += bad(&stems, &new(&c, whole, v, BRIDGE), whole, (v, vp), 1.);
+                        assert_eq!(new(&Clusters::default(), whole, v, BRIDGE), [(24, 0..900)]);
+                    }
+                    let tiers = retier(&mut stems);
+                    c = clusters(&mut stems, tiers, false);
+                    for (v, vp) in &views {
+                        for arm in [old, new] {
+                            fresh += bad(&stems, &arm(&c, whole, v, BRIDGE), whole, (v, vp), 1.);
+                        }
+                    }
+                }
+            }
+            assert!(stale > 0 && fresh == 0, "{stale} {fresh}");
+        }
+
+        /// Distances at which `ranges` offers more: tall trees, understorey, low
+        /// plants, and boughs.
+        const LAYERS: [f32; 4] = [5400., 2300., 940., 330.];
+        fn layer(near: f32) -> usize {
+            LAYERS.iter().filter(|&&d| near < d).count()
+        }
+
+        /// A flight over one tile, in from beyond the last tree and out again, up
+        /// and down between tree tops and 1200 m, looking at the tile.
+        #[test]
+        fn layers_crossed_in_flight_keep_their_trees() {
+            let mut dice = Dice(8);
+            let at = Vec3::new(3072., 0., -5120.);
+            let (mut stems, tiers) = stand(&mut dice, at, 1200);
+            let c = clusters(&mut stems, tiers, false);
+            let (centre, radius) = (at + Vec3::new(512., 120., 512.), 760.);
+            let (mut seen, mut last) = ([[0; 2]; 4], 0);
+            let mut cards = [0; 3];
+            for k in 0..700 {
+                let height = 45. + 1200. * ((k as f32 - 360.) * 0.021).sin().powi(2);
+                let origin = Vec3::new(centre.x - 7200. + 20. * k as f32, height, centre.z + 90.);
+                let delta = centre - origin;
+                let now = layer(delta.length() - radius);
+                for i in now.min(last)..now.max(last) {
+                    seen[i][usize::from(now < last)] += 1;
+                }
+                last = now;
+                let (v, ix) = ranges(1200, tiers[0]..tiers[1], delta, radius);
+                assert_eq!(ix.end, [0, tiers[0], tiers[1], 1200, 1200][now]);
+                assert_eq!(v.end, if now == 4 { 24 } else { 12 });
+                if ix.is_empty() {
+                    continue;
+                }
+                let whole = [v.end, ix.end];
+                let yaw = (-delta.x).atan2(-delta.z);
+                let pitch = delta.y.atan2(delta.x.hypot(delta.z));
+                let (view, vp) = view(origin, Vec3::ZERO, yaw, pitch, MARGIN);
+                let wind = (k as f32 * 0.4).sin();
+                for arm in [old, new] {
+                    let draws = arm(&c, whole, &view, BRIDGE);
+                    assert_eq!(bad(&stems, &draws, whole, (&view, &vp), wind), 0, "step {k}");
+                    for (n, _) in draws {
+                        cards[n as usize / 12] += 1;
+                    }
+                }
+                within_budget(&c, whole, &view, BRIDGE);
+            }
+            assert!(seen.iter().flatten().all(|&n| n > 0), "{seen:?}");
+            assert!(cards.iter().all(|&n| n > 0), "{cards:?}");
+        }
+
+        #[test]
+        fn stronger_wind_and_broken_cameras_are_not_usual() {
+            let make = || view(Vec3::ZERO, Vec3::ZERO, 0., 0., MARGIN).0;
+            for (weather, usual) in
+                [(0., true), (1., true), (2., true), (2.1, false), (-1., false), (f32::NAN, false)]
+            {
+                assert_eq!(make().usual(weather), usual, "{weather}");
+            }
+            for value in [f32::NAN, f32::INFINITY] {
+                assert!(!View { eye: Vec3::splat(value), ..make() }.usual(0.));
+                assert!(!View { origin: Vec3::splat(value), ..make() }.usual(0.));
+                let mut v = make();
+                v.planes[2].w = value;
+                assert!(!v.usual(0.));
+            }
+        }
+
+        #[test]
+        fn another_tree_shader_is_noticed() {
+            use crate::gpu::{scene_source, SCENE};
+            assert_eq!(crc(b"123456789"), 0xcbf43926);
+            assert!(known(SCENE) && known(&scene_source()));
+            for (old, new) in [
+                ("rise<d2*.008)", "rise<d2*.006)"),
+                ("5400.,h>=12.", "5900.,h>=12."),
+                ("(1.+g.climate.x*.66)", "(1.+g.climate.x*.99)"),
+                ("fn rotate(v:vec2f,a:f32)->vec2f{return ", "fn rotate(v:vec2f,a:f32)->vec2f{return 2.*"),
+                ("@fragment fn tree_fs(", "@fragment fn leaf_fs("),
+            ] {
+                assert_eq!(SCENE.matches(old).count(), 1, "{old}");
+                assert!(!known(&SCENE.replace(old, new)), "{old}");
+            }
+            assert!(!known(&format!("{SCENE}{SCENE}")) && !known(""));
+            // The colour of a leaf is no reason.
+            assert!(known(&SCENE.replace("if leaf.a<.415", "if leaf.a<.5")));
+        }
+
+        #[test]
+        fn one_switch_has_all_arms() {
+            let arms = ["0", "off", "1", "cull", "new", "fault", "new-fault"].map(parse);
+            use Mode::*;
+            assert_eq!(arms, [Off, Off, Cull, Cull, New, Fault, NewFault].map(Some));
+            assert!(["", "2", "New", "old"].iter().all(|t| parse(t).is_none()));
+        }
+
+        /// Whole frames of the real renderer with its own shader, and all arms in
+        /// one process on the same tiles. Needs SKY259_B04_FOREST=new.
+        #[cfg(all(target_os = "macos", feature = "dev", not(feature = "survey143")))]
+        mod frames {
+            use super::*;
+            use crate::{
+                devroute::tour258,
+                gpu::{
+                    attachment, view as whole_view, FlightRenderer, Geometry, Gpu, Renderer,
+                    Settings, TimeOfDay,
+                },
+                session::{Sample, Session},
+                world,
+            };
+            use std::collections::HashMap;
+
+            const DIM: [u32; 2] = [768, 540];
+            const ARMS: [Mode; 3] = [Mode::Off, Mode::Cull, Mode::New];
+            /// Survey cameras of `Sample::camera_at`, by the mountains.
+            const NEAR: [u8; 3] = [53, 58, 56];
+            const FAR: u8 = 57;
+
+            struct Shot {
+                read: w::Buffer,
+                count: Count,
+            }
+            struct Stage {
+                gpu: Gpu,
+                renderer: Renderer,
+                session: Session,
+                period: TimeOfDay,
+            }
+            impl Stage {
+                fn new(period: TimeOfDay) -> Self {
+                    assert_eq!(setup().forest, Some(Mode::New), "run with SKY259_B04_FOREST=new");
+                    let gpu = pollster::block_on(Gpu::open(None, DIM));
+                    let renderer = FlightRenderer::new(&gpu, DIM, 1, period, false).renderer;
+                    assert!(renderer.tree_cull.shader, "not the shader of the bounds");
+                    let mut session = Session::new(10, true);
+                    session.rays = true;
+                    assert!(session.live && !session.is_arc49());
+                    Self { gpu, renderer, session, period }
+                }
+                fn focus(&self, camera: u8) -> Vec3 {
+                    let s = self.session.sample();
+                    s.streaming_focus(camera, s.camera(camera, 0., 1.).0).0
+                }
+                /// One step of the stream. With `settle`, all that is wanted here.
+                fn load(&self, focus: Vec3, settle: bool) {
+                    let start = std::time::Instant::now();
+                    loop {
+                        self.renderer.terrain.borrow_mut().advance(
+                            &self.gpu.device,
+                            &self.renderer.land.tiles,
+                            focus,
+                            Vec3::ZERO,
+                            settle,
+                        );
+                        if !settle || !self.renderer.map_pending() {
+                            return;
+                        }
+                        assert!(start.elapsed().as_secs() < 30, "the tiles do not settle");
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
+                /// One frame with a submission of its own. It neither waits nor
+                /// loads tiles, like the second eye of a stereo pair.
+                fn draw(&self, mode: Mode, camera: u8, sample: Sample) -> Shot {
+                    let d = &self.gpu.device;
+                    let copy = w::TextureUsages::COPY_SRC;
+                    let texture = attachment(d, DIM, self.gpu.format, 1, copy);
+                    let read = d.create_buffer(&w::BufferDescriptor {
+                        label: Some("lab9 read"),
+                        size: u64::from(DIM[0] * DIM[1] * 4),
+                        usage: w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let settings =
+                        Settings { camera, time_of_day: self.period, ..Default::default() };
+                    let mut encoder = d.create_command_encoder(&Default::default());
+                    self.renderer.tree_cull.set([Mode::Off, mode]);
+                    self.renderer.draw_scene(
+                        &self.gpu,
+                        &mut encoder,
+                        (&whole_view(&texture), None, false),
+                        Some(&self.session),
+                        sample,
+                        settings,
+                        None,
+                    );
+                    let count = self.renderer.tree_cull.last()[1];
+                    encoder.copy_texture_to_buffer(
+                        texture.as_image_copy(),
+                        w::TexelCopyBufferInfo {
+                            buffer: &read,
+                            layout: w::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(DIM[0] * 4),
+                                rows_per_image: None,
+                            },
+                        },
+                        texture.size(),
+                    );
+                    self.gpu.queue.submit([encoder.finish()]);
+                    Shot { read, count }
+                }
+                fn shot(&self, mode: Mode, camera: u8) -> Shot {
+                    self.draw(mode, camera, self.session.sample())
+                }
+                fn arms(&self, camera: u8) -> [Shot; 3] {
+                    ARMS.map(|mode| self.shot(mode, camera))
+                }
+                fn wait(&self) {
+                    let _ = self.gpu.device.poll(w::Maintain::Wait);
+                }
+                fn pixels(&self, shot: &Shot) -> Vec<u32> {
+                    let slice = shot.read.slice(..);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    slice.map_async(w::MapMode::Read, move |r| tx.send(r).unwrap());
+                    self.wait();
+                    rx.recv().unwrap().unwrap();
+                    let word = |b: &[u8]| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
+                    let out = slice.get_mapped_range().chunks_exact(4).map(word).collect();
+                    shot.read.unmap();
+                    out
+                }
+                fn differ(&self, a: &Shot, b: &Shot) -> usize {
+                    self.pixels(a).iter().zip(&self.pixels(b)).filter(|(a, b)| a != b).count()
+                }
+                fn same(&self, a: &Shot, b: &Shot, what: &str) {
+                    let n = self.differ(a, b);
+                    assert!(n == 0, "LAB9 mismatch: {what}: {n} pixels");
+                }
+                /// Both covers against the original, in pixels and in work.
+                fn check(&self, arms: &[Shot; 3], what: &str) {
+                    let [off, old, new] = arms;
+                    assert_eq!((off.count.vertices[0], off.count.boxes), (off.count.vertices[1], 0));
+                    for (name, arm) in [("r2", old), ("new", new)] {
+                        self.same(arm, off, &format!("{what}, {name}"));
+                        assert_eq!(arm.count.vertices[0], off.count.vertices[0], "{what}, {name}");
+                        assert!(arm.count.vertices[1] <= arm.count.vertices[0], "{what}, {name}");
+                    }
+                    assert_eq!(old.count.boxes, new.count.boxes, "{what}");
+                }
+                fn tiles(&self) -> Vec<usize> {
+                    let terrain = self.renderer.terrain.borrow();
+                    let mut ids: Vec<_> = terrain.active.keys().copied().collect();
+                    ids.sort_unstable();
+                    ids
+                }
+            }
+
+            /// All weather levels, clear air and the shortest visibility. The second
+            /// original shows that nothing else changes between the frames.
+            #[test]
+            #[ignore = "real renderer, needs SKY259_B04_FOREST=new"]
+            fn stations_in_every_weather() {
+                let mut stage = Stage::new(TimeOfDay::Dusk);
+                let mut noticed = [0; 2];
+                let mut work = [0; 3];
+                for camera in [53, 58, 56, 59, 52, 22, 84, 70, 9, 57] {
+                    stage.load(stage.focus(camera), true);
+                    for (weather, fog) in [(0, 0), (1, 0), (2, 0), (0, 3), (2, 3)] {
+                        stage.session.set_weather(weather);
+                        stage.session.visibility = fog;
+                        // The index of the crown shadows may need a few frames.
+                        for _ in 0..4 {
+                            stage.shot(Mode::Off, camera);
+                        }
+                        let name = format!("camera {camera}, weather {weather}, fog {fog}");
+                        let arms = stage.arms(camera);
+                        let faults = [Mode::Fault, Mode::NewFault].map(|m| stage.shot(m, camera));
+                        let again = stage.shot(Mode::Off, camera);
+                        let still = stage.differ(&again, &arms[0]);
+                        assert!(still == 0, "unstable original, no verdict: {name}: {still} pixels");
+                        stage.check(&arms, &name);
+                        assert_eq!(arms[2].count.whole, 0, "{name}");
+                        let lost = faults.map(|f| stage.differ(&f, &again));
+                        println!("{name}: r2 {:?}, new {:?}, faults {lost:?}", arms[1].count, arms[2].count);
+                        for k in 0..2 {
+                            noticed[k] += usize::from(lost[k] > 0);
+                        }
+                        for k in 0..3 {
+                            work[k] += arms[k].count.vertices[1];
+                        }
+                    }
+                }
+                println!("vertices off, r2, new: {work:?}, faults noticed {noticed:?} of 50");
+                assert!(work[1] < work[0] && work[2] < work[0], "nothing was left out");
+                assert!(noticed.iter().all(|&n| n >= 5), "too few images can show a loss");
+            }
+
+            /// Three cameras and three arms in turn on one renderer. The reference
+            /// waits for every frame, the others are all submitted without waiting.
+            #[test]
+            #[ignore = "real renderer, needs SKY259_B04_FOREST=new"]
+            fn views_and_arms_in_flight_together() {
+                let stage = Stage::new(TimeOfDay::Sunset);
+                stage.load(stage.focus(NEAR[0]), true);
+                let truth = NEAR.map(|camera| {
+                    stage.shot(Mode::Off, camera);
+                    stage.wait();
+                    let shot = stage.shot(Mode::Off, camera);
+                    stage.wait();
+                    shot
+                });
+                // Every camera meets every arm once.
+                let mixed: Vec<_> =
+                    (0..9).map(|k| stage.shot(ARMS[(k + k / 3) % 3], NEAR[k % 3])).collect();
+                let idle = stage.gpu.device.poll(w::Maintain::Poll).is_queue_empty();
+                println!("nine frames submitted, queue already empty: {idle}");
+                let faults = NEAR.map(|camera| stage.shot(Mode::NewFault, camera));
+                for (k, shot) in mixed.iter().enumerate() {
+                    let what = format!("frame {k}, {:?}, camera {}", ARMS[(k + k / 3) % 3], NEAR[k % 3]);
+                    stage.same(shot, &truth[k % 3], &what);
+                }
+                assert!((0..3).any(|k| stage.differ(&faults[k], &truth[k]) > 0), "fault not noticed");
+                for (a, b) in [(0, 1), (1, 2), (0, 2)] {
+                    assert!(stage.differ(&truth[a], &truth[b]) > 1000);
+                }
+            }
+
+            /// A jump across the map and back, drawn while tiles come and go.
+            #[test]
+            #[ignore = "real renderer, needs SKY259_B04_FOREST=new"]
+            fn relocation_and_return_with_tiles_in_motion() {
+                let stage = Stage::new(TimeOfDay::Sunset);
+                let home = NEAR[0];
+                // Both visits come from the other side of the map, because the
+                // stream keeps some tiles of the place it leaves.
+                stage.load(stage.focus(FAR), true);
+                stage.load(stage.focus(home), true);
+                let first = stage.arms(home);
+                let resident = stage.tiles();
+                for camera in [FAR, home] {
+                    let focus = stage.focus(camera);
+                    let (mut last, mut changes, mut frames) = (stage.tiles(), 0, vec![]);
+                    for step in 0..120 {
+                        stage.load(focus, false);
+                        let now = stage.tiles();
+                        changes += usize::from(now != last);
+                        last = now;
+                        if step % 6 == 0 {
+                            frames.push((step, stage.arms(camera)));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(4));
+                    }
+                    for (step, arms) in &frames {
+                        stage.check(arms, &format!("on the way to {camera}, step {step}"));
+                    }
+                    println!("camera {camera}: the tiles changed {changes} times");
+                    assert!(changes > 1, "no tile was in motion");
+                    stage.load(focus, true);
+                    stage.check(&stage.arms(camera), &format!("arrived at {camera}"));
+                    if camera == FAR {
+                        assert!(stage.tiles().iter().all(|id| !resident.contains(id)));
+                    }
+                }
+                let back = stage.arms(home);
+                assert_eq!(stage.tiles(), resident, "other tiles than before, no verdict");
+                for (a, b) in back.iter().zip(&first) {
+                    stage.same(a, b, "back home");
+                    assert_eq!(a.count, b.count);
+                }
+            }
+
+            /// The forest around the camera is regrown in another shape and place
+            /// while frames are in flight. In turn: new trees, forgotten bounds,
+            /// bounds marked dirty, rebuilt, one broken record, the old trees again.
+            #[test]
+            #[ignore = "real renderer, needs SKY259_B04_FOREST=new"]
+            fn regrown_trees_and_recovery_from_dirty_bounds() {
+                let stage = Stage::new(TimeOfDay::Sunset);
+                let (d, camera) = (&stage.gpu.device, NEAR[0]);
+                let focus = stage.focus(camera);
+                stage.load(focus, true);
+                let swap = |id: usize, page: Geometry| -> Geometry {
+                    stage.renderer.terrain.borrow_mut().active.insert(id, page).unwrap()
+                };
+                let bounds = |id: usize, c: Clusters| -> Clusters {
+                    let mut terrain = stage.renderer.terrain.borrow_mut();
+                    std::mem::replace(&mut terrain.active.get_mut(&id).unwrap().tree_chunks, c)
+                };
+                let corner = |id: usize| {
+                    let at = |k: usize| k as f32 * 1024. - world::SPAN;
+                    Vec3::new(at(id % world::SIDE), focus.y, at(id / world::SIDE))
+                };
+                let far = |id: usize| (corner(id) + Vec3::new(512., 0., 512.) - focus).length();
+                let mut ids = stage.tiles();
+                ids.retain(|id| {
+                    !stage.renderer.terrain.borrow().active[id].tree_chunks.0.is_empty()
+                });
+                ids.sort_by(|&a, &b| far(a).total_cmp(&far(b)));
+                ids.truncate(16);
+                assert!(ids.len() >= 8, "too few tiles with trees here");
+                let regrown = |id: usize| {
+                    let mut m = world::detailed_map(id, stage.period.bake(), Some(127));
+                    let (first, at) = (m.glass_start as usize, corner(id));
+                    let stems = &mut m.vertices[first..];
+                    for v in stems.iter_mut() {
+                        v.p[0] = 2. * at.x + 1024. - v.p[0];
+                        v.p[2] = 2. * at.z + 1024. - v.p[2];
+                        v.n[0] *= 1.35;
+                        v.n[1] *= 1.2;
+                    }
+                    let [tall, mid] = retier(stems);
+                    m.casters = tall..mid;
+                    m
+                };
+
+                let before = stage.arms(camera);
+                let mut old = vec![];
+                for &id in &ids {
+                    old.push((id, swap(id, Geometry::upload(d, regrown(id)))));
+                }
+                let changed = stage.arms(camera);
+                // Fault: new trees, bounds of the old ones.
+                let mut fresh = vec![];
+                for (id, page) in &mut old {
+                    fresh.push((*id, bounds(*id, std::mem::take(&mut page.tree_chunks))));
+                }
+                let forgotten = stage.shot(Mode::New, camera);
+                for (id, page) in &mut old {
+                    page.tree_chunks = bounds(*id, Clusters::default());
+                }
+                let dirty = stage.arms(camera);
+                for (id, c) in fresh {
+                    bounds(id, c);
+                }
+                let rebuilt = stage.arms(camera);
+                for &id in &ids {
+                    let mut m = regrown(id);
+                    let last = m.vertices.last_mut().unwrap();
+                    assert!(last.part == 2.);
+                    last.n[0] = -1.;
+                    let page = Geometry::upload(d, m);
+                    assert!(page.tree_chunks.0.is_empty());
+                    swap(id, page);
+                }
+                let broken = stage.arms(camera);
+                for (id, page) in old {
+                    swap(id, page);
+                }
+                let after = stage.arms(camera);
+
+                for (name, arms) in [
+                    ("before", &before),
+                    ("regrown", &changed),
+                    ("dirty", &dirty),
+                    ("rebuilt", &rebuilt),
+                    ("broken record", &broken),
+                    ("restored", &after),
+                ] {
+                    println!("{name}: r2 {:?}, new {:?}", arms[1].count, arms[2].count);
+                    stage.check(arms, name);
+                }
+                stage.same(&after[0], &before[0], "old trees again");
+                stage.same(&dirty[0], &changed[0], "bounds do not touch the original");
+                assert!(stage.differ(&changed[0], &before[0]) > 1000, "the change is not visible");
+                let n = stage.differ(&forgotten, &changed[0]);
+                println!("forgotten bounds: {n} pixels");
+                assert!(n > 0, "forgotten bounds were not noticed");
+                assert!(dirty[2].count.whole > 0 && broken[2].count.whole > 0);
+                assert!(dirty[2].count.vertices[1] > rebuilt[2].count.vertices[1]);
+                assert_eq!(rebuilt[2].count, changed[2].count);
+                assert_eq!(after[2].count, before[2].count);
+            }
+
+            /// The recorded flight with its own chase camera and clock, while the
+            /// weather and the visibility change. Every layer is entered and left.
+            #[test]
+            #[ignore = "real renderer, needs SKY259_B04_FOREST=new"]
+            fn flight_across_layers_in_changing_weather() {
+                let mut stage = Stage::new(TimeOfDay::Sunset);
+                let aspect = DIM[0] as f32 / DIM[1] as f32;
+                let mut layers: HashMap<usize, usize> = HashMap::new();
+                let mut seen = [[0; 2]; 4];
+                let (mut low, mut high) = (f32::MAX, f32::MIN);
+                let mut waiting = vec![];
+                let (mut work, mut noticed) = ([0; 3], 0);
+                for step in 0..=230 {
+                    let t = step as f32 * 0.5 - tour258::LEAD;
+                    tour258::fly(&mut stage.session, t);
+                    stage.session.set_weather((step / 12 % 3) as u8);
+                    stage.session.visibility = if step / 40 % 2 == 1 { 2 } else { 0 };
+                    let sample = stage.session.sample();
+                    let eye = tour258::camera(&sample, aspect).0;
+                    stage.load(sample.streaming_focus(0, eye).0, true);
+                    let eye = sample.p + eye;
+                    (low, high) = (low.min(eye.y), high.max(eye.y));
+                    let resident = stage.tiles();
+                    layers.retain(|id, _| resident.binary_search(id).is_ok());
+                    for tile in &stage.renderer.land.tiles {
+                        if resident.binary_search(&tile.id).is_err() {
+                            continue;
+                        }
+                        let now = layer((tile.center - eye).length() - tile.radius);
+                        let last = layers.insert(tile.id, now).unwrap_or(now);
+                        for i in now.min(last)..now.max(last) {
+                            seen[i][usize::from(now < last)] += 1;
+                        }
+                    }
+                    let arms = ARMS.map(|mode| stage.draw(mode, 0, sample));
+                    let fault = (step % 8 == 0).then(|| stage.draw(Mode::NewFault, 0, sample));
+                    waiting.push((t, arms, fault));
+                    // Up to twelve steps stay in flight before they are read.
+                    if waiting.len() == 12 || step == 230 {
+                        for (t, arms, fault) in waiting.drain(..) {
+                            stage.check(&arms, &format!("tour at {t} s"));
+                            assert_eq!(arms[2].count.whole, 0, "tour at {t} s");
+                            for k in 0..3 {
+                                work[k] += arms[k].count.vertices[1];
+                            }
+                            if let Some(fault) = fault {
+                                noticed += usize::from(stage.differ(&fault, &arms[0]) > 0);
+                            }
+                        }
+                    }
+                }
+                println!("eye {low} to {high} m, layers entered and left {seen:?}");
+                println!("vertices off, r2, new: {work:?}, fault noticed {noticed} times of 29");
+                assert!(seen.iter().flatten().all(|&n| n > 0), "a layer was not crossed");
+                assert!(work[1] < work[0] && work[2] < work[0] && noticed > 0);
             }
         }
     }

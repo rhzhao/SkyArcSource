@@ -1,23 +1,51 @@
-//! SKY259_B02W. Whole city pages that no visible sea pixel can look up are not
-//! drawn into the planar mirror. Off unless the variable is set at start.
+//! SKY259_B02W. City pages that no visible sea pixel can look up are not drawn into
+//! the planar mirror. One switch, read once. Off unless it is set.
 //!
-//! Needs no depth, visibility list or cull result of the main view. From the
-//! reflected camera it derives the finite window of sea on screen, cuts that into
-//! 65 x 64 patches, and asks which patches can sample the image of a page's box.
-//! `sea_fs` is the only reader of the mirror. Only submission changes.
+//!   1, pages    whole pages
+//!   tiles       whole pages, then single tiles of the pages kept
+//!   audit       decide, print every mirror frame with its time, draw everything
+//!   empty       null control: all sea counts as open. Same path and cost
+//!   wrong-one, wrong-all   drop readable pages on purpose. Test builds only
+//!   0, off      off. Any other value stops the program
 //!
-//!   SKY259_B02W=1         whole pages
-//!   SKY259_B02W=tiles     whole pages, then single tiles of the pages kept
-//!   SKY259_B02W=audit     decide and count both, draw everything
-//!   SKY259_B02W=empty     null control: all sea counts as open. Same path and cost,
-//!                         nothing on screen may be left out
-//!   SKY259_B02W=wrong-one also drop the first readable page (must be seen)
-//!   SKY259_B02W=wrong-all also drop every readable page (must be seen)
-//!   SKY259_B02W_LOG=1     one line per mirror frame, with the time spent deciding
+//! `sea_fs` is the only reader of the mirror. Why nothing visible changes, for a sea
+//! point S drawn at a pixel:
+//!  1. S is within WAVE of sea level. The pixel reads texels no farther from itself
+//!     than its row's `reach`, or, across a screen edge, `over`.
+//!  2. If the ground over S is above 5 m, the sight line starts above the terrain
+//!     (`above`) and ends below it. It crosses a nearer triangle, so S is not drawn.
+//!  3. So every reader lies in a patch that is on screen and not wholly under such
+//!     ground. A page whose image meets no reader's reach is not sampled.
+//! Rasterization moves an edge by up to 1/256 pixel. That is the same as a reader that
+//! is this much farther away. `texel` keeps a quarter of a mirror texel spare, and
+//! `slack` widens the ground a patch stands on as well.
+//!
+//! The bounds hold for any time and phase of the waves. They rest on the shader text
+//! in mirror_window_facts.txt, compared with the active scene at start. A camera, zoom
+//! or roll is never remembered. mirror_window_sweep.rs attacks all of this offline.
 use super::{Mesh, Tile, TimeOfDay};
 use crate::world::{NODES, SPAN};
 use glam::{Mat4, Vec2, Vec3};
 use std::{cell::Cell, sync::OnceLock};
+
+/// Error injection for the sweep. The program only ever passes None.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    None,
+    /// All sea counts as hidden.
+    Land,
+    /// No ripple in the lookup.
+    Ripple,
+    /// No crest, smudge, clamp or bilinear reach.
+    Pad,
+    /// Taps do not come back at the opposite edge.
+    Wrap,
+    /// The screen is never rolled against the horizon.
+    Roll,
+    /// All water counts as seen from high above, where sea_fs flattens the swell.
+    Calm,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -33,16 +61,21 @@ fn mode() -> Option<Mode> {
     static MODE: OnceLock<Option<Mode>> = OnceLock::new();
     *MODE.get_or_init(|| {
         let v = std::env::var_os("SKY259_B02W")?;
-        Some(match v.to_str() {
-            Some("off"|"0") => return None,
+        let mode = match v.to_str() {
+            Some("0" | "off") => return None,
+            Some("1" | "pages") => Mode::Pages,
             Some("tiles") => Mode::Tiles,
             Some("audit") => Mode::Audit,
             Some("empty") => Mode::Empty,
             Some("wrong-one") => Mode::WrongOne,
             Some("wrong-all") => Mode::WrongAll,
-            Some("1"|"pages") => Mode::Pages,
             _ => panic!("unknown SKY259_B02W={v:?}"),
-        })
+        };
+        assert!(
+            cfg!(test) || !matches!(mode, Mode::WrongOne | Mode::WrongAll),
+            "SKY259_B02W={v:?} is for test builds"
+        );
+        Some(mode)
     })
 }
 
@@ -123,7 +156,7 @@ impl View {
             && self.visibility == 0.
     }
 }
-/// As `mirrored()` in gpu.rs. apply.py refuses if that rule has changed.
+/// As `mirrored()` in gpu.rs. install.py refuses if that rule has changed.
 fn mirror_size(size: [u32; 2]) -> [u32; 2] {
     size.map(|v| v.div_ceil(if size[0] > 2000 { 3 } else { 2 }))
 }
@@ -192,35 +225,53 @@ impl Totals {
     }
 }
 
+/// Shader text that the bounds were derived from, each block exactly once in the scene.
+const FACTS: &str = include_str!("mirror_window_facts.txt");
+/// Reads of the mirror in the scene: one at night and three for one pixel by day.
+const READS: usize = 4;
+/// The first condition that this renderer does not meet.
+fn broken(scene: &str, samples: u32) -> Option<&'static str> {
+    if samples != 1 {
+        return Some("samples: a pixel must read from where it is seen");
+    }
+    if scene.matches("textureSampleLevel(reflected,").count() != READS {
+        return Some("number of mirror reads");
+    }
+    FACTS.split("\n====\n").map(str::trim_end).find(|f| scene.matches(f).count() != 1)
+}
+
 /// One per renderer. The survey never changes in a process and everything else
 /// is asked again for every mirror pass, so no answer outlives its frame.
 pub(super) struct Filter {
     cover: Cover,
     mode: Mode,
-    every_frame: bool,
     totals: Cell<Totals>,
 }
 impl Filter {
-    pub(super) fn from_env(heights: &[f32]) -> Option<Self> {
+    /// `scene` is the shader text that the sea pipeline of this renderer uses,
+    /// `samples` the count of its main pass.
+    pub(super) fn from_env(heights: &[f32], scene: &str, samples: u32) -> Option<Self> {
         let mode = mode()?;
+        if let Some(fact) = broken(scene, samples) {
+            eprintln!("SKY259_B02W off, the proof does not cover this renderer:\n{fact}");
+            return None;
+        }
         let start = std::time::Instant::now();
         let cover = Cover::banks(heights)?;
         eprintln!(
             "SKY259_B02W ready mode={mode:?} cover_ms={:.1}",
             start.elapsed().as_secs_f64() * 1e3
         );
-        Some(Self {
-            cover,
-            mode,
-            every_frame: std::env::var_os("SKY259_B02W_LOG").is_some(),
-            totals: Cell::default(),
-        })
+        Some(Self { cover, mode, totals: Cell::default() })
+    }
+    fn clock(&self) -> Option<std::time::Instant> {
+        (self.mode == Mode::Audit).then(std::time::Instant::now)
     }
     pub(super) fn begin(&self, v: &View) -> Pass<'_> {
         let mut count = Totals { frames: 1, ..Default::default() };
-        let start = self.every_frame.then(std::time::Instant::now);
+        let start = self.clock();
         let window = if v.in_scope() {
-            let w = Window::new(&self.cover, v, self.mode == Mode::Empty);
+            let w = Window::with(&self.cover, v, self.mode == Mode::Empty, Fault::None);
             *(if w.is_some() { &mut count.active } else { &mut count.unsupported }) = 1;
             w
         } else {
@@ -256,7 +307,7 @@ impl Pass<'_> {
     /// Ask only for tiles that would be drawn, page by page. `t` must be an
     /// element of `tiles`.
     pub(super) fn omits(&mut self, tiles: &[Tile], boxes: &Boxes, t: &Tile) -> bool {
-        let start = self.filter.every_frame.then(std::time::Instant::now);
+        let start = self.filter.clock();
         let triangles = u64::from(t.far.end.saturating_sub(t.far.start)) / 3;
         if !self.page.is_some_and(|(p, _)| std::ptr::eq(p, boxes)) {
             // Index ranges start anew with every page.
@@ -335,7 +386,7 @@ impl Pass<'_> {
         let mut all = self.filter.totals.get();
         all.add(self.count);
         self.filter.totals.set(all);
-        if self.filter.every_frame {
+        if self.filter.mode == Mode::Audit {
             self.count.print("frame", self.filter.mode);
         } else if all.frames == 1 || all.frames % 600 == 0 {
             all.print("so_far", self.filter.mode);
@@ -364,6 +415,11 @@ const HALF: f32 = SIZE as f32 * 16.;
 /// Bounds the height of the sea, crests and troughs, near the eye and beyond the swell.
 const WAVE: f32 = 3.5;
 const FLAT: f32 = 0.1;
+/// Bounds |s.local.z|, the undamped swell that shifts the lookup. For any time: eight
+/// carriers of 0.97 m in all, at most 1.11 times that each, times 2.49 / 1.11.
+const CREST: f32 = 2.45;
+/// Diagonal of a sea grid cell near the end of the swell. sea_vs fades at vertices.
+const GRID: f32 = 80.;
 /// Swell ends 1008 m from the eye, plus the longest grid edge there (54 m).
 const SWELL_END: f32 = 1100.;
 /// Patches of the window. One more row runs from FAR to the horizon and is open sea.
@@ -376,12 +432,17 @@ const NEAR: f32 = 0.5;
 const EDGE: usize = 16;
 
 // A 32 m square spans at most two intervals of the fallback survey.
-// Certify all nine 16 m posts and exclude *all* possible 2 m refinements.
-// Shared vertices between LOD levels keep the terrain a continuous cover.
+// Certify all nine 16 m posts, and every 2 m vertex of a refined cell.
+// Near and far meshes share the 16 m edges on every 1024 m tile border, so the
+// terrain is a continuous cover at any level of detail. The sweep checks that.
 // Beyond the inner 24.6 km square everything counts as sea.
 struct Cover {
     wet: Vec<u32>,
     peak: Vec<f32>,
+    /// Highest vertex drawn in the 16 m cell with this first corner.
+    crest: fn(f32, f32) -> f32,
+    /// The highest of the cells around the eye, for the cells named.
+    around: Cell<([i32; 4], f32)>,
 }
 impl Cover {
     /// Includes the refined cells that `bank` proves to be land. `bank` reads the
@@ -412,19 +473,6 @@ impl Cover {
                         high = high.max(h);
                     }
                 }
-                // Use exactly the same refinement predicate as terrain. Mark
-                // refined cells unbounded at the camera until their actual
-                // 2 m posts have been checked. Never rely on the four corners
-                // alone: refinement can expose a ridge crossing the near plane.
-                for z in 0..2 {
-                    for x in 0..2 {
-                        let k=start+z*NODES+x;
-                        let (a,b)=((i*32+x*16) as f32-HALF,(j*32+z*16) as f32-HALF);
-                        if sky_world::relief::refine(a,b,[heights[k],heights[k+1],heights[k+NODES],heights[k+NODES+1]]) {
-                            high=f32::INFINITY;
-                        }
-                    }
-                }
                 let dry = low > 5.
                     && (0..2).all(|z| {
                         (0..2).all(|x| {
@@ -452,7 +500,7 @@ impl Cover {
                 wet[(j + 1) * P + i + 1] = wet[j * P + i + 1] + row;
             }
         }
-        Self { wet, peak }
+        Self { wet, peak, crest: highest, around: Cell::new(NOWHERE) }
     }
     fn covered(&self, lo: Vec2, hi: Vec2) -> bool {
         if !lo.is_finite()
@@ -473,9 +521,12 @@ impl Cover {
         let at = |x: u32, z: u32| self.wet[z as usize * (SIZE + 1) + x as usize];
         at(a.x, a.y) + at(b.x, b.y) == at(a.x, b.y) + at(b.x, a.y)
     }
-    /// Is the eye above the ground around it? Then any sea point under dry ground is
-    /// hidden: the sight line has to cross the terrain. 12 m of clearance over 32 m
-    /// on every side keeps that crossing behind the near plane.
+    /// Is the eye above the drawn ground around it? Then any sea point under dry
+    /// ground is hidden: the sight line has to cross the terrain. `peak` holds only
+    /// the 16 m posts, and the 2 m vertices of a refined shore can be higher. So the
+    /// cells within 2 m of the eye are asked for every vertex they can draw. The
+    /// near plane's corners are closer than that, so the line is clipped above
+    /// ground and the crossing is not.
     fn above(&self, eye: Vec3) -> bool {
         if eye.y < 16. || eye.x.abs().max(eye.z.abs()) >= HALF - 66. {
             return false;
@@ -483,7 +534,42 @@ impl Cover {
         let x = ((eye.x + HALF) / 32.) as usize;
         let z = ((eye.z + HALF) / 32.) as usize;
         (z - 1..=z + 1).all(|j| (x - 1..=x + 1).all(|i| self.peak[i + SIZE * j] < eye.y - 12.))
+            && self.ground(eye) < eye.y - 2.
     }
+    /// Evaluated again only when the eye enters other cells. The survey is fixed.
+    fn ground(&self, eye: Vec3) -> f32 {
+        let at = |v: f32| (v / 16.).floor() as i32;
+        let key = [at(eye.x - 2.), at(eye.x + 2.), at(eye.z - 2.), at(eye.z + 2.)];
+        let (known, high) = self.around.get();
+        if known == key {
+            return high;
+        }
+        let mut high = f32::NEG_INFINITY;
+        for j in key[2]..=key[3] {
+            for i in key[0]..=key[1] {
+                high = high.max((self.crest)(i as f32 * 16., j as f32 * 16.));
+            }
+        }
+        self.around.set((key, high));
+        high
+    }
+}
+const NOWHERE: ([i32; 4], f32) = ([i32::MIN; 4], f32::INFINITY);
+fn highest(x: f32, z: f32) -> f32 {
+    use sky_world::relief;
+    let h = [
+        relief::post(x, z),
+        relief::post(x + 16., z),
+        relief::post(x, z + 16.),
+        relief::post(x + 16., z + 16.),
+    ];
+    let posts = h.into_iter().fold(f32::NEG_INFINITY, f32::max);
+    if !relief::refine(x, z, h) {
+        return posts;
+    }
+    (0..81)
+        .map(|i| relief::coast_post(x + (i % 9) as f32 * 2., z + (i / 9) as f32 * 2.))
+        .fold(posts, f32::max)
 }
 
 fn smooth(a: f32, b: f32, x: f32) -> f32 {
@@ -507,8 +593,9 @@ fn bank(x: f32, z: f32) -> bool {
 }
 
 /// Bounds of |chop.x|, |chop.y| times `steady` in sea_fs, for lo <= dist <= hi.
-/// noise() is in 0..=1, so gradient() is in -1..=1 and fbm() below 1.03.
-fn chop(lo: f32, hi: f32, strong: bool) -> Vec2 {
+/// noise() is in 0..=1, so gradient() is in -1..=1 and fbm() below 1.03. `aerial` is a
+/// lower bound of that name in sea_fs, which flattens the swell seen from above.
+fn chop(lo: f32, hi: f32, aerial: f32, strong: bool) -> Vec2 {
     let fall = |a, b| 1. - smooth(a, b, lo);
     let slope = 0.33 * fall(145., 760.) + 0.145 * fall(16., 154.);
     let glint = if lo < 8400. {
@@ -517,7 +604,7 @@ fn chop(lo: f32, hi: f32, strong: bool) -> Vec2 {
         0.
     };
     let swell = Vec2::new(0.41, 0.23) * if strong { 1.38 } else { 1. };
-    let delta = swell * fall(370., 2300.) + 0.055 * smooth(150., 1200., hi);
+    let delta = swell * fall(370., 2300.) * (1. - 0.85 * aerial) + 0.055 * smooth(150., 1200., hi);
     ((delta + slope * 0.847) * (1. - 0.83 * smooth(55., 690., lo)) + glint * 0.169)
         * if strong { 1.22 } else { 1. }
         * (1. - 0.55 * smooth(1200., 5200., lo))
@@ -566,11 +653,19 @@ struct Window<'a> {
     edge: [Option<bool>; 4],
     asks: u32,
     cells: u32,
+    /// Bound on the error of a ray's direction: the matrix, f32, and vertices
+    /// that the rasterizer snaps to 1/256 pixel, for terrain and sea each.
+    slack: f32,
+    fault: Fault,
 }
 
 impl<'a> Window<'a> {
-    /// None keeps every draw.
+    #[cfg(test)]
     fn new(cover: &'a Cover, v: &View, open: bool) -> Option<Self> {
+        Self::with(cover, v, open, Fault::None)
+    }
+    /// None keeps every draw.
+    fn with(cover: &'a Cover, v: &View, open: bool, fault: Fault) -> Option<Self> {
         let eye = v.origin + v.local;
         let dim = mirror_size(v.size);
         if !eye.is_finite()
@@ -610,10 +705,14 @@ impl<'a> Window<'a> {
         let centre = v.vp * v.local.extend(1.);
         let skew = right.dot(up).abs().max(right.dot(ahead).abs()).max(up.dot(ahead).abs());
         let shift = Vec3::new(centre.x * lens.x, centre.y * lens.y, centre.w).length();
-        if !(skew <= 1e-4)
-            || !((ahead.length() - 1.).abs() <= 1e-4)
+        let flaw = skew.max((ahead.length() - 1.).abs());
+        let slack = 2e-6 + 2. * flaw + (lens / Vec2::from(v.size.map(|n| n as f32))).max_element() / 64.;
+        // `Cover::above` clears a ball of 2 m, which must hold the near plane.
+        let nose = near * Vec3::new(1., lens.x, lens.y).length();
+        if !(flaw <= 2e-5)
+            || !(nose <= 1.9)
             || !(right.cross(up).dot(ahead) < -0.99)
-            || !(shift <= 1e-3)
+            || !(shift <= 5e-4)
         {
             return None;
         }
@@ -623,7 +722,8 @@ impl<'a> Window<'a> {
             return None;
         }
         let (c, s) = (up.y / level, -right.y / level);
-        let turn = [Vec2::new(c, -s) * lens.x, Vec2::new(s, c) * lens.y];
+        let (tc, ts) = if fault == Fault::Roll { (1., 0.) } else { (c, s) };
+        let turn = [Vec2::new(tc, -ts) * lens.x, Vec2::new(ts, tc) * lens.y];
         let spread = |x: f32, y: f32| turn[0].abs() * x + turn[1].abs() * y;
         let root = spread(1.002, 1.002);
         let d = Vec2::new(dim[0] as f32, dim[1] as f32);
@@ -649,18 +749,32 @@ impl<'a> Window<'a> {
             edge: [None; 4],
             asks: 0,
             cells: 0,
+            slack,
+            fault,
         };
+        if fault == Fault::Wrap {
+            out.over = Vec2::ZERO;
+        }
         let (low, high) = (out.descent(-root.y), out.descent(root.y));
-        if low <= 0. {
+        if low <= -slack {
             // The whole screen looks up. No sea pixel, no reader.
             return Some(out);
+        }
+        if low <= slack {
+            return None;
         }
         // NDC shift of the lookup per unit of chop.x and chop.y. The clamp shortens
         // each screen axis alone, so their parts must not cancel in a rolled view.
         let wx = spread(0.158 * (right.x / lens.x).abs(), 0.268 * (up.x / lens.y).abs());
         let wz = spread(0.158 * (right.z / lens.x).abs(), 0.268 * (up.z / lens.y).abs());
-        let pad = spread(0.001 + out.texel.x + 0.0042, 0.0072 + out.texel.y + 0.0042);
-        let crest = spread(0., 0.018 * WAVE);
+        let [pad, crest] = if fault == Fault::Pad {
+            [Vec2::ZERO; 2]
+        } else {
+            [
+                spread(0.001 + out.texel.x + 0.0042, 0.0072 + out.texel.y + 0.0042),
+                spread(0., 0.018 * CREST),
+            ]
+        };
         let far = eye.y / FAR;
         let end = high.max(far).min(low);
         let q = (end / low).powf(1. / ROWS as f32);
@@ -678,20 +792,31 @@ impl<'a> Window<'a> {
             } else if k + 1 == ROWS {
                 end
             } else if high < far {
-                high.max(0.)
+                high.max(-slack)
             } else {
                 break;
             };
             let t = [out.at(top), out.at(next)];
             // Nearest level distance in the row.
-            let ground = (eye.y - WAVE) / top * forward(t[0]).min(forward(t[1]));
+            let ground = (eye.y - WAVE) / (top + slack) * forward(t[0]).min(forward(t[1]));
             let wave = if ground < SWELL_END { WAVE } else { FLAT };
             let long = Vec3::new(1., root.x, t[0].abs().max(t[1].abs())).length();
-            let most = if next > 0. { (eye.y + wave) / next * long } else { f32::INFINITY };
-            let b = chop((eye.y - wave) / top, most, false);
+            let least = next - slack;
+            let most = if least > 0. { (eye.y + wave) / least * long } else { f32::INFINITY };
+            // On a ray, v.y is the descent over the length. Both bounds at their least.
+            let nearest = (eye.y - wave) / (top + slack);
+            let aerial = if fault == Fault::Calm {
+                1.
+            } else {
+                smooth(0.14, 0.42, least / (long * 1.001)) * smooth(150., 430., nearest)
+            };
+            let mut b = chop(nearest, most, aerial, false);
+            if fault == Fault::Ripple {
+                b = Vec2::ZERO;
+            }
             let mut reach = pad + wx * b.x + wz * b.y;
             if wave == WAVE {
-                reach += crest;
+                reach += crest * (1. - smooth(690., 1008., ground - GRID)) * (1. - aerial);
             }
             *row = Row { t, down: [top, next], wave, reach };
             out.len = k + 1;
@@ -736,28 +861,35 @@ impl<'a> Window<'a> {
         if off(self.turn[0], self.lens.x) || off(self.turn[1], self.lens.y) {
             return false;
         }
+        if self.fault == Fault::Land {
+            return false;
+        }
         let Some(cover) = self.cover else {
             return true;
         };
-        if row.down[1] <= 0. {
+        if row.down[1] - self.slack <= 0. {
             return true;
         }
         // For one height the patch is a convex quad, and heights only scale it.
+        // Its corners are taken for the steepest and the flattest ray they stand for.
         let (mut lo, mut hi) = (Vec2::INFINITY, Vec2::NEG_INFINITY);
-        for (t, d) in row.t.into_iter().zip(row.down) {
-            for s in s {
-                let r = self.ahead + self.side * s + self.rise * t;
-                for y in [-row.wave, row.wave] {
-                    let p = Vec2::new(r.x, r.z) * ((self.eye.y - y) / d);
-                    lo = lo.min(p);
-                    hi = hi.max(p);
+        for (t, down) in row.t.into_iter().zip(row.down) {
+            for d in [down + self.slack, down - self.slack] {
+                for s in s {
+                    let r = self.ahead + self.side * s + self.rise * t;
+                    for y in [-row.wave, row.wave] {
+                        let p = Vec2::new(r.x, r.z) * ((self.eye.y - y) / d);
+                        lo = lo.min(p);
+                        hi = hi.max(p);
+                    }
                 }
             }
         }
         // Ground that is not drawn hides nothing. A terrain tile is under 1800 m.
         let end = lo.abs().max(hi.abs()).extend(self.eye.y).length();
         let at = Vec2::new(self.eye.x, self.eye.z);
-        !(end + 1800. < self.cutoff && cover.covered(at + lo - 3., at + hi + 3.))
+        let pad = 3. + 2. * self.slack * end;
+        !(end + 1800. < self.cutoff && cover.covered(at + lo - pad, at + hi + pad))
     }
 
     /// Can any visible sea pixel look up a point of this plane rectangle?
@@ -880,6 +1012,10 @@ impl<'a> Window<'a> {
 }
 
 #[cfg(test)]
+#[path = "mirror_window_sweep.rs"]
+mod sweep;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -897,7 +1033,12 @@ mod tests {
                 sum[(j + 1) * P + i + 1] = sum[j * P + i + 1] + row;
             }
         }
-        Cover { wet: sum, peak: vec![0.; SIZE * SIZE] }
+        Cover {
+            wet: sum,
+            peak: vec![0.; SIZE * SIZE],
+            crest: |_, _| 0.,
+            around: Cell::new(NOWHERE),
+        }
     }
     /// Degrees. Yaw 0 looks along -Z, pitch is down.
     fn view(height: f32, yaw: f32, pitch: f32, roll: f32) -> View {
@@ -992,7 +1133,6 @@ mod tests {
             let f = Filter {
                 cover: cover(|_, _| wet),
                 mode,
-                every_frame: false,
                 totals: Cell::default(),
             };
             let tiles = [tile(0), tile(1), tile(2)];
@@ -1003,8 +1143,7 @@ mod tests {
             pass.finish();
             (out, f.totals.get())
         };
-        // A page spanning both sides of the eye is not certifiably hidden.
-        // On dry land, fine-grained queries can still discard its two static boxes.
+        // A page on both sides of the eye is not certain, its two tiles are.
         assert_eq!(run(Mode::Pages, false, BEHIND).0, [false; 3]);
         assert_eq!(run(Mode::Tiles, false, BEHIND).0, [true, false, true]);
         let (out, n) = run(Mode::Pages, false, TOWER);
@@ -1020,88 +1159,62 @@ mod tests {
         assert_eq!(run(Mode::WrongAll, true, BEHIND).1.wrong_pages, 1);
     }
 
-    /// Does the texel ray at `ndc` hit the reflected box?
-    fn hits(w: &Window, ndc: Vec2, b: &[f32; 6]) -> bool {
-        let d = w.ahead + w.right * (ndc.x * w.lens.x) + w.up * (ndc.y * w.lens.y);
-        let lo = Vec3::new(b[0], -b[4], b[2]) - w.eye;
-        let hi = Vec3::new(b[3], -b[1].max(0.), b[5]) - w.eye;
-        let (a, z) = (lo / d, hi / d);
-        let (near, far) = (a.min(z).max_element(), a.max(z).min_element());
-        near.max(0.55) <= far
+    #[test]
+    fn a_shore_vertex_above_its_posts_keeps_everything() {
+        let v = view(20., 0., 5., 0.);
+        let mut c = cover(|_, _| false);
+        assert!(Window::new(&c, &v, false).is_some());
+        c.crest = |_, _| 19.;
+        // Remembered for these cells until the eye leaves them.
+        assert!(Window::new(&c, &v, false).is_some());
+        c.around.set(NOWHERE);
+        assert!(Window::new(&c, &v, false).is_none());
+        // Eye at (102, 20, 47): only cells within 2 m count.
+        c.around.set(NOWHERE);
+        c.crest = |x, _| if x == 112. { 19. } else { 0. };
+        assert!(Window::new(&c, &v, false).is_some());
+        c.around.set(NOWHERE);
+        c.crest = |_, z| if z == 48. { 19. } else { 0. };
+        assert!(Window::new(&c, &v, false).is_none());
     }
 
-    /// Walks sea_fs forwards: a visible sea point, the largest ripple of either
-    /// sign, clamp, smudge, four texels, repeat. None may show a box left out.
+    /// Everything a refined cell of the real survey can draw is under `highest`.
+    /// Counts the cells where the posts alone would have been too low.
     #[test]
-    fn no_sea_pixel_reads_a_box_left_out() {
-        let mut seed = 7u32;
-        let mut next = move || {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (seed >> 8) as f32 / 16_777_216.
-        };
-        let shores: [fn(f32, f32) -> bool; 4] = [
-            |x, z| x + 0.3 * z > 0.,
-            |x, z| (z + 700.).abs() < 40. || x > 2500.,
-            |x, z| (x / 400.).sin() + (z / 300.).cos() > 0.9,
-            |_, z| z > -300.,
-        ];
-        let (mut left_out, mut pixels) = (0, 0);
-        for wet in shores {
-            let c = cover(wet);
-            for n in 0..24 {
-                let h = [17., 30., 90., 432., 900.][n % 5];
-                let roll = [0., 45., 90., -135., 180., 3.][n % 6];
-                let v = view(h, next() * 360., next() * 60. - 5., roll);
-                let mut w = Window::new(&c, &v, false).unwrap();
-                let mut gone = Vec::new();
-                for _ in 0..60 {
-                    let (a, r) = (next() * 6.2832, 60. + next() * next() * 6000.);
-                    let (x, z, s) = (r * a.cos(), r * a.sin(), 5. + next() * 200.);
-                    let b = [x - s, next() * 20., z - s, x + s, 25. + next() * 150., z + s];
-                    if w.unread(&b) {
-                        gone.push(b);
-                    }
+    fn refined_shores_stay_under_their_ceiling() {
+        use sky_world::relief;
+        let (mut refined, mut over, mut most) = (0, 0, 0f32);
+        for j in (-6000..6000).step_by(16 * 5) {
+            for i in (-6000..6000).step_by(16 * 5) {
+                let (x, z) = ((i / 16 * 16) as f32, (j / 16 * 16) as f32);
+                let h = [(0., 0.), (16., 0.), (0., 16.), (16., 16.)]
+                    .map(|(a, b)| relief::post(x + a, z + b));
+                if !relief::refine(x, z, h) {
+                    continue;
                 }
-                left_out += gone.len();
-                for _ in 0..1500 {
-                    let p = Vec2::new(next(), next()) * 2. - 1.;
-                    let d = w.ahead + w.right * (p.x * w.lens.x) + w.up * (p.y * w.lens.y);
-                    if d.y >= -1e-4 {
-                        continue;
-                    }
-                    let sign = |v: f32| if v < 0.5 { -1. } else { 1. };
-                    let flat = Vec2::new(d.x, d.z).length() * w.eye.y / -d.y;
-                    let y = if flat < 1008. { 2.4 * sign(next()) } else { 0. };
-                    let q = w.eye + d * ((y - w.eye.y) / d.y);
-                    let cell = |v: f32| ((v + HALF) / 32.).floor() * 32. + 16. - HALF;
-                    if q.x.abs().max(q.z.abs()) < HALF && !wet(cell(q.x), cell(q.z)) {
-                        continue;
-                    }
-                    pixels += 1;
-                    let far = (q - w.eye).length();
-                    let k = chop(far, far, false) * Vec2::new(sign(next()), sign(next()));
-                    let (r0, r1) = (v.vp.row(0), v.vp.row(1));
-                    let warp = Vec2::new(k.x * r0.x + k.y * r0.z, k.x * r1.x + k.y * r1.z);
-                    let uv = (p * Vec2::new(0.5, -0.5)
-                        + 0.5
-                        + warp * Vec2::new(0.079, 0.134)
-                        + Vec2::new(0., y * 0.009))
-                    .clamp(Vec2::splat(0.002), Vec2::splat(0.998));
-                    let dim = Vec2::new(768., 541.);
-                    for m in [-1., 0., 1.] {
-                        let tap = (uv + Vec2::new(0.0005, 0.0035) * m) * dim - 0.5;
-                        for o in [Vec2::ZERO, Vec2::X, Vec2::Y, Vec2::ONE] {
-                            let i = tap.floor() + o;
-                            let i = i - (i / dim).floor() * dim;
-                            let n = ((i + 0.5) / dim * 2. - 1.) * Vec2::new(1., -1.);
-                            for b in &gone {
-                                assert!(!hits(&w, n, b), "{b:?} read from {q} roll {roll} height {h}");
-                            }
-                        }
-                    }
-                }
+                refined += 1;
+                let posts = h.into_iter().fold(f32::NEG_INFINITY, f32::max);
+                let high = highest(x, z);
+                assert!(high >= posts);
+                over += u32::from(high > posts);
+                most = most.max(high - posts);
             }
         }
-        assert!(left_out > 100 && pixels > 10_000, "{left_out} {pixels}");
+        eprintln!("refined={refined} over_posts={over} most={most:.2} m");
+        assert!(refined > 0);
+    }
+
+    #[test]
+    fn grazing_rays_get_a_wider_patch() {
+        let c = cover(|_, _| false);
+        let w = Window::new(&c, &view(17., 0., 2., 0.), false).unwrap();
+        assert!(w.slack >= 2e-6 && w.slack < 1e-4, "{}", w.slack);
+        // Rows that reach the horizon within that error are open sea.
+        for k in 0..w.len {
+            let row = &w.rows[k];
+            if row.down[1] <= w.slack {
+                assert!((0..SLICES).any(|j| w.look(row, j)));
+            }
+        }
     }
 }
