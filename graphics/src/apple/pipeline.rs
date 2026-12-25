@@ -115,11 +115,35 @@ fn make(d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool) -> Res
     d.new_render_pipeline_state(&p)
         .map_err(|e| format!("{vs} + {fs}: {e}"))
 }
+// Apple release builds contain Metal IR for the selected SDK only.
+macro_rules! library {
+    ($device:expr, $name:literal) => {
+        $device.new_library_with_data(include_bytes!(concat!(
+            env!("OUT_DIR"), "/", $name, ".metallib"
+        ))).map_err(|e| format!("{} Metal library: {e}", $name))
+    };
+}
 pub(super) fn compose(d: &DeviceRef) -> Result<Pipe, String> {
-    let l = d.new_library_with_source(include_str!("composite.metal"), &CompileOptions::new())?;
+    let l = library!(d, "composite")?;
     make(d, &l, "compose_vs", "compose_fs", false)
 }
+/// Dev 249's fixed 3.5 material for whole runs of a mixed city page. Same
+/// vertex function and layout as `town`. Built as a pair or not at all.
+pub(super) struct Pure35 {
+    pub main: Pipe,
+    pub mirror: Pipe,
+}
+impl Pure35 {
+    fn new(d: &DeviceRef, lib: &LibraryRef) -> Result<Self, String> {
+        Ok(Self {
+            main: make(d, lib, "settlement_vs", "mixed_facade_fs", false)?,
+            mirror: make(d, lib, "settlement_vs", "mixed_facade_clip_fs", false)?,
+        })
+    }
+}
 pub(super) struct Programs {
+    /// Only in the daylight and clear dusk libraries.
+    pub pure35: Option<Pure35>,
     pub air: Pipe,
     pub skin: Pipe,
     pub covered: Pipe,
@@ -158,53 +182,56 @@ pub(super) struct Programs {
 }
 impl Programs {
     pub fn new(d: &DeviceRef, rt: bool) -> Result<Self, String> {
-        let src = if rt {
-            include_str!(concat!(env!("OUT_DIR"), "/hardware.metal"))
+        let library = if rt {
+            library!(d, "hardware")?
         } else {
-            include_str!(concat!(env!("OUT_DIR"), "/apple.metal"))
+            library!(d, "apple")?
         };
-        Self::compile(d, rt, src)
+        Self::from_library(d, rt, library)
     }
 
+    // Only the macOS laboratory can supply an experimental source string.
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn experiment(d: &DeviceRef, src: &str) -> Result<Self, String> {
         assert_eq!(src.matches("tracer.intersect(").count(), 4);
-        Self::compile(d, true, src)
+        let library = d.new_library_with_source(src, &CompileOptions::new())?;
+        Self::from_library(d, true, library)
     }
 
-    // The daylight and clear dusk libraries are chosen in pick240.rs.
+    pub(super) fn clear_dusk(d: &DeviceRef) -> Result<Self, String> {
+        Self::by_day(d, "clear dusk", library!(d, "clear_dusk")?)
+    }
 
-    /// Plants and foliage sunlight of arm K/KR/KM/KFM/KFRM, see leaf_shared.rs.
-    pub(super) fn shared_low(d: &DeviceRef) -> Result<[Pipe; 2], String> {
-        let source = include_str!(concat!(env!("OUT_DIR"), "/daylight_shared.metal"));
-        let shader = d.new_library_with_source(source, &CompileOptions::new())?;
-        Ok([
-            make(d, &shader, "grove_vs", "tree_fs", false)?,
-            make(d, &shader, "leaf_vs", "leaf_fs", false)?,
-        ])
+    pub(super) fn daylight(d: &DeviceRef) -> Result<Self, String> {
+        Self::by_day(d, "daylight D", library!(d, "daylight")?)
+    }
+
+    // Without the pair, every run keeps the town pipelines.
+    fn by_day(d: &DeviceRef, name: &str, shader: Library) -> Result<Self, String> {
+        let pure35 = Pure35::new(d, &shader)
+            .map_err(|e| eprintln!("SkyArc {name}: mixed city runs use the town pipelines: {e}"))
+            .ok();
+        Ok(Self { pure35, ..Self::from_library(d, true, shader)? })
     }
 
     #[cfg(any(target_os = "ios", test))]
     pub(super) fn nocturnal(d: &DeviceRef) -> Result<Self, String> {
-        Self::compile(d, true, include_str!(concat!(env!("OUT_DIR"), "/nocturnal.metal")))
+        Self::from_library(d, true, library!(d, "nocturnal")?)
     }
 
     // Fall back to the former mixed town PSO if the full night library fails.
     #[cfg(any(target_os = "ios", test))]
     pub(super) fn night_town(d: &DeviceRef) -> Result<Pipe, String> {
-        let source = include_str!(concat!(env!("OUT_DIR"), "/night.metal"));
-        let shader = d.new_library_with_source(source, &CompileOptions::new())?;
+        let shader = library!(d, "night")?;
         make(d, &shader, "settlement_vs", "land_fs", false)
     }
 
-    pub(super) fn compile(d: &DeviceRef, rt: bool, src: &str) -> Result<Self, String> {
-        let opt = CompileOptions::new();
-        let shader = d.new_library_with_source(src, &opt)?;
-        let post =
-            d.new_library_with_source(include_str!(concat!(env!("OUT_DIR"), "/post.metal")), &opt)?;
+    fn from_library(d: &DeviceRef, rt: bool, shader: Library) -> Result<Self, String> {
+        let post = library!(d, "post")?;
         let pipe = |vs, fs| make(d, &shader, vs, fs, false);
         let alpha = |vs, fs| make(d, &shader, vs, fs, true);
         Ok(Self {
+            pure35: None,
             air: pipe("air_vs", "air_fs")?,
             skin: pipe("air_vs", "skin_fs")?,
             covered: pipe("covered_vs", "covered_fs")?,
@@ -248,17 +275,15 @@ impl Programs {
 fn apple_pipelines() {
     objc::rc::autoreleasepool(|| {
         let d = Device::system_default().unwrap();
+        eprintln!("Apple Metal device {} | hardware RT {:?}", d.name(), super::ray::support(&d));
+        compose(&d).unwrap();
         Programs::new(&d, false).unwrap();
         if super::ray::supported(&d) {
-            Programs::new(&d, true).unwrap();
+            assert!(Programs::new(&d, true).unwrap().pure35.is_none());
             Programs::night_town(&d).unwrap();
-            Programs::nocturnal(&d).unwrap();
-            use super::pick240::{load, Pick};
-            for pick in [Pick::A, Pick::F, Pick::D, Pick::Fd, Pick::H, Pick::Hf, Pick::G, Pick::Gf] {
-                for dusk in [false, true] {
-                    assert_eq!(load(&d, pick, dusk).unwrap().1, pick);
-                }
-            }
+            assert!(Programs::nocturnal(&d).unwrap().pure35.is_none());
+            assert!(Programs::daylight(&d).unwrap().pure35.is_some());
+            assert!(Programs::clear_dusk(&d).unwrap().pure35.is_some());
         }
     });
 }
@@ -277,6 +302,20 @@ fn native_programs_never_trace_in_software() {
     assert_eq!(clear, daylight.replace("g.sun.w", "0.24f")
         .replace("g.climate.x", "0.0f").replace("g.atmosphere.x", "0.0f"));
     assert_ne!(hardware, night);
+    for source in [daylight, clear] {
+        // The mixed page reads the original flat part when reconstructing
+        // position and normal. Packed facade vertices already imply 3.5.
+        for (entry, call) in [
+            ("mixed_facade_fs", "landscape(_e4, s_16.part,"),
+            ("mixed_facade_clip_fs", "landscape(_e13, s_17.part,"),
+            ("facade_fs", "landscape(_e4, _e4.part,"),
+            ("facade_clip_fs", "landscape(_e13, _e13.part,"),
+        ] {
+            let signature = format!(" {entry}(");
+            let body = source.split_once(&signature).unwrap().1.split_once("\n}").unwrap().0;
+            assert!(body.contains(call), "{entry} needs {call}");
+        }
+    }
     for name in ["at_night", "period_has"] {
         let n = nocturnal.split_once(&format!("\nbool {name}(\n")).unwrap().1;
         let code = n.split_once(") {\n").unwrap().1.split_once("\n}").unwrap().0.trim();
@@ -288,6 +327,11 @@ fn native_programs_never_trace_in_software() {
         let direct = source.split_once("\nbool no_direct_sun(\n").unwrap().1;
         let body = direct.split_once(") {\n").unwrap().1.split_once("\n}").unwrap().0;
         assert_eq!(body.trim() == "return false;", source == daylight || source == clear);
+        let city = source.split_once("\nCityHit city_query(\n").unwrap().1
+            .split_once("\n}").unwrap().0;
+        for call in ["nativeAny(", "nativeHit(", "reflectedHit("] {
+            assert!(city.lines().any(|line| line.contains(call) && line.contains("nativeScene)")));
+        }
         assert_eq!(source.matches("tracer.intersect(").count(), 4);
         // The extra opaque lookup and its narrow query are reflection-only.
         assert_eq!(source.matches("opaque.intersect(").count(), 1);
@@ -309,7 +353,7 @@ fn native_programs_never_trace_in_software() {
         let signature = source.split_once("vertex vessel_vsOutput vessel_vs(").unwrap().1
             .split_once(") {").unwrap().0;
         assert!(signature.contains("slot [[instance_id]]"));
-        assert!(signature.contains("blocks [[buffer(4)]]"));
+        assert!(signature.contains("device const metal::float4* blocks [[buffer(4)]]"));
         assert!(signature.contains("_buffer_sizes [[buffer(20)]]"));
         assert!(source.contains("vessel_depth [[texture(13)]]"));
     }

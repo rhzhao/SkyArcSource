@@ -345,15 +345,6 @@ impl Renderer {
             .name("SkyArc Metal scene".into())
             .spawn(move || {
                 objc::rc::autoreleasepool(|| {
-                    #[cfg(target_os="ios")]
-                    if super::rt240::enabled() {
-                        use objc::{class,msg_send,sel,sel_impl,runtime::Object};
-                        let state:isize=unsafe {
-                            let info:*mut Object=msg_send![class!(NSProcessInfo), processInfo];
-                            msg_send![info, thermalState]
-                        };
-                        if state>=2 {eprintln!("Duo hot before scene {state}");return}
-                    }
                     match Scene::build(&worker, &worker.new_command_queue(), init_gate) {
                         Ok(scene) => {
                             let _ = tx.send(scene);
@@ -390,6 +381,9 @@ impl Renderer {
     pub fn foreground(&mut self, active: bool) {
         self.gate.set_active(active);
         if !active {
+            if let Some(scene) = &self.scene {
+                scene.stop_early_uploads();
+            }
             self.drain();
         }
     }

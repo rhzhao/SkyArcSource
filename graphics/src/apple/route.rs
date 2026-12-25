@@ -6,9 +6,6 @@ use std::f32::consts::TAU;
 #[cfg(feature = "apple-native")]
 #[path = "route/nora.rs"]
 pub mod nora;
-#[cfg(feature = "apple-native")]
-#[path = "route/stress240.rs"]
-pub mod stress240;
 
 pub struct Leg {
     pub name: &'static str,

@@ -1,5 +1,5 @@
 #[cfg(feature = "apple-native")]
-mod native_shaders;
+mod metal_libraries;
 #[path = "src/world/lighting/cloud_map.rs"]
 mod cloud_map;
 fn main() {
@@ -25,5 +25,5 @@ fn main() {
     std::fs::write(out.join("twilight.rg8"), data).unwrap();
     std::fs::write(out.join("twilight.csv"), records).unwrap();
     #[cfg(feature = "apple-native")]
-    native_shaders::generate();
+    metal_libraries::build();
 }

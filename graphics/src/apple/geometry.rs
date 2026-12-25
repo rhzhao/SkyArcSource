@@ -1,23 +1,19 @@
 //! Geometry and predictive terrain streaming on Metal, with the same vertex
 //! layouts, level of detail and budget as the Dev renderer. One worker expands
-//! immutable survey data into foreground tiles. Only the caller of
-//! [`Stream::advance`] touches the device.
+//! immutable survey data into foreground tiles. During the first fill it also
+//! writes their shared buffers. It never owns a queue or submits GPU work, and
+//! only the caller of [`Stream::advance`] decides which pages are drawn.
 use super::render::buffer;
-use crate::world::{self, Mesh, Tile, Vertex, TILE_COUNT};
+use crate::world::{self, Mesh, Tile, Vertex};
 use bytemuck::Pod;
 use glam::Vec3;
 use metal::{Buffer, DeviceRef, MTLIndexType, MTLPrimitiveType, RenderCommandEncoderRef};
-use std::{
-    collections::{HashMap, HashSet},
-    ops::Range,
-    sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError, TrySendError},
-};
-
-pub(super) const SLOTS: usize = 168;
-pub(super) const DETAIL: f32 = 6400.;
+use std::ops::Range;
+use world::stream::{small_indices, Page};
+pub(super) use world::stream::{DETAIL, SLOTS};
+pub(super) type Stream = world::stream::Stream<Geometry>;
 // Every fused district, as in Dev. Forest clearings depend on this mask.
-const ATLAS: Option<u8> = Some(127);
-const LIMIT: u64 = 112 * 1024 * 1024;
+pub(super) const ATLAS: Option<u8> = Some(127);
 const STRIDE: u64 = std::mem::size_of::<Vertex>() as u64;
 
 use crate::world::survey::{FacadeVertex, MirrorFlags, SurveyVertex};
@@ -63,14 +59,6 @@ fn pack<S, T: Pod>(
     Ok(dst)
 }
 
-/// Index of a tile borrowed from this very slice. `id` and `far.start` can
-/// repeat between lists, the address cannot.
-pub(super) fn slot(tiles: &[Tile], tile: &Tile) -> Option<usize> {
-    let offset = (tile as *const Tile as usize).checked_sub(tiles.as_ptr() as usize)?;
-    let size = std::mem::size_of::<Tile>();
-    (offset % size == 0 && offset / size < tiles.len()).then_some(offset / size)
-}
-
 pub(super) struct Geometry {
     pub v: Buffer,
     i: Buffer,
@@ -84,31 +72,35 @@ pub(super) struct Geometry {
     pub tiles: Vec<Tile>,
     pub scenery: Vec<Tile>,
     pub above_water: MirrorFlags,
+    /// Per scenery tile of a mixed page: every indexed vertex has part 3.5.
+    pub pure35: Box<[bool]>,
     pub facade: bool,
     /// Bounds of this immutable page, allocated only for a city experiment.
     pub occ: Vec<[f32; 6]>,
-    /// Bounds of the plants below 4 m in a streamed tile.
-    pub low: Option<[Vec3; 2]>,
-    /// Position and base reach of `< 4 m` plants. Populated only for K-family arms.
-    pub low_plants: Vec<[f32; 4]>,
 }
 impl Geometry {
     pub fn upload(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
-        Self::page(d, m, false)
+        Self::page(d, m, false, false)
     }
     pub fn district(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
         let compact = FacadeVertex::supports(&m);
-        Self::page(d, m, compact)
+        Self::page(d, m, compact, true)
     }
-    fn page(d: &DeviceRef, m: Mesh, facade: bool) -> Result<Self, String> {
+    /// The city base page also carries roads and vessels and cannot use the compact layout.
+    pub fn city_base(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
+        Self::page(d, m, false, true)
+    }
+    fn page(d: &DeviceRef, m: Mesh, facade: bool, city: bool) -> Result<Self, String> {
         let count = m.vertices.len();
+        let small = small_indices(&m);
         let above_water = MirrorFlags::new(&m, facade);
-        // 239 needs the city's static bounds, never the terrain's.
-        let occ = if super::rt240::mirror() && m.tiles.is_empty() {
-            super::lab218::boxes_for(&m.vertices, &m.indices, &m.scenery, facade)
+        // Only the source vertices still tell 3.5 from its neighbours.
+        let pure35 = if facade || !city {
+            Default::default()
         } else {
-            super::lab218::tile_boxes(&m.vertices, &m.indices, &m.scenery, facade)
+            super::mixsets::classify_scenery(&m)
         };
+        let occ = super::lab218::tile_boxes(&m.vertices, &m.indices, &m.scenery, facade);
         let v = if facade {
             pack(d, &m.vertices, FacadeVertex::encode)?
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
@@ -117,7 +109,7 @@ impl Geometry {
             store(d, &m.vertices)?
         };
         drop(m.vertices);
-        let (i, index_type) = if count <= 65536 {
+        let (i, index_type) = if small {
             (pack(d, &m.indices, |&i| i as u16)?, MTLIndexType::UInt16)
         } else {
             (store(d, &m.indices)?, MTLIndexType::UInt32)
@@ -134,20 +126,10 @@ impl Geometry {
             tiles: m.tiles,
             scenery: m.scenery,
             above_water,
+            pure35,
             facade,
             occ,
-            low: None,
-            low_plants: Vec::new(),
         })
-    }
-    /// Exact bounds of one of this page's own `scenery` ranges. None if a
-    /// vertex can move in the shader, or if no bounds were built.
-    pub fn static_box(&self, tile: &Tile) -> Option<&[f32; 6]> {
-        if self.occ.len() != self.scenery.len() {
-            return None;
-        }
-        let bounds = &self.occ[slot(&self.scenery, tile)?];
-        bounds.iter().all(|v| v.is_finite()).then_some(bounds)
     }
     pub fn draw(&self, enc: &RenderCommandEncoderRef, ix: Range<u32>) {
         if ix.is_empty() {
@@ -197,17 +179,13 @@ impl Geometry {
     }
     /// Trees of a streamed tile. Vertex buffer 0 holds one 44 B `Vertex` per
     /// instance. `eye` is the absolute world position of the camera.
-    /// Plants below 4 m are submitted up to `farther` metres beyond 940 m (K-family arms only).
-    pub fn grove(&self, enc: &RenderCommandEncoderRef, tile: &Tile, eye: Vec3, farther: f32) {
-        let (vertices, mut instances) = world::grove::ranges(
+    pub fn grove(&self, enc: &RenderCommandEncoderRef, tile: &Tile, eye: Vec3) {
+        let (vertices, instances) = world::grove::ranges(
             self.tail,
             self.casters.clone(),
             tile.center - eye,
             tile.radius,
         );
-        if farther > 0. && (tile.center - eye).length() - tile.radius < 940. + farther {
-            instances.end = self.tail;
-        }
         if instances.is_empty() {
             return;
         }
@@ -221,235 +199,28 @@ impl Geometry {
     }
 }
 
-/// Budget charge of a streamed tile. Dev also keeps a 16 B sun-ray record per
-/// tree. The hardware path has none, but charging for it keeps the same tiles
-/// resident in both renderers whenever the budget is the limit.
-fn cost(m: &Mesh) -> u64 {
-    if m.indices.is_empty() {
-        return 0;
-    }
-    let width = if m.vertices.len() <= 65536 { 2 } else { 4 };
-    let trees = m.vertices.len().saturating_sub(m.glass_start as usize) as u64;
-    trees * 16
-        + m.vertices.len() as u64 * STRIDE
-        + (m.indices.len() as u64 * width).next_multiple_of(4)
-}
-// Geometry cost is deterministic per survey tile. Upon discovering an
-// oversized tile, replan in distance order on the next frame. Do not
-// regenerate rejected outer tiles at display frequency.
-fn plan(wanted: &mut Vec<(usize, f32)>, costs: &[Option<u64>; TILE_COUNT], mut budget: u64) {
-    wanted.retain(|(id, _)| match costs[*id] {
-        None => true,
-        Some(cost) if cost > 0 && cost <= budget => {
-            budget -= cost;
-            true
-        }
-        _ => false,
-    });
-    wanted.truncate(SLOTS);
+/// The terrain queue of one scene, writing its first fill off the render thread.
+pub(super) fn stream(d: &DeviceRef, bake: world::lighting::Bake) -> Stream {
+    let d = d.to_owned();
+    Stream::cold(bake, ATLAS, move |m| {
+        objc::rc::autoreleasepool(|| Geometry::upload(&d, m))
+    })
 }
 
-pub(super) struct Stream {
-    bake: world::lighting::Bake,
-    candidates: Vec<(usize, f32)>,
-    request: SyncSender<usize>,
-    complete: Receiver<(usize, Mesh)>,
-    jobs: HashSet<usize>,
-    stopped: bool,
-    costs: [Option<u64>; TILE_COUNT],
-    pub active: HashMap<usize, Geometry>,
-    pub uploaded: (u32, u64),
-    bytes: u64,
-    limit: u64,
-}
-impl Stream {
-    pub fn new(bake: world::lighting::Bake) -> Self {
-        let (request, rx) = sync_channel(5);
-        let (tx, complete) = sync_channel(2);
-        let worker = std::thread::Builder::new()
-            .name("skyarc-terrain".into())
-            .spawn(move || {
-                while let Ok(id) = rx.recv() {
-                    if tx.send((id, world::detailed_map(id, bake, ATLAS))).is_err() {
-                        break;
-                    }
-                }
-            });
-        if let Err(ref e) = worker {
-            eprintln!("Terrain worker unavailable, using base survey: {e}");
-        }
-        Self {
-            bake,
-            candidates: Vec::with_capacity(SLOTS),
-            request,
-            complete,
-            jobs: HashSet::new(),
-            stopped: worker.is_err(),
-            costs: [None; TILE_COUNT],
-            active: HashMap::new(),
-            uploaded: (0, 0),
-            bytes: 0,
-            limit: LIMIT,
-        }
+impl Page for Geometry {
+    type Device = DeviceRef;
+    fn load(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
+        Self::upload(d, m)
     }
-    fn upload(&mut self, d: &DeviceRef, id: usize, m: Mesh) {
-        let size = cost(&m);
-        self.costs[id] = Some(size);
-        if size == 0
-            || self.active.contains_key(&id)
-            || self.active.len() >= SLOTS
-            || self.bytes + size > self.limit
-        {
-            return;
-        }
-        let low = super::scene::leaf_hold::low_bounds(
-            m.vertices.get(m.glass_start as usize..).unwrap_or(&[]),
-        );
-        let low_plants = if super::rt240::shared_low() {
-            super::scene::leaf_shared::list(
-                m.vertices.get(m.glass_start as usize..).unwrap_or(&[]),
-            )
-        } else {
-            Vec::new()
-        };
-        match Geometry::upload(d, m) {
-            Ok(mut g) => {
-                g.low = low;
-                g.low_plants = low_plants;
-                self.bytes += size;
-                self.active.insert(id, g);
-                self.uploaded.0 += 1;
-                self.uploaded.1 += size;
-            }
-            // Out of memory: live within what is resident now. The next plan
-            // trades the farthest tiles for nearer ones.
-            Err(e) => {
-                eprintln!("Terrain tile {id}: {e}");
-                self.limit = self.bytes;
-            }
-        }
-    }
-    /// Plan residency around `p` moving at `v`, and take finished tiles.
-    /// `settle` returns only once every tile that fits the budget is resident.
-    pub fn advance(&mut self, d: &DeviceRef, tiles: &[Tile], p: Vec3, v: Vec3, settle: bool) {
-        self.uploaded = (0, 0);
-        if self.stopped {
-            return;
-        }
-        self.step(d, tiles, p, v, settle);
-        // Each further pass knows more tile costs, or has a smaller limit.
-        while settle && self.pending() {
-            self.step(d, tiles, p, v, true);
-        }
-    }
-    fn stop(&mut self) {
-        eprintln!("Terrain worker disconnected, retaining the last tiles and base survey");
-        self.stopped = true;
-        self.jobs.clear();
-        self.candidates.clear();
-    }
-    fn step(&mut self, d: &DeviceRef, tiles: &[Tile], p: Vec3, v: Vec3, settle: bool) {
-        let future = p + v.clamp_length_max(430.) * 1.15;
-        let mut wanted = std::mem::take(&mut self.candidates);
-        wanted.clear();
-        for t in tiles {
-            let squared = (t.center - p).length_squared();
-            if squared > (DETAIL + 1000.).powi(2) {
-                continue;
-            }
-            let dist = squared.sqrt();
-            let ahead = (t.center - future).length();
-            if dist < DETAIL + 350.
-                || ahead < DETAIL + 450.
-                || (dist < DETAIL + 810. && self.active.contains_key(&t.id))
-            {
-                wanted.push((t.id, dist.min(ahead + 0.17 * dist)));
-            }
-        }
-        wanted.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-        plan(&mut wanted, &self.costs, self.limit);
-        let mut keep = [false; TILE_COUNT];
-        for &(id, _) in &wanted {
-            keep[id] = true;
-        }
-        self.active.retain(|id, _| {
-            if !keep[*id] {
-                self.bytes -= self.costs[*id].unwrap_or(0);
-            }
-            keep[*id]
-        });
-        let mut rejected = HashSet::new();
-        // At most two uploads per frame. Settling waits for every queued job.
-        let takes = if settle { self.jobs.len() } else { 2 };
-        for _ in 0..takes {
-            let tile = if settle {
-                self.complete.recv().map_err(|_| TryRecvError::Disconnected)
-            } else {
-                self.complete.try_recv()
-            };
-            let (id, m) = match tile {
-                Ok(tile) => tile,
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return self.stop(),
-            };
-            self.jobs.remove(&id);
-            if keep[id] {
-                self.upload(d, id, m);
-                if !self.active.contains_key(&id) {
-                    rejected.insert(id);
-                }
-            }
-        }
-        for &(id, _) in &wanted {
-            if self.active.contains_key(&id) || rejected.contains(&id) {
-                continue;
-            }
-            if settle {
-                self.upload(d, id, world::detailed_map(id, self.bake, ATLAS));
-            } else if !self.jobs.contains(&id) {
-                match self.request.try_send(id) {
-                    Ok(()) => {}
-                    Err(TrySendError::Full(_)) => break,
-                    Err(TrySendError::Disconnected(_)) => return self.stop(),
-                }
-                self.jobs.insert(id);
-            }
-        }
-        self.candidates = wanted;
-    }
-    /// Another `advance` would change residency. A rejected tile counts, as it
-    /// alters the following plan even if the last job just finished.
-    pub fn pending(&self) -> bool {
-        if self.stopped {
-            return false;
-        }
-        !self.jobs.is_empty()
-            || self
-                .candidates
-                .iter()
-                .any(|(id, _)| !self.active.contains_key(id))
+    fn bytes(&self) -> u64 {
+        self.v.length() + self.i.length()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn known_costs_evict_far_tiles_and_stop_impossible_retries() {
-        let mut costs = [None; TILE_COUNT];
-        for (id, size) in [12, 5, 0, 6, 2, 6].into_iter().enumerate() {
-            costs[id] = Some(size)
-        }
-        let mut wanted: Vec<_> = (0..7).map(|i| (i, i as f32)).collect();
-        plan(&mut wanted, &costs, 11);
-        assert_eq!(wanted.iter().map(|x| x.0).collect::<Vec<_>>(), [1, 3, 6]);
-        // A closer priority now replaces a more expensive resident.
-        let mut moved = vec![(4, 1.), (1, 2.), (3, 3.)];
-        plan(&mut moved, &costs, 11);
-        assert_eq!(moved, [(4, 1.), (1, 2.)]);
-    }
-
+    use world::TILE_COUNT;
     #[test]
     #[ignore = "native Metal device"]
     fn settling_fills_the_budget_and_leaves_nothing_queued() {
@@ -468,26 +239,25 @@ mod tests {
                     far: 0..0,
                 })
                 .collect();
-            let mut s = Stream::new(Default::default());
+            let mut s = stream(&d, Default::default());
             s.advance(&d, &tiles, Vec3::ZERO, Vec3::ZERO, false);
             assert!(s.pending());
             for x in [0., 9000.] {
                 s.advance(&d, &tiles, Vec3::X * x, Vec3::ZERO, true);
                 assert!(!s.pending() && !s.active.is_empty());
-                let charged: u64 = s.active.keys().map(|&id| s.costs[id].unwrap()).sum();
+                let (charged, accounted, limit, _) = s.accounting();
                 let resident: u64 = (s.active.values())
-                    .map(|g| g.v.length() + g.i.length())
+                    .map(Page::bytes)
                     .sum();
-                assert!(charged == s.bytes && charged <= LIMIT && resident <= charged);
+                assert!(charged == accounted && charged <= limit && resident <= charged);
                 eprintln!("{} tiles, {resident} of {charged} B", s.active.len());
             }
             // Losing a worker must leave a stable fallback, not an
             // exception or a never-ending stream of redraw requests.
             let last = s.active.len();
-            s.complete = sync_channel(1).1;
-            s.jobs.insert(0);
+            s.simulate_disconnect();
             s.advance(&d, &tiles, Vec3::X * 9000., Vec3::ZERO, true);
-            assert!(s.stopped && !s.pending() && s.active.len() == last);
+            assert!(s.accounting().3 && !s.pending() && s.active.len() == last);
         });
     }
 }

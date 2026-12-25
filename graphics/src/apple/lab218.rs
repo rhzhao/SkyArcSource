@@ -43,7 +43,6 @@ pub(super) struct Stats {
     pub rejected: u32,
     pub triangles: u64,
     pub selected: u64,
-    pub use242: super::phase242::Use,
 }
 
 pub(super) fn reject(b:&[f32;6], origin:Vec3, planes:&[Vec4;6])->bool {

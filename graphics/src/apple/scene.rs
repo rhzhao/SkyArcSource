@@ -5,6 +5,7 @@ use super::{
     frame::{self, Uniforms},
     geometry::{self, Geometry, Stream},
     inputs::Inputs,
+    mixsets,
     pipeline::{Programs, CLOUD, COLOR, DEPTH},
     ray,
     render::{buffer, texture, Gate, View},
@@ -18,14 +19,6 @@ use crate::{
 use glam::{Mat4, Vec3, Vec4};
 use metal::*;
 use std::{ops::Range, time::Instant};
-
-#[path = "leaf_hold.rs"]
-pub(super) mod leaf_hold;
-use leaf_hold::LeafHold;
-#[path = "leaf_shared.rs"]
-pub(super) mod leaf_shared;
-#[path = "leaf_scissor.rs"]
-pub(super) mod leaf_scissor;
 
 type Encoder = RenderCommandEncoderRef;
 const TRI: MTLPrimitiveType = MTLPrimitiveType::Triangle;
@@ -47,82 +40,6 @@ fn use_daylight(time: TimeOfDay, v: &View, flight: bool, hw: bool, u: &Uniforms)
 
 fn use_clear_dusk(daylight: bool, time: TimeOfDay, u: &Uniforms) -> bool {
     daylight && time == TimeOfDay::Dusk && u.climate[0] == 0. && u.atmosphere[0] == 0.
-}
-
-/// Same-frame clear sunny daytime gate for K-family shared `< 4 m` tree body + shadow hub.
-fn use_shared_low(time: TimeOfDay, v: &View, flight: bool, hw: bool, u: &Uniforms) -> bool {
-    time == TimeOfDay::Day
-        && use_daylight(time, v, flight, hw, u)
-        && u.climate[0] == 0.
-        && u.atmosphere[0] == 0.
-}
-
-/// Same-frame gate for M4 static city mirror tile culling: only clear day/dusk (0/1)
-/// on Arc07 exterior chase view with hardware RT enabled and all distances intact.
-/// Every other runtime case automatically stays on the original A submission path.
-#[allow(clippy::too_many_arguments)]
-fn use_mirror_taps(
-    time: TimeOfDay,
-    v: &View,
-    flight: bool,
-    hw: bool,
-    arc49: bool,
-    quad: bool,
-    full_mirror: bool,
-    u: &Uniforms,
-) -> bool {
-    use_daylight(time, v, flight, hw, u)
-        && !arc49
-        && !quad
-        && !full_mirror
-        && v.camera == 0
-        && !time.look().strong_waves
-        && u.climate[0] == 0.
-        && u.atmosphere[0] == 0.
-}
-
-/// Per-frame clear-day RT Arc07 gate for ZHFM (Z scissor + M4 mirror + existing HFM library 52).
-/// Outside clear sunny day RT Arc07, or if library 52 / M4 banks are unavailable or S/K hold
-/// is active, atomically falls back to Original A (never library 53, never partial Z/M/HF).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ZhfmGate {
-    use_rival: bool,
-    allow_mirror: bool,
-    allow_scissor: bool,
-    refused: bool,
-}
-
-fn zhfm_gate(
-    clear_day: bool,
-    mirror_eligible: bool,
-    specialized: bool,
-    clear_dusk: bool,
-    rival_ready: bool,
-    banks_ready: bool,
-    hold_none: bool,
-) -> ZhfmGate {
-    if clear_day
-        && mirror_eligible
-        && specialized
-        && !clear_dusk
-        && rival_ready
-        && banks_ready
-        && hold_none
-    {
-        ZhfmGate {
-            use_rival: true,
-            allow_mirror: true,
-            allow_scissor: true,
-            refused: false,
-        }
-    } else {
-        ZhfmGate {
-            use_rival: false,
-            allow_mirror: false,
-            allow_scissor: false,
-            refused: true,
-        }
-    }
 }
 
 #[test]
@@ -162,177 +79,6 @@ fn daylight_matches_only_validated_periods_and_frames() {
         u.canopy_origin[3] = 0.;
         u.sun[3] = f32::EPSILON;
         assert!(!check(&v, &u));
-    }
-}
-
-#[test]
-fn mirror_taps_only_on_clear_day_or_dusk_arc07_with_rt() {
-    use bytemuck::Zeroable;
-    let mut u = Uniforms::zeroed();
-    let mut v = View {
-        pose: crate::session::Sample::map(Vec3::ZERO, 1.),
-        eye: Vec3::ZERO,
-        vp: Mat4::IDENTITY,
-        quality: 1,
-        period: 0,
-        preview: false,
-        rays: true,
-        map: false,
-        camera: 0,
-    };
-    u.optics[0] = 1.;
-    for t in [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset, TimeOfDay::Night] {
-        u.sun = t.sun().extend(t.look().intensity).to_array();
-        u.canopy_origin[3] = t.look().bits() as f32;
-        let ok = matches!(t, TimeOfDay::Day | TimeOfDay::Dusk);
-        assert_eq!(use_mirror_taps(t, &v, true, true, false, false, false, &u), ok);
-        assert!(!use_mirror_taps(t, &v, true, true, true, false, false, &u));
-        assert!(!use_mirror_taps(t, &v, true, true, false, true, false, &u));
-        assert!(!use_mirror_taps(t, &v, true, true, false, false, true, &u));
-        assert!(!use_mirror_taps(t, &v, false, true, false, false, false, &u));
-        assert!(!use_mirror_taps(t, &v, true, false, false, false, false, &u));
-        assert!(!use_mirror_taps(t, &v, true, true, false, false, false, &u.mirror()));
-        for (weather, range) in [(1., 0.), (2., 0.), (0., 16000.), (0., f32::NAN)] {
-            let mut wet = u;
-            wet.climate[0] = weather;
-            wet.atmosphere[0] = range;
-            assert!(!use_mirror_taps(t, &v, true, true, false, false, false, &wet));
-        }
-        v.rays = false;
-        assert!(!use_mirror_taps(t, &v, true, true, false, false, false, &u));
-        v.rays = true;
-        v.camera = 7;
-        assert!(!use_mirror_taps(t, &v, true, true, false, false, false, &u));
-        v.camera = 0;
-        v.quality = 0;
-        assert!(!use_mirror_taps(t, &v, true, true, false, false, false, &u));
-        v.quality = 1;
-    }
-}
-
-#[test]
-fn zhfm_gate_only_allows_clear_day_rt_arc07_with_library_52_and_atomic_fallback() {
-    use bytemuck::Zeroable;
-    let mut u = Uniforms::zeroed();
-    let mut v = View {
-        pose: crate::session::Sample::map(Vec3::ZERO, 1.),
-        eye: Vec3::ZERO,
-        vp: Mat4::IDENTITY,
-        quality: 1,
-        period: 0,
-        preview: false,
-        rays: true,
-        map: false,
-        camera: 0,
-    };
-    u.optics[0] = 1.;
-    let active = ZhfmGate { use_rival: true, allow_mirror: true, allow_scissor: true, refused: false };
-    let fallback = ZhfmGate { use_rival: false, allow_mirror: false, allow_scissor: false, refused: true };
-    assert_eq!(super::phase242::number(super::pick240::Pick::Hf, false), 52);
-    for t in [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset, TimeOfDay::Night] {
-        u.sun = t.sun().extend(t.look().intensity).to_array();
-        u.canopy_origin[3] = t.look().bits() as f32;
-        let spec = use_daylight(t, &v, true, true, &u);
-        let dusk = use_clear_dusk(spec, t, &u);
-        let cday = use_shared_low(t, &v, true, true, &u);
-        let melig = use_mirror_taps(t, &v, true, true, false, false, false, &u);
-        let got = zhfm_gate(cday, melig, spec, dusk, true, true, true);
-        assert_eq!(got, if t == TimeOfDay::Day { active } else { fallback });
-    }
-    // Reject arc49, drone, full_mirror, map, no-hw, preview, rain/fog, cockpit, eco on Day.
-    let t = TimeOfDay::Day;
-    u.sun = t.sun().extend(t.look().intensity).to_array();
-    u.canopy_origin[3] = t.look().bits() as f32;
-    let eval = |v: &View, u: &Uniforms, flight: bool, hw: bool, arc49: bool, quad: bool, full_m: bool| {
-        let spec = use_daylight(t, v, flight, hw, u);
-        let dusk = use_clear_dusk(spec, t, u);
-        let cday = use_shared_low(t, v, flight, hw, u);
-        let melig = use_mirror_taps(t, v, flight, hw, arc49, quad, full_m, u);
-        zhfm_gate(cday, melig, spec, dusk, true, true, true)
-    };
-    assert_eq!(eval(&v, &u, true, true, false, false, false), active);
-    for (flight, hw, arc49, quad, full_m) in [
-        (false, true, false, false, false),
-        (true, false, false, false, false),
-        (true, true, true, false, false),
-        (true, true, false, true, false),
-        (true, true, false, false, true),
-    ] {
-        assert_eq!(eval(&v, &u, flight, hw, arc49, quad, full_m), fallback);
-    }
-    assert_eq!(eval(&v, &u.mirror(), true, true, false, false, false), fallback);
-    for (weather, range) in [(1., 0.), (2., 0.), (0., 16000.), (0., f32::NAN)] {
-        let mut wet = u;
-        wet.climate[0] = weather;
-        wet.atmosphere[0] = range;
-        assert_eq!(eval(&v, &wet, true, true, false, false, false), fallback);
-    }
-    v.rays = false;
-    assert_eq!(eval(&v, &u, true, true, false, false, false), fallback);
-    v.rays = true;
-    v.camera = 7;
-    assert_eq!(eval(&v, &u, true, true, false, false, false), fallback);
-    v.camera = 0;
-    v.preview = true;
-    assert_eq!(eval(&v, &u, true, true, false, false, false), fallback);
-    v.preview = false;
-    v.map = true;
-    assert_eq!(eval(&v, &u, true, true, false, false, false), fallback);
-    v.map = false;
-    for q in [0, 2] {
-        v.quality = q;
-        assert_eq!(eval(&v, &u, true, true, false, false, false), fallback);
-    }
-    // Exhaustive 128-state table: only exact valid clear-day state activates; all others atomically fall back.
-    for mask in 0u8..128 {
-        let b = |k: u8| (mask >> k) & 1 == 1;
-        let got = zhfm_gate(b(0), b(1), b(2), b(3), b(4), b(5), b(6));
-        let ok = b(0) && b(1) && b(2) && !b(3) && b(4) && b(5) && b(6);
-        assert_eq!(got, if ok { active } else { fallback }, "mask {mask:07b}");
-    }
-}
-
-#[test]
-fn shared_low_only_on_clear_day_with_rt() {
-    use bytemuck::Zeroable;
-    let mut u = Uniforms::zeroed();
-    let mut v = View {
-        pose: crate::session::Sample::map(Vec3::ZERO, 1.),
-        eye: Vec3::ZERO,
-        vp: Mat4::IDENTITY,
-        quality: 1,
-        period: 0,
-        preview: false,
-        rays: true,
-        map: false,
-        camera: 0,
-    };
-    u.optics[0] = 1.;
-    for t in [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset, TimeOfDay::Night] {
-        u.sun = t.sun().extend(t.look().intensity).to_array();
-        u.canopy_origin[3] = t.look().bits() as f32;
-        assert_eq!(use_shared_low(t, &v, true, true, &u), t == TimeOfDay::Day);
-        assert!(!use_shared_low(t, &v, false, true, &u));
-        assert!(!use_shared_low(t, &v, true, false, &u));
-        assert!(!use_shared_low(t, &v, true, true, &u.mirror()));
-        for (weather, range) in [(1., 0.), (2., 0.), (0., 16000.), (0., f32::NAN)] {
-            let mut wet = u;
-            wet.climate[0] = weather;
-            wet.atmosphere[0] = range;
-            assert!(!use_shared_low(t, &v, true, true, &wet));
-        }
-        v.rays = false;
-        assert!(!use_shared_low(t, &v, true, true, &u));
-        v.rays = true;
-        v.quality = 0;
-        assert!(!use_shared_low(t, &v, true, true, &u));
-        v.quality = 1;
-        v.map = true;
-        assert!(!use_shared_low(t, &v, true, true, &u));
-        v.map = false;
-        v.preview = true;
-        assert!(!use_shared_low(t, &v, true, true, &u));
-        v.preview = false;
     }
 }
 
@@ -399,18 +145,13 @@ struct Cars {
 }
 // leaf_vs uses immutable tree cards, the period and a snapped sun-space
 // origin. Tile IDs fully determine their geometry for the life of a Scene.
-type LeafTiles = [u64; world::TILE_COUNT.div_ceil(64)];
 #[derive(PartialEq)]
 struct LeafKey {
     center: [f32; 4],
-    // Day flight thins low plants from here instead of the centre.
-    hub: Option<Vec3>,
-    // K-family: body and shadow both thin `< 4 m` plants from `hub` with MARGIN.
-    shared_low: bool,
     specialized: bool,
     clear: bool,
     time: TimeOfDay,
-    tiles: LeafTiles,
+    tiles: [u64; world::TILE_COUNT.div_ceil(64)],
 }
 impl LeafKey {
     fn mark(&mut self, id: usize) {
@@ -427,32 +168,13 @@ pub(super) struct Scene {
     pub(super) experiment218: super::lab218::Stats,
     pub(super) planar_encoded: bool,
     cover: super::mirror_crop::Cover,
-    /// 239, only if the switch was on at load.
-    banks: Option<super::mirror_crop::Cover>,
     rects: Vec<[f32; 4]>,
     leaves: Option<LeafKey>,
-    // Outlives `leaves`: a forced redraw must reproduce the same map.
-    // None after any frame that did not use it.
-    leaf_hold: Option<LeafHold>,
-    leaf_tiles: Option<LeafTiles>,
-    // Saved before each measured frame so `cancel_uploads` keeps retry idempotence.
-    prev_leaf_hold: Option<LeafHold>,
-    prev_leaf_tiles: Option<LeafTiles>,
-    leaf_scissor: leaf_scissor::State,
-    prev_leaf_scissor: leaf_scissor::State,
-    low_avenues: Option<[Vec3; 2]>,
-    /// K-family arms only: low street plants and the two shared-hub pipelines.
-    low_street: Vec<[f32; 4]>,
-    shared_low: Option<[RenderPipelineState; 2]>,
     // Held only until the first draw. iOS uses its presentation queue.
     first_city: Option<CommandQueue>,
     raster: Programs,
     rt: Option<(Programs, Trace)>,
     daylight: Option<Programs>,
-    // What was compiled for day and clear dusk, not what was asked for.
-    picks: [super::pick240::Pick; 2],
-    // Second set of a trial beside the two A libraries, None otherwise.
-    rival: Option<super::phase242::Rival>,
     clear_dusk: Option<Programs>,
     #[cfg(any(target_os = "ios", test))]
     nocturnal: Option<Programs>,
@@ -591,26 +313,59 @@ fn send(e: &Encoder, u: &Uniforms) {
     e.set_vertex_bytes(1, data.len() as u64, data.as_ptr().cast());
     e.set_fragment_bytes(1, data.len() as u64, data.as_ptr().cast());
 }
-fn subset<'a>(
-    m: &Geometry,
-    e: &Encoder,
+pub(super) fn runs<'a>(
     tiles: &'a [Tile],
-    mut visible: impl FnMut(&'a Tile) -> bool,
+    mut accept: impl FnMut(&'a Tile) -> bool,
+    mut draw: impl FnMut(Range<u32>),
 ) {
     let mut ix: Range<u32> = 0..0;
-    for t in tiles.iter().filter(|t| visible(t)) {
+    for t in tiles.iter().filter(|t| accept(t)) {
         if ix.end != t.far.start {
-            m.draw(e, ix);
+            if !ix.is_empty() {
+                draw(ix);
+            }
             ix = t.far.clone()
         } else {
             ix.end = t.far.end;
         }
     }
-    m.draw(e, ix);
+    if !ix.is_empty() {
+        draw(ix);
+    }
+}
+fn subset<'a>(
+    m: &Geometry,
+    e: &Encoder,
+    tiles: &'a [Tile],
+    visible: impl FnMut(&'a Tile) -> bool,
+) {
+    runs(tiles, visible, |ix| m.draw(e, ix));
+}
+// The ranges and order of `subset` on a mixed city page. A run takes the
+// fixed 3.5 pipeline only if every tile already merged into it qualifies.
+fn mixed_subset<'a>(
+    m: &'a Geometry,
+    e: &Encoder,
+    town: &RenderPipelineStateRef,
+    fixed: &RenderPipelineStateRef,
+    visible: impl FnMut(&'a Tile) -> bool,
+) {
+    e.set_render_pipeline_state(town);
+    let mut bound = false;
+    mixsets::runs(&m.scenery, &m.pure35, visible, |pure, ix| {
+        if pure != bound {
+            e.set_render_pipeline_state(if pure { fixed } else { town });
+            bound = pure;
+        }
+        #[cfg(all(test, target_os = "macos"))]
+        FIXED_RUNS[0].fetch_add(u32::from(pure), std::sync::atomic::Ordering::Relaxed);
+        m.draw(e, ix);
+    });
 }
 // Same uniforms, material functions, depth state and triangle order as
 // the clipped pass. Only use the no-discard entry when every primitive
 // in the run has been proved to survive both mirror clip conditions.
+// `fixed` holds the same two entries for part 3.5, on mixed city pages only.
 fn reflected_runs(
     m: &Geometry,
     e: &Encoder,
@@ -618,14 +373,20 @@ fn reflected_runs(
     flags: &[bool],
     opaque: &RenderPipelineStateRef,
     clipped: &RenderPipelineStateRef,
+    fixed: Option<[&RenderPipelineStateRef; 2]>,
     visible: impl FnMut(&Tile) -> bool,
 ) {
     let mut mode = None;
-    crate::world::survey::mirror_runs(tiles, flags, visible, |dry, ix| {
-        if mode != Some(dry) {
+    // Without a pair this is exactly `survey::mirror_runs`.
+    let pure35: &[bool] = if fixed.is_some() { &m.pure35 } else { &[] };
+    mixsets::mirror_runs(tiles, flags, pure35, visible, |dry, pure, ix| {
+        if mode != Some((dry, pure)) {
+            let [opaque, clipped] = fixed.filter(|_| pure).unwrap_or([opaque, clipped]);
             e.set_render_pipeline_state(if dry { opaque } else { clipped });
-            mode = Some(dry);
+            mode = Some((dry, pure));
         }
+        #[cfg(all(test, target_os = "macos"))]
+        FIXED_RUNS[1].fetch_add(u32::from(pure), std::sync::atomic::Ordering::Relaxed);
         m.draw(e, ix);
     });
 }
@@ -772,6 +533,15 @@ impl Scene {
         std::mem::swap(&mut self.night_town, &mut other.1);
         self.invalidate_shadows();
     }
+    // Take the fixed 3.5 pairs out, or put them back. Shadows do not use them.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn swap_pure35(&mut self, held: &mut [Option<super::pipeline::Pure35>; 2]) {
+        for (set, held) in [&mut self.daylight, &mut self.clear_dusk].into_iter().zip(held) {
+            if let Some(p) = set {
+                std::mem::swap(&mut p.pure35, held);
+            }
+        }
+    }
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn swap_experiment(&mut self, programs: &mut Programs) {
         std::mem::swap(&mut self.rt.as_mut().expect("hardware RT").0, programs);
@@ -781,9 +551,6 @@ impl Scene {
         let start = Instant::now();
         let bake = Bake::Survey;
         let can_trace = ray::supported(d);
-        // Always A. Another arm is built beside it, see phase242.rs.
-        let asked = super::pick240::Pick::A;
-        let mut picks = [super::pick240::Pick::A; 2];
         let mut builder = can_trace.then(|| TraceBuilder::new(d));
         let mut city = world::map_settlements(true, bake, Some(127));
         let mut pages = vec![];
@@ -799,17 +566,11 @@ impl Scene {
         }
         let beacons = buffer(d, bytemuck::cast_slice(&city.lights));
         let avenues = buffer(d, bytemuck::cast_slice(&city.street_trees));
-        let low_avenues = leaf_hold::low_bounds(&city.street_trees);
-        let low_street = if super::rt240::shared_low() {
-            leaf_shared::list(&city.street_trees)
-        } else {
-            Vec::new()
-        };
         let mut blocks = city.reflection_grid();
         let block_count = blocks.len();
         let vessels = std::mem::take(&mut city.vessels);
         let vessel_side = world::vessels::side(vessels.len());
-        pages.insert(0, Geometry::upload(d, city)?);
+        pages.insert(0, Geometry::city_base(d, city)?);
         let (terrain, heights) = world::terrain_for(bake);
         if let Some(b) = builder.as_mut() {
             b.add(&terrain, true);
@@ -889,10 +650,9 @@ impl Scene {
         let daylight = rt.as_ref().and_then(|_| {
             let start = Instant::now();
             let before = d.current_allocated_size();
-            let result = objc::rc::autoreleasepool(|| super::pick240::load(d, asked, false));
+            let result = objc::rc::autoreleasepool(|| Programs::daylight(d));
             match result {
-                Ok((library, got)) => {
-                    picks[0] = got;
+                Ok(library) => {
                     eprintln!("SkyArc daylight D ready in {:?} (+{} bytes)", start.elapsed(),
                         d.current_allocated_size().saturating_sub(before));
                     Some(library)
@@ -906,32 +666,14 @@ impl Scene {
         let clear_dusk = daylight.as_ref().and_then(|_| {
             let start = Instant::now();
             let before = d.current_allocated_size();
-            match objc::rc::autoreleasepool(|| super::pick240::load(d, asked, true)) {
-                Ok((programs, got)) => {
-                    picks[1] = got;
+            match objc::rc::autoreleasepool(|| Programs::clear_dusk(d)) {
+                Ok(programs) => {
                     eprintln!("SkyArc clear dusk ready in {:?} (+{} bytes)", start.elapsed(),
                         d.current_allocated_size().saturating_sub(before));
                     Some(programs)
                 }
                 Err(e) => {
                     eprintln!("SkyArc clear dusk using daylight D: {e}");
-                    None
-                }
-            }
-        });
-        // Both sets live as long as the scene. Nothing compiles during the flight, and
-        // ordinary launches build no second set.
-        let rival = daylight.as_ref().and(clear_dusk.as_ref()).and_then(|_| super::rt240::second())
-            .and_then(|asked| super::phase242::Rival::build(d, asked));
-        // K-family arms only. On compile failure, fall back atomically to A (never S) and flag refused242.
-        let shared_low = daylight.as_ref().filter(|_| super::rt240::shared_low()).and_then(|_| {
-            match objc::rc::autoreleasepool(|| Programs::shared_low(d)) {
-                Ok(pipes) => {
-                    eprintln!("Duo240 shared low hub ready");
-                    Some(pipes)
-                }
-                Err(e) => {
-                    eprintln!("Duo240 shared low hub REJECTED, falling back to A: {e}");
                     None
                 }
             }
@@ -953,13 +695,10 @@ impl Scene {
             experiment218: Default::default(),
             planar_encoded: false,
             cover: super::mirror_crop::Cover::new(heights),
-            banks: super::rt240::mirror().then(|| super::mirror_crop::Cover::banks(heights)).flatten(),
             rects: Vec::new(),
             raster,
             rt,
             daylight,
-            picks,
-            rival,
             clear_dusk,
             #[cfg(any(target_os = "ios", test))]
             nocturnal,
@@ -969,7 +708,7 @@ impl Scene {
             block_count,
             city: pages,
             land,
-            stream: Stream::new(bake),
+            stream: geometry::stream(d, bake),
             settle_at: None,
             avenues,
             beacons,
@@ -999,39 +738,32 @@ impl Scene {
             vessel_depth: texture(d, [vessel_side; 2], DEPTH, false).ok_or("vessel depth")?,
             cell: None,
             leaves: None,
-            leaf_hold: None,
-            leaf_tiles: None,
-            prev_leaf_hold: None,
-            prev_leaf_tiles: None,
-            leaf_scissor: leaf_scissor::State::default(),
-            prev_leaf_scissor: leaf_scissor::State::default(),
-            low_avenues,
-            low_street,
-            shared_low,
             first_city: Some(q.to_owned()),
         })
     }
     pub fn cancel_uploads(&mut self, cmd: &CommandBufferRef) {
         self.car_upload.cancel(cmd);
         self.effects.cancel_uploads(cmd);
-        self.leaf_hold = self.prev_leaf_hold;
-        self.leaf_tiles = self.prev_leaf_tiles;
-        self.leaf_scissor = self.prev_leaf_scissor;
     }
     pub fn invalidate_shadows(&mut self) {
         self.cell = None;
         self.leaves = None;
-        self.leaf_scissor = leaf_scissor::State::default();
     }
     pub fn supports_rt(&self) -> bool {
         self.rt.is_some()
     }
-    // While the camera is stationary, accept completed uploads without
-    // submitting frames. Present once when the new terrain set has settled.
+    // The first fill is optional. On resume any remaining meshes are
+    // transferred by the render thread under its normal per-frame budget.
+    pub(super) fn stop_early_uploads(&self) {
+        self.stream.close_early();
+    }
+    // Admissions and their pre-compaction charge, including worker uploads.
     pub(super) fn uploaded(&self) -> (u32, u64) { self.stream.uploaded }
     pub fn streaming(&self) -> bool {
         self.stream.pending()
     }
+    // While the camera is stationary, accept completed uploads without
+    // submitting frames. Present once when the new terrain set has settled.
     pub fn pump(&mut self, d: &DeviceRef) -> bool {
         let Some((focus, drift)) = self.settle_at else {
             return false;
@@ -1206,7 +938,6 @@ impl Scene {
                 eprintln!("Scene initialization failed, rebuilding shadows");
             }
         }
-        if super::rt240::enabled() {super::rt240::clear();}
         self.encode_snapshot(d, cmd, t, v, session, true);
     }
 
@@ -1258,132 +989,10 @@ impl Scene {
         let pipes = self.daylight.as_ref().filter(|_| specialized).unwrap_or(pipes);
         let clear = self.clear_dusk.is_some() && use_clear_dusk(specialized, time, &u);
         let pipes = self.clear_dusk.as_ref().filter(|_| clear).unwrap_or(pipes);
-        // `specialized` and `clear` do not depend on the library. The uniforms, LeafHold and the
-        // foliage key below are therefore the same for both, and a swap redraws nothing.
-        let wanted242 = super::rt240::candidate();
-        if measured {
-            self.prev_leaf_hold = self.leaf_hold;
-            self.prev_leaf_tiles = self.leaf_tiles;
-            self.prev_leaf_scissor = self.leaf_scissor;
-        }
-        let clear_day = use_shared_low(time, v, !map, hardware.is_some(), &u);
-        let shadow_day = time == TimeOfDay::Day
-            && direct
-            && quality >= 0
-            && !map
-            && !v.map
-            && Vec3::from_slice(&u.sun) == time.sun();
-        let mirror_eligible = use_mirror_taps(
-            time,
-            v,
-            !map,
-            hardware.is_some(),
-            arc49,
-            quad,
-            self.full_mirror,
-            &u,
-        );
-        // Single coherent decision for K / M / F and their intersections (KM, KFM, KFRM).
-        // When K is off, behavior matches lab244 identically. When K is on and any required
-        // component is abnormal/unavailable, reject atomically back to OriginalA (never S).
-        let blend = leaf_shared::select_blend(leaf_shared::BlendInput {
-            want_k: super::rt240::shared_low(),
-            want_s: super::rt240::shadow(),
-            want_m: super::rt240::mirror(),
-            want_f: wanted242,
-            clear_day,
-            shadow_day,
-            mirror_eligible,
-            specialized,
-            clear_dusk: clear,
-            k_pipes_ready: self.shared_low.is_some(),
-            f_rival_ready: self.rival.is_some(),
-            m_banks_ready: self.banks.is_some(),
-        });
-        let zhfm = super::rt240::scissor_day_only().then(|| {
-            zhfm_gate(
-                clear_day,
-                mirror_eligible,
-                specialized,
-                clear,
-                self.rival.is_some(),
-                self.banks.is_some(),
-                blend.foliage == leaf_shared::FoliageMode::OriginalA,
-            )
-        });
-        let use_rival = zhfm.map_or(blend.use_rival, |g| g.use_rival);
-        let allow_mirror = zhfm.map_or(blend.allow_mirror, |g| g.allow_mirror);
-        let pipes = self.rival.as_ref().filter(|_| use_rival)
-            .map_or(pipes, |r| r.pipes(if zhfm.is_some() { false } else { clear }));
-        let asked242 = if zhfm.is_some() {
-            (time == TimeOfDay::Day).then(|| super::phase242::number(super::rt240::asked(), false))
-        } else {
-            matches!(time, TimeOfDay::Day | TimeOfDay::Dusk).then(||
-                super::phase242::number(super::rt240::asked(), use_clear_dusk(true, time, &u)))
-        };
         if clear {
             // Still 1 m per texel. Even on the snap boundary all receivers
             // plus a filter margin fit in the light plane (60+1240+2 < 1536).
             u.leaf_center = frame::leaf_center(time.sun(), absolute, 120.);
-        }
-        let use_shared = blend.foliage == leaf_shared::FoliageMode::SharedK;
-        let mut next_leaf_tiles: Option<LeafTiles> = None;
-        let hold = match blend.foliage {
-            leaf_shared::FoliageMode::SharedK => {
-                let sides = planes(v.vp);
-                Some(LeafHold::shared(
-                    self.leaf_hold,
-                    time.sun(),
-                    absolute,
-                    |h| {
-                        let mut tiles = [0; world::TILE_COUNT.div_ceil(64)];
-                        for tile in &self.land.tiles {
-                            if h.reaches(tile.center, tile.radius)
-                                && self.stream.active.get(&tile.id).is_some_and(Geometry::has_trees)
-                            {
-                                tiles[tile.id / 64] |= 1 << (tile.id % 64);
-                            }
-                        }
-                        let changed = self.leaf_tiles.is_some_and(|prev| prev != tiles);
-                        next_leaf_tiles = Some(tiles);
-                        changed
-                    },
-                    |hub| {
-                        self.low_avenues
-                            .iter()
-                            .chain(self.stream.active.values().filter_map(|g| g.low.as_ref()))
-                            .all(|b| leaf_hold::same(b, absolute, hub, leaf_shared::MARGIN))
-                    },
-                    |old, new| {
-                        let street = self.low_avenues.iter().map(|b| (b, self.low_street.as_slice()));
-                        let tiles = self.stream.active.values().filter_map(|g| {
-                            g.low.as_ref().map(|b| (b, g.low_plants.as_slice()))
-                        });
-                        leaf_shared::crowd(street.chain(tiles), old, new, |p| {
-                            leaf_shared::sees(&sides, time.sun(), s.p, p)
-                        })
-                    },
-                ))
-            }
-            leaf_shared::FoliageMode::ShadowS => Some(LeafHold::follow(
-                self.leaf_hold,
-                time.sun(),
-                absolute,
-                |hub| {
-                    self.low_avenues
-                        .iter()
-                        .chain(self.stream.active.values().filter_map(|g| g.low.as_ref()))
-                        .all(|b| leaf_hold::unaffected(b, absolute, hub))
-                },
-            )),
-            leaf_shared::FoliageMode::OriginalA => None,
-        };
-        // Also with None: the switch, map, preview, fallback to A or another period end
-        // the history, so a later run at this place starts like the first one.
-        self.leaf_hold = hold;
-        self.leaf_tiles = next_leaf_tiles;
-        if let Some(h) = &hold {
-            u.leaf_center = h.uniform();
         }
         // Select once for every encoder. A night frame never creates a
         // foliage or district sunlight cache, so the daylight key stays valid.
@@ -1512,134 +1121,39 @@ impl Scene {
             e.end_encoding();
             self.cell = Some(cell);
         }
-        let z_want = super::rt240::scissor();
         if direct && quality >= 0 {
             let mut key = LeafKey {
                 center: u.leaf_center,
-                hub: hold.as_ref().map(|h| h.hub),
-                shared_low: hold.is_some() && use_shared,
                 specialized,
                 clear,
                 time,
-                tiles: next_leaf_tiles.unwrap_or([0; world::TILE_COUNT.div_ceil(64)]),
+                tiles: [0; world::TILE_COUNT.div_ceil(64)],
             };
-            if next_leaf_tiles.is_none() {
-                for tile in &self.land.tiles {
-                    if hold.as_ref().map_or_else(
-                        || tile.center.distance_squared(absolute) <= (tile.radius + 2060.).powi(2),
-                        |h| h.reaches(tile.center, tile.radius),
-                    )
-                        && self.stream.active.get(&tile.id)
-                            .is_some_and(|g| (!clear && hold.is_none()) || g.has_trees())
-                    {
-                        key.mark(tile.id);
-                    }
+            for tile in &self.land.tiles {
+                if tile.center.distance_squared(absolute) <= (tile.radius + 2060.).powi(2)
+                    && self.stream.active.get(&tile.id).is_some_and(|g| !clear || g.has_trees())
+                {
+                    key.mark(tile.id);
                 }
             }
-            let scissor_active = z_want && hold.is_none() && zhfm.is_none_or(|g| g.allow_scissor);
-            if !scissor_active && self.leaf_scissor.valid.is_some() {
-                if self.leaf_scissor.valid != Some(leaf_scissor::Rect::FULL) {
-                    self.leaves = None;
-                }
-                self.leaf_scissor = leaf_scissor::State::default();
-            }
-            if super::rt240::force() && hold.is_some() {self.leaves = None;}
-            let mut z_need = leaf_scissor::Rect::EMPTY;
-            let mut z_key_hit = false;
-            let scissor_draw = if scissor_active {
-                z_need = leaf_scissor::required_rect(v.vp, eye, absolute, time.sun(), u.leaf_center);
-                z_key_hit = self.leaves.as_ref() == Some(&key);
-                self.leaf_scissor.plan(z_need, z_key_hit, clear, super::rt240::scissor_force())
-            } else if self.leaves.as_ref() != Some(&key) {
-                Some(leaf_scissor::Rect::FULL)
-            } else {
-                None
-            };
-            let mut z_submitted_area = 0u32;
-            let mut z_mtl_bad = false;
-            if let Some(draw_rect) = scissor_draw {
+            if self.leaves.as_ref() != Some(&key) {
                 let e = pass("Foliage sunlight", None, Some(&self.foliage));
-                if measured && super::rt240::enabled() {
-                    super::rt240::redrawn();
-                }
                 e.set_depth_stencil_state(&self.shade);
-                if let Some(h) = &hold {
-                    // leaf_vs alone reads this copy. Receivers keep `u`.
-                    let mut cast = u;
-                    cast.leaf_center[3] = if use_shared { leaf_shared::MARGIN } else { 1. };
-                    cast.eye = h.hub.extend(u.eye[3]).to_array();
-                    send(e, &cast);
-                    // No receiver looks beyond this square, see leaf_hold.rs.
-                    let edge = u64::from(leaf_hold::SIDE / 2 - leaf_hold::HALF);
-                    let side = u64::from(2 * leaf_hold::HALF);
-                    e.set_scissor_rect(MTLScissorRect { x: edge, y: edge, width: side, height: side });
-                } else {
-                    send(e, &u);
-                    if scissor_active {
-                        let mtl = draw_rect.to_mtl();
-                        let side = u64::from(leaf_scissor::SIDE);
-                        z_mtl_bad = mtl.width == 0
-                            || mtl.height == 0
-                            || mtl.x.saturating_add(mtl.width) > side
-                            || mtl.y.saturating_add(mtl.height) > side;
-                        z_submitted_area = mtl.width.saturating_mul(mtl.height).min(u64::from(u32::MAX)) as u32;
-                        e.set_scissor_rect(mtl);
-                    }
-                }
+                send(e, &u);
                 self.inputs.bind(e);
-                e.set_render_pipeline_state(match self.shared_low.as_ref().filter(|_| use_shared) {
-                    Some([_, leaves]) if hold.is_some() => leaves,
-                    _ => &pipes.foliage,
-                });
+                e.set_render_pipeline_state(&pipes.foliage);
                 if let Some(a) = &self.avenues {
                     e.set_vertex_buffer(0, Some(a), 0);
                     e.draw_primitives_instanced(TRI, 0, 12, a.length() / 44);
                 }
                 for tile in &self.land.tiles {
-                    // Keep every original caster, including refined shoreline and off-screen trees.
                     if key.contains(tile.id) {
                         self.stream.active[&tile.id].shadow_grove(e);
                     }
                 }
                 e.end_encoding();
                 self.leaves = Some(key);
-                if scissor_active {
-                    self.leaf_scissor.valid = Some(draw_rect);
-                }
             }
-            if measured && z_want && super::rt240::enabled() {
-                use super::rt240::ZMode;
-                let full_area = leaf_scissor::SIDE * leaf_scissor::SIDE;
-                let (used, mode, area, bad) = if !scissor_active {
-                    (false, ZMode::Off, 0, true)
-                } else if let Some(draw_rect) = scissor_draw {
-                    let is_full = draw_rect == leaf_scissor::Rect::FULL;
-                    let rect_bad = z_mtl_bad
-                        || draw_rect.is_empty()
-                        || draw_rect.x1 > leaf_scissor::SIDE
-                        || draw_rect.y1 > leaf_scissor::SIDE
-                        || !draw_rect.contains(z_need)
-                        || (is_full && z_submitted_area != full_area)
-                        || (!is_full && (z_submitted_area == 0 || z_submitted_area >= full_area));
-                    let mode = if is_full { ZMode::FullFallback } else { ZMode::Clipped };
-                    (true, mode, z_submitted_area, rect_bad)
-                } else if z_need.is_empty() {
-                    (true, ZMode::NoUpdate, 0, false)
-                } else {
-                    let hit_bad = super::rt240::scissor_force()
-                        || !z_key_hit
-                        || !self.leaf_scissor.valid.is_some_and(|valid| valid.contains(z_need));
-                    (true, ZMode::CacheHit, 0, hit_bad)
-                };
-                super::rt240::scissor_receipt(used, mode, area, bad);
-            }
-        } else if measured && z_want && super::rt240::enabled() {
-            super::rt240::scissor_receipt(
-                false,
-                super::rt240::ZMode::NoUpdate,
-                0,
-                zhfm.is_some_and(|g| g.refused),
-            );
         }
         let mut sea =
             world::water::visible(&self.water, Vec3::new(eye.x, -s.p.y, eye.z), &clip, cutoff)
@@ -1647,17 +1161,10 @@ impl Scene {
         // Match the tested 217 SEA guard. Never infer lake visibility from the planar pass.
         self.experiment218 = super::lab218::Stats::default();
         self.experiment218.library = if self.rt.as_ref().is_some_and(|(p,_)|std::ptr::eq(p,pipes)) {1}
-            else if self.daylight.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) {2+self.picks[0].code()}
-            else if self.clear_dusk.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) {3+self.picks[1].code()} else {0};
+            else if self.daylight.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) {2}
+            else if self.clear_dusk.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) {3} else {0};
         #[cfg(any(target_os = "ios", test))]
         if self.nocturnal.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) { self.experiment218.library=4; }
-        let rival242 = self.rival.as_ref().and_then(|r| r.number(pipes));
-        if let Some(n) = rival242 { self.experiment218.library = n; }
-        self.experiment218.use242 = super::phase242::Use::new(
-            asked242, self.experiment218.library, wanted242, rival242.is_some());
-        if blend.refused || zhfm.is_some_and(|g| g.refused) {
-            self.experiment218.use242.refused = true;
-        }
         self.experiment218.hidden_sea = self.proof218.is_some()
             && !self.full_mirror
             && !map && !v.map && !v.preview && !quad && !cabin && v.camera == 0
@@ -1676,7 +1183,6 @@ impl Scene {
             );
             self.bind(e, &rev, t);
             e.set_depth_stencil_state(&self.opaque);
-            // M4: mirror pre-mask always uses original A's cover.mask verbatim.
             if !self.full_mirror && !map && absolute.y >= 64. {
                 self.cover.mask(
                     v.vp,
@@ -1695,33 +1201,6 @@ impl Scene {
                     e.draw_primitives_instanced(TRI, 0, 6, group.len() as u64);
                 }
             }
-            // M4: decide static city tile submission from same-frame evidence only,
-            // gated to clear day/dusk (0/1) Arc07 hardware-RT test routes. Every
-            // other case falls back to the original submission path automatically.
-            let mut taps = self
-                .banks
-                .as_ref()
-                .filter(|_| {
-                    allow_mirror
-                        // Never leave M active after an unavailable F/K or a library mismatch.
-                        && !self.experiment218.use242.refused
-                })
-                .and_then(|c| {
-                    c.taps(
-                        v.vp,
-                        eye,
-                        absolute,
-                        Mat4::from_cols_array(&rev.vp),
-                        s.p,
-                        night,
-                        time.look().strong_waves,
-                        mirror_size(t.size),
-                        cutoff,
-                    )
-                });
-            if taps.is_some() && measured && super::rt240::enabled() {
-                super::rt240::mirror_used();
-            }
             // In daylight the ray hit already supplies the articulated reflection.
             // Night still needs the planar pass for the navigation lights.
             if !map && (hardware.is_none() || night) && sides.iter().all(|p| p.w >= -15.) {
@@ -1735,7 +1214,6 @@ impl Scene {
                 } else {
                     (&pipes.town, &pipes.mirror_land)
                 };
-                let (mut total240,mut skipped240) = (0u64,0u64);
                 reflected_runs(
                     m,
                     e,
@@ -1743,16 +1221,13 @@ impl Scene {
                     &m.above_water.scenery,
                     opaque,
                     clipped,
-                    |t| {
-                        if !visible(&sides,t) || !range(t,0.18) {return false;}
-                        let count=t.far.len() as u64 / 3;
-                        total240+=count;
-                        let cut=taps.as_mut().is_some_and(|k|m.static_box(t).is_some_and(|b| k.unread(b)));
-                        if cut {skipped240+=count;}
-                        !cut
-                    },
+                    pipes
+                        .pure35
+                        .as_ref()
+                        .filter(|_| !m.facade)
+                        .map(|p| [&*p.main, &*p.mirror]),
+                    |t| visible(&sides, t) && range(t, 0.18),
                 );
-                if measured && super::rt240::enabled() {super::rt240::reflect(total240,skipped240);}
             }
 
             for (tiles, flags) in [
@@ -1766,6 +1241,7 @@ impl Scene {
                     flags,
                     &pipes.ridge,
                     &pipes.mirror_ridge,
+                    None,
                     |t| visible(&sides, t),
                 );
             }
@@ -1845,14 +1321,13 @@ impl Scene {
             }
         }
         for m in &self.city {
+            let shown = |t: &Tile| visible(&clip, t) && range(t, detail);
+            if let Some(p) = pipes.pure35.as_ref().filter(|_| !m.facade) {
+                mixed_subset(m, e, town, &p.main, shown);
+                continue;
+            }
             e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
-            let mut main240=0u64;
-            subset(m,e,&m.scenery,|t|{
-                let take=visible(&clip,t)&&range(t,detail);
-                if take {main240+=t.far.len() as u64/3;}
-                take
-            });
-            if measured && super::rt240::enabled() {super::rt240::main_pass(main240);}
+            subset(m, e, &m.scenery, shown);
         }
         let traffic = if map {
             None
@@ -1907,31 +1382,13 @@ impl Scene {
             e.draw_primitives_instanced(TRI, 0, 30, n);
             e.set_depth_stencil_state(&self.opaque);
         }
-        // K-family (clear day only): vertex stage uses the exact hub + margin of this frame's
-        // foliage map. Fragment stage keeps `u` so tree_fs samples leafDepth with map centre.
-        let shared = self.shared_low.as_ref().filter(|_| use_shared).zip(hold.as_ref());
-        if let Some(([plants, _], h)) = shared {
-            let mut body = u;
-            body.leaf_center = h.hub.extend(leaf_shared::MARGIN).to_array();
-            let data = bytemuck::bytes_of(&body);
-            e.set_vertex_bytes(1, data.len() as u64, data.as_ptr().cast());
-            e.set_render_pipeline_state(plants);
-            if measured && super::rt240::enabled() {
-                super::rt240::shared_used();
-            }
-        } else {
-            e.set_render_pipeline_state(&pipes.grove);
-        }
+        e.set_render_pipeline_state(&pipes.grove);
         if let Some(a) = &self.avenues {
             e.set_vertex_buffer(0, Some(a), 0);
             e.draw_primitives_instanced(TRI, 0, 24, a.length() / 44);
         }
         for (tile, m) in fine {
-            m.grove(e, tile, absolute, if shared.is_some() { leaf_shared::FARTHER } else { 0. });
-        }
-        if shared.is_some() {
-            let data = bytemuck::bytes_of(&u);
-            e.set_vertex_bytes(1, data.len() as u64, data.as_ptr().cast());
+            m.grove(e, tile, absolute);
         }
         e.set_depth_stencil_state(&self.alpha);
         triangle(e, &pipes.sky, 3);
@@ -1987,6 +1444,150 @@ impl Scene {
         e.end_encoding();
     }
 }
+// Whole runs drawn with the fixed 3.5 pair: main image, planar reflection.
+#[cfg(all(test, target_os = "macos"))]
+static FIXED_RUNS: [std::sync::atomic::AtomicU32; 2] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+
+// Raw main image and reflection, before edge AA. Off, off again, on. Needs
+// entries that keep the interpolated part for position and normal. Compact
+// facade pages are the same on both sides and are not judged here.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "requires a Metal device with hardware RT"]
+fn mixed_city_runs_keep_the_picture() {
+    use super::route;
+    use std::sync::atomic::Ordering::Relaxed;
+    // Alarm for these fixed shots at 1536 x 1081 only, per image. The clear
+    // groups measured at most 2 pixels, all one step apart, on 2026-12-24.
+    // It is no general picture rule: look at the frame before raising it.
+    const MAX_PIXELS: usize = 16;
+    const MAX_STEP: u8 = 1;
+    fn copy(d: &DeviceRef, cmd: &CommandBufferRef, tex: &TextureRef) -> Buffer {
+        let (w, h) = (tex.width(), tex.height());
+        let out = super::render::shared(d, w * h * 4).unwrap();
+        let blit = cmd.new_blit_command_encoder();
+        blit.copy_from_texture_to_buffer(
+            tex,
+            0,
+            0,
+            MTLOrigin { x: 0, y: 0, z: 0 },
+            MTLSize { width: w, height: h, depth: 1 },
+            &out,
+            0,
+            w * 4,
+            w * h * 4,
+            MTLBlitOption::None,
+        );
+        blit.end_encoding();
+        out
+    }
+    fn bytes(b: &Buffer) -> &[u8] {
+        // SAFETY: shared storage, and its command buffer has completed.
+        unsafe { std::slice::from_raw_parts(b.contents().cast::<u8>(), b.length() as usize) }
+    }
+    // Differing pixels and the largest channel difference.
+    fn compare(a: &Buffer, b: &Buffer) -> (usize, u8) {
+        let mut result = (0, 0);
+        for (a, b) in bytes(a).chunks_exact(4).zip(bytes(b).chunks_exact(4)) {
+            let peak = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            result.0 += usize::from(peak > 0);
+            result.1 = result.1.max(peak);
+        }
+        result
+    }
+    objc::rc::autoreleasepool(|| {
+        let d = Device::system_default().unwrap();
+        let q = d.new_command_queue();
+        let mut scene = Scene::build(&d, &q, Default::default()).unwrap();
+        for p in [&scene.daylight, &scene.clear_dusk] {
+            assert!(p.as_ref().unwrap().pure35.is_some());
+        }
+        let t = Targets::new(&d, [1536, 1081]).unwrap();
+        let mut failed = Vec::new();
+        // Weather, visibility and whether the clear dusk library is loaded.
+        // Real sea fog and haze must leave it by themselves. The last group
+        // stands for a clear dusk whose library failed to load.
+        for (group, period, library, weather, visibility, loaded) in [
+            ("day", 0, 2, 0, 0, true),
+            ("clear dusk", 1, 3, 0, 0, true),
+            ("foggy dusk", 1, 2, 1, 2, true),
+            ("dusk fallback", 1, 2, 0, 0, false),
+        ] {
+            if !loaded {
+                scene.clear_dusk = None;
+            }
+            assert_eq!(scene.clear_dusk.is_some(), loaded);
+            let mut drawn = [0; 2];
+            for leg in [1, 2, 3, 4, 5, 6, 11, 12] {
+                let local = route::LEGS[leg].photo;
+                let mut flight = Session::new(10, true);
+                flight.set_weather(weather);
+                flight.visibility = visibility;
+                route::fly(&mut flight, leg, local);
+                let (eye, vp) = route::at(leg, local).camera(1536. / 1081.);
+                let v = View {
+                    eye,
+                    vp,
+                    pose: flight.sample(),
+                    camera: 0,
+                    period,
+                    quality: 1,
+                    preview: false,
+                    map: false,
+                    rays: true,
+                };
+                let frame = |scene: &mut Scene| {
+                    objc::rc::autoreleasepool(|| {
+                        let cmd = q.new_command_buffer();
+                        scene.encode(&d, cmd, &t, &v, Some(&flight), true);
+                        let read = [&t.image, &t.mirror].map(|tex| copy(&d, cmd, tex));
+                        cmd.commit();
+                        cmd.wait_until_completed();
+                        assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+                        assert_eq!(scene.experiment218.library, library);
+                        read
+                    })
+                };
+                let count = || [0, 1].map(|i| FIXED_RUNS[i].swap(0, Relaxed));
+                let mut held = [None, None];
+                scene.swap_pure35(&mut held);
+                frame(&mut scene);
+                let off = frame(&mut scene);
+                let again = frame(&mut scene);
+                assert_eq!(count(), [0; 2]);
+                scene.swap_pure35(&mut held);
+                let on = frame(&mut scene);
+                let runs = count();
+                for (i, name) in ["main", "mirror"].into_iter().enumerate() {
+                    // Without the pass the target still holds an older shot.
+                    if i == 1 && !scene.planar_encoded {
+                        assert_eq!(runs[1], 0);
+                        eprintln!("{group} leg={leg} mirror not encoded, not counted");
+                        continue;
+                    }
+                    let noise = compare(&off[i], &again[i]);
+                    let change = compare(&off[i], &on[i]);
+                    eprintln!(
+                        "{group} library={library} leg={leg} {name} runs={} repeat={noise:?} change={change:?}",
+                        runs[i]
+                    );
+                    assert_eq!(noise.0, 0, "the reference itself is not repeatable");
+                    drawn[i] += runs[i];
+                    if change.0 > MAX_PIXELS || change.1 > MAX_STEP {
+                        failed.push(format!("{group} leg={leg} {name} {change:?}"));
+                    }
+                }
+            }
+            eprintln!("{group} fixed runs main={} mirror={}", drawn[0], drawn[1]);
+            if drawn.contains(&0) {
+                failed.push(format!("{group} compared nothing: {drawn:?}"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    });
+}
+
 // Map the main scissor to ceil-half dimensions, rounding outward even
 // for odd input heights (1081 -> 541). Reserve two texels for filtering.
 fn layer_crop([x, y, w, h]: [u32; 4], size: [u32; 2]) -> [u32; 4] {
@@ -2562,4 +2163,53 @@ pub(super) mod sea_proof {
             assert!(r.lowest(Vec2::ZERO, Vec2::splat(5000.)) <= 50.);
         }
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "requires a Mac with hardware ray tracing"]
+fn stationary_map_requests_one_final_draw_after_the_last_cut() {
+    use std::time::Duration;
+    objc::rc::autoreleasepool(|| {
+        let d = Device::system_default().unwrap();
+        let q = d.new_command_queue();
+        let mut scene = Scene::build(&d, &q, Gate::default()).unwrap();
+        assert!(scene.supports_rt());
+        let targets = Targets::new(&d, [1024, 640]).unwrap();
+        let mut view = View {
+            pose: crate::session::Sample::map(Vec3::new(2830., 151., -2930.), 1.),
+            vp: Mat4::perspective_infinite_reverse_rh(60_f32.to_radians(), 1.6, 0.15)
+                * Mat4::from_rotation_x(18_f32.to_radians())
+                * Mat4::from_rotation_y(10_f32.to_radians()),
+            eye: Vec3::ZERO, camera: 0, map: true, preview: false,
+            quality: 1, period: 0, rays: true,
+        };
+        let draw = |scene: &mut Scene, v: &View| {
+            let cmd = q.new_command_buffer();
+            scene.encode(&d, cmd, &targets, v, None, false);
+            cmd.commit();
+            cmd.wait_until_completed();
+            assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+        };
+        draw(&mut scene, &view);
+        assert!(scene.streaming());
+        scene.stop_early_uploads();
+        view.pose.p = Vec3::new(1160., 67., 5477.);
+        view.period = 1;
+        draw(&mut scene, &view);
+        assert!(scene.streaming());
+        let start = Instant::now();
+        while !scene.pump(&d) {
+            assert!(scene.streaming() && start.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!scene.streaming() && !scene.stream.active.is_empty());
+        let (charge, accounted, limit, stopped) = scene.stream.accounting();
+        assert!(!stopped && charge == accounted && charge <= limit);
+        draw(&mut scene, &view);
+        assert_eq!(scene.uploaded(), (0, 0));
+        for _ in 0..16 {
+            assert!(!scene.pump(&d) && !scene.streaming());
+        }
+    });
 }
