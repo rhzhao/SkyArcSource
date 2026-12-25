@@ -12,6 +12,11 @@ use std::{
     },
 };
 
+#[cfg(feature = "dev")]
+mod gaps;
+#[cfg(feature = "dev")]
+pub(crate) use gaps::View;
+
 pub(crate) const SLOTS: usize = 168;
 pub(crate) const DETAIL: f32 = 6400.;
 const LIMIT: u64 = 112 * 1024 * 1024;
@@ -341,6 +346,9 @@ pub(crate) struct Stream<G> {
     evicted: usize,
     #[cfg(feature = "dev")]
     misses: usize,
+    // Observes only. None without SKY259_D03G.
+    #[cfg(feature = "dev")]
+    gaps: gaps::Slot,
 }
 impl<G> Stream<G> {
     /// One way. Queued requests lose early loading too. At most one page, the
@@ -370,7 +378,10 @@ impl<G: Page> Stream<G> {
     /// Every page is uploaded by the caller of `advance`.
     #[cfg_attr(not(feature = "dev"), allow(dead_code))]
     pub(crate) fn new(bake: Bake, atlas: Option<u8>) -> Self {
-        Self::start(bake, atlas, LIMIT, None)
+        let limit = LIMIT;
+        #[cfg(feature = "dev")]
+        let limit = gaps::limit(limit);
+        Self::start(bake, atlas, limit, None)
     }
     /// The worker loads the first fill with `load`, which must be safe to
     /// call off the render thread and must not submit GPU work.
@@ -401,7 +412,10 @@ impl<G: Page> Stream<G> {
         load: Option<Load<G>>,
         retire: bool,
     ) -> Self {
-        Self::launch(bake, atlas, LIMIT, None, load, retire)
+        let limit = LIMIT;
+        #[cfg(feature = "dev")]
+        let limit = gaps::limit(limit);
+        Self::launch(bake, atlas, limit, None, load, retire)
     }
     fn start(bake: Bake, atlas: Option<u8>, limit: u64, cold: Option<Cold<G>>) -> Self {
         Self::launch(bake, atlas, limit, cold, None, false)
@@ -479,6 +493,8 @@ impl<G: Page> Stream<G> {
             evicted: 0,
             #[cfg(feature = "dev")]
             misses: 0,
+            #[cfg(feature = "dev")]
+            gaps: gaps::open(bake, atlas, limit),
         }
     }
     fn upload(&mut self, d: &G::Device, id: usize, size: u64, ready: Ready<G>) {
@@ -530,6 +546,12 @@ impl<G: Page> Stream<G> {
         settle: bool,
     ) {
         self.uploaded = (0, 0);
+        #[cfg(feature = "dev")]
+        {
+            if let Some(g) = &self.gaps {
+                g.borrow_mut().begin(p, self.misses);
+            }
+        }
         if self.stopped {
             return;
         }
@@ -674,6 +696,12 @@ impl<G: Page> Stream<G> {
             Err(()) => return self.stop(),
         };
         let step_limit = self.limit;
+        #[cfg(feature = "dev")]
+        {
+            if let Some(g) = &self.gaps {
+                g.borrow_mut().planned(&wanted, &self.costs, step_limit);
+            }
+        }
         plan(&mut wanted, &self.costs, step_limit);
         if let Some(room) = &self.room {
             // Written before a new tile is requested below.
@@ -686,6 +714,17 @@ impl<G: Page> Stream<G> {
         keep.fill(false);
         for &(id, _) in &wanted {
             keep[id] = true;
+        }
+        #[cfg(feature = "dev")]
+        {
+            if let Some(g) = &self.gaps {
+                let mut g = g.borrow_mut();
+                g.checked(&wanted);
+                // Every page outside the plan goes below, on either path.
+                for &id in self.active.keys().filter(|&&id| !keep[id]) {
+                    g.evicted(id);
+                }
+            }
         }
         for &id in &self.jobs {
             self.wanted[id].store(keep[id], Ordering::Relaxed);
@@ -760,6 +799,13 @@ impl<G: Page> Stream<G> {
                     .candidates
                     .iter()
                     .any(|(id, _)| !self.active.contains_key(id)))
+    }
+    /// D03G. The view is only built when gaps are being recorded.
+    #[cfg(feature = "dev")]
+    pub(crate) fn note_view(&self, tiles: &[Tile], view: impl FnOnce() -> View) {
+        if let Some(g) = &self.gaps {
+            g.borrow_mut().scan(self, tiles, &view());
+        }
     }
     #[cfg(feature = "dev")]
     pub(crate) fn stats(&self) -> String {

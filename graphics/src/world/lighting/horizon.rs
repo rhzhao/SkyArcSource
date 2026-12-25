@@ -207,3 +207,9 @@ mod tests {
         }
     }
 }
+
+/// The real sweep, for gpu/horizon_oracle.rs.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn sweep_into(h: &[f32], n: usize, sun: Vec3, data: &mut [Pixel], slot: usize) {
+    sweep(h, n, sun, data, slot);
+}

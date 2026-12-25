@@ -1247,3 +1247,6 @@ fn crown_rebuild_cpu() {
         );
     }
 }
+
+#[cfg(all(test, not(feature = "survey143")))]
+mod cpu_load;

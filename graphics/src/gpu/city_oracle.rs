@@ -169,7 +169,11 @@ fn blocks(grid: &Grid) -> HashMap<[u32; 8], HashSet<usize>> {
 // Built once for all tests here.
 fn city() -> &'static Grid {
     static GRID: OnceLock<Vec<[f32; 4]>> = OnceLock::new();
-    GRID.get_or_init(|| world::map_settlements(true, TimeOfDay::Dusk.bake(), Some(127)).reflection_grid())
+    GRID.get_or_init(|| {
+        let mut city = world::map_settlements(true, TimeOfDay::Dusk.bake(), Some(127));
+        world::kovik::districts(&mut city, drop);
+        city.reflection_grid()
+    })
 }
 fn with_table(raw: &Grid, mode: a10b::Mode) -> Vec<[f32; 4]> {
     let mut grid = raw.to_vec();

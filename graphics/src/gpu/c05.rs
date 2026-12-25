@@ -227,3 +227,7 @@ mod tests {
         assert!(empty[n * n..].iter().all(|p| *p == [0; 4]));
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "c05_probe.rs"]
+mod probe;

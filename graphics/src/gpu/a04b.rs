@@ -392,7 +392,9 @@ mod tests {
     fn the_sun_bound_covers_the_tops_of_all_neighbours() {
         const N: usize = 768;
         let bake = lighting::Bake::Sun(false);
-        let grid = crate::world::map_settlements(true, bake, Some(127)).reflection_grid();
+        let mut city = crate::world::map_settlements(true, bake, Some(127));
+        crate::world::kovik::districts(&mut city, drop);
+        let grid = city.reflection_grid();
         let mut tall = 0;
         for z in 0..N {
             for x in 0..N {

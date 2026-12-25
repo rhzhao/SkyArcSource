@@ -972,7 +972,7 @@ mod tests {
 
     #[test]
     fn a_page_answers_once_and_never_for_moving_tiles() {
-        let run = |mode, wet: bool| {
+        let run = |mode, wet: bool, other| {
             let f = Filter {
                 cover: cover(|_, _| wet),
                 mode,
@@ -980,24 +980,28 @@ mod tests {
                 totals: Cell::default(),
             };
             let tiles = [tile(0), tile(1), tile(2)];
-            let page = collect(vec![Some(TOWER), None, Some(BEHIND)].into());
+            let page = collect(vec![Some(TOWER), None, Some(other)].into());
             let mut pass = f.begin(&view(400., 0., 15., 0.));
             let out = [0, 1, 2].map(|i| pass.omits(&tiles, &page, &tiles[i]));
             assert_eq!(pass.count.pages, 1);
             pass.finish();
             (out, f.totals.get())
         };
-        let (out, n) = run(Mode::Pages, false);
+        // A page spanning both sides of the eye is not certifiably hidden.
+        // On dry land, fine-grained queries can still discard its two static boxes.
+        assert_eq!(run(Mode::Pages, false, BEHIND).0, [false; 3]);
+        assert_eq!(run(Mode::Tiles, false, BEHIND).0, [true, false, true]);
+        let (out, n) = run(Mode::Pages, false, TOWER);
         assert_eq!(out, [true, false, true]);
         assert_eq!((n.unread_pages, n.page_tiles, n.omitted_triangles), (1, 2, 2));
-        assert_eq!(run(Mode::Pages, true).0, [false; 3]);
-        assert_eq!(run(Mode::Tiles, true).0, [false, false, true]);
-        let (out, n) = run(Mode::Audit, false);
+        assert_eq!(run(Mode::Pages, true, BEHIND).0, [false; 3]);
+        assert_eq!(run(Mode::Tiles, true, BEHIND).0, [false, false, true]);
+        let (out, n) = run(Mode::Audit, false, TOWER);
         assert_eq!(out, [false; 3]);
         assert_eq!((n.unread_pages, n.omitted_triangles), (1, 0));
-        assert_eq!(run(Mode::Empty, false).1.unread_pages, 0);
-        assert_eq!(run(Mode::WrongOne, true).0, [true, false, true]);
-        assert_eq!(run(Mode::WrongAll, true).1.wrong_pages, 1);
+        assert_eq!(run(Mode::Empty, false, TOWER).1.unread_pages, 0);
+        assert_eq!(run(Mode::WrongOne, true, BEHIND).0, [true, false, true]);
+        assert_eq!(run(Mode::WrongAll, true, BEHIND).1.wrong_pages, 1);
     }
 
     /// Does the texel ray at `ndc` hit the reflected box?

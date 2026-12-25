@@ -10,6 +10,7 @@ use std::{
     time::Instant,
 };
 use w::hal::metal::flight_time;
+mod diag4;
 mod envelope259;
 mod pipe259;
 thread_local! { static CAMERA:Cell<Option<(Vec3,Mat4)>>=const{Cell::new(None)}; }
@@ -142,6 +143,21 @@ fn flight() {
     assert!(steps > 0 && (fixed || steps <= limit - skip));
     let stride = num("S259_STRIDE", 1);
     let burst = num("S259_BURST", 0);
+    let mut audit = audit259::Recorder::open(
+        &out,
+        &[
+            ("route", route.clone()),
+            ("periods", arg("S259_PERIODS", "1")),
+            ("ids", arg("S259_IDS", "7,5")),
+            ("warm", warm.to_string()),
+            ("steps", steps.to_string()),
+            ("start", skip.to_string()),
+            ("stride", stride.to_string()),
+            ("capture", u8::from(capture).to_string()),
+            ("inflight", inflight.unwrap_or(0).to_string()),
+            ("size", format!("{}x{}", size[0], size[1])),
+        ],
+    );
     let periods = arg("S259_PERIODS", if fixed { "1,2" } else { "1" });
     assert!(!capture || fixed || !periods.contains(','));
     for period_id in periods.split(',').map(|v| v.parse::<usize>().unwrap()) {
@@ -156,7 +172,11 @@ fn flight() {
             ..Default::default()
         };
         for &id in if fixed { &ids[..] } else { &[0usize][..] } {
-            let render = FlightRenderer::new(&gpu, size, 1, period, false);
+            let build = || FlightRenderer::new(&gpu, size, 1, period, false);
+            let render = match &mut audit {
+                Some(a) => a.build(period_id, build),
+                None => build(),
+            };
             let settings = FlightRenderer::pin_settings(render.period, settings);
             let mut s = Session::new(10, true);
             s.rays = true;
@@ -230,6 +250,10 @@ fn flight() {
                     }
                 }
                 let prep = prep_start.elapsed().as_secs_f64() * 1000.;
+                let (sample, settings) = match &mut audit {
+                    Some(a) => a.before(i, &mut s, sample, settings),
+                    None => (sample, settings),
+                };
                 if let Some(pipe) = &mut pipe {
                     let meta = pipe259::Meta {
                         frame: i,
@@ -252,6 +276,10 @@ fn flight() {
                         );
                     });
                     pipe.pending(render.renderer.map_pending());
+                    if let Some(a) = &mut audit {
+                        let key = format!("{i},{t:.6},{leg},{period_id},{id}");
+                        a.row(i, &key, &render.renderer, &mut s);
+                    }
                     log_state(&render, period_id, id, i, prep);
                     writeln!(
                         loads,
@@ -295,6 +323,10 @@ fn flight() {
                 log_state(&render, period_id, id, i, prep);
                 let (elapsed, count) = (envelope.span as f64 / 1e6, envelope.commands);
                 let pending = render.renderer.map_pending() as u8;
+                if let Some(a) = &mut audit {
+                    let key = format!("{i},{t:.6},{leg},{period_id},{id}");
+                    a.row(i, &key, &render.renderer, &mut s);
+                }
                 writeln!(rows,"{i},{t:.6},{leg},{period_id},{encode:.6},{total:.6},{elapsed:.6},{:.5},{:.5},{:.5},{submit:.6},{pending},{count},{id}",eye.x,eye.y,eye.z).unwrap();
                 writeln!(
                     loads,
@@ -347,5 +379,8 @@ fn flight() {
     }
     if let Some(pipe) = pipe {
         pipe.finish();
+    }
+    if let Some(audit) = audit {
+        audit.finish();
     }
 }

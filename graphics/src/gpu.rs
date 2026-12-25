@@ -2,6 +2,8 @@
 mod benchmark;
 #[cfg(all(test, target_os="macos",not(feature="survey143")))]
 mod duo259;
+#[cfg(all(test, target_os="macos",not(feature="survey143")))]
+mod audit259;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
 mod a05;
@@ -12,10 +14,15 @@ mod city_switches;
 mod city_oracle;
 mod city_cull;
 mod c05;
+#[cfg(all(test, target_os = "macos"))]
+mod horizon_oracle;
 mod crowns;
 mod d02;
 mod d02_paint;
+mod d02_diag;
+mod flat259;
 mod flight_rays;
+pub(crate) mod geo;
 mod mirror_window;
 mod mixsets;
 mod a07g;
@@ -318,6 +325,8 @@ fn view(t: &w::Texture) -> w::TextureView {
     t.create_view(&Default::default())
 }
 fn array<T: Pod>(d: &w::Device, label: &str, data: &[T], usage: w::BufferUsages) -> w::Buffer {
+    #[cfg(all(test, target_os="macos",not(feature="survey143")))]
+    audit259::upload(label, bytemuck::cast_slice(data));
     d.create_buffer_init(&w::util::BufferInitDescriptor {
         label: Some(label),
         contents: bytemuck::cast_slice(data),
@@ -369,6 +378,8 @@ fn packed_buffer<S, T: Pod>(
         for (target, item) in bytemuck::cast_slice_mut::<u8, T>(payload).iter_mut().zip(src) {
             *target = encode(item);
         }
+        #[cfg(all(test, target_os="macos",not(feature="survey143")))]
+        audit259::upload(label, payload);
         padding.fill(0);
         drop(mapped);
         buffer.unmap();
@@ -465,6 +476,7 @@ fn mist_crop(clip: Mat4, dim: [u32; 2], wing_only: bool) -> Option<[u32; 4]> {
 }
 
 struct Geometry {
+    flat: Option<flat259::Page>,
     walls: wall_cull::Walls,
     facade: bool,
     pure35: Box<[bool]>,
@@ -490,9 +502,12 @@ impl Geometry {
         Self::page(d, m, false)
     }
     #[cfg(not(feature = "survey143"))]
-    fn district(d: &w::Device, m: Mesh) -> Self {
+    fn district(d: &w::Device, m: Mesh, flats: &flat259::State, id: u32) -> Self {
         let facade = FacadeVertex::supports(&m);
-        Self::page(d, m, facade)
+        let flat = if facade { flats.load(d, id, &m) } else { None };
+        let mut page = Self::page(d, m, facade);
+        page.flat = flat;
+        page
     }
     fn page(d: &w::Device, m: Mesh, facade: bool) -> Self {
         // First: this reorders indices, and B01 builds its boxes from their order.
@@ -534,6 +549,7 @@ impl Geometry {
             )
         };
         Self {
+            flat: None,
             v,
             i,
             index_format,
@@ -703,7 +719,9 @@ pub struct Renderer {
     land: Geometry,
     sea_cut: Option<d02::SeaCut>,
     sea_paint: Option<d02_paint::Paint>,
+    sea_diag: Option<d02_diag::Diag>,
     places: Vec<Geometry>,
+    flats: flat259::State,
     wall_cull: wall_cull::Control,
     terrain: std::cell::RefCell<stream::Stream>,
     vehicles: Vec<Vehicle>,
@@ -793,6 +811,8 @@ fn bytes_map(gpu: &Gpu, size: u32, format: w::TextureFormat, data: &[u8]) -> w::
     rect_map(gpu, [size, size], format, data)
 }
 fn rect_map(gpu: &Gpu, [width, height]: [u32; 2], format: w::TextureFormat, data: &[u8]) -> w::TextureView {
+    #[cfg(all(test, target_os="macos",not(feature="survey143")))]
+    audit259::upload(&format!("{width}x{height} {format:?}"), data);
     view(&gpu.device.create_texture_with_data(
         &gpu.queue,
         &w::TextureDescriptor {
@@ -1010,9 +1030,11 @@ impl Renderer {
         if let Some(out)=std::env::var_os("S259_OUT") {
             std::fs::write(std::path::PathBuf::from(out).join(format!("active-{bake:?}.wgsl")),scene.as_bytes()).unwrap();
         }
+        let geo_arm = geo::from_env();
+        let geo_text = std::cell::RefCell::new(String::new());
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Arc daylight"),
-            source: w::ShaderSource::Wgsl(scene.clone()),
+            source: w::ShaderSource::Wgsl(geo::tap(&geo_text, scene.clone())),
         });
         // The night renderer, shared with twilight, keeps the scene module.
         let city_pages = (!night_only).then(|| {
@@ -1023,7 +1045,14 @@ impl Renderer {
             }
             d.create_shader_module(w::ShaderModuleDescriptor {
                 label: Some("City pages"),
-                source: w::ShaderSource::Wgsl(pages_source.into()),
+                source: w::ShaderSource::Wgsl(geo::tap(&geo_text, pages_source.into())),
+            })
+        });
+        let geo_module = geo_arm.map(|arm| {
+            assert_eq!(samples, 1, "B01 geo: single sample only");
+            d.create_shader_module(w::ShaderModuleDescriptor {
+                label: Some("B01 geo"),
+                source: w::ShaderSource::Wgsl(arm.module(&geo_text.borrow()).into()),
             })
         });
         let (msaa, depth) = targets(gpu, size, samples);
@@ -1053,9 +1082,14 @@ impl Renderer {
         let districts = Some(127);
         let mut city = world::map_settlements(true,bake,districts);
         let mut places = Vec::new();
+        let flats = flat259::State::new(atlas.is_none());
         #[cfg(not(feature = "survey143"))]
         if districts.is_some() {
-            world::kovik::districts(&mut city, |page| places.push(Geometry::district(d, page)));
+            world::kovik::districts(&mut city, |page| {
+                // The base mesh becomes number 0 below.
+                let id = places.len() as u32 + 1;
+                places.push(Geometry::district(d, page, &flats, id))
+            });
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
@@ -1063,6 +1097,7 @@ impl Renderer {
         let sea_cut = d02::SeaCut::from_env(&mut terrain, scene_source);
         let paint_level = sea_cut.as_ref().map_or(d02::LEVEL, |c| c.level);
         let sea_lists = d02_paint::Lists::from_env(&terrain, paint_level);
+        let sea_probe = d02_diag::Probe::from_env(&terrain);
         // Freeze both visibility data and height texture from these same posts.
         let ridge_mask = {
             let mut data = world::lighting::horizon::build(heights, bake);
@@ -1350,6 +1385,7 @@ impl Renderer {
                     },
                     fragment: (!fs.is_empty()).then_some(w::FragmentState {
                         module: match &city_pages {
+                            _ if fs.starts_with(geo::PREFIX) => geo_module.as_ref().unwrap(),
                             Some(module) if pages::ENTRIES.contains(&fs) => module,
                             _ => &shader,
                         },
@@ -1402,10 +1438,11 @@ impl Renderer {
                 ["land_fs", "mirror_land_fs"]
             };
             let main = pipe(vs, plain, layout, false);
+            let geo_main = geo_arm.map(|arm| pipe(vs, arm.entry(vs, plain), layout, false));
             CityPipelines {
-                mirror: mirrors(vs, plain, clipped, layout, &main),
+                mirror: mirrors(vs, plain, clipped, layout, geo::mirror(geo_arm, &geo_main, &main)),
                 depth: pipe(depth_vs, "", layout, false),
-                main,
+                main: geo_main.unwrap_or(main),
             }
         };
         let has_mixed_pure35 = !night_only
@@ -1423,9 +1460,10 @@ impl Renderer {
                     has_mixed_pure35.then(|| {
                         let [plain, clipped] = pages::ENTRIES;
                         let main = pipe("settlement_vs", plain, &survey, false);
+                        let geo_main = geo_arm.map(|arm| pipe("settlement_vs", arm.entry("settlement_vs", plain), &survey, false));
                         MixedPure35Pipelines {
-                            mirror: mirrors("settlement_vs", plain, clipped, &survey, &main),
-                            main,
+                            mirror: mirrors("settlement_vs", plain, clipped, &survey, geo::mirror(geo_arm, &geo_main, &main)),
+                            main: geo_main.unwrap_or(main),
                         }
                     })
                 });
@@ -1468,6 +1506,7 @@ impl Renderer {
         let ridge_pipe = pipe("ridge_vs", "ridge_fs", &survey, false);
         let mirror_ridge = mirrors("ridge_vs", "ridge_fs", "mirror_ridge_fs", &survey, &ridge_pipe);
         let sea_paint = sea_lists.map(|l| l.finish(d, &shader, &general, &survey, gpu.format, samples));
+        let sea_diag = sea_probe.map(|l| l.finish(d, &shader, &general, &survey, &packed, size));
         let shade_pipe = pipe("shadow_vs", "", &packed, false);
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
@@ -1511,7 +1550,9 @@ impl Renderer {
             land,
             sea_cut,
             sea_paint,
+            sea_diag,
             places,
+            flats,
             wall_cull: wall_cull::Control::new(),
             terrain: std::cell::RefCell::new(stream::open(d,bake,districts,stream::Helpers::from_env())),
             vehicles,
@@ -1797,6 +1838,8 @@ impl Renderer {
         } else {
             f32::INFINITY
         };
+        let mut sea_shot = self.sea_diag.as_ref().and_then(|d| d.begin());
+        let cutoff = self.sea_diag.as_ref().map_or(cutoff, |d| d.cutoff(cutoff));
         let in_view = |sides: &[glam::Vec4; 4], tile: &Tile| {
             let center = (tile.center - s.p).extend(1.);
             (tile.center - s.p - eye).length_squared() <= (cutoff + tile.radius).powi(2)
@@ -1938,6 +1981,8 @@ impl Renderer {
         };
         gpu.queue
             .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
+        #[cfg(all(test, target_os="macos",not(feature="survey143")))]
+        audit259::frame(&u, &trails, &settings, model);
         let mut history = [[0f32; 12]; 302 + surf::LIMIT];
         let mut count = 0;
         for f in session.into_iter().flat_map(|v| &v.frames) {
@@ -1976,6 +2021,8 @@ impl Renderer {
             gpu.queue
                 .write_buffer(&self.instances, 0, bytemuck::cast_slice(&history[..spray_count]));
         }
+        #[cfg(all(test, target_os="macos",not(feature="survey143")))]
+        audit259::instances(&history[..if settings.fx { spray_count } else { 0 }], count);
         // Keep projected detail for wide close-ups. Ground observation posts
         // often look entirely away from the sim aircraft. Do not submit
         // its body, glazing or exhaust there. Shadows and reflections retain
@@ -2143,7 +2190,18 @@ impl Renderer {
             if !rays && reflection_planes.iter().all(|a| a.w >= -15.) {
                 if proxy_end > 0 { proxy.draw(&mut r, 0..proxy_end); }
             }
+            let flat_view = self.flats.view(
+                flat259::Kind::Mirror, rays && !map, vp * reflect, flat259::mirror_size(self.dim), s.p, eye,
+            );
             for page in &self.places {
+                let pipes = &self.city[page.facade as usize].mirror;
+                if self.flats.draw(
+                    &mut r, page, flat_view.as_ref(),
+                    |t| in_view(&reflection_planes, t) && near_enough(t, 0.18),
+                    |dry| if dry { &pipes.opaque } else { &pipes.clipped },
+                ).is_some() {
+                    continue;
+                }
                 page.bind(&mut r);
                 let pure = if !page.facade {
                     self.city_pure35.as_ref().map(|c| &c.mirror)
@@ -2239,7 +2297,16 @@ impl Renderer {
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
         // Main image only. The mirror, shadow maps and rays keep every building.
         let mut city = self.city_cull.begin(vp, &main_planes, s.p, eye);
+        let flat_view = self.flats.view(flat259::Kind::Main, rays && !map, vp, self.dim, s.p, eye);
         for page in &self.places {
+            if let Some(n) = self.flats.draw(
+                &mut p, page, flat_view.as_ref(),
+                |t| in_view(&main_planes, t) && near_enough(t, detail_range),
+                |_| &self.city[page.facade as usize].main,
+            ) {
+                submitted += n;
+                continue;
+            }
             p.set_pipeline(&self.city[page.facade as usize].main);
             page.bind(&mut p);
             if let Some(pure) = if !page.facade {
@@ -2303,7 +2370,11 @@ impl Renderer {
         runs(
             &self.land.scenery,
             |t| in_view(&main_planes, t),
-            |ix| { submitted += ix.len() as u64; p.draw_indexed(ix, 0, 0..1) },
+            |ix| {
+                submitted += ix.len() as u64;
+                if let Some(shot) = &mut sea_shot { shot.land(&ix); }
+                p.draw_indexed(ix, 0, 0..1)
+            },
         );
         d02::runs(
             sea_view.as_ref(),
@@ -2324,9 +2395,21 @@ impl Renderer {
             },
             |ix| {
                 submitted += ix.len() as u64;
+                if let Some(shot) = &mut sea_shot { shot.land(&ix); }
                 p.draw_indexed(ix, 0, 0..1)
             },
         );
+        // D03G. Same tiles, focus and planes as the loop above.
+        terrain.note_view(&self.land.tiles, || world::stream::View {
+            origin: s.p,
+            eye,
+            focus,
+            vp,
+            planes: main_planes,
+            cutoff,
+            size: self.dim,
+            fine: active_count,
+        });
         p.set_pipeline(&self.land_pipe);
         for (_, m) in near[..active_count].iter().flatten() {
             submitted += m.cut as u64;
@@ -2337,6 +2420,7 @@ impl Renderer {
         p.set_index_buffer(self.grid.slice(..), w::IndexFormat::Uint32);
         for range in sea {
             submitted += range.len() as u64;
+            if let Some(shot) = &mut sea_shot { shot.sea(&range); }
             p.draw_indexed(range, 0, 0..1);
         }
         if night {
@@ -2437,6 +2521,26 @@ impl Renderer {
             p.draw(0..6, 0..1);
         }
         drop(p);
+        if let (Some(diag), Some(shot)) = (&self.sea_diag, sea_shot) {
+            diag.encode(encoder, shot, d02_diag::Scene {
+                groups: [&vehicle.group, &self.shadow_group],
+                land: &self.land,
+                grid: &self.grid,
+                near: near[..active_count].iter().flatten().map(|(t, m)| (t.id, *m)).collect(),
+                seen: self.land.tiles.iter().map(|t| visible(t)).collect(),
+                drawn: self.land.tiles.iter()
+                    .map(|t| visible(t) && !(fine(t) && terrain.active.contains_key(&t.id)))
+                    .collect(),
+                backdrop: self.land.scenery.iter().map(|t| in_view(&main_planes, t)).collect(),
+                local: eye,
+                origin: s.p,
+                focus,
+                vp,
+                cutoff,
+                tracked: settings.tracked.is_some(),
+                filter: sea_view.is_some(),
+            });
+        }
         self.post.finish(encoder, output, overlay);
     }
 }
