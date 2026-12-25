@@ -12,10 +12,11 @@ pub(super) fn backdrop(m: &mut Mesh, bake: lighting::Bake) {
     let first = m.vertices.len() as u32;
     let stride = DISTANCES.len() as u32;
     let mut start = m.indices.len();
+    let mut shade = lighting::Shade::new(bake);
     for row in 0..NODES {
         let z = row as f32 * 16. - SPAN;
         let border = heights[row * NODES];
-        let mut v = terrain_vertex(bake, -SPAN, z);
+        let mut v = terrain_vertex(&mut shade, -SPAN, z);
         let base = first + row as u32 * stride;
         m.vertices.push(v);
         for (col, &d) in DISTANCES.iter().enumerate().skip(1) {

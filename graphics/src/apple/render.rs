@@ -381,6 +381,9 @@ impl Renderer {
     pub fn foreground(&mut self, active: bool) {
         self.gate.set_active(active);
         if !active {
+            if let Some(scene) = &self.scene {
+                scene.stop_early_uploads();
+            }
             self.drain();
         }
     }

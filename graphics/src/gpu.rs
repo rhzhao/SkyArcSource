@@ -446,8 +446,6 @@ struct Geometry {
     len: u32,
     cut: u32,
     glass_start: u32,
-    /// What a streamed tile was charged on admission, returned on eviction.
-    charge: u64,
     casters: Range<u32>,
 
     tiles: Vec<Tile>,
@@ -477,7 +475,7 @@ impl Geometry {
             array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
         };
         let stems = crowns::stems(&m);
-        let small = Self::small_indices(&m);
+        let small = world::stream::small_indices(&m);
         drop(m.vertices);
         let (i, index_format) = if small {
             (
@@ -501,17 +499,11 @@ impl Geometry {
             len: m.indices.len() as u32,
             cut: m.cut,
             glass_start: m.glass_start,
-            charge: 0,
             casters: m.casters,
 
             tiles: m.tiles,
             scenery: m.scenery,
         }
-    }
-    /// Matches Dev235 `<= 65536` except when index 65535 (Metal's u16 restart marker) is used.
-    fn small_indices(m: &Mesh) -> bool {
-        m.vertices.len() < 65536
-            || (m.vertices.len() == 65536 && m.indices.iter().all(|&i| i < 65535))
     }
     fn bind(&self, p: &mut w::RenderPass) {
         p.set_vertex_buffer(0, self.v.slice(..));
@@ -1574,14 +1566,14 @@ impl Renderer {
             .advance(&gpu.device, &self.land.tiles, focus, velocity, true);
     }
     pub(crate) fn map_pending(&self) -> bool {
-        self.terrain.borrow().unsettled()
+        self.terrain.borrow().pending()
     }
 
     // While the camera rests, service tile completions without a full render pass.
     pub(crate) fn pump_map(&self, gpu: &Gpu, position: Vec3) -> bool {
         let mut stream = self.terrain.borrow_mut();
         stream.advance(&gpu.device, &self.land.tiles, position, Vec3::ZERO, false);
-        stream.unsettled()
+        stream.pending()
     }
 
     pub fn stats(&self) -> String {

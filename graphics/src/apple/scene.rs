@@ -708,7 +708,7 @@ impl Scene {
             block_count,
             city: pages,
             land,
-            stream: Stream::new(bake),
+            stream: geometry::stream(d, bake),
             settle_at: None,
             avenues,
             beacons,
@@ -752,12 +752,18 @@ impl Scene {
     pub fn supports_rt(&self) -> bool {
         self.rt.is_some()
     }
-    // While the camera is stationary, accept completed uploads without
-    // submitting frames. Present once when the new terrain set has settled.
+    // The first fill is optional. On resume any remaining meshes are
+    // transferred by the render thread under its normal per-frame budget.
+    pub(super) fn stop_early_uploads(&self) {
+        self.stream.close_early();
+    }
+    // Admissions and their pre-compaction charge, including worker uploads.
     pub(super) fn uploaded(&self) -> (u32, u64) { self.stream.uploaded }
     pub fn streaming(&self) -> bool {
         self.stream.pending()
     }
+    // While the camera is stationary, accept completed uploads without
+    // submitting frames. Present once when the new terrain set has settled.
     pub fn pump(&mut self, d: &DeviceRef) -> bool {
         let Some((focus, drift)) = self.settle_at else {
             return false;
@@ -2157,4 +2163,53 @@ pub(super) mod sea_proof {
             assert!(r.lowest(Vec2::ZERO, Vec2::splat(5000.)) <= 50.);
         }
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "requires a Mac with hardware ray tracing"]
+fn stationary_map_requests_one_final_draw_after_the_last_cut() {
+    use std::time::Duration;
+    objc::rc::autoreleasepool(|| {
+        let d = Device::system_default().unwrap();
+        let q = d.new_command_queue();
+        let mut scene = Scene::build(&d, &q, Gate::default()).unwrap();
+        assert!(scene.supports_rt());
+        let targets = Targets::new(&d, [1024, 640]).unwrap();
+        let mut view = View {
+            pose: crate::session::Sample::map(Vec3::new(2830., 151., -2930.), 1.),
+            vp: Mat4::perspective_infinite_reverse_rh(60_f32.to_radians(), 1.6, 0.15)
+                * Mat4::from_rotation_x(18_f32.to_radians())
+                * Mat4::from_rotation_y(10_f32.to_radians()),
+            eye: Vec3::ZERO, camera: 0, map: true, preview: false,
+            quality: 1, period: 0, rays: true,
+        };
+        let draw = |scene: &mut Scene, v: &View| {
+            let cmd = q.new_command_buffer();
+            scene.encode(&d, cmd, &targets, v, None, false);
+            cmd.commit();
+            cmd.wait_until_completed();
+            assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+        };
+        draw(&mut scene, &view);
+        assert!(scene.streaming());
+        scene.stop_early_uploads();
+        view.pose.p = Vec3::new(1160., 67., 5477.);
+        view.period = 1;
+        draw(&mut scene, &view);
+        assert!(scene.streaming());
+        let start = Instant::now();
+        while !scene.pump(&d) {
+            assert!(scene.streaming() && start.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!scene.streaming() && !scene.stream.active.is_empty());
+        let (charge, accounted, limit, stopped) = scene.stream.accounting();
+        assert!(!stopped && charge == accounted && charge <= limit);
+        draw(&mut scene, &view);
+        assert_eq!(scene.uploaded(), (0, 0));
+        for _ in 0..16 {
+            assert!(!scene.pump(&d) && !scene.streaming());
+        }
+    });
 }
