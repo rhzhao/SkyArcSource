@@ -61,10 +61,6 @@ impl super::Mesh {
             tint,
         });
     }
-    // The city-ray early out relies on boxes overlapping the cells next
-    // to their walls. Keep its validation in sync with the actual binning.
-    pub(crate) const RAY_GRID_PADDING: f32 = 7.;
-
     pub fn reflection_grid(&self) -> Vec<[f32; 4]> {
         assert_eq!(super::SPAN * 2., STEP * SIDE as f32);
         let mut data = vec![[0f32; 4]; CELLS];
@@ -74,7 +70,7 @@ impl super::Mesh {
                 let a = shell.axis.abs();
                 // Include the contact falloff strip in adjacent cells. The ray
                 // traversal still intersects the original, unexpanded box.
-                let e = a * shell.extent.x + Vec2::new(a.y, a.x) * shell.extent.z + Vec2::splat(Self::RAY_GRID_PADDING);
+                let e = a * shell.extent.x + Vec2::new(a.y, a.x) * shell.extent.z + Vec2::splat(7.);
                 let p = shell.center;
                 for z in bin(p.z - e.y)..=bin(p.z + e.y) {
                     for x in bin(p.x - e.x)..=bin(p.x + e.x) {
