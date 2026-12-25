@@ -77,14 +77,15 @@ fn setup() -> Setup {
             let raw = std::env::var_os(name)?;
             let mode = raw.to_str().and_then(parse);
             if mode.is_none() {
-                eprintln!("{name}={raw:?} is unknown, the original path stays");
+                panic!("unknown {name}={raw:?}");
             }
-            mode
+            mode.filter(|m| *m!=Mode::Off)
         };
+        let forest=mode("SKY259_B04_FOREST");
         let s = Setup {
             street: mode("SKY259_B04_STREET"),
-            forest: mode("SKY259_B04_FOREST"),
-            sort: std::env::var("SKY259_B04_SORT").is_ok_and(|v| v == "1"),
+            forest,
+            sort: forest==Some(Mode::Cull) && std::env::var("SKY259_B04_SORT").is_ok_and(|v| v == "1"),
             bridge: std::env::var("SKY259_B04_BRIDGE")
                 .ok()
                 .and_then(|t| t.parse().ok())
@@ -151,6 +152,7 @@ impl Chunk {
     /// How many leading vertices any tree of the chunk needs. The cards are in
     /// the order side 0..6, overhead 6..12, boughs 12..24.
     fn cards(&self, view: &View) -> u32 {
+        if !view.eye.is_finite() || !view.origin.is_finite() { return 24; }
         let (low, high) = (self.low - view.origin, self.high - view.origin);
         let gap = (low - view.eye).max(view.eye - high).max(Vec3::ZERO);
         let d2 = gap.length_squared();

@@ -86,15 +86,13 @@ fn setup() -> Option<(Mode, Policy)> {
     *SETUP.get_or_init(|| {
         let raw = std::env::var_os("SKY259_B01")?;
         let Some(mode) = raw.to_str().and_then(parse) else {
-            eprintln!("SKY259_B01={raw:?} is unknown, culling stays off");
-            return None;
+            panic!("unknown SKY259_B01={raw:?}");
         };
         let policy = match std::env::var("SKY259_B01_POLICY").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("adaptive") => ADAPTIVE,
             Ok("arm1") => ARM1,
             other => {
-                eprintln!("SKY259_B01_POLICY={other:?} is unknown, culling stays off");
-                return None;
+                panic!("unknown SKY259_B01_POLICY={other:?}");
             }
         };
         eprintln!("SKY259_B01 {mode:?} {policy:?}");

@@ -32,13 +32,16 @@ enum Mode {
 fn mode() -> Option<Mode> {
     static MODE: OnceLock<Option<Mode>> = OnceLock::new();
     *MODE.get_or_init(|| {
-        std::env::var_os("SKY259_B02W").map(|v| match v.to_str() {
+        let v = std::env::var_os("SKY259_B02W")?;
+        Some(match v.to_str() {
+            Some("off"|"0") => return None,
             Some("tiles") => Mode::Tiles,
             Some("audit") => Mode::Audit,
             Some("empty") => Mode::Empty,
             Some("wrong-one") => Mode::WrongOne,
             Some("wrong-all") => Mode::WrongAll,
-            _ => Mode::Pages,
+            Some("1"|"pages") => Mode::Pages,
+            _ => panic!("unknown SKY259_B02W={v:?}"),
         })
     })
 }
@@ -407,6 +410,19 @@ impl Cover {
                         let h = heights[start + z * NODES + x];
                         low = low.min(h);
                         high = high.max(h);
+                    }
+                }
+                // Use exactly the same refinement predicate as terrain. Mark
+                // refined cells unbounded at the camera until their actual
+                // 2 m posts have been checked. Never rely on the four corners
+                // alone: refinement can expose a ridge crossing the near plane.
+                for z in 0..2 {
+                    for x in 0..2 {
+                        let k=start+z*NODES+x;
+                        let (a,b)=((i*32+x*16) as f32-HALF,(j*32+z*16) as f32-HALF);
+                        if sky_world::relief::refine(a,b,[heights[k],heights[k+1],heights[k+NODES],heights[k+NODES+1]]) {
+                            high=f32::INFINITY;
+                        }
                     }
                 }
                 let dry = low > 5.

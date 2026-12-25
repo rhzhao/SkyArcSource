@@ -171,11 +171,21 @@ fn flight() {
             time_of_day: period,
             ..Default::default()
         };
+        // Reuse immutable pipelines and scene resources only when requested.
+        // Start each fixed view with a new terrain stream. Compare with isolated
+        // runs before using for timing; never reuse between periods.
+        let shared=fixed && num("S259_SHARED",0)==1;
+        let mut hold:Option<FlightRenderer>=None;
         for &id in if fixed { &ids[..] } else { &[0usize][..] } {
             let build = || FlightRenderer::new(&gpu, size, 1, period, false);
-            let render = match &mut audit {
-                Some(a) => a.build(period_id, build),
-                None => build(),
+            let render=if let Some(saved)=hold.take() {
+                *saved.renderer.terrain.borrow_mut()=stream::open(&gpu.device,period.bake(),Some(127),stream::Helpers::from_env());
+                saved
+            } else {
+                match &mut audit {
+                    Some(a) => a.build(period_id, build),
+                    None => build(),
+                }
             };
             let settings = FlightRenderer::pin_settings(render.period, settings);
             let mut s = Session::new(10, true);
@@ -375,6 +385,7 @@ fn flight() {
             rows.flush().unwrap();
             loads.flush().unwrap();
             eprintln!("end {route} {period:?} {id} {}", render.stats());
+            if shared { hold=Some(render); }
         }
     }
     if let Some(pipe) = pipe {

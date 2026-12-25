@@ -183,6 +183,8 @@ pub(super) fn flush(gpu: &Gpu) {
 pub(super) struct Meter {
     out: BufWriter<File>,
     queue: Option<usize>,
+    detail: Option<BufWriter<File>>,
+    parts: Vec<Part>,
 }
 impl Meter {
     pub(super) fn new(path: &Path) -> Self {
@@ -192,7 +194,12 @@ impl Meter {
             "frame,period,source_id,submissions,commands,untimed,span_ns,busy_ns,upload_ns,gap_ns"
         )
         .unwrap();
-        Self { out, queue: None }
+        let detail=(std::env::var("S259_PARTS").as_deref()==Ok("1")).then(|| {
+            let mut w=BufWriter::new(File::create(path.with_file_name("passes.csv")).unwrap());
+            writeln!(w,"frame,period,source_id,ordinal,label,start_ns,end_ns,duration_ns").unwrap();
+            w
+        });
+        Self { out, queue: None, detail, parts:Vec::new() }
     }
 
     pub(super) fn read(
@@ -200,7 +207,12 @@ impl Meter {
         commands: &[metal::CommandBuffer],
         start: Instant,
     ) -> Result<Envelope, String> {
-        let (time, queue) = read(commands, start)?;
+        let (time, queue) = if self.detail.is_none() { read(commands,start)? } else {
+            for cmd in commands {cmd.wait_until_completed();}
+            let wall=start.elapsed().as_nanos() as u64;
+            self.parts=autoreleasepool(|| commands.iter().map(|c|part(c)).collect());
+            (envelope(&self.parts,wall)?,self.parts[0].queue)
+        };
         if *self.queue.get_or_insert(queue) != queue {
             return Err("the frame ran on another queue than earlier frames".into());
         }
@@ -208,6 +220,14 @@ impl Meter {
     }
 
     pub(super) fn row(&mut self, frame: usize, period: usize, id: usize, e: &Envelope) {
+        if let Some(w)=self.detail.as_mut(){
+            let base=self.parts.iter().map(|p|p.start).filter(|t|*t>0.).fold(f64::INFINITY,f64::min);
+            for (idx,p) in self.parts.iter().enumerate(){
+                let ns=|t:f64|((t-base)*1e9).round() as u64;
+                let (a,b)=(ns(p.start),ns(p.end));
+                writeln!(w,"{frame},{period},{id},{idx},{},{a},{b},{}",p.label.replace(','," "),b.saturating_sub(a)).unwrap();
+            }
+        }
         writeln!(
             self.out,
             "{frame},{period},{id},{},{},{},{},{},{},{}",
@@ -226,7 +246,7 @@ impl Drop for Meter {
     fn drop(&mut self) {
         // BufWriter ignores errors when it flushes on drop.
         if !std::thread::panicking() {
-            self.out.flush().unwrap();
+            self.out.flush().unwrap(); if let Some(w)=self.detail.as_mut(){w.flush().unwrap();}
         }
     }
 }

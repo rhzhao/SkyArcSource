@@ -1105,7 +1105,9 @@ impl Renderer {
             let rows = c05::append(&mut data, side);
             rect_map(gpu, [side, rows], w::TextureFormat::Rgba8Unorm, bytemuck::cast_slice(&data))
         };
-        let mirror_window = if night_only || atlas.is_some() {
+        let mirror_window = if bake != TimeOfDay::Dusk.bake() || atlas.is_some() ||
+             !scene.contains("let uv=clamp(s.clip.xy/g.size.xy+chop*.065*steady,vec2f(.002),vec2f(.998));") ||
+             scene.matches("textureSampleLevel(reflected,").count()!=SCENE.matches("textureSampleLevel(reflected,").count() {
             None
         } else {
             mirror_window::Filter::from_env(heights)

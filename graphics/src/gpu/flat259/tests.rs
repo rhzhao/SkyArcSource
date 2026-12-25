@@ -295,10 +295,14 @@ fn by_hand(t: &Town) -> Vec<Patch> {
 /// The dent of one wall does not hold the other wall back.
 #[test]
 fn an_error_stays_in_its_cell() {
-    let t = pair(0.05);
+    // A 5 cm dent on a diagonal of a 4 m cell tilts the normal
+    // by atan(sqrt(2)*.05/4), over the one degree limit. Never relax it.
+    let bad = pair(0.05);
+    assert!(matches!(bad.flat(&by_hand(&bad)),Err(e) if e=="tilted too far"));
+    let t = pair(0.04);
     let (f, _) = t.flat(&by_hand(&t)).unwrap();
     assert!(f.cells[0].error[2] < 1e-3 && f.cells[1].error[1] < 1e-3);
-    assert!((f.cells[1].error[2] - 0.05).abs() < 1e-3, "{:?}", f.cells[1].error);
+    assert!((f.cells[1].error[2] - 0.04).abs() < 1e-3, "{:?}", f.cells[1].error);
     let mut w = Work::default();
     f.reserve(&mut w);
     // 1000 m from both, once with a long lens.

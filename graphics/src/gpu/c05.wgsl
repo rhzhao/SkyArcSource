@@ -16,7 +16,7 @@ fn c05_settled(q:vec2i,y:f32)->f32{
  let high=65535.-dot(e.ba,vec2f(256.,1.));
  let u=(y+512.)*12.;
  // NaN fails both tests and keeps the original path.
- if high<=u+2.5 {return 0.;}
- if low>=u+27.5 {return 1.;}
+ if high<65535. && high<=u+2.5 {return 0.;}
+ if low>0. && low>=u+27.5 {return 1.;}
  return -1.;
 }

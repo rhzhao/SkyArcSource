@@ -31,6 +31,7 @@ struct Ray {
     limit: f32,
     shadow: bool,
     kind: usize,
+    sample_view: Option<usize>,
 }
 /// Distance, face and record index (0: none), as bits.
 type Hit = [u32; 5];
@@ -194,7 +195,23 @@ fn rays(list: &[Block], count: usize) -> Vec<Ray> {
     let mut rng = Rng(259);
     let near: Vec<Vec<Block>> = EYES
         .iter()
-        .map(|(_, e)| list.iter().copied().filter(|b| (b[0] - e.x).hypot(b[2] - e.z) < 1200. && b[5] > 1.5).collect())
+        // The first camera is offshore. Sample the actual projected cone,
+        // not an arbitrary disc underneath the aircraft. This checks a ray
+        // workload, not occlusion or the on-screen contribution of the box.
+        .zip([(161.061_f32,11.903_f32,0.007_f32),(1.961,20.430,0.001)])
+        .map(|((name,e),(yaw,pitch,roll))| {
+            let q=glam::Quat::from_rotation_y(-yaw.to_radians())
+                *glam::Quat::from_rotation_x(-pitch.to_radians())
+                *glam::Quat::from_rotation_z(roll.to_radians());
+            let slope=(39f32.to_radians()*0.5).tan();
+            let seen: Vec<_>=list.iter().copied().filter(|b| {
+                let v=q.conjugate()*(Vec3::new(b[0],b[1],b[2])-*e);
+                b[5] > 1.5 && -v.z > 0.55 && v.y.abs() < -v.z*slope &&
+                    v.x.abs() < -v.z*slope*(1536./1081.)
+            }).collect();
+            eprintln!("view {name} has {} box centres inside frustum",seen.len());
+            seen
+        })
         .collect();
     assert!(near.iter().all(|v| v.len() > 50), "the fixed views have no city around them");
     let posts = world::lighting::heights();
@@ -204,7 +221,8 @@ fn rays(list: &[Block], count: usize) -> Vec<Ray> {
         let kind = out.len() % KINDS.len();
         let view = rng.bits() as usize % 2;
         // A third of the rays start anywhere on the map, not near a fixed view.
-        let b = if rng.unit() < 0.33 { *rng.pick(list) } else { *rng.pick(&near[view]) };
+        let random_box = rng.unit() < 0.33;
+        let b = if random_box { *rng.pick(list) } else { *rng.pick(&near[view]) };
         let t = *rng.pick(&near[view]);
         let mut p = at(&b, rng.span(-1.3, 1.3), rng.span(-1.1, 1.1), rng.span(-1.3, 1.3));
         let (mut d, mut limit) = (rng.any(0.3), *rng.pick(&[1100f32, 850., 620., 500.]));
@@ -258,7 +276,7 @@ fn rays(list: &[Block], count: usize) -> Vec<Ray> {
                 d = Vec3::new(*rng.pick(&[0f32, 0., 1e-7, 0.3]), rng.span(-0.3, 0.3), *rng.pick(&[-1f32, 1.])).normalize();
             }
         }
-        out.push(Ray { p, d, limit, shadow: kind == 0 || rng.unit() < 0.3, kind });
+        out.push(Ray { p, d, limit, shadow: kind == 0 || rng.unit() < 0.3, kind, sample_view: (!random_box || kind==1).then_some(view) });
     }
     out
 }
@@ -367,9 +385,9 @@ fn city_oracle_counts_work_at_the_fixed_views() {
     let full = with_table(raw, a10b::Mode::Both);
     let list = list(raw);
     let rays = rays(&list, 90_000);
-    for (name, eye) in EYES {
+    for (view, (name, _)) in EYES.into_iter().enumerate() {
         for kind in [0, 1] {
-            let set: Vec<&Ray> = rays.iter().filter(|r| r.kind == kind && (r.p - eye).with_y(0.).length() < 1300.).collect();
+            let set: Vec<&Ray> = rays.iter().filter(|r| r.kind == kind && r.sample_view==Some(view)).collect();
             assert!(set.len() > 100);
             eprint!("view {name} {:5} {} rays, cells/boxes/full slabs per ray:", KINDS[kind], set.len());
             for (arm, boxes, walk) in
