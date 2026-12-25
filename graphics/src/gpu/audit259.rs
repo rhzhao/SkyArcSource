@@ -115,7 +115,7 @@ pub(super) fn upload(label: &str, bytes: &[u8]) {
     LOADS.with_borrow_mut(|loads| {
         if let Some(loads) = loads {
             loads.push(Load {
-                label: label.to_owned(),
+                label: label.replace([',', '"', '\n'], " "),
                 bytes: bytes.len(),
                 hash: fnv(BASIS, bytes),
             });
@@ -135,10 +135,20 @@ pub(super) fn enabled() -> bool {
 const COLUMNS: &str = "frame,t,leg,period,source_id,draws,drawn_period,drawn_model,drawn_fx,\
 in_clock,in_pose,in_craft,in_weather,in_sun,in_cache,in_fx,in_scene,in_material";
 
-fn shaders() -> [u64; 2] {
-    let scene = scene_source();
-    let pages = pages::source(&scene);
-    [fnv(BASIS, scene.as_bytes()), fnv(BASIS, pages.as_bytes())]
+/// Hook where the renderer hands final WGSL to wgpu, after every rewrite.
+pub(super) fn shader(key: &str, text: &str) {
+    upload(&format!("wgsl:{key}"), text.as_bytes());
+}
+/// Shader texts apart from materials, so that either may change alone.
+fn split(loads: Vec<Load>) -> (Vec<(String, u64)>, Vec<Load>) {
+    let (text, loads): (Vec<_>, Vec<_>) = loads.into_iter().partition(|l| l.label.starts_with("wgsl:"));
+    (text.into_iter().map(|l| (l.label[5..].to_owned(), l.hash)).collect(), loads)
+}
+fn material(loads: &[Load]) -> u64 {
+    loads.iter().fold(BASIS, |h, l| {
+        let h = fnv(fnv(h, l.label.as_bytes()), &(l.bytes as u64).to_le_bytes());
+        fnv(h, &l.hash.to_le_bytes())
+    })
 }
 fn file_hash(path: &Path) -> (u64, u64) {
     let mut file = fs::File::open(path).unwrap();
@@ -156,7 +166,7 @@ fn file_hash(path: &Path) -> (u64, u64) {
 
 /// Deliberate faults. Each really changes what one frame draws, after the
 /// recorder has noted what it meant to draw. A declared fault never passes.
-const FAULTS: [&str; 6] = ["nudge", "stale", "clock", "weather", "sun", "rays"];
+const FAULTS: [&str; 8] = ["nudge", "stale", "clock", "weather", "sun", "rays", "roll", "carry"];
 
 type File = BufWriter<fs::File>;
 pub(super) struct Recorder {
@@ -172,6 +182,7 @@ pub(super) struct Recorder {
     rows: u32,
     resident: Vec<[u64; 4]>,
     scene: Option<u64>,
+    previous: Option<Sample>,
 }
 impl Recorder {
     /// None unless S259_AUDIT=1. `facts` is the recorder's own configuration.
@@ -188,7 +199,7 @@ impl Recorder {
         // An audit never overwrites an earlier one.
         let create = |name: &str| BufWriter::new(fs::File::create_new(out.join(name)).unwrap());
         let mut meta = create("audit.txt");
-        writeln!(meta, "version=1").unwrap();
+        writeln!(meta, "version=2").unwrap();
         for (key, value) in facts {
             writeln!(meta, "{key}={value}").unwrap();
         }
@@ -217,7 +228,7 @@ impl Recorder {
         let mut tiles = create("audit-tiles.csv");
         writeln!(tiles, "row,scene,tiles").unwrap();
         let mut uploads = create("audit-uploads.csv");
-        writeln!(uploads, "period,index,label,bytes,hash").unwrap();
+        writeln!(uploads, "period,source_id,index,label,bytes,hash").unwrap();
         SHOT.set(Some(Shot::default()));
         Some(Self {
             meta,
@@ -232,36 +243,39 @@ impl Recorder {
             rows: 0,
             resident: Vec::with_capacity(stream::SLOTS),
             scene: None,
+            previous: None,
         })
     }
 
     /// Build a renderer and fingerprint every buffer and texture it uploads.
-    pub(super) fn build(&mut self, period: usize, make: impl FnOnce() -> FlightRenderer) -> FlightRenderer {
-        let source = shaders();
+    /// Every view builds its own, so the record is by period and viewpoint.
+    pub(super) fn build(
+        &mut self,
+        period: usize,
+        id: usize,
+        make: impl FnOnce() -> FlightRenderer,
+    ) -> FlightRenderer {
+        let view = format!("{period}.{id}");
         LOADS.set(Some(Vec::new()));
         let renderer = make();
-        let loads = LOADS.take().unwrap();
-        assert_eq!(source, shaders(), "the shader file changed during the build");
+        let (text, loads) = split(LOADS.take().unwrap());
         assert!(!loads.is_empty(), "the upload hooks are not connected");
+        assert!(text.iter().any(|t| t.0 == "shader"), "the shader hook is not connected");
         let mut total = 0;
-        self.material = BASIS;
+        self.material = material(&loads);
         for (i, load) in loads.iter().enumerate() {
-            let label = load.label.replace([',', '"', '\n'], " ");
-            writeln!(self.uploads, "{period},{i},{label},{},{:016x}", load.bytes, load.hash).unwrap();
-            self.material = fnv(self.material, label.as_bytes());
-            self.material = fnv(self.material, &(load.bytes as u64).to_le_bytes());
-            self.material = fnv(self.material, &load.hash.to_le_bytes());
-            total += load.bytes;
+            let Load { label, bytes, hash } = load;
+            writeln!(self.uploads, "{period},{id},{i},{label},{bytes},{hash:016x}").unwrap();
+            total += bytes;
         }
-        writeln!(
-            self.meta,
-            "material.{period}={:016x}\nuploads.{period}={}:{total}\nshader.{period}={:016x}\npages.{period}={:016x}",
-            self.material, loads.len(), source[0], source[1],
-        )
-        .unwrap();
+        writeln!(self.meta, "material.{view}={:016x}\nuploads.{view}={}:{total}", self.material, loads.len()).unwrap();
+        // Empty for the night renderer, which has no city page module.
+        for (key, hash) in text {
+            writeln!(self.meta, "{key}.{view}={hash:016x}").unwrap();
+        }
         self.meta.flush().unwrap();
         self.scene = None;
-        self.held = None;
+        self.previous = self.held.take();
         renderer
     }
 
@@ -303,6 +317,12 @@ impl Recorder {
                     };
                 }
                 "rays" => s.rays = false,
+                // Half a turn about the nose: the mistake in path.txt row 7.
+                "roll" => {
+                    sample.q = (sample.q * glam::Quat::from_rotation_z(std::f32::consts::PI)).normalize();
+                }
+                // The aircraft of the viewpoint drawn before this one, if any.
+                "carry" => sample = self.previous.unwrap_or(sample),
                 _ => unreachable!(),
             }
         }
@@ -411,6 +431,18 @@ mod tests {
             assert_eq!(moved, 1, "word {word}");
             bytes[4 * word] ^= 1;
         }
+    }
+
+    #[test]
+    fn shader_text_is_kept_apart_from_materials() {
+        LOADS.set(Some(Vec::new()));
+        upload("a,b", b"a");
+        shader("shader", "foobar");
+        let (text, loads) = split(LOADS.take().unwrap());
+        assert_eq!(text, [("shader".to_owned(), 0x8594_4171_f739_67e8)]);
+        assert_eq!((loads.len(), loads[0].label.as_str()), (1, "a b"));
+        let by_hand = fnv(fnv(fnv(BASIS, b"a b"), &1u64.to_le_bytes()), &loads[0].hash.to_le_bytes());
+        assert_eq!(material(&loads), by_hand);
     }
 
     #[test]

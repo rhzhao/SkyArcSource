@@ -306,7 +306,7 @@ fn shades(s: &Stem, p: Vec3, eye: Vec3, sun: Vec3) -> bool {
     let tip = if h < 4. { 0.49 } else { 0.625 };
     let plan = (h * tip - d.y) / sun.y;
     (t > 0.04 && y > RIM && y < h - RIM)
-        || (plan > RIM && (level + plan * flat).length() < r - RIM)
+        || (plan > RIM && plan < 700. - RIM && (level + plan * flat).length() < r - RIM)
 }
 /// Mistakes in a published buffer. Its lists must be those of a new index of
 /// the old code around the same centre: equal, or for tighter cells a part of

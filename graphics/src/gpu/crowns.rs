@@ -195,9 +195,15 @@ impl Cache {
     // Candidate C03, off by default. Read once per renderer.
     pub(super) fn new() -> Self {
         let cache = Self::default();
-        if std::env::var_os("SKY259_C03").is_some() {
-            eprintln!("SKY259_C03: tight crown cells");
-            cache.0.borrow_mut().build.margin = TIGHT;
+        if let Some(raw) = std::env::var_os("SKY259_C03") {
+            match raw.to_str() {
+                Some("1" | "tight" | "on") => {
+                    eprintln!("SKY259_C03: tight crown cells");
+                    cache.0.borrow_mut().build.margin = TIGHT;
+                }
+                Some("0" | "off") => {}
+                _ => eprintln!("SKY259_C03={raw:?} is unknown, keeping default crown cells"),
+            }
         }
         cache
     }

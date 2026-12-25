@@ -25,9 +25,9 @@ impl Scheme for R1 {
         let low = e[0] * 256. + e[1];
         let high = 65535. - (e[2] * 256. + e[3]);
         let u = (y + 512.) * 12.;
-        if high <= u + 2.5 {
+        if high < 65535. && high <= u + 2.5 {
             Some(0.)
-        } else if low >= u + 27.5 {
+        } else if low > 0. && low >= u + 27.5 {
             Some(1.)
         } else {
             None
@@ -68,8 +68,8 @@ fn port_matches_the_shader_text() {
         "let low=dot(e.rg,vec2f(256.,1.));",
         "let high=65535.-dot(e.ba,vec2f(256.,1.));",
         "let u=(y+512.)*12.;",
-        "if high<=u+2.5 {return 0.;}",
-        "if low>=u+27.5 {return 1.;}",
+        "if high<65535. && high<=u+2.5 {return 0.;}",
+        "if low>0. && low>=u+27.5 {return 1.;}",
     ] {
         assert_eq!(text.matches(line).count(), 1, "{line}");
     }

@@ -147,7 +147,7 @@ fn flight() {
         &out,
         &[
             ("route", route.clone()),
-            ("periods", arg("S259_PERIODS", "1")),
+            ("periods", arg("S259_PERIODS", if fixed { "1,2" } else { "1" })),
             ("ids", arg("S259_IDS", "7,5")),
             ("warm", warm.to_string()),
             ("steps", steps.to_string()),
@@ -183,7 +183,7 @@ fn flight() {
                 saved
             } else {
                 match &mut audit {
-                    Some(a) => a.build(period_id, build),
+                    Some(a) => a.build(period_id, id, build),
                     None => build(),
                 }
             };

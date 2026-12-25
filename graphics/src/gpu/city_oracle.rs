@@ -188,8 +188,24 @@ fn with_table(raw: &Grid, mode: a10b::Mode) -> Vec<[f32; 4]> {
 // Fixed views of the 259 brief: 01 is row 7 of path.txt, 02 is row 5.
 const EYES: [(&str, Vec3); 2] =
     [("01", Vec3::new(304.84, 918.59, -5464.04)), ("02", Vec3::new(1683.43, 432.24, -2041.72))];
-const KINDS: [&str; 9] =
-    ["sun", "glass", "air", "roof or underside edge", "steep", "near level", "ground", "cell lines", "below ground"];
+const KINDS: [&str; 10] = [
+    "sun",
+    "glass",
+    "air",
+    "roof or underside edge",
+    "steep",
+    "near level",
+    "ground",
+    "cell lines",
+    "below ground",
+    "sea trough",
+];
+
+fn reflection_reach(dist: f32) -> f32 {
+    let t = ((dist - 650.) / (2450. - 650.)).clamp(0., 1.);
+    let s = t * t * (3. - 2. * t);
+    500. + (1100. - 500.) * (1. - s)
+}
 
 fn rays(list: &[Block], count: usize) -> Vec<Ray> {
     let mut rng = Rng(259);
@@ -206,7 +222,8 @@ fn rays(list: &[Block], count: usize) -> Vec<Ray> {
             let slope=(39f32.to_radians()*0.5).tan();
             let seen: Vec<_>=list.iter().copied().filter(|b| {
                 let v=q.conjugate()*(Vec3::new(b[0],b[1],b[2])-*e);
-                b[5] > 1.5 && -v.z > 0.55 && v.y.abs() < -v.z*slope &&
+                let dist = v.length();
+                b[5] > 1.5 && -v.z > 0.55 && dist < 6500. && v.y.abs() < -v.z*slope &&
                     v.x.abs() < -v.z*slope*(1536./1081.)
             }).collect();
             eprintln!("view {name} has {} box centres inside frustum",seen.len());
@@ -240,7 +257,11 @@ fn rays(list: &[Block], count: usize) -> Vec<Ray> {
                 if v.dot(normal) >= 0. {
                     continue;
                 }
-                (d, limit) = (v - 2. * v.dot(normal) * normal, 1100.);
+                let dist = (p - eye).length();
+                if dist >= 3200. {
+                    continue;
+                }
+                (d, limit) = (v - 2. * v.dot(normal) * normal, reflection_reach(dist));
             }
             2 => {
                 p.y += rng.span(0., 900.);
@@ -269,11 +290,17 @@ fn rays(list: &[Block], count: usize) -> Vec<Ray> {
                     (d, limit) = (*rng.pick(&suns), 1150.);
                 }
             }
-            _ => {
+            7 => {
                 let line = *rng.pick(&[64f32, 768.]);
                 p.x = (p.x / line).round() * line;
                 p.z = (p.z / 64.).round() * 64.;
                 d = Vec3::new(*rng.pick(&[0f32, 0., 1e-7, 0.3]), rng.span(-0.3, 0.3), *rng.pick(&[-1f32, 1.])).normalize();
+            }
+            _ => {
+                // Wave trough below sea level (p.y < 0) targeting coastal/harbour shells with negative bases.
+                p.y = rng.span(-1.5, 0.05);
+                d = rng.any(0.35);
+                limit = 1100.;
             }
         }
         out.push(Ray { p, d, limit, shadow: kind == 0 || rng.unit() < 0.3, kind, sample_view: (!random_box || kind==1).then_some(view) });
@@ -326,6 +353,9 @@ fn city_oracle_matches_on_the_real_city() {
         let wrong = differences(raw, &with_table(raw, mode), &rays, Boxes::Original, true);
         eprintln!("fault A10B {mode:?}: {wrong:?}");
         assert!(wrong.iter().sum::<usize>() > 0, "{mode:?} goes unnoticed");
+        if mode == Mode::WrongBase {
+            assert!(wrong[1] > 0 || wrong[2] > 0, "WrongBase must be caught by downward glass/air rays");
+        }
         if mode == Mode::Miss {
             assert_eq!(wrong, hits, "every hit must be lost, and only hits");
         }
@@ -359,6 +389,46 @@ fn city_oracle_needs_a_fresh_table() {
         eprintln!("buildings {name} by {shift} m: stale table {old} differences, fresh table {new}");
         assert!(old > 0 && new == 0);
     }
+}
+
+// High-risk dynamic invalidation boundary: adding a building into a previously
+// empty area leaves (-1e9, -2e9) in a stale table, causing k=0 break (100% miss).
+#[test]
+fn city_oracle_empty_area_addition_requires_fresh_table() {
+    use a10b::Mode;
+    let raw: &Grid = city();
+    let (cx, cz) = (32usize, 32usize);
+    let cell_idx = cz * a10b::SIDE + cx;
+    assert_eq!(raw[cell_idx][1], 0., "test cell must start empty");
+    let stale = with_table(raw, Mode::Both);
+    let bx = (cx as f32 + 0.5) * 64. - SPAN;
+    let bz = (cz as f32 + 0.5) * 64. - SPAN;
+    let mut added = raw.to_vec();
+    let cut = added.len() - a10b::TAIL;
+    let tail = added.split_off(cut);
+    let first = added.len() as f32;
+    added[cell_idx] = [first, 1., 60., 69.];
+    added.extend([[bx, 30., bz, 1.], [12., 30., 12., 0.], [1.; 4]]);
+    added.extend_from_slice(&tail);
+    let mut added_stale = added.clone();
+    let stale_tail = &stale[stale.len() - a10b::TAIL..];
+    let dst_len = added_stale.len();
+    added_stale[dst_len - a10b::TAIL..].copy_from_slice(stale_tail);
+    let probe = Ray {
+        p: Vec3::new(bx - 120., 25., bz - 120.),
+        d: Vec3::new(1., 0., 1.).normalize(),
+        limit: 500.,
+        shadow: false,
+        kind: 1,
+        sample_view: None,
+    };
+    let expected = query(&added, &probe, Boxes::Original, false, &mut Work::default());
+    assert!(f32::from_bits(expected[0]) < probe.limit, "probe must hit the new building");
+    let with_stale = query(&added_stale, &probe, Boxes::Original, true, &mut Work::default());
+    assert_eq!(f32::from_bits(with_stale[0]), probe.limit, "stale empty lid must miss 100%");
+    let fresh = with_table(&added, Mode::Both);
+    let with_fresh = query(&fresh, &probe, Boxes::Original, true, &mut Work::default());
+    assert_eq!(with_fresh, expected, "fresh table must match original bit-for-bit");
 }
 
 // The lower bound relies on boxes being listed beyond their own footprint.

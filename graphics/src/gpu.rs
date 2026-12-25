@@ -1026,6 +1026,8 @@ impl Renderer {
         let scene=a07g::wrap(scene_source());
         let sea_rays=a04b::mode();
         let scene=if sea_rays==a04b::Mode::Off { scene } else { a04b::variant(&scene,sea_rays).into() };
+        #[cfg(all(test, target_os="macos",not(feature="survey143")))]
+        audit259::shader("shader", &scene);
         #[cfg(test)]
         if let Some(out)=std::env::var_os("S259_OUT") {
             std::fs::write(std::path::PathBuf::from(out).join(format!("active-{bake:?}.wgsl")),scene.as_bytes()).unwrap();
@@ -1039,6 +1041,8 @@ impl Renderer {
         // The night renderer, shared with twilight, keeps the scene module.
         let city_pages = (!night_only).then(|| {
             let pages_source=pages::source(&scene);
+            #[cfg(all(test, target_os="macos",not(feature="survey143")))]
+            audit259::shader("pages", &pages_source);
             #[cfg(test)]
             if let Some(out)=std::env::var_os("S259_OUT") {
                 std::fs::write(std::path::PathBuf::from(out).join(format!("pages-{bake:?}.wgsl")),pages_source.as_bytes()).unwrap();
