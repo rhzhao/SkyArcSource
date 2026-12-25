@@ -16,6 +16,7 @@ mod city_cull;
 mod c05;
 #[cfg(all(test, target_os = "macos"))]
 mod horizon_oracle;
+mod layout259;
 mod crowns;
 mod d02;
 mod d02_paint;
@@ -521,6 +522,9 @@ impl Geometry {
             tree_cull::Clusters::tile(&mut m)
         };
         let above_water = MirrorFlags::new(&m, facade);
+        // Indices have their final order here, and nothing holds a vertex number yet.
+        let mut m = m;
+        layout259::apply(&mut m, facade);
         let pure35 = if !facade && !m.scenery.is_empty() {
             mixsets::classify_scenery(&m)
         } else {
