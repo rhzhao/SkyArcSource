@@ -68,8 +68,7 @@ const REPLACEMENT: &str = r#" if k>=1.&&k<=5.&&abs(n.y)<.58{
    let masonry=select(vec3f(.35,.338,.30),vec3f(.36,.179,.111),k==3.);
    c=mix(c,masonry,select(.59,.31,k==5.));
    let aa=clamp(vec2f(.55*fp)/pitch,vec2f(.005),vec2f(.45));
-   let d=length(p-g.origin.xyz-g.eye.xyz);
-   let f1_shared=d>480. && g.optics.x==1. && g.origin.w==0. && g.canopy_origin.z==0. &&
+   let f1_shared=g.optics.x==1. && g.origin.w==0. && g.canopy_origin.z==0. &&
       g.flap.w==0. && g.seat.z>= -5. && !at_night() &&
       (k==1. || k==2. || k==4.) && a.w-k<=.3125;
    let fade=smoothstep(.75,3.8,fp);
@@ -106,6 +105,7 @@ const REPLACEMENT: &str = r#" if k>=1.&&k<=5.&&abs(n.y)<.58{
    let mullion=curb_line(panes.x,.012,fp/pitch.x);
    let frame=select(vec3f(.203,.217,.231),vec3f(.424,.399,.342),k==4.);
    // A window reflects incoming radiance, even on the shaded side.
+   let d=length(p-g.origin.xyz-g.eye.xyz);
    let f1_lit=land_radiance(select(c,vec3f(1.),f1_shared),p,n,d,light,3.5,vec3f(0.));
    var wall=f1_lit;
    var frameLit=vec3f(0.);
@@ -193,9 +193,9 @@ pub(super) fn source<'a>(mut scene: Cow<'a, str>, sunset: bool) -> Cow<'a, str> 
             && !scene.contains("const A2_FILM")
     }) {
         scene.to_mut().replace_range(start..start + ORIGINAL.len(), REPLACEMENT);
-        eprintln!("F1 R11 installed {period} group range>480 Arc07 primary");
+        eprintln!("F1 R15 installed {period} flat Arc07 primary");
     } else {
-        eprintln!("F1 R11 declined {period} group source");
+        eprintln!("F1 R15 declined {period} flat source");
     }
     scene
 }
