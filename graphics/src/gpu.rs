@@ -465,13 +465,16 @@ impl Geometry {
         Self::page(d, m, facade)
     }
     fn page(d: &w::Device, m: Mesh, facade: bool) -> Self {
+        Self::prepared(d,m,facade,None)
+    }
+    fn prepared(d:&w::Device,m:Mesh,facade:bool,stream:Option<(w::Buffer,w::Buffer)>)->Self {
         let above_water = MirrorFlags::new(&m, facade);
         let pure35 = if !facade && !m.scenery.is_empty() {
             mixsets::classify_scenery(&m)
         } else {
             Box::new([])
         };
-        let v = if facade {
+        let v = if let Some((v,_))=&stream {v.clone()} else if facade {
             packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode)
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
             packed_buffer(d, "World survey", w::BufferUsages::VERTEX, &m.vertices, SurveyVertex::quantize)
@@ -481,7 +484,7 @@ impl Geometry {
         let stems = crowns::stems(&m);
         let small = world::stream::small_indices(&m);
         drop(m.vertices);
-        let (i, index_format) = if small {
+        let (i, index_format) = if let Some((_,i))=stream {(i,w::IndexFormat::Uint32)} else if small {
             (
                 packed_buffer(d, "local indices", w::BufferUsages::INDEX, &m.indices, |&i| i as u16),
                 w::IndexFormat::Uint16,
@@ -951,6 +954,8 @@ impl Renderer {
         Self::build_with(gpu, size, samples, bake, drone, atlas, TwilightPolicy::PublicApi)
     }
     fn build_with(gpu: &Gpu, size: [u32; 2], samples: u32, bake: world::lighting::Bake, _drone: bool, atlas:Option<u8>, twilight_policy: TwilightPolicy) -> Self {
+        use b261::startup::{timed,Phase};
+        let _b261_start=b261::startup::Construction::begin();
         let night_only = bake == world::lighting::Bake::Night;
         let d = &gpu.device;
         let (msaa, depth) = targets(gpu, size, samples);
@@ -987,12 +992,16 @@ impl Renderer {
         }
         #[cfg(not(feature = "survey143"))]
         if districts.is_some() {
-            world::kovik::districts(&mut city, |page| {
+            timed(Phase::Districts,||world::kovik::districts(&mut city, |page| {
                 if b261.as_mut().is_some_and(|scene| !scene.add(d, places.len() + 1, &page)) {
                     b261=None;
                 }
-                places.push(Geometry::district(d, page));
-            });
+                let stream=b261.as_ref().and_then(|s|s.stream(places.len()+1,&page));
+                let geometry=timed(Phase::Original,||if stream.is_some() {
+                    Geometry::prepared(d,page,true,stream)
+                }else{Geometry::district(d,page)});
+                places.push(geometry);
+            }));
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
@@ -1009,9 +1018,12 @@ impl Renderer {
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
         let fades = b261.as_ref().is_some_and(b261::Scene::fades);
         let scene = if fades { std::borrow::Cow::Owned(scene.into_owned() + b261::fade::SHADER) } else { scene };
-        let (blocks,street,avenues,base)=Self::upload_city(d,city,grid);
+        let stream=b261.as_ref().and_then(|s|s.stream(0,&city));
+        let (blocks,street,avenues,base)=timed(Phase::Original,||if stream.is_some(){
+            Self::upload_prepared_city(d,city,grid,stream)
+        }else{Self::upload_city(d,city,grid)});
         places.insert(0, base);
-        let b261=b261.and_then(|scene|scene.publish(&mut places));
+        let b261=b261.and_then(|scene|timed(Phase::Publication,||scene.publish(&mut places)));
         // Both variants use the same scene text and validated grid. Night
         // shares twilight's renderer and needs no page variant.
         let city_pages = (!night_only).then(|| {
@@ -1545,6 +1557,9 @@ impl Renderer {
         }
     }
     fn upload_city(d:&w::Device,city:Mesh,grid:city_bounds::Prepared)->(w::Buffer,u32,Option<w::Buffer>,Geometry){
+        Self::upload_prepared_city(d,city,grid,None)
+    }
+    fn upload_prepared_city(d:&w::Device,city:Mesh,grid:city_bounds::Prepared,stream:Option<(w::Buffer,w::Buffer)>)->(w::Buffer,u32,Option<w::Buffer>,Geometry){
         let blocks = array(
             d,
             "City reflection grid",
@@ -1561,7 +1576,7 @@ impl Renderer {
                 w::BufferUsages::VERTEX,
             )
         });
-        (blocks,street,avenues,Geometry::upload(d, city))
+        (blocks,street,avenues,Geometry::prepared(d,city,false,stream))
     }
     pub fn resize(&mut self, gpu: &Gpu, size: [u32; 2]) {
         self.post.resize(gpu, size);

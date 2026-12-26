@@ -12,6 +12,8 @@ mod base_loader;
 mod cpu;
 mod lens;
 mod lifecycle;
+pub(super) mod startup;
+use startup::{timed,Phase};
 mod pack;
 const PACKED:&str=include_str!("b261/packed.wgsl");
 mod batches;
@@ -414,6 +416,7 @@ fn build_profile(clusters: &[Cluster]) -> gain::PageProfile {
 }
 
 struct Page {
+    skipped:std::cell::Cell<u64>,
     capacity: u32,
     original: Option<w::Buffer>,
     source_bytes: u64,
@@ -437,12 +440,13 @@ impl Page {
         if !FacadeVertex::supports(mesh) {
             return Err("mixed page".into());
         }
-        let mut data = loader::load(id, mesh, true)?;
-        let motion = fade::Motion::load(d, id, &mut data)?;
+        let mut data = timed(Phase::Source,||loader::load(id, mesh, true))?;
+        let motion = timed(Phase::Transitions,||fade::Motion::load(d,id,&mut data))?;
         Self::upload(d,compute,data,false,mesh,memory,id,motion)
     }
     #[allow(clippy::too_many_arguments)]
     fn upload(d:&w::Device, compute:Option<&Compute>, mut data:Data, survey:bool, mesh:&Mesh,memory:share::Memory,id:usize, motion:Option<fade::Motion>) -> Result<Self,String> {
+        timed(Phase::Upload,||{
         let bounds = if survey {
             data.validate_stride(&d.limits(),compute.is_some(),crate::world::survey::SURVEY_STRIDE)?
         } else {
@@ -461,7 +465,7 @@ impl Page {
             source_bytes+n*64+4*(n+1)+4*(n.div_ceil(128)+1)+20
         }else{0};
         let original=if memory.share {
-            let remap=share::original(&mut data,mesh,survey,d.limits().max_buffer_size)?;
+            let remap=timed(Phase::Shared,||share::original(&mut data,mesh,survey,d.limits().max_buffer_size))?;
             Some(array(d,"B261 original indices",&remap,U::INDEX))
         }else{None};
         debug_assert_eq!(survey,id==0);
@@ -489,6 +493,7 @@ impl Page {
             }
         };
         Ok(Self {
+            skipped:std::cell::Cell::new(0),
             capacity,
             original,
             source_bytes,
@@ -500,10 +505,12 @@ impl Page {
             batch,
             motion,
         })
+        })
     }
 }
 
 pub(super) struct Scene {
+    direct: bool,
     batches:Option<batches::Builder>,
     memory:share::Memory,
     base_mode: base::Mode,
@@ -539,12 +546,13 @@ impl Scene {
             return None
         }
         let compute = if config.gpu {
-            Some(Compute::new(d)?)
+            Some(timed(Phase::Compute,||Compute::new(d))?)
         } else {
             None
         };
         Some(Self {
             config,
+            direct:startup::direct(memory.share),
             compute,
             memory,
             batches:batches::Builder::read(config.gpu,b6).map_err(|e|eprintln!("[B261] original city, {e}")).ok()?,
@@ -1047,6 +1055,7 @@ mod tests {
         let batch = compute.upload(&d, &data, &output);
         let vertices = buffer(&d, "B261 test placeholder", 24, U::VERTEX);
         let page = Page {
+            skipped:std::cell::Cell::new(0),
             capacity:data.indices.len() as u32,original:None,source_bytes:bytes,auxiliary:0,
             profile: build_profile(&data.clusters),
             motion: None,

@@ -110,6 +110,7 @@ impl Page {
         Self {
             capacity: 0,
             source_bytes: 0,
+            skipped:std::cell::Cell::new(0),
             auxiliary: 0,
             original,
             vertices: self.vertices.clone(),
@@ -139,7 +140,7 @@ impl Scene {
         if !FacadeVertex::supports(mesh) {
             return Err("mixed district".into());
         }
-        let mut data = loader::load(id, mesh, true)?;
+        let mut data = super::timed(super::Phase::Source,||loader::load(id,mesh,true))?;
         let l = d.limits();
         data.validate(&l, true)?;
         loader::strict_spheres(&data.clusters)?;
@@ -147,7 +148,7 @@ impl Scene {
         // Original indices are separate, still starting at zero for each
         // district. Only the vertex addresses become relative to the group.
         let mut remap = if self.memory.share {
-            Some(share::original(&mut data, mesh, false, l.max_buffer_size)?)
+            Some(super::timed(super::Phase::Shared,||share::original(&mut data,mesh,false,l.max_buffer_size))?)
         } else {
             None
         };

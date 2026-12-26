@@ -23,7 +23,7 @@ fn complete(mode: Mode, slots: impl Iterator<Item = bool>) -> bool {
 
 impl Scene {
     pub(in super::super) fn preflight(&self, terrain: &Mesh) -> bool {
-        loader::terrain_valid(terrain)
+        super::timed(super::Phase::Terrain,||loader::terrain_valid(terrain))
             .map_err(|e| eprintln!("[B261] original city, terrain: {e}"))
             .is_ok()
     }
@@ -99,7 +99,8 @@ impl Scene {
         for (slot, source) in self.pages.iter_mut().zip(places) {
             let Some(page) = slot else { continue };
             if let Some(original) = page.original.take() {
-                delta += original.size() as i64 - source.v.size() as i64 - source.i.size() as i64;
+                let replaced=if page.skipped.get()>0 {page.skipped.get()}else{source.v.size()+source.i.size()};
+                delta+=original.size() as i64-replaced as i64;
                 source.v = page.vertices.clone();
                 source.i = original;
                 source.index_format = w::IndexFormat::Uint32;

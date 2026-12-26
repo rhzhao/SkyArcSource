@@ -68,7 +68,7 @@ fn checked_span(mesh: &Mesh, mask: &[bool], leaves: u64) -> Result<Range<usize>,
 
 impl Scene {
     pub(super) fn load_base(&mut self, d: &w::Device, mesh: &Mesh) -> Result<(), String> {
-        let (data, mask) = base_loader::load_base(mesh)?;
+        let (data, mask) = super::timed(super::Phase::Base,||base_loader::load_base(mesh))?;
         let leaves = data
             .clusters
             .iter()
@@ -77,7 +77,7 @@ impl Scene {
             .sum();
         let span = checked_span(mesh, &mask, leaves)?;
         let mut data = data;
-        let motion = super::fade::Motion::load(d, 0, &mut data)?;
+        let motion = super::timed(super::Phase::Transitions,||super::fade::Motion::load(d,0,&mut data))?;
         let page = Page::upload(d, self.compute.as_ref(), data, true, mesh, self.memory,0,motion)?;
         eprintln!("[B261] base {:?} tiles {span:?}, leaf triangles {leaves}, packed vertices {} B, index capacity {} B", self.base_mode, page.vertices.size(),page.output.size());
         self.base_span = Some(span);

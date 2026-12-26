@@ -34,13 +34,4 @@ pub(super) const PINS: [(usize, u32); 23] = [
 pub(super) const SEAMS: &[(u8, u16, f32)] = &[];
 /// (page, slot) Groups with a triangle larger than the tolerance that turns
 /// over half way and covers a face of another look. They switch at once.
-pub(super) const FOLDS: &[(u8, u16)] = &[
-    (0, 1262),
-    (0, 1325),
-    (4, 2),
-    (12, 377),
-    (13, 96),
-    (16, 71),
-    (16, 437),
-    (20, 62),
-];
+pub(super) const FOLDS: &[(u8, u16)] = &[];
