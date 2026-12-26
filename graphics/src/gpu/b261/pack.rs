@@ -270,7 +270,11 @@ pub(super) fn repack(mut data: Data) -> Result<Source, &'static str> {
     // Drop spare Vec capacity before building the rule and recovery tables.
     // The allocator may move this allocation. No pointer is retained.
     words.truncate(out);
-    let words = words.into_boxed_slice().into_vec();
+    
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("pack.before_shrink",crate::gpu::mem261::v(&words),(0,0),(0,0));
+let words = words.into_boxed_slice().into_vec();
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("pack.shrunk",crate::gpu::mem261::v(&words),(0,0),(0,0));
+
     debug_assert_eq!(words.len(), words.capacity());
     Ok(Source {
         clusters: data.clusters,
