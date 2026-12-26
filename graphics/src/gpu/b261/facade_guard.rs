@@ -178,8 +178,6 @@ impl Profile {
                 return Err("invalid B2 light target cut".into());
             }
         }
-        #[cfg(all(test, target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
-        if id != 0 { edge32(id, groups, pairs, clusters)?; }
         Ok(())
     }
 }
@@ -216,52 +214,4 @@ fn light_revision(page:usize)->Option<(u32,u32)> {
         19 => (0xb5229f67, 0x88018d10),
         _ => return None,
     })
-}
-
-// B1/r32. A single additional lower bound for each existing rule. The owner
-// and every parent reference read the same slot. No per-frame data travels
-// through this table. The regular loader still validates the final spheres,
-// coverage, packed source and leaf capacity after this change.
-#[cfg(all(test, target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
-fn edge32(id: usize, groups: usize, pairs: &[u32], clusters: &mut [Cluster]) -> Result<(), String> {
-    const BYTES: &[u8; 32032] = include_bytes!("edge32.bin");
-    static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !(1..=22).contains(&id) || groups < 2 || pairs.len() != clusters.len()
-        || !*READY.get_or_init(|| &BYTES[..8] == b"ARC07E32" && checksum(BYTES) == 0xd341464b)
-    {
-        return Err("B32 invalid edge generation".into());
-    }
-    let word = |at: usize| u32::from_le_bytes(BYTES[at..at+4].try_into().unwrap());
-    let row = 8 + (id - 1) * 24;
-    let start = word(row + 12) as usize;
-    let end = if id == 22 { BYTES.len() } else { word(row + 24 + 12) as usize };
-    if word(row) as usize != id || word(row + 4) as usize != clusters.len()
-        || word(row + 8) as usize != groups || start < 536 || start % 4 != 0
-        || end > BYTES.len() || start.checked_add(groups * 4) != Some(end)
-        || word(start) != 0 || checksum(bytemuck::cast_slice(clusters)) != word(row + 16)
-    {
-        return Err(format!("B32 stale edge source page {id:02}"));
-    }
-    let raise = |slot: usize, value: &mut f32| -> Result<(), String> {
-        if slot == 0 { return Ok(()); }
-        if slot >= groups { return Err("B32 invalid edge slot".into()); }
-        let floor = f32::from_bits(word(start + 4 * slot));
-        if !(*value > 0. && *value <= floor && floor <= 1.0e8) {
-            return Err("B32 invalid edge threshold".into());
-        }
-        *value = floor;
-        Ok(())
-    };
-    for (c, &pair) in clusters.iter_mut().zip(pairs) {
-        raise((pair & 65535) as usize, &mut c.error)?;
-        raise((pair >> 16) as usize, &mut c.parent_error)?;
-    }
-    if checksum(bytemuck::cast_slice(clusters)) != word(row + 20) {
-        return Err(format!("B32 edge result disagrees on page {id:02}"));
-    }
-    if id == 22 {
-        eprintln!("[EDGE32] verified page={id} groups={groups} before={:08x} after={:08x}",
-                  word(row + 16), word(row + 20));
-    }
-    Ok(())
 }
