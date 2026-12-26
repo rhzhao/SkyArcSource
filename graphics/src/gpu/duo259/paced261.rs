@@ -104,8 +104,15 @@ pub(super) fn run() {
         eprintln!("P2 uncaptured error: {e}");
     }));
     let lost = error.clone();
-    gpu.device
-        .set_device_lost_callback(move |_, _| lost.store(true, Ordering::Release));
+    // A normal device drop may also invoke the callback. Only log loss during the run.
+    let armed = Arc::new(());
+    let activity = Arc::downgrade(&armed);
+    gpu.device.set_device_lost_callback(move |reason, message| {
+        lost.store(true, Ordering::Release);
+        if activity.upgrade().is_some() {
+            eprintln!("P2 device lost: {reason:?} {message}");
+        }
+    });
     let mut pipe = pipe259::Pipe::new(&gpu, 2, size, &out);
     let started = Instant::now();
     let render = FlightRenderer::new(&gpu, size, 1, period, false);
@@ -137,7 +144,9 @@ pub(super) fn run() {
         "P2 prime failed"
     );
     eprintln!("P2_BEGIN end={end} depth=2 lead={LEAD} clock=CLOCK_UPTIME_RAW visibility=0 samples=1 stats={}",render.stats());
-    let mut entries = Vec::with_capacity((end + LEAD) as usize * 160);
+    let reserve = (end + LEAD) as usize * 260;
+    pipe.p2_reserve(reserve);
+    let mut entries = Vec::with_capacity(reserve);
     let mut origin = None;
     loop {
         let frame = entries.len();
@@ -260,4 +269,5 @@ pub(super) fn run() {
         ok && s.live && s.rays && s.visibility == 0 && override_camera().is_none(),
         "P2 invalid run"
     );
+    drop(armed);
 }
