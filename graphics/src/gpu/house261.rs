@@ -10,7 +10,7 @@ enum Kind {
     Anchored,
     Clipped,
 }
-fn selected()->Option<Kind>{(!matches!(super::b261::q28(),"nohouse"|"plain")).then_some(Kind::Clipped)}
+fn selected()->Option<Kind>{Some(Kind::Clipped)}
 fn logging()->bool{false}
 const MAX: usize = 8192;
 const SHORT: f32 = 2500.;

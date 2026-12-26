@@ -7,6 +7,8 @@ mod cloud_bench;
 mod b261;
 mod a3t;
 mod city_bounds;
+#[cfg(all(feature = "dev", target_os = "macos", not(feature = "apple-native")))]
+mod d7_fixed;
 mod crowns;
 mod d1_trees;
 mod flight_rays;
@@ -1102,6 +1104,8 @@ impl Renderer {
         let vessels = city.vessels.clone();
         let house261 = house261::Plan::new(d, &city, atlas.is_none() && matches!(twilight_policy,TwilightPolicy::DevFlight(_)));
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
+        #[cfg(all(feature = "dev", target_os = "macos", not(feature = "apple-native")))]
+        let scene = d7_fixed::derived(scene);
         let stream=b261.as_ref().and_then(|s|s.stream(0,&city));
         #[cfg(not(feature = "survey143"))]
         let stream=stream.or_else(|| {

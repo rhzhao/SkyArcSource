@@ -43,7 +43,7 @@ const BOUND_ROWS: [(u32,u32,u32);23] = [
     (2077, 127, 0xa1c67c34),
     (1888, 109, 0xb1b01079),
 ];
-fn choice()->Result<Option<usize>,String>{Ok(match super::q28() { "guard2"=>Some(1),"guard3"=>Some(2),_=>super::daily::FACADE })}
+fn choice()->Result<Option<usize>,String>{Ok(super::daily::FACADE)}
 
 impl Profile {
     // Validate the complete generation, including pages that the selected
