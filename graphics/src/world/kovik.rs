@@ -113,7 +113,10 @@ pub(crate) mod c4options;
 #[path = "c4window.rs"]
 pub(crate) mod c4window;
 #[cfg(all(target_os = "macos", feature = "dev", not(feature = "apple-native")))]
-pub(crate) fn c4_late() -> bool { true && c4options::base_only() }
+#[path = "c1full.rs"]
+mod c1full;
+#[cfg(all(target_os = "macos", feature = "dev", not(feature = "apple-native")))]
+pub(crate) fn c4_late() -> bool { false && c4options::base_only() }
 
 fn append_city(
     scene: &mut Mesh,
@@ -123,6 +126,9 @@ fn append_city(
 ) {
     #[cfg(all(target_os = "macos", feature = "dev", not(feature = "apple-native")))]
     if emit.is_some() {
+        if c1full::active() {
+            return decode_city_c4::<8>(scene, instance, bytes, emit);
+        }
         let mode = c4window::mode();
         let mode = if mode != 0 && c4_late() { 0 } else { mode };
         match mode {
@@ -137,18 +143,19 @@ fn append_city(
     decode_city_c4::<0>(scene, instance, bytes, emit)
 }
 
-fn decode_city_c4<const LEVEL: u8>(
+fn c2_faces<'a, const LEVEL: u8>(
     scene: &mut Mesh,
-    instance: bool,
-    bytes: &[u8],
+    bytes: &'a [u8],
     mut emit: Option<&mut dyn FnMut(Mesh)>,
-) {
+) -> Pack<'a> {
     let mut city = Pack::open(bytes);
     assert_eq!(&city.next::<[u8; 8]>(), b"KOVIK005");
     let [faces, nv, ni] = city.next::<[u32; 3]>();
     let mut batch = Mesh::default();
     #[cfg(all(target_os = "macos", feature = "dev", not(feature = "apple-native")))]
     let mut c4 = c4window::Window::new();
+    #[cfg(all(target_os = "macos", feature = "dev", not(feature = "apple-native")))]
+    let mut c1 = if LEVEL == 8 { c1full::Window::new(nv) } else { c1full::Window::new(0) };
     let mut counts = (0, 0);
     #[cfg(test)]
     let clay = std::env::var_os("ATLAS_CLAY").is_some();
@@ -156,10 +163,10 @@ fn decode_city_c4<const LEVEL: u8>(
         let m = if let Some(push) = emit.as_deref_mut() {
             let count = batch.vertices.len();
             #[cfg(all(target_os = "macos", feature = "dev", not(feature = "apple-native")))]
-            let count = if LEVEL != 0 { c4.source() } else { count };
+            let count = if LEVEL == 8 { c1.source() } else if LEVEL != 0 { c4.source() } else { count };
             if count >= 1_000_000 {
                 #[cfg(all(target_os = "macos", feature = "dev", not(feature = "apple-native")))]
-                if LEVEL != 0 { c4.finish(&mut batch); }
+                if LEVEL == 8 { c1.finish(&mut batch); } else if LEVEL != 0 { c4.finish(&mut batch); }
                 flush(&mut batch, push);
             }
             &mut batch
@@ -214,7 +221,11 @@ fn decode_city_c4<const LEVEL: u8>(
         }
         #[cfg(all(target_os = "macos", feature = "dev", not(feature = "apple-native")))]
         if LEVEL != 0 {
-            c4.commit::<LEVEL>(m, n as usize, k);
+            if LEVEL == 8 {
+                c1.commit(m, n as usize, k);
+            } else {
+                c4.commit::<LEVEL>(m, n as usize, k);
+            }
             continue;
         }
         m.indices.extend([i, i + 1, i + 2]);
@@ -225,15 +236,24 @@ fn decode_city_c4<const LEVEL: u8>(
     assert_eq!(counts, (nv, ni));
     if let Some(push) = emit {
         #[cfg(all(target_os = "macos", feature = "dev", not(feature = "apple-native")))]
-        if LEVEL != 0 { c4.finish(&mut batch); }
+        if LEVEL == 8 { c1.finish(&mut batch); } else if LEVEL != 0 { c4.finish(&mut batch); }
         flush(&mut batch, push);
     }
-    let m = scene;
+    city
+}
+
+fn c2_shells(m: &mut Mesh, rows: Vec<[f32; 12]>) {
     m.shells
-        .extend(city.slab().into_iter().map(reflection::import));
+        .extend(rows.into_iter().map(reflection::import));
+}
+
+fn c2_lamps(m: &mut Mesh, rows: Vec<[f32; 4]>) {
     m.lamps
-        .extend(city.slab().into_iter().map(glam::Vec4::from_array));
-    for [x, y, z, h, r, tone, kind, angle, variant] in city.slab::<[f32; 9]>() {
+        .extend(rows.into_iter().map(glam::Vec4::from_array));
+}
+
+fn c2_trees(m: &mut Mesh, rows: Vec<[f32; 9]>, instance: bool) {
+    for [x, y, z, h, r, tone, kind, angle, variant] in rows {
         tree(
             m,
             Vertex {
@@ -245,6 +265,18 @@ fn decode_city_c4<const LEVEL: u8>(
             instance,
         )
     }
+}
+
+fn decode_city_c4<const LEVEL: u8>(
+    scene: &mut Mesh,
+    instance: bool,
+    bytes: &[u8],
+    emit: Option<&mut dyn FnMut(Mesh)>,
+) {
+    let mut city = c2_faces::<LEVEL>(scene, bytes, emit);
+    c2_shells(scene, city.slab());
+    c2_lamps(scene, city.slab());
+    c2_trees(scene, city.slab(), instance);
     assert!(city.done());
 }
 
@@ -552,24 +584,7 @@ pub(crate) fn districts(m: &mut Mesh, mut emit: impl FnMut(Mesh)) {
         }
         return;
     }
-    macro_rules! district {
-        ($dir:literal, $n:literal) => {
-            (
-                include_bytes!(concat!("../../assets/", $dir, "/", $n, ".z")),
-                include_bytes!(concat!("../../assets/", $dir, "/", $n, ".lights")),
-            )
-        };
-    }
-    let layers: [(&[u8], &[u8]); 8] = [
-        district!("atlas150", "01"),
-        district!("atlas150", "02"),
-        district!("atlas152", "03"),
-        district!("atlas152", "04"),
-        district!("atlas150", "05"),
-        district!("atlas152", "06"),
-        district!("atlas150", "07"),
-        district!("atlas154", "08"),
-    ];
+    let layers = c2_layers();
     for (bytes, lights) in layers {
         append_city(m, true, bytes, Some(&mut emit));
         for light in lights.chunks_exact(16) {
@@ -625,4 +640,53 @@ fn atlas_zones_and_lake_are_independent() {
     replace_paving(&mut grid, 8);
     assert!(grid.iter().zip(base).any(|(a, b)| *a != b));
     assert!(grid.iter().all(|a| a[..2] == [2., 3.]));
+}
+
+pub(crate) fn c2_layers() -> [(&'static [u8], &'static [u8]); 8] {
+    macro_rules! district {
+        ($dir:literal, $n:literal) => {
+            (
+                include_bytes!(concat!("../../assets/", $dir, "/", $n, ".z")),
+                include_bytes!(concat!("../../assets/", $dir, "/", $n, ".lights")),
+            )
+        };
+    }
+    let layers: [(&[u8], &[u8]); 8] = [
+        district!("atlas150", "01"),
+        district!("atlas150", "02"),
+        district!("atlas152", "03"),
+        district!("atlas152", "04"),
+        district!("atlas150", "05"),
+        district!("atlas152", "06"),
+        district!("atlas150", "07"),
+        district!("atlas154", "08"),
+    ];
+    layers
+}
+
+#[cfg(all(target_os="macos",feature="dev"))]
+pub(crate) struct C2Tail {
+    pub(crate) shells: Vec<[f32; 12]>,
+    pub(crate) lamps: Vec<[f32; 4]>,
+    pub(crate) trees: Vec<[f32; 9]>,
+}
+
+#[cfg(all(target_os="macos",feature="dev"))]
+pub(crate) fn c2_unpack(bytes: &[u8], emit: &mut dyn FnMut(Mesh)) -> C2Tail {
+    let mut city = c2_faces::<0>(&mut Mesh::default(), bytes, Some(emit));
+    let raw = C2Tail { shells: city.slab(), lamps: city.slab(), trees: city.slab() };
+    assert!(city.done());
+    raw
+}
+
+#[cfg(all(target_os="macos",feature="dev"))]
+pub(crate) fn c2_restore(scene: &mut Mesh, tail: C2Tail) {
+    c2_shells(scene, tail.shells);
+    c2_lamps(scene, tail.lamps);
+    c2_trees(scene, tail.trees, true);
+}
+
+#[cfg(all(target_os="macos",feature="dev"))]
+pub(crate) fn c2_original(scene: &mut Mesh, bytes: &[u8], emit: &mut dyn FnMut(Mesh)) {
+    append_city(scene, true, bytes, Some(emit));
 }
