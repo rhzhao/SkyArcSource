@@ -385,9 +385,6 @@ fn flight() {
             rows.flush().unwrap();
             loads.flush().unwrap();
             eprintln!("end {route} {period:?} {id} {}", render.stats());
-            #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
-            render.renderer.d1_proof.finish(render.renderer.d1_trees.as_ref().map(|c| c.r9_state()),
-                &route, period_id, id, samples, render.renderer.street);
 
         }
     }

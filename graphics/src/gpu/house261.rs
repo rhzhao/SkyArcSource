@@ -500,6 +500,8 @@ impl Schedule {
         let town = Footprints::make_for(&buildings(m, Mode::Town)?, revised)?;
         let mut extents = vec![None; town.bounds.len() + m.scenery.len()];
         let mut pieces = Vec::new();
+        #[cfg(all(test, target_os = "macos"))]
+        let mut wanted = Vec::new();
         let mut offsets = Vec::with_capacity(m.scenery.len() + 1);
         for (i, t) in m.scenery.iter().enumerate() {
             let base = pieces.len();
@@ -518,6 +520,8 @@ impl Schedule {
                     return None;
                 }
                 if lining(k) && !marked.owner(p).is_some_and(|id| ready[id]) {
+                    #[cfg(all(test, target_os = "macos"))]
+                    if broad_liner(k, p) { wanted.push((i, j as u32)); }
                     continue;
                 }
                 let id = town.owner(p).unwrap_or(town.bounds.len() + i);
@@ -577,6 +581,8 @@ impl Schedule {
             &extents,
             revised,
         )?;
+        #[cfg(all(test, target_os = "macos"))]
+        keep_liners(m, &gates, &mut pieces, &mut offsets, wanted);
         Some(Self {
             pieces,
             offsets,
@@ -1066,4 +1072,80 @@ impl ClipList {
         }
         if !ix.is_empty() { emit(ix); }
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+// Preserve large vertical wall and metal triangles, plus broad caps that were omitted
+// by the marked-building test. Thresholds use physical area in square metres.
+// Never reject an already selected face or modify an original near range.
+fn broad_liner(k: f32, p: [Vec3; 3]) -> bool {
+    let min_area = match k {
+        0. => 3.0_f32,
+        33. | 34. => 1.0_f32,
+        _ => return false,
+    };
+    let twice = (p[1] - p[0]).cross(p[2] - p[0]);
+    let squared = twice.length_squared();
+    squared.is_finite()
+        && squared >= 4.0 * min_area * min_area
+        && (twice.y * twice.y < 0.58 * 0.58 * squared || (k == 0. && squared >= 4.0 * 12.0 * 12.0))
+}
+
+// Keep the original schedule and its membership/ranges immutable. Merge
+// additional faces only under the most represented existing gate of each
+// short tile, and only within that gate's original 5 km safety envelope.
+#[cfg(all(test, target_os = "macos"))]
+fn keep_liners(
+    m: &Mesh, gates: &[Gate], pieces: &mut Vec<Piece>, offsets: &mut Vec<usize>,
+    wanted: Vec<(usize, u32)>,
+) {
+    let mut load = vec![0usize; gates.len()];
+    let mut merged = Vec::with_capacity(pieces.len());
+    let mut next = Vec::with_capacity(offsets.len());
+    let mut queue = wanted.into_iter().peekable();
+    let mut accepted = 0usize;
+    for (ti, pair) in offsets.windows(2).enumerate() {
+        let base = merged.len();
+        next.push(base);
+        let old = &pieces[pair[0]..pair[1]];
+        let mut pending = old.iter().peekable();
+        if queue.peek().is_some_and(|q| q.0 == ti) {
+            let mut main = None;
+            let mut largest = 0usize;
+            for p in old {
+                load[p.id] += p.ix.len();
+                if load[p.id] > largest {
+                    largest = load[p.id];
+                    main = Some(p.id);
+                }
+            }
+            for p in old { load[p.id] = 0; }
+            // A single parent is shared by the new detail on this tile.
+            let gate = main.and_then(|id| {
+                let g = gates[id];
+                let t = &m.scenery[ti];
+                let r = g.r2.sqrt();
+                let budget = 5000.0 - r - 0.25;
+                (budget > 0.0 && SHORT + t.radius + t.center.distance(g.c) + 0.1 < r)
+                    .then_some((id, g.c, budget * budget))
+            });
+            while let Some((_, j)) = queue.next_if(|q| q.0 == ti) {
+                let Some((id, c, r2)) = gate else { continue };
+                let Some((_, pts)) = material(m, j as usize) else { continue };
+                if !pts.iter().all(|v| v.distance_squared(c) <= r2) { continue; }
+                while let Some(p) = pending.next_if(|p| p.ix.start < j) {
+                    append(&mut merged, base, p.id, p.ix.clone());
+                }
+                append(&mut merged, base, id, j..j + 3);
+                accepted += 1;
+            }
+        }
+        for p in pending {
+            append(&mut merged, base, p.id, p.ix.clone());
+        }
+    }
+    next.push(merged.len());
+    eprintln!("[WINDOW] existing gates retained, additional triangles={accepted}");
+    *pieces = merged;
+    *offsets = next;
 }

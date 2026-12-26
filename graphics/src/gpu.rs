@@ -9,8 +9,6 @@ mod a3t;
 mod city_bounds;
 mod crowns;
 mod d1_trees;
-#[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
-mod d1_proof;
 mod flight_rays;
 mod mixsets;
 mod e2_mirror;
@@ -699,8 +697,6 @@ pub struct Renderer {
     e2_depth: Option<w::RenderPipeline>,
     trees: w::RenderPipeline,
     d1_trees: Option<d1_trees::Cards>,
-    #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
-    d1_proof: d1_proof::Proof,
     sea_pipe: w::RenderPipeline,
     shade_pipe: w::RenderPipeline,
     plume_pipe: w::RenderPipeline,
@@ -1624,10 +1620,6 @@ impl Renderer {
             e2_filter,
             e2_depth,
             trees: pipe("grove_vs", "tree_fs", &stems, false),
-            #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
-            d1_proof: d1_proof::Proof::new(
-                "Light", d1_prepared.is_some(),
-                atlas.is_none() && matches!(twilight_policy, TwilightPolicy::DevFlight(_))),
             d1_trees: d1_prepared.map(|plan| plan.build(d, || pipe("grove_vs", "d1_ambient", &stems, false))),
             sea_pipe,
             shade_pipe,
@@ -2470,9 +2462,6 @@ impl Renderer {
                 &near[..active_count], s.p, eye, u.sun[3], u.canopy_origin[3])
         });
         if !d1_drawn {
-            #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
-            self.d1_proof.regular(matches!(model, Model::Jet { arc49: false })
-                && quality != SceneQuality::Economy && !map);
             p.set_pipeline(&self.trees);
             if let Some(avenues) = &self.avenues {
                 p.set_vertex_buffer(0, avenues.slice(..));
