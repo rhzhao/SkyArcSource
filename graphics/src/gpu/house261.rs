@@ -517,9 +517,7 @@ impl Schedule {
                 if !p.iter().copied().all(finite) {
                     return None;
                 }
-                if lining(k) && !marked.owner(p).is_some_and(|id| ready[id])
-                    && !(cfg!(all(test, target_os = "macos")) && broad_liner(k, p))
-                {
+                if lining(k) && !marked.owner(p).is_some_and(|id| ready[id]) {
                     continue;
                 }
                 let id = town.owner(p).unwrap_or(town.bounds.len() + i);
@@ -1068,20 +1066,4 @@ impl ClipList {
         }
         if !ix.is_empty() { emit(ix); }
     }
-}
-
-// Preserve large vertical wall and metal triangles, plus broad caps that were omitted
-// by the marked-building test. Thresholds use physical area in square metres.
-// Never reject an already selected face or modify an original near range.
-fn broad_liner(k: f32, p: [Vec3; 3]) -> bool {
-    let min_area = match k {
-        0. => 3.0_f32,
-        33. | 34. => 1.0_f32,
-        _ => return false,
-    };
-    let twice = (p[1] - p[0]).cross(p[2] - p[0]);
-    let squared = twice.length_squared();
-    squared.is_finite()
-        && squared >= 4.0 * min_area * min_area
-        && (twice.y * twice.y < 0.58 * 0.58 * squared || (k == 0. && squared >= 4.0 * 12.0 * 12.0))
 }

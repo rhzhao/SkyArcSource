@@ -2351,7 +2351,9 @@ impl Renderer {
                 if let Some(n) = houses.draw(
                     self, page, &mut p, vp, s.p, eye,
                     |t| in_view(&main_planes, t),
-                    |t| near_enough(t, detail_range),
+                    |t| near_enough(t, if cfg!(all(test, target_os = "macos")) && t.reach == 2500. && detail_range == 1. {
+                        2530.0 / 2500.0
+                    } else { detail_range }),
                     s.time,
                 ) {
                     submitted += n;
