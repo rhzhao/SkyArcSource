@@ -660,22 +660,3 @@ mod tests {
         assert_eq!(out.lines().count(), golden.lines().count());
     }
 }
-
-// P2 paced261 Mac Dev diagnostic r2
-pub(super) fn p2_now() -> u64 {
-    now()
-}
-impl Pipe {
-    // The two pilot binaries emitted 10 and 12-13 parts per frame.
-    // Reserve in the P2-only path. These are capacities, never frame limits.
-    pub(super) fn p2_reserve(&mut self, frames: usize) {
-        self.section.shots.reserve_exact(frames);
-        self.section.slots.reserve_exact(frames);
-        self.section.parts.reserve_exact(frames * 16);
-    }
-    pub(super) fn p2_meta(&mut self, meta: Meta) {
-        let live = self.lane.0.back_mut().expect("P2 just submitted");
-        assert_eq!(live.shot.seq, meta.frame as u64);
-        live.shot.meta = meta;
-    }
-}

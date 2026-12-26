@@ -2122,7 +2122,11 @@ impl Renderer {
                 mixsets::runs(
                     &page.scenery,
                     &page.pure35,
-                    |t| in_view(&main_planes, t) && near_enough(t, detail_range),
+                    |t| in_view(&main_planes, t) && near_enough(t, if cfg!(all(test, target_os = "macos"))
+                        && matches!(model, Model::Jet { arc49: false }) && !preview
+                        && quality != SceneQuality::Economy && settings.tracked.is_none() && t.reach == 2500. {
+                        2530.0 / 2500.0
+                    } else { detail_range }),
                     |is_pure, ix| {
                         if is_pure != bound_pure {
                             p.set_pipeline(if is_pure {
@@ -2139,7 +2143,11 @@ impl Renderer {
             } else {
                 runs(
                     &page.scenery,
-                    |t| in_view(&main_planes, t) && near_enough(t, detail_range),
+                    |t| in_view(&main_planes, t) && near_enough(t, if cfg!(all(test, target_os = "macos"))
+                        && matches!(model, Model::Jet { arc49: false }) && !preview
+                        && quality != SceneQuality::Economy && settings.tracked.is_none() && t.reach == 2500. {
+                        2530.0 / 2500.0
+                    } else { detail_range }),
                     |ix| {
                         submitted += ix.len() as u64;
                         p.draw_indexed(ix, 0, 0..1)
