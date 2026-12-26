@@ -5,6 +5,8 @@ mod duo259;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
 mod city_bounds;
+#[cfg(all(feature = "dev", target_os = "macos", not(feature = "apple-native")))]
+mod d7_eddy;
 mod crowns;
 mod flight_rays;
 mod mixsets;
@@ -113,28 +115,6 @@ fn mirror_fades_before_the_pass_stops() {
 // Isolated A/B probes are only available on simulator profile launches.
 // Compile out the chosen operation instead of branching on every fragment.
 fn scene_source() -> std::borrow::Cow<'static, str> {
-    // D7 is a process-start Mac Dev probe. Unknown values retain the original shader.
-    #[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "apple-native")))]
-    if let Some((near, cap, round)) = match std::env::var("SKY261_D7").as_deref() {
-        Ok("near") => Some((true, false, false)),
-        Ok("cap") => Some((false, true, false)),
-        Ok("both") => Some((true, true, false)),
-        Ok("round") => Some((true, true, true)),
-        _ => None,
-    } {
-        let vapour = include_str!("../shaders/vapour.wgsl");
-        if let Some(i) = vapour.find("struct Eddy{") {
-            let original = &vapour[i..];
-            if SCENE.matches(original).count() == 1 {
-                let eddy = format!(
-                    "const D7_NEAR:bool={near};\nconst D7_CAP:bool={cap};\nconst D7_ROUND:bool={round};\n{}",
-                    include_str!("../shaders/d7_eddy.wgsl")
-                );
-                let shader = SCENE.replacen(original, &eddy, 1);
-                return shader.into();
-            }
-        }
-    }
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     if std::env::args().any(|a| a == "--profile-simulator") {
         let mut shader = SCENE.to_owned();
@@ -1016,6 +996,8 @@ impl Renderer {
         let land = Geometry::upload(d, terrain);
         let vessels = city.vessels.clone();
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
+        #[cfg(all(feature = "dev", target_os = "macos", not(feature = "apple-native")))]
+        let scene = d7_eddy::derived(scene);
         let (blocks,street,avenues,base)=Self::upload_city(d,city,grid);
         places.insert(0, base);
         // Both variants use the same scene text and validated grid. Night
