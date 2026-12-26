@@ -8,12 +8,13 @@ mod upload261;
 mod a3t;
 mod city_bounds;
 #[cfg(all(feature = "dev", target_os = "macos", not(feature = "apple-native")))]
-mod d7_fixed;
+mod d7_wake;
 mod crowns;
 mod d1_trees;
 mod flight_rays;
 mod mixsets;
 mod e2_mirror;
+mod house261;
 mod pages;
 mod stream;
 mod surf;
@@ -698,6 +699,7 @@ pub struct Renderer {
     mist_pipe: w::RenderPipeline,
     land: Geometry,
     places: Vec<Geometry>,
+    house261: Option<house261::Plan>,
     b261: Option<b261::Scene>,
     a3t: Option<a3t::Overlay>,
     terrain: std::cell::RefCell<stream::Stream>,
@@ -1132,9 +1134,10 @@ impl Renderer {
         #[cfg(not(feature = "survey143"))]
         let (b261,mut places)=b261::staged::resolve(b261,places);
         let vessels = city.vessels.clone();
+        let house261 = house261::Plan::new(d, &city, atlas.is_none() && matches!(twilight_policy,TwilightPolicy::DevFlight(_)));
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
         #[cfg(all(feature = "dev", target_os = "macos", not(feature = "apple-native")))]
-        let scene = d7_fixed::derived(scene);
+        let scene = d7_wake::derived(scene);
         let stream=b261.as_ref().and_then(|s|s.stream(0,&city));
         #[cfg(not(feature = "survey143"))]
         let stream=stream.or_else(|| {
@@ -1147,6 +1150,7 @@ impl Renderer {
             Self::upload_prepared_city(d,city,grid,stream)
         }else{Self::upload_city(d,city,grid)});
         places.insert(0, base);
+        let mut house261=house261;
         #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
         let e2_owners = if e2_build.enabled() { b261.as_ref().and_then(|s|s.e2_owner(&land, &places)) } else { None };
         let b261=b261.and_then(|scene|timed(Phase::Publication,||scene.publish(&mut places)));
@@ -1159,6 +1163,9 @@ impl Renderer {
             };
             if districts.is_some(){
                 world::kovik::districts(&mut source,|page|places.push(Geometry::district(d,page)));
+            }
+            if base.is_none() {
+                house261=house261.take().and_then(|plan|plan.replay(d,&source));
             }
             places.insert(0,base.unwrap_or_else(||Geometry::upload(d,source)));
         });
@@ -1592,6 +1599,7 @@ impl Renderer {
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
         let plume_pipe = pipe("plume_vs", "plume_fs", &[], true);
+        let house261 = house261.and_then(|plan| plan.publish(&places,d,b261.as_ref().is_some_and(b261::Scene::owns_mixed_page)));
         Self {
             post: crate::post::Post::new(gpu, size),
                     #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -1630,6 +1638,7 @@ impl Renderer {
             mist_pipe: pipe("sky_vs", "mist_fs", &[], true),
             land,
             places,
+            house261,
             b261,
             a3t,
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
@@ -1919,7 +1928,7 @@ impl Renderer {
         let main_planes = planes(vp);
         let b261_frame = self.b261.as_ref()
             .filter(|_| !map && matches!(model, Model::Jet { arc49: false }) && quality != SceneQuality::Economy && settings.tracked.is_none())
-            .and_then(|scene| scene.prepare(gpu, encoder, vp, self.dim[0], self.dim[1], main_planes, s.p, s.p + eye, cutoff, eye));
+            .and_then(|scene| scene.prepare(gpu, encoder, vp, self.dim[0], self.dim[1], main_planes, s.p, s.p + eye, cutoff));
         // The normal non-RT fallback draws a second scene out to 1.9 km.
         // Economy uses the analytic water shading without a mirror pass.
         let mirror_mix = quality.mirror(settings.time_of_day, s.p.y + eye.y);
@@ -2374,6 +2383,20 @@ impl Renderer {
                 continue;
             }
             page.bind(&mut p);
+            if let Some(houses) = self.house261.as_ref().filter(|_| {
+                !map && matches!(model, Model::Jet { arc49: false })
+                    && quality != SceneQuality::Economy && settings.tracked.is_none()
+            }) {
+                if let Some(n) = houses.draw(
+                    self, page, &mut p, vp, s.p, eye,
+                    |t| in_view(&main_planes, t),
+                    |t| near_enough(t, detail_range),
+                    s.time,
+                ) {
+                    submitted += n;
+                    continue;
+                }
+            }
             if let Some(pure) = if !page.facade {
                 self.city_pure35.as_ref()
             } else {

@@ -5,6 +5,6 @@ pub(super) const TAU:f32=10.0;
 pub(super) const BATCH:usize=11;
 pub(super) const DIRECT:bool=false;
 pub(super) const MEND:Option<bool>=Some(false);
-pub(super) const BASE:super::base::Mode=super::base::Mode::Combined;
+pub(super) const BASE:super::base::Mode=super::base::Mode::Off;
 const _:()=assert!(TAU>=0.001 && TAU<=10000. && BATCH>=1 && BATCH<=22
     && (BATCH==1 || (!DIRECT && !matches!(BASE,super::base::Mode::Only))));
