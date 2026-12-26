@@ -43,6 +43,7 @@ pub(crate) struct Plan {
     /// `deep`, with `guard` only: also those in front of glass of the 5000 m
     /// ranges, which goes on without them today from 2500 m.
     pub deep: bool,
+    pub cross: bool,
     /// Also the glass of those ranges that is left out as too small, or for
     /// not being upright.
     pub panes: bool,
@@ -62,9 +63,9 @@ pub(crate) fn parse(text: &str) -> Result<(Plan, bool), String> {
         _ => return Err(format!("unknown first word {first:?}")),
     };
     let words: Vec<&str> = words.collect();
-    const KNOWN: [&str; 14] = [
+    const KNOWN: [&str; 15] = [
         "far", "soft", "mirror", "full", "noglass", "nofinish", "nomain", "join", "unjoined",
-        "unmerged", "fabric", "guard", "panes", "deep",
+        "unmerged", "fabric", "guard", "panes", "deep", "cross",
     ];
     for (i, w) in words.iter().enumerate() {
         if !KNOWN.contains(w) {
@@ -93,6 +94,7 @@ pub(crate) fn parse(text: &str) -> Result<(Plan, bool), String> {
         fabric: has("fabric"),
         guard: has("guard"),
         deep: has("deep"),
+        cross: has("cross"),
         panes: has("panes"),
     };
     // Words that would do nothing are refused: a test must not look switched
@@ -115,6 +117,9 @@ pub(crate) fn parse(text: &str) -> Result<(Plan, bool), String> {
     }
     if plan.guard && !(plan.glass && plan.finish) {
         return Err("guard is for windows and what stands before them, it needs both".into());
+    }
+    if plan.cross && (!plan.guard || !plan.panes || !plan.far || plan.deep) {
+        return Err("cross needs guard+panes+far without deep".into());
     }
     if plan.deep && !plan.guard {
         return Err("deep is guard for the next ranges, it needs guard".into());

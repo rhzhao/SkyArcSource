@@ -206,6 +206,7 @@ fn next_layer(
     mut stays: Vec<Face>,
     needed: &[u32],
     full: bool,
+    cross: bool,
 ) -> Vec<(Vec<u32>, far::Far)> {
     let (mut small, mut from, mut other) = (vec![], vec![], vec![]);
     let mut parts = vec![];
@@ -215,11 +216,19 @@ fn next_layer(
         let halves = far::halves(&own);
         let keep: Vec<bool> = (0..own.len())
             .map(|i| {
+                if cross && far::class(own[i].k) == Class::Omit {
+                    return false;
+                }
                 let pair = [i, halves[i] as usize];
                 pair.iter()
                     .any(|&i| large(&own[i]) || needed.binary_search(&at[i]).is_ok())
             })
             .collect();
+        if cross {
+            // One joint solve below for both source ranges.
+            parts.push((at, keep));
+            continue;
+        }
         for (i, f) in own.iter().enumerate() {
             if keep[i] {
                 stays.push(*f);
@@ -328,6 +337,19 @@ pub(crate) fn twin(city: &Mesh, plan: Plan, workers: usize) -> Option<Twin> {
         {
             let start = base.len();
             faces(city, o, meets, &mut base, &mut skip);
+            if plan.cross && o.reach == NEXT {
+                // Do not let an expiring lamp become a fitter dependency.
+                let mut kept = start;
+                for index in start..base.len() {
+                    if far::class(base[index].k) != Class::Omit {
+                        base[kept] = base[index];
+                        skip[kept-start] = skip[index-start];
+                        kept += 1;
+                    }
+                }
+                base.truncate(kept);
+                skip.truncate(kept-start);
+            }
             if o.reach == NEXT {
                 brief.push(start..base.len());
                 from.push(std::mem::take(&mut skip));
@@ -390,19 +412,22 @@ pub(crate) fn twin(city: &Mesh, plan: Plan, workers: usize) -> Option<Twin> {
     needed.sort_unstable();
     needed.dedup();
     let mut parts: Vec<Part> = parts.into_iter().map(|p| p.1).collect();
-    if plan.panes {
+    if plan.panes && !plan.cross {
         restore(city, &mut parts, &needed, false, false);
     }
     // Last: it looks after those panes too.
-    if plan.guard {
+    if plan.guard && !plan.cross {
         restore(city, &mut parts, &needed, true, false);
     }
     if plan.deep {
         restore(city, &mut parts, &needed, true, true);
     }
-    let stays = drawn(city, &parts);
-    let next = next_layer(city, &sources[first..], stays, &needed, plan.full);
+    let stays = if plan.cross { vec![] } else { drawn(city, &parts) };
+    let next = next_layer(city, &sources[first..], stays, &needed, plan.full, plan.cross);
     parts.extend(next.into_iter().map(|(at, f)| (at, f, vec![])));
+    if plan.cross {
+        restore_cross(city, &mut parts, first, plan.full);
+    }
     let mut m = Mesh::default();
     let mut links = vec![];
     let mut band = Band::default();
@@ -608,4 +633,69 @@ pub(crate) fn page_entries(scene: &str) -> String {
         " return A6R11Out(landscape(s),m);",
         " var f=s;f.part=3.5;\n return A6R11Out(tagged(f,s.part),m);",
     )
+}
+
+// All candidate indices are local to their own source range. Removing stood
+// before pairing is essential: that face already has a fitted replacement.
+fn restore_cross(city: &Mesh, parts: &mut [Part], first: usize, full: bool) {
+    let mut fixed = drawn(city, &parts[..first]);
+    // An adjacent tile may still draw its original wall while this one
+    // already draws the replacement. Generated faces can be targets, but
+    // they cannot prove that a blocker on another switched range is redundant.
+    let mut generated = Vec::with_capacity(fixed.len());
+    for (_, f, _) in &parts[..first] {
+        generated.extend(std::iter::repeat_n(false, f.kept.len()));
+        generated.extend(std::iter::repeat_n(true, 2 * f.quads.len()));
+    }
+    let short = fixed.len();
+    debug_assert_eq!(short, generated.len());
+    fixed.extend(drawn(city, &parts[first..]));
+    let medium = fixed.len();
+    let mut skip = vec![];
+    for t in city.scenery.iter().filter(|t| t.reach > NEXT) {
+        faces(city, t, |_| true, &mut fixed, &mut skip);
+        skip.clear();
+    }
+    let (mut front, mut from, mut pair) = (vec![], vec![], vec![]);
+    let mut eligible_short = 0;
+    for (n, (at, f, _)) in parts.iter().enumerate() {
+        let own: Vec<_> = at.iter().map(|&i| face(city, i)).collect();
+        let mut absent: Vec<_> = own.iter().map(|a| far::class(a.k) != Class::Omit).collect();
+        for &i in f.kept.iter().chain(&f.stood) {
+            absent[i as usize] = false;
+        }
+        let mut ids = vec![None; at.len()];
+        for i in 0..own.len() {
+            if absent[i] {
+                ids[i] = Some(front.len());
+                front.push(own[i]);
+                from.push((n, i as u32));
+            }
+        }
+        for (i, h) in far::halves(&own).into_iter().enumerate() {
+            if let Some(id) = ids[i] {
+                pair.push(ids[h as usize].unwrap_or(id));
+            }
+        }
+        if n < first {
+            eligible_short = front.len();
+        }
+    }
+    let selected = far::cross12::choose(
+        &fixed,
+        [short, medium],
+        &generated,
+        &front,
+        eligible_short,
+        &pair,
+        full,
+    );
+    for ((n, i), _) in from.into_iter().zip(selected).filter(|f| f.1) {
+        parts[n].1.kept.push(i);
+        parts[n].1.stats.restored += 1;
+    }
+    for (_, f, _) in parts {
+        f.kept.sort_unstable();
+        debug_assert!(f.stood.iter().all(|i| f.kept.binary_search(i).is_err()));
+    }
 }

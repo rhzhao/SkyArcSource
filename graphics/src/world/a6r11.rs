@@ -2228,3 +2228,6 @@ fn cell(
 #[cfg(test)]
 #[path = "a6r11_tests.rs"]
 mod tests;
+
+#[path = "a6r12_cross.rs"]
+pub(crate) mod cross12;
