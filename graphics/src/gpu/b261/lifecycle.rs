@@ -40,7 +40,7 @@ impl Scene {
         if self.batches.is_some(){
             return self.add_batch(d,id,mesh).map_err(|e|eprintln!("[B261] original city, batch {id}: {e}")).is_ok()
         }
-        match Page::load(&self.archive,d, self.compute.as_ref(), id, mesh, self.memory) {
+        match Page::load(&self.archive,d, self.compute.as_ref(), id, mesh, self.memory, self.b5_enabled()) {
             Ok(page) => {
                 self.pages.push(Some(page));
                 true
@@ -96,6 +96,7 @@ impl Scene {
             eprintln!("[B261] original city, geometry layout changed");
             return None;
         }
+        self.finish_profiles();
         let mut delta = if self.compute.is_some() {
             size_of::<super::Cut>() as i64
         } else {

@@ -166,7 +166,9 @@ impl Page {
     // Followers exist solely to retain the original geometry binding. They
     // have no compute work and never issue a main pass draw of their own.
     fn follower(&self, original: Option<w::Buffer>) -> Self {
-        let Batch::Gpu { group, args, .. } = &self.batch;
+        let Batch::Gpu { group, args, .. } = &self.batch else {
+            unreachable!()
+        };
         Self {
             capacity: 0,
             source_bytes: 0,
@@ -184,7 +186,7 @@ impl Page {
                 center: self.bounds.center,
                 half: self.bounds.half,
             },
-            // OPTIONAL_PROFILE
+            profile:super::build_profile(&[]),
             // OPTIONAL_MOTION
         }
     }
@@ -217,11 +219,6 @@ impl Scene {
             }
         }
         let b=self.batches.as_mut().unwrap();
-        if self.a3t.is_some() {
-            super::super::a3t::Tracker::capture_dag(&mut self.a3t,id,id-b.originals.len(),
-                b.data.vertices.len()/FACADE_STRIDE as usize,mesh,&data.vertices,&data.indices,
-                remap.as_deref(),data.clusters.iter().map(|q|(q.first,q.count,q.own,q.error,q.parent,q.parent_error)));
-        }
         b.pending.push(bounds);
         let offset = append(&mut b.data, data)?;
         debug_assert!(offset.first < b.data.indices.len() as u32 / 3);

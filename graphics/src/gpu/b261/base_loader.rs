@@ -2,6 +2,9 @@
 //! Dynamic ranges and every non-selected tile retain their original draws.
 use super::{loader::Archive, Data, Mesh};
 pub(super) fn load_base(a:&Archive,mesh:&Mesh,share:bool,max:u64)->Result<(Data,Box<[bool]>,Option<Vec<u32>>),String>{
+    if !matches!(std::env::var("SKY261_B_GUARD").as_deref(),Ok("1")){
+        return Err("packaged mixed page requires SKY261_B_GUARD=1".into())
+    }
     let (data,original)=a.load(0,mesh,share,max)?;
     let span=224..539;
     // The pinned source covers every field below. checked_span also checks
