@@ -1156,25 +1156,108 @@ impl Renderer {
  return mix(sky,hit.rgb,hit.weight*(1.-smoothstep(2350.,3900.,dist)));
 }
 "###;
-            const AFTER: &str = r###"fn r47_lake_relief(p:vec3f,r:vec3f,best:Bounce,water:bool)->Bounce{
+            const AFTER: &str = r###"// R48_FLANKS_23
+// Negative is evidence from the original crossing test. Positive means free
+// clearance in metres. Never return a predicted crossing as a real one.
+fn r48_flanks_gap(p:vec3f,r:vec3f,t:f32)->f32{
+ let q=p+t*r;
+ let terrainY=bed(q.xz);
+ if q.y<max(terrainY,0.) && terrainY>p.y+.26 {return -1.;}
+ return max(0.,q.y-terrainY);
+}
+
+fn r48_flanks_split(t:f32,b:f32,gap:f32,edgeGap:f32)->f32{
+ let f=clamp(gap/max(.000001,gap+edgeGap),.03125,.96875);
+ return t+f*(b-t);
+}
+
+// a, peak.x and nextPoint.x are old, visited stations. y is height above p.
+// A zero interval means no evidence. All probes lie between visited stations.
+fn r48_flanks_window(p:vec3f,r:vec3f,a:f32,peak:vec2f,nextPoint:vec2f)->vec2f{
+ let b=peak.x;
+ let c=nextPoint.x;
+ if a>0. {
+    if a*r.y<.26 {return vec2f(0.);}
+    let t1=b-(1.-.4682126523)*(b-a);
+    if r48_flanks_gap(p,r,t1)<0. {return vec2f(a,t1);}
+    let t2=b-(1.-.7256457139)*(b-a);
+    let g2=r48_flanks_gap(p,r,t2);
+    if g2<0. {return vec2f(t1,t2);}
+    if c>b && g2*c<(r.y*c-nextPoint.y)*t2 {
+       let gb=max(0.,r.y*b-peak.y);
+       let t3=r48_flanks_split(t2,b,g2,gb);
+       let g3=r48_flanks_gap(p,r,t3);
+       if g3<0. {return vec2f(t2,t3);}
+       if g3<min(g2,gb) {
+          let cell=49152./f32(textureDimensions(height_tex,0).x-1u);
+          let stepCell=cell/max(abs(r.x),abs(r.z));
+          let span=min((b-t3)*.5,stepCell);
+          let t4=max(t3+span,r48_flanks_split(t3,b,g3,gb));
+          let g4=r48_flanks_gap(p,r,t4);
+          if g4<0. {return vec2f(t3,t4);}
+          let advance=g4*(t4-t3)/max(.000001,g3-g4);
+          if g4<g3 && advance<b-t4 {
+             let halfSpan=(b-t4)*.5;
+             let t5=t4+min(halfSpan,max(min(halfSpan,stepCell),advance));
+             if r48_flanks_gap(p,r,t5)<0. {return vec2f(t4,t5);}
+             return vec2f(0.);
+          }
+       }
+    }
+ }
+ // This alternate flank replaces the final left probe. Never both.
+ if c>b {
+    let rightProbe=b+.2266571724*(c-b);
+    if r48_flanks_gap(p,r,rightProbe)<0. {return vec2f(b,rightProbe);}
+ }
+ return vec2f(0.);
+}
+
+fn r48_flanks_relief(p:vec3f,r:vec3f,best:Bounce,water:bool)->Bounce{
  if r.y>.78 || (water && r.y<=0.) {return best;}
+ let clearSky=water && best.d==12600. && best.weight==0.;
+ var leftStation=0.;
+ var peak=vec2f(0.);
+ var nextPoint=vec2f(0.);
  var prev=0.;
+ var hi=0.;
  var t=6.;
- var r47_endpoints=0u;
- for(var r47_iter=0u;r47_iter<160u;r47_iter++){
-    let r47_end=min(t,best.d);
-    let d=min(prev+96.,r47_end);
+ for(var k=0;k<24;k++){
+    let d=min(t,best.d);
     let q=p+d*r;
     if any(abs(q.xz)>vec2f(24574.)) || q.y>4200. {break;}
     let y=bed(q.xz);
     if q.y<max(y,0.) && (!water || y>p.y+.26) {
-       var hi=d;
+       hi=d;
+       break;
+    }
+    if clearSky {
+       let rise=y-p.y;
+       if y>p.y+.26 && (peak.x==0. || rise*peak.x>peak.y*d) {
+          leftStation=prev;
+          peak=vec2f(d,rise);
+          nextPoint=vec2f(0.);
+       }else if peak.x>0. && prev==peak.x {
+          nextPoint=vec2f(d,rise);
+       }
+    }
+    if t>=best.d {break;}
+    prev=t;
+    t=1.29*t+8.;
+ }
+ if hi==0. {
+    if !clearSky || peak.x==0. {return best;}
+    let interval=r48_flanks_window(p,r,leftStation,peak,nextPoint);
+    if interval.y==0. {return best;}
+    prev=interval.x;
+    hi=interval.y;
+ }
        for(var j=0;j<5;j++){
           let mid=(prev+hi)*.5;
           let a=p+mid*r;
           if a.y<max(0.,bed(a.xz)){hi=mid;}else{prev=mid;}
        }
-       if hi>=best.d {break;}
+       if hi>=best.d {return best;}
        let h=p+hi*r;
        let level=bed(h.xz);
        let step=vec2f(16.,0.);
@@ -1199,17 +1282,9 @@ impl Renderer {
        }
        let haze=exp(-hi*(.000092+.00024*g.climate.x));
        return Bounce(hi,mix(horizon(),shade,haze),1.-smoothstep(8200.,12600.,hi));
-    }
-    prev=d;
-    if d<r47_end {continue;}
-    r47_endpoints+=1u;
-    if t>=best.d || r47_endpoints>=24u {break;}
-    t=1.29*t+8.;
- }
- return best;
 }
 
-fn r47_lake_ray(p:vec3f,r:vec3f,fp:f32,dist:f32,water:bool)->Bounce{
+fn r48_flanks_ray(p:vec3f,r:vec3f,fp:f32,dist:f32,water:bool)->Bounce{
  var hit=Bounce(12600.,vec3f(0.),0.);
  let reach=mix(500.,1100.,1.-smoothstep(650.,2450.,dist));
  // Clip to the nearest dynamic object before traversing the city and terrain.
@@ -1221,7 +1296,7 @@ fn r47_lake_ray(p:vec3f,r:vec3f,fp:f32,dist:f32,water:bool)->Bounce{
        hit=Bounce(b.d,building_light(p,r,b,fp,dist),1.-smoothstep(.80*reach,reach,b.d));
     }
  }
- hit=r47_lake_relief(p,r,hit,water);
+ hit=r48_flanks_relief(p,r,hit,water);
  let extinction=select(.000035,3.912/max(1.,g.atmosphere.x),g.atmosphere.x>0.);
  hit.weight*=exp(-hit.d*extinction);
  return hit;
@@ -1230,12 +1305,7 @@ fn r47_lake_ray(p:vec3f,r:vec3f,fp:f32,dist:f32,water:bool)->Bounce{
 fn water_radiance(p:vec3f,r:vec3f,dist:f32)->vec3f{
  let sky=sky_from(p,vec3f(r.x,max(.018,r.y),r.z));
  if g.optics.x<.5 || g.origin.w>.5 || dist>=3900. || r.y<=0. {return sky;}
- // R47 dense diagnostic, local stage only. Never for production.
- if abs(p.y-19.6)<.002 {
-    let r47_lake_hit=r47_lake_ray(p+vec3f(0.,.04,0.),r,dist*.001,dist,true);
-    return mix(sky,r47_lake_hit.rgb,r47_lake_hit.weight*(1.-smoothstep(2350.,3900.,dist)));
- }
- let hit=scene_ray(p+vec3f(0.,.04,0.),r,dist*.001,dist,true);
+ let hit=r48_flanks_ray(p+vec3f(0.,.04,0.),r,dist*.001,dist,true);
  return mix(sky,hit.rgb,hit.weight*(1.-smoothstep(2350.,3900.,dist)));
 }
 "###;
@@ -1245,12 +1315,14 @@ fn water_radiance(p:vec3f,r:vec3f,dist:f32)->vec3f{
                 || scene.matches("fn water_radiance(").count() != 1
                 || scene.contains("r47_lake_")
                 || scene.contains("// R47 ")
+                || scene.contains("r48_flanks_")
+                || scene.contains("// R48_FLANKS_23")
             {
-                eprintln!("[R48] inactive mode=dense, keeping original water");
+                eprintln!("[R48] inactive mode=flanks, keeping original water");
                 scene
             } else {
                 let result = scene.replacen(BEFORE, AFTER, 1);
-                eprintln!("[R48] active mode=dense after city bounds and trail");
+                eprintln!("[R48] active mode=flanks after city bounds and trail");
                 std::borrow::Cow::Owned(result)
             }
         };
