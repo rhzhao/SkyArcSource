@@ -704,6 +704,7 @@ pub struct Renderer {
     house261: Option<house261::Plan>,
     b261: Option<b261::Scene>,
     a3t: Option<a3t::Overlay>,
+    b6_night: Option<b261::glow_gpu::Tables>,
     terrain: std::cell::RefCell<stream::Stream>,
     vehicles: Vec<Vehicle>,
     canopy: w::RenderPipeline,
@@ -1108,6 +1109,9 @@ impl Renderer {
                 eprintln!("[K19] rejected baseline, ordinary B261 selected");
             }
         }
+        if let (Some(scene), TwilightPolicy::DevFlight(time)) = (b261.as_mut(), twilight_policy) {
+            scene.glow_start(time);
+        }
         if a3t.is_some() { a3t::Plan::request(&mut a3t,b261.as_mut().and_then(b261::Scene::a3t_track)); }
         let prepare_ground = |check:Option<&b261::Scene>| {
             let (terrain,heights)=world::terrain_for(bake);
@@ -1182,7 +1186,7 @@ impl Renderer {
         let k19_requested = b261.as_ref().is_some_and(|s| s.k14.is_some());
         let mut k19_ready = if k19_requested {
             a3t::Plan::settle(&mut a3t,b261.as_ref().is_some_and(b261::Scene::a3t_owns_districts));
-            let (overlay, text) = a3t::Plan::shader(
+            let (mut overlay, text) = a3t::Plan::shader(
                 a3t.take(), scene.clone(), &d.limits(), b261.as_ref().and_then(|b| b.a3t.as_ref()),
             );
             (|| {
@@ -1191,6 +1195,10 @@ impl Renderer {
                     || (k19_hot && b261.as_ref().and_then(|s| s.a3t.as_ref()).is_none()) {
                     return None;
                 }
+                let text = match b261.as_ref().filter(|s| s.glow.is_some()) {
+                    Some(s) => s.glow_shader(&text, overlay.as_mut(), &d.limits())?.into(),
+                    None => text,
+                };
                 let (mut text, owner_proof) = b261::key14::candidate(text, night_only, k19_hot)?;
                 let page_source = if night_only {
                     None
@@ -1519,6 +1527,8 @@ impl Renderer {
             },
         ];
         let a3t_space=a3t.as_ref().and_then(|a|a.space(d,base,&sh));
+        let b6_words=b261.as_ref().and_then(|s|s.glow_night(&d.limits()));
+        let b6_space=b6_words.as_ref().map(|_|b261::glow_gpu::Space::new(d,base,&sh));
         let make =
             |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
                 let fs = if k14 && vs == "a3t_owner_vs" { b261::key14::ENTRIES[0] } else { fs };
@@ -1554,6 +1564,8 @@ impl Renderer {
                         &light
                     } else if vs == "a3t_owner_vs" {
                         &a3t_space.as_ref().expect("paired source ownership").pipeline
+                    } else if vs == b261::glow::NIGHT_VS {
+                        &b6_space.as_ref().expect("B6 night table").pipeline
                     } else if vs == "sea_vs" {
                         &water
                     } else {
@@ -1645,11 +1657,13 @@ impl Renderer {
                 main,
             }
         };
+        let b6_pipe=b6_space.is_some().then(||pipe(b261::glow::NIGHT_VS,b261::key14::ENTRIES[0],&facade,false));
         let a3t=a3t.map(|a|a.upload(d,a3t_space.as_ref(),&facade,
             if k19_specialized {pages::ENTRIES[0]} else {"land_fs"},&pipe));
         eprintln!("[K17] fixed=pack active={} pages={} owner={} night={} glass_overlay={} e2_candidate={}",
             k14_mode == Some(b261::key14::Mode::Pack), places.len(), a3t_space.is_some(),
             night_only, a3t.is_some(), e2_filter.is_some());
+        let b6_night=b6_space.as_ref().zip(b6_words).zip(b6_pipe).map(|((s,words),night)|s.upload(d,words,night));
         let has_mixed_pure35 = k19_specialized
             && places
                 .iter()
@@ -1755,6 +1769,7 @@ impl Renderer {
             house261,
             b261,
             a3t,
+            b6_night,
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
             vehicles,
             canopy,
@@ -2044,7 +2059,8 @@ impl Renderer {
         };
         let main_planes = planes(vp);
         let b261_frame = self.b261.as_ref()
-            .filter(|_| !map && matches!(model, Model::Jet { arc49: false }) && quality != SceneQuality::Economy && settings.tracked.is_none())
+            .filter(|scene| !map && matches!(model, Model::Jet { arc49: false }) && quality != SceneQuality::Economy && settings.tracked.is_none()
+                && scene.glow_fits(settings.time_of_day))
             .and_then(|scene| scene.prepare(gpu, encoder, vp, self.dim[0], self.dim[1], main_planes, s.p, s.p + eye, cutoff));
         // The normal non-RT fallback draws a second scene out to 1.9 km.
         // Economy uses the analytic water shading without a mirror pass.
@@ -2500,6 +2516,7 @@ impl Renderer {
             }
             if b261_id!=0 && page.facade {
                 if let Some(window)=a3t { window.district(b261_id,a3t_pooled,&mut p); }
+                if let Some(window)=self.b6_night.as_ref().filter(|_|a3t_pooled) { window.bind(b261_id,&mut p); }
             }
             if b261_frame.as_ref().is_some_and(|frame| frame.draw_page(b261_id,&mut p,&mut submitted)) {
                 continue;

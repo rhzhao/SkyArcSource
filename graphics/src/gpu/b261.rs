@@ -21,6 +21,10 @@ mod pack;
 const PACKED:&str=include_str!("b261/packed.wgsl");
 mod k14_algorithm;
 pub(super) mod key14;
+pub(super) mod glow;
+pub(super) mod glow_gpu;
+#[cfg(all(test, target_os="macos", feature="dev", not(any(feature="survey143",feature="apple-native"))))]
+mod glow_tests;
 mod batches;
 mod share;
 mod capacity;
@@ -581,6 +585,8 @@ impl Scene {
 pub(super) struct Scene {
     pub(super) k14: Option<key14::Mode>,
     pub(super) a3t: Option<super::a3t::Tracker>,
+    pub(super) glow: Option<glow::Kind>,
+    pools: Vec<glow::Pool>,
     gauge: watch::Gauge,
     observation: std::cell::Cell<FlightObservation>,
     stage:bool,
@@ -626,6 +632,8 @@ impl Scene {
             observation: std::cell::Cell::default(),
             archive,
             a3t: None,
+            glow: None,
+            pools: Vec::new(),
             stage,
             config,
             direct,
@@ -1025,6 +1033,51 @@ mod fault_tests;
 
 #[cfg(all(test,target_os="macos"))]
 mod packed_tests;
+
+// B6/r17. Lit windows across a cluster switch, see glow.rs.
+impl Scene {
+    pub(super) fn glow_start(&mut self, time: crate::period::TimeOfDay) {
+        self.glow = self.k14.and_then(|_| glow_kind(time, std::env::var("SKY261_B6GLOW").ok().as_deref()));
+        if let Some(kind) = self.glow {
+            eprintln!("[B6] glow={kind:?} time={time:?}");
+        }
+    }
+    // The renderer belongs to one time of day. Should it be asked for another
+    // one, take the original city instead of rows nobody can read.
+    pub(super) fn glow_fits(&self, time: crate::period::TimeOfDay) -> bool {
+        self.glow.is_none_or(|kind| glow_kind(time, Some("all")) == Some(kind))
+    }
+    pub(super) fn glow_night(&self, limits: &w::Limits) -> Option<Vec<(usize, Vec<u32>)>> {
+        if self.glow != Some(glow::Kind::Night) { return None; }
+        glow_gpu::words(&self.pools, limits)
+    }
+    pub(super) fn glow_shader(
+        &self, text: &str, plan: Option<&mut super::a3t::Plan>, limits: &w::Limits,
+    ) -> Option<String> {
+        let kind = self.glow?;
+        match kind {
+            glow::Kind::Dusk => plan?.glow(&self.pools, limits.max_buffer_size
+                .min(u64::from(limits.max_storage_buffer_binding_size)))?,
+            glow::Kind::Night => { self.glow_night(limits)?; }
+        }
+        for p in &self.pools {
+            eprintln!("[B6] owner={} rows={} records={} groups={}", p.owner, p.vertices,
+                p.table.records.len(), p.table.groups.len() - 1);
+        }
+        glow::shade(text, kind, self.config.tau)
+    }
+}
+fn glow_kind(time: crate::period::TimeOfDay, arm: Option<&str>) -> Option<glow::Kind> {
+    use crate::period::TimeOfDay as T;
+    if !cfg!(all(test, target_os="macos", feature="dev", not(any(feature="survey143",feature="apple-native")))) {
+        return None;
+    }
+    match (time, arm?) {
+        (T::Dusk | T::Sunset, "dusk" | "all") => Some(glow::Kind::Dusk),
+        (T::Night, "all") => Some(glow::Kind::Night),
+        _ => None,
+    }
+}
 
 impl Scene {
     pub(super) fn a3t_owns_districts(&self) -> bool {
