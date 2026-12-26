@@ -648,7 +648,6 @@ pub(super) struct Frame<'a> {
     draws: Vec<Draw<'a>>,
 }
 impl Scene {
-    pub(super) fn owns_mixed_page(&self)->bool {self.base_span.is_some()}
     pub(super) fn batched(&self)->bool {self.batches.is_some()}
 }
 impl Frame<'_> {
