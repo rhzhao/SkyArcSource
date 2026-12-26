@@ -254,6 +254,3 @@ pub(super) fn indices(
     );
     Some(ix)
 }
-
-#[path = "cache261_full.rs"]
-pub(super) mod full;
