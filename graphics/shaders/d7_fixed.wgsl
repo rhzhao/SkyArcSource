@@ -33,12 +33,8 @@ struct Eddy {
        if D7_ROUND && range2>4. {
           let ray=view*inverseSqrt(range2);
           let raw=cross(dir,ray);
-          // R2: a broad side-on strip can have a small projected ratio.
-          // Require near-axial alignment in addition to foreshortening.
-          let sin_view=length(raw);
-          let axial=1.-smoothstep(.20,.50,sin_view);
-          let aspect=span*sin_view/(2.*radius);
-          let weight=local*axial*smoothstep(4.,16.,range2)*(1.-smoothstep(.08,1.20,aspect));
+          let aspect=span*length(raw)/(2.*radius);
+          let weight=local*smoothstep(4.,16.,range2)*(1.-smoothstep(.08,1.20,aspect));
           if weight>0. {
              let ref_axis=select(vec3f(0.,1.,0.),vec3f(1.,0.,0.),abs(ray.y)>.9);
              let normal=normalize(select(cross(ref_axis,ray),raw,dot(raw,raw)>1e-10));

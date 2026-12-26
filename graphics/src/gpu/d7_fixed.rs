@@ -22,6 +22,6 @@ pub(super) fn derived(scene: Cow<'_, str>) -> Cow<'_, str> {
         return scene;
     }
     #[cfg(test)]
-    eprintln!("D7 active mode=axial after city bounds");
+    eprintln!("D7 active mode=round after city bounds");
     scene.replacen(original, EDDY, 1).into()
 }
