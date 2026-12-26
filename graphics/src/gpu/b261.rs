@@ -7,8 +7,6 @@ use glam::{Mat4, Vec3, Vec4};
 use wgpu::{self as w, BufferUsages as U};
 
 mod base;
-mod window_guard;
-mod reach;
 mod base_loader;
 #[cfg(test)]
 mod cpu;
@@ -231,8 +229,6 @@ fn buffer(d: &w::Device, label: &str, size: u64, usage: U) -> w::Buffer {
 mod slim_tests;
 
 struct Compute {
-    window: Option<window_guard::Source>,
-    reach: Option<reach::Source>,
     slim:bool,
     #[cfg(all(test,target_os="macos"))]
     slim_calls:std::cell::Cell<u32>,
@@ -304,8 +300,6 @@ impl Compute {
             U::UNIFORM | U::COPY_DST,
         );
         Some(Self {
-            window: None,
-            reach: None,
             layout,
             params,
             steps,
@@ -350,12 +344,8 @@ impl Compute {
         } else {
             pack::Source{clusters:data.clusters,words:data.indices}
         };
-        let mut plan=rescue::Plan::build(&source.clusters,source.words.len(),self.packed,vertices);
+        let plan=rescue::Plan::build(&source.clusters,source.words.len(),self.packed,vertices);
         if !plan.certified {return Err("uncertified compact source".into())}
-        if let Some(reach)=&self.reach {
-            if !self.packed || self.window.is_some() {return Err("mixed reach binding conflict".into())}
-            reach.arm(&mut plan)?;
-        }
         let (batch,other)=self.upload_plan(d,&plan,&source.words,output);
         Ok((batch,source.words.len() as u64*4,other))
     }
@@ -374,16 +364,8 @@ impl Compute {
         let receipts = array(d, "B261 leaf recovery", &plan.receipts, U::STORAGE);
         let groups = array(d, "B261 cut groups", &plan.rules, U::STORAGE);
         let source = array(d, "B261 cluster indices", indices, U::STORAGE);
-        let (_,tail,bytes)=scratch_bytes(n,rules,self.window.is_some(),trim[0]);
-        let offsets = if let Some(reach)=self.reach.as_ref().filter(|_|trim==[0,0]) {
-            reach.offsets(d,bytes)
-        } else if let (Some(window),Some(start))=(&self.window,tail) {
-            let buffer=buffer(d,"B261 offsets, cut and protected groups",bytes,U::STORAGE | U::COPY_DST);
-            if let Err(why)=window.publish(plan,&buffer,start){
-                eprintln!("[B windows] rejecting mixed page: {why}");
-            }
-            buffer
-        } else {buffer(d, "B261 offsets and cut",bytes,U::STORAGE)};
+        let (_,_,bytes)=scratch_bytes(n,rules,false,trim[0]);
+        let offsets = buffer(d, "B261 offsets and cut",bytes,U::STORAGE);
         let totals = buffer(
             d,
             "B261 block offsets",
@@ -596,7 +578,6 @@ impl Scene {
 
 pub(super) struct Scene {
     pub(super) a3t: Option<super::a3t::Tracker>,
-    window_choice: Option<window_guard::Choice>,
     gauge: watch::Gauge,
     observation: std::cell::Cell<FlightObservation>,
     stage:bool,
@@ -618,7 +599,6 @@ impl Scene {
         if !cfg!(all(target_os = "macos", not(feature = "survey143"))) || !flight {
             return None;
         }
-        let window_choice=window_guard::choice().map_err(|e|eprintln!("[B windows] {e}")).ok()?;
         let config=Config{gpu:true,tau:daily::TAU};
         let memory=share::Memory{leaf:true,share:true};
         let (batch,direct)=(daily::BATCH,daily::DIRECT);
@@ -638,7 +618,6 @@ impl Scene {
         Some(Self {
             gauge: watch::Gauge::default(),
             observation: std::cell::Cell::default(),
-            window_choice,
             archive,
             a3t: None,
             stage,
@@ -672,7 +651,6 @@ impl Scene {
         origin: Vec3,
         eye: Vec3,
         cutoff: f32,
-        raw_eye: Vec3,
     ) -> Option<Frame<'_>> {
         let vp=lens::normalize(vp,Some([width,height]))?;
         let cut = self.config.cut(vp, height, planes, origin, eye, cutoff)?;
@@ -682,8 +660,7 @@ impl Scene {
                 draws.push(Draw::Original);
                 continue;
             };
-            let finite_page=draws.is_empty() && self.compute.as_ref().is_some_and(|c|c.reach.is_some());
-            if page.capacity==0 || (!finite_page && !page.bounds.visible(&cut))
+            if page.capacity==0 || !page.bounds.visible(&cut)
                 || self.batches.as_ref().is_some_and(|b|b.hidden(draws.len(),&cut)) {
                 draws.push(Draw::Empty);
                 continue;
@@ -694,14 +671,6 @@ impl Scene {
         let tracing = self.traces.get() > 0;
         #[cfg(not(all(test, target_os = "macos")))]
         let tracing = false;
-        if matches!(draws.first(),Some(Draw::Page(..))) {
-            if let Some(reach)=self.compute.as_ref().and_then(|v|v.reach.as_ref()) {
-                if !reach.update(&gpu.queue,planes,origin,raw_eye,cutoff)? {draws[0]=Draw::Empty;}
-            }
-            if let Some(window)=self.compute.as_ref().and_then(|v|v.window.as_ref()) {
-                window.update(&gpu.queue,planes,origin,raw_eye,cutoff);
-            }
-        }
         if tracing {
             #[cfg(all(test, target_os = "macos"))]
             {
@@ -729,6 +698,7 @@ pub(super) struct Frame<'a> {
     draws: Vec<Draw<'a>>,
 }
 impl Scene {
+    pub(super) fn owns_mixed_page(&self)->bool {self.base_span.is_some()}
     pub(super) fn batched(&self)->bool {self.batches.is_some()}
 }
 impl Frame<'_> {

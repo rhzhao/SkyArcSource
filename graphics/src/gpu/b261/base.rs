@@ -58,7 +58,7 @@ fn checked_span(mesh: &Mesh, mask: &[bool], leaves: u64) -> Result<Range<usize>,
 
 impl Scene {
     pub(super) fn load_base(&mut self, d: &w::Device, mesh: &Mesh) -> Result<(), String> {
-        let (mut data, mask, original) = super::timed(super::Phase::Base,||base_loader::load_base(&self.archive,mesh,self.memory.share,d.limits().max_buffer_size))?;
+        let (data, mask, original) = super::timed(super::Phase::Base,||base_loader::load_base(&self.archive,mesh,self.memory.share,d.limits().max_buffer_size))?;
         let leaves = data
             .clusters
             .iter()
@@ -66,17 +66,8 @@ impl Scene {
             .map(|c| u64::from(c.count))
             .sum();
         let span = checked_span(mesh, &mask, leaves)?;
-        let compute=self.compute.as_mut().ok_or("page reach requires GPU selection")?;
-        if self.window_choice.is_none() || !compute.packed || !self.memory.leaf || !self.memory.share
-            || compute.window.is_some() || compute.reach.is_some() {
-            return Err("incompatible finite page configuration".into())
-        }
-        compute.reach=Some(super::reach::Source::read(mesh,span.clone(),&mut data,original.as_deref())?);
         let page = Page::upload(d, self.compute.as_ref(), data, true, original, self.memory,0)?;
         eprintln!("[B261] base {:?} tiles {span:?}, leaf triangles {leaves}, packed vertices {} B, index capacity {} B", self.base_mode, page.vertices.size(),page.output.size());
-        if !self.compute.as_ref().and_then(|c|c.reach.as_ref()).is_some_and(|w|w.ready()) {
-            return Err("mixed window program was not certified".into());
-        }
         self.base_span = Some(span);
         self.pages[0] = Some(page);
         Ok(())
