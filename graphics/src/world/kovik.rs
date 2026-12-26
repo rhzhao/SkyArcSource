@@ -100,10 +100,16 @@ fn flush(batch: &mut Mesh, emit: &mut dyn FnMut(Mesh)) {
     if batch.indices.is_empty() {
         return;
     }
-    let mut page = std::mem::take(batch);
+    
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::next_page();
+
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("district.source",crate::gpu::mem261::v(&batch.vertices),crate::gpu::mem261::v(&batch.indices),crate::gpu::mem261::v(&batch.street_trees));
+let mut page = std::mem::take(batch);
     page.cluster(0);
     page.casters = 0..page.indices.len() as u32;
     emit(page);
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("district.returned");
+
 }
 
 fn append_city(
