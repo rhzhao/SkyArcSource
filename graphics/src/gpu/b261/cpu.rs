@@ -136,16 +136,18 @@ impl Cache {
                 groups.len() as u32 + 1
             })
         };
-        let entries: Vec<_> = clusters
-            .into_iter()
-            .map(|c| Entry {
+        // Collecting by value can retain the original 64-byte record storage
+        // even though the hot loop only needs 32 bytes per entry.
+        let mut entries = Vec::with_capacity(clusters.len());
+        for c in clusters {
+            entries.push(Entry {
                 bounds: c.bounds,
                 first: c.first * 3,
                 len: c.count * 3,
                 own: intern(c.own, c.error),
                 parent: intern(c.parent, c.parent_error),
-            })
-            .collect();
+            });
+        }
         let mut accepted = vec![false; groups.len() + 2];
         accepted[0] = true;
         Self {

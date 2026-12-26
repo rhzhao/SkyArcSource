@@ -2152,6 +2152,7 @@ impl Renderer {
         // distant glazing and trim on the first settled frame (also for picking).
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
         for (b261_id,page) in self.places.iter().enumerate() {
+            if self.b261.as_ref().is_some_and(b261::Scene::batched) && b261_frame.as_ref().is_some_and(|frame|frame.skip(b261_id)){continue}
             p.set_pipeline(&self.city[page.facade as usize].main);
             if b261_id == 0 && b261_frame.as_ref().is_some_and(|frame| frame.draw_base(
                 &mut p, page, self, |t| in_view(&main_planes, t) && near_enough(t, detail_range), &mut submitted,

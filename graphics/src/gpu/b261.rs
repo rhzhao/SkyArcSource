@@ -12,6 +12,7 @@ mod base_loader;
 mod cpu;
 mod lens;
 mod lifecycle;
+mod batches;
 mod share;
 mod capacity;
 mod gain;
@@ -479,6 +480,7 @@ impl Page {
 }
 
 pub(super) struct Scene {
+    batches:Option<batches::Builder>,
     memory:share::Memory,
     base_mode: base::Mode,
     base_span: Option<std::ops::Range<usize>>,
@@ -521,6 +523,7 @@ impl Scene {
             config,
             compute,
             memory,
+            batches:batches::Builder::read(config.gpu,b6).map_err(|e|eprintln!("[B261] original city, {e}")).ok()?,
             pages: vec![None],
             base_mode: base::Mode::read(),
             base_span: None,
@@ -657,7 +660,7 @@ impl Scene {
                     continue;
                 }
             }
-            if !page.bounds.visible(&cut) {
+            if page.capacity==0 || !page.bounds.visible(&cut) {
                 empty_pages.push(pid);
                 draws.push(Draw::Empty);
                 continue;
@@ -761,7 +764,13 @@ pub(super) struct Frame<'a> {
     base_span: Option<std::ops::Range<usize>>,
     draws: Vec<Draw<'a>>,
 }
+impl Scene {
+    pub(super) fn batched(&self)->bool {self.batches.is_some()}
+}
 impl Frame<'_> {
+    pub(super) fn skip(&self,id:usize)->bool {
+        id!=0 && matches!(self.draws.get(id),Some(Draw::Empty))
+    }
     // Called exactly once per original place, after selecting its main pipeline.
     pub(super) fn draw_page(&self,id:usize, pass: &mut w::RenderPass<'_>, submitted:&mut u64) -> bool {
         match self.draws.get(id) {

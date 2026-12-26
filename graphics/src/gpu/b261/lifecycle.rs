@@ -36,6 +36,9 @@ impl Scene {
             self.pages.push(None);
             return true;
         }
+        if self.batches.is_some(){
+            return self.add_batch(d,id,mesh).map_err(|e|eprintln!("[B261] original city, batch {id}: {e}")).is_ok()
+        }
         match Page::load(d, self.compute.as_ref(), id, mesh, self.memory) {
             Ok(page) => {
                 self.pages.push(Some(page));
@@ -101,6 +104,7 @@ impl Scene {
                 source.i = original;
                 source.index_format = w::IndexFormat::Uint32;
             }
+            if page.capacity==0 {continue}
             delta += (page.vertices.size() + page.output.size() + page.auxiliary) as i64;
             output += page.output.size();
             vertices += page.vertices.size();

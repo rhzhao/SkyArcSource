@@ -19,6 +19,10 @@ const STRIDE: usize = 28;
 // Pin both sides of the offline derivation. Bytewise source matching below
 // remains mandatory. CRC checks geometry files for accidental corruption.
 const RAW: Pin = Pin(270475028, 0xa8ac3c72);
+// Strict boundary fans and unchanged glass, emissive and structural faces.
+// The source binding and replacement span are identical to the R2 bake.
+const GUARD: Pin = Pin(213333120, 0x679c65e8);
+const GUARD_ROOT: &str = "/Volumes/SkyArcStorage/Diagnostics/Arc07-261/jobs/B2/r3/guard/adaptive";
 const PACKED: Pin = Pin(223388768, 0xbb556fce);
 
 #[derive(Copy, Clone)]
@@ -130,8 +134,8 @@ fn source(path: &Path, mesh: &Mesh) -> Check<Box<[bool]>> {
     Ok(mask.into_boxed_slice())
 }
 
-fn packed(path: &Path) -> Check<Data> {
-    let mut f = Reader::open(path, PACKED)?;
+fn packed(path: &Path, pin: Pin) -> Check<Data> {
+    let mut f = Reader::open(path, pin)?;
     let mut h = [0u32; 7];
     f.read(bytemuck::cast_slice_mut(&mut h))?;
     let (nv, ni, nc) = (h[2] as usize, h[3] as usize, h[4] as usize);
@@ -142,7 +146,7 @@ fn packed(path: &Path) -> Check<Data> {
         || !(LEAVES as usize * 3..=(128 << 20) / 4).contains(&ni)
         || ni % 3 != 0
         || !(1..=65_535).contains(&nc)
-        || 28 + nv * STRIDE + ni * 4 + nc * std::mem::size_of::<Cluster>() != PACKED.0
+        || 28 + nv * STRIDE + ni * 4 + nc * std::mem::size_of::<Cluster>() != pin.0
     {
         return Err("unrecognized base asset or over budget".into());
     }
@@ -183,7 +187,30 @@ pub(super) fn load_base(mesh: &Mesh) -> Check<(Data, Box<[bool]>)> {
     let dir =
         std::env::var_os("SKY261_B_BASE_DATA").map_or_else(|| PathBuf::from(ROOT), PathBuf::from);
     let mask = source(&dir.join("base.raw"), mesh)?;
-    let mut data = packed(&dir.join("base.packed"))?;
+    match std::env::var("SKY261_B_GUARD").as_deref() {
+        Ok("1") => {
+            if matches!(
+                std::env::var("SKY261_B6").as_deref(),
+                Ok("hold" | "1" | "snap2")
+            ) {
+                return Err("guard does not share B6 page 00 topology".into());
+            }
+            let location = std::env::var_os("SKY261_B_GUARD_DATA")
+                .map_or_else(|| PathBuf::from(GUARD_ROOT), PathBuf::from);
+            let data = packed(&location.join("base.packed"), GUARD)?;
+            super::loader::strict_spheres(&data.clusters)?;
+            // The MEND table identifies the old page-00 groups. It still
+            // applies to districts, never to these newly rebuilt groups.
+            eprintln!(
+                "[B261] page 00 protected static facades: {} clusters",
+                data.clusters.len()
+            );
+            return Ok((data, mask));
+        }
+        Ok("0" | "") | Err(std::env::VarError::NotPresent) => {}
+        _ => return Err("unknown SKY261_B_GUARD mode".into()),
+    }
+    let mut data = packed(&dir.join("base.packed"), PACKED)?;
     super::loader::apply_mend(0, &mut data.clusters)?;
     Ok((data, mask))
 }
