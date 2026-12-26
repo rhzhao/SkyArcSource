@@ -481,8 +481,6 @@ impl Pipe {
                 gpu.queue.submit(Some(cmd));
             });
             let submitted = now();
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::point("frame.submitted");
-
             // A failed submission would leave this armed for the next one.
             sample_next(None);
             Live {
@@ -660,5 +658,17 @@ mod tests {
             assert_eq!(ours, theirs, "line {}", n + 1);
         }
         assert_eq!(out.lines().count(), golden.lines().count());
+    }
+}
+
+// P2 paced261 Mac Dev diagnostic
+pub(super) fn p2_now() -> u64 {
+    now()
+}
+impl Pipe {
+    pub(super) fn p2_meta(&mut self, meta: Meta) {
+        let live = self.lane.0.back_mut().expect("P2 just submitted");
+        assert_eq!(live.shot.seq, meta.frame as u64);
+        live.shot.meta = meta;
     }
 }

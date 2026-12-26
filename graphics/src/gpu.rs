@@ -2,8 +2,6 @@
 mod benchmark;
 #[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
 mod duo259;
-#[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))]
-pub(crate) mod mem261;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
 mod city_bounds;
@@ -466,9 +464,7 @@ impl Geometry {
         Self::page(d, m, facade)
     }
     fn page(d: &w::Device, m: Mesh, facade: bool) -> Self {
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] if !m.tiles.is_empty() || !m.scenery.is_empty() { crate::gpu::mem261::vecs("geometry.input",crate::gpu::mem261::v(&m.vertices),crate::gpu::mem261::v(&m.indices),crate::gpu::mem261::v(&m.street_trees)); }
-let above_water = MirrorFlags::new(&m, facade);
+        let above_water = MirrorFlags::new(&m, facade);
         let pure35 = if !facade && !m.scenery.is_empty() {
             mixsets::classify_scenery(&m)
         } else {
@@ -481,13 +477,9 @@ let above_water = MirrorFlags::new(&m, facade);
         } else {
             array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
         };
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] if !m.tiles.is_empty() || !m.scenery.is_empty() { crate::gpu::mem261::sizes("geometry.vertex",v.size(),0,0); }
-let stems = crowns::stems(&m);
+        let stems = crowns::stems(&m);
         let small = world::stream::small_indices(&m);
         drop(m.vertices);
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] if !m.tiles.is_empty() || !m.scenery.is_empty() { crate::gpu::mem261::mark("geometry.host_v.dropped"); }
-
         let (i, index_format) = if small {
             (
                 packed_buffer(d, "local indices", w::BufferUsages::INDEX, &m.indices, |&i| i as u16),
@@ -499,9 +491,7 @@ let stems = crowns::stems(&m);
                 w::IndexFormat::Uint32,
             )
         };
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] if !m.tiles.is_empty() || !m.scenery.is_empty() { crate::gpu::mem261::sizes("geometry.buffers",v.size(),i.size(),0); }
-Self {
+        Self {
             v,
             i,
             index_format,
@@ -986,73 +976,27 @@ impl Renderer {
         let districts = atlas;
         #[cfg(not(feature = "survey143"))]
         let districts = Some(127);
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::page(0);
-
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("city.map.begin");
-let mut city = world::map_settlements(true,bake,districts);
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("city.map.ready",crate::gpu::mem261::v(&city.vertices),crate::gpu::mem261::v(&city.indices),crate::gpu::mem261::v(&city.street_trees));
-
+        let mut city = world::map_settlements(true,bake,districts);
         let mut places = Vec::new();
         #[cfg(not(feature = "survey143"))]
         if districts.is_some() {
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::page(0);
-
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("districts.begin");
-
-            world::kovik::districts(&mut city, |page| {
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::page(places.len()+1);
-
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("district.clustered",crate::gpu::mem261::v(&page.vertices),crate::gpu::mem261::v(&page.indices),crate::gpu::mem261::v(&page.street_trees));
-places.push(Geometry::district(d, page));
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("district.ready");
-});
+            world::kovik::districts(&mut city, |page| places.push(Geometry::district(d, page)));
         }
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::page(0);
-
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("districts.end",crate::gpu::mem261::v(&city.vertices),crate::gpu::mem261::v(&city.indices),crate::gpu::mem261::v(&city.street_trees));
-let lights = std::mem::take(&mut city.lights);
+        let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("trees.ready");
-
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::page(99);
-
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("terrain.begin");
-let (terrain, heights) = world::terrain_for(bake);
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("terrain.decoded",crate::gpu::mem261::v(&terrain.vertices),crate::gpu::mem261::v(&terrain.indices),crate::gpu::mem261::v(&terrain.street_trees));
-
+        let (terrain, heights) = world::terrain_for(bake);
         // Freeze both visibility data and height texture from these same posts.
         let ridge_mask = {
             let data = world::lighting::horizon::build(heights, bake);
             let side = if data.len() == 1 {1} else {world::NODES as u32};
             bytes_map(gpu, side, w::TextureFormat::Rgba8Unorm, bytemuck::cast_slice(&data))
         };
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("terrain.upload");
-let land = Geometry::upload(d, terrain);
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("terrain.ready");
-
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::clear();
-
+        let land = Geometry::upload(d, terrain);
         let vessels = city.vessels.clone();
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::page(0);
-
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("bounds.begin");
-let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::sizes("bounds.ready",(grid.records().len()*16) as u64,0,0);
-
+        let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
         let (blocks,street,avenues,base)=Self::upload_city(d,city,grid);
         places.insert(0, base);
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("base.original.ready");
-
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::clear();
-
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("city.published");
-// Both variants use the same scene text and validated grid. Night
+        // Both variants use the same scene text and validated grid. Night
         // shares twilight's renderer and needs no page variant.
         let city_pages = (!night_only).then(|| {
             d.create_shader_module(w::ShaderModuleDescriptor {
@@ -1064,9 +1008,7 @@ let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source())
             label: Some("Arc daylight"),
             source: w::ShaderSource::Wgsl(scene),
         });
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("water.begin");
-let (indices, patches) = world::water::grid();
+        let (indices, patches) = world::water::grid();
         let grid = array(d, "water rings", &indices, w::BufferUsages::INDEX);
         let height = bytes_map(
             gpu,
@@ -1170,9 +1112,7 @@ let (indices, patches) = world::water::grid();
             &[Uniforms::zeroed()],
             w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
         );
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("models.begin");
-let vehicles = Model::available(atlas.is_some())
+        let vehicles = Model::available(atlas.is_some())
             .iter()
             .map(|&model| {
                 let (jet, proxy) = match model {
@@ -1208,8 +1148,6 @@ let vehicles = Model::available(atlas.is_some())
             })
             .collect();
         drop(scene_trees);
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("trees.released");
-
         let mirror_layout =
             group_layout(d, &[tex(w::TextureSampleType::Float { filterable: true })]);
         let (mirror, mirror_depth, mirror_group) = mirrored(gpu, size, &mirror_layout);
@@ -1375,9 +1313,7 @@ let vehicles = Model::available(atlas.is_some())
                 clipped: make(vs, clipped, layout, false, 1),
             }
         };
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("pipelines.city");
-let city_pipes = |vs: &str, depth_vs: &str, layout: &[w::VertexBufferLayout]| {
+        let city_pipes = |vs: &str, depth_vs: &str, layout: &[w::VertexBufferLayout]| {
             let [plain, clipped] = if vs == "facade_vs" && !night_only {
                 pages::ENTRIES
             } else {
