@@ -490,7 +490,9 @@ impl Game {
         d.renderer.as_ref().unwrap()
             .draw(&d.gpu, &mut e, &view, &self.s, self.opt, overlay);
         if stop.requested() { return false; }
+        let recovery = d.renderer.as_ref().unwrap().b261_observe(&d.gpu.device, &mut e, false);
         d.gpu.queue.submit(Some(e.finish()));
+        recovery.submitted();
         if !self.fast {
             d.gpu.queue.on_submitted_work_done(d.limit.mark());
         }
@@ -604,7 +606,9 @@ impl Game {
             let overlay = Some(d.hud.prepare(gpu, &self.s, self.opt, (dim, 0)));
             renderer.draw(gpu, &mut e, &view, &self.s, self.opt, overlay);
             if stop.requested() { return; }
+            let recovery = renderer.b261_observe(&gpu.device, &mut e, true);
             gpu.queue.submit(Some(e.finish()));
+            recovery.submitted();
             self.gpu_stalled = !flight_limit::drain(gpu, "warmup", self.smoke);
         }
         eprintln!(
