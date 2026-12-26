@@ -4,9 +4,11 @@
 //! Mixed city pages keep original runs. Only immutable packed facades may be split.
 use super::{Mesh, Tile};
 use glam::{Mat3, Mat4, Vec2, Vec3};
+#[cfg(all(test, target_os = "macos"))]
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 enum Mode {
     Both,
     Sky,
@@ -71,6 +73,7 @@ impl Mode {
         matches!(self, Self::Sky | Self::TightSky | Self::R3Sky)
     }
 }
+#[cfg(all(test, target_os = "macos"))]
 fn parse(v: &str) -> Option<Mode> {
     Some(match v {
         "1" | "both" => Mode::Both,
@@ -94,18 +97,14 @@ fn parse(v: &str) -> Option<Mode> {
         _ => return None,
     })
 }
+#[inline(always)]
 fn mode() -> Option<Mode> {
-    static MODE: OnceLock<Option<Mode>> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        if !cfg!(all(
-            target_os = "macos",
-            feature = "dev",
-            not(any(feature = "apple-native", feature = "survey143"))
-        )) {
-            return None;
-        }
-        parse(&std::env::var("SKY261_E2").ok()?)
-    })
+    #[cfg(all(target_os = "macos", feature = "dev",
+              not(any(feature = "apple-native", feature = "survey143"))))]
+    { Some(Mode::R3) }
+    #[cfg(not(all(target_os = "macos", feature = "dev",
+              not(any(feature = "apple-native", feature = "survey143")))))]
+    { None }
 }
 
 // Geometry::page is shared with maps, aircraft and page cache restores.

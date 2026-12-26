@@ -110,6 +110,9 @@ fn flight() {
         .split(',')
         .map(|v| v.parse().unwrap())
         .collect();
+    #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+    let gpu = pollster::block_on(Gpu::open_flight(None, size));
+    #[cfg(not(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native")))))]
     let gpu = pollster::block_on(Gpu::open(None, size));
     assert_eq!(gpu.format, OUTPUT);
     let target = attachment(&gpu.device, size, gpu.format, 1, w::TextureUsages::COPY_SRC);
@@ -263,6 +266,7 @@ fn flight() {
                         id,
                         pending: 0,
                     };
+                    let mut recovery = None;
                     pipe.frame(&gpu, meta, |encoder, view| {
                         render.renderer.draw_scene(
                             &gpu,
@@ -273,7 +277,9 @@ fn flight() {
                             settings,
                             None,
                         );
+                        recovery = Some(render.b261_observe(&gpu.device, encoder, i.saturating_add(stride) >= end));
                     });
+                    if let Some(ticket) = recovery { ticket.submitted(); }
                     pipe.pending(render.renderer.map_pending());
                     log_state(&render, period_id, id, i, prep);
                     writeln!(
@@ -299,10 +305,12 @@ fn flight() {
                             settings,
                             None,
                         );
+                        let recovery = render.b261_observe(&gpu.device, &mut encoder, i.saturating_add(stride) >= end);
                         let cmd = encoder.finish();
                         encoded = start.elapsed().as_secs_f64() * 1000.;
                         gpu.queue.submit(Some(cmd));
                         submitted = start.elapsed().as_secs_f64() * 1000.;
+                        recovery.submitted();
                     });
                     for c in &commands {
                         c.wait_until_completed();
