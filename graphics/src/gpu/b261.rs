@@ -692,7 +692,7 @@ impl Scene {
                     let active = draws.iter().filter(|d| matches!(d, Draw::Page(_, _))).count();
                     if active > 0 {
                         FIRST.call_once(|| eprintln!(
-                            "[B31] encoded mode=shape slots={} draws={active} leaf={}",
+                            "[B33] encoded mode=frame slots={} draws={active} leaf={}",
                             draws.len(), cut.eye[3] > 1e29
                         ));
                     }

@@ -50,30 +50,112 @@ pub(in crate::gpu) fn owner(scene: &str, enabled: bool) -> bool {
         && (!enabled || (scene.matches(HELPER).count() == 1 && scene.contains(ENTRY)))
 }
 
-pub(in crate::gpu) fn source<'a>(
-    scene: Cow<'a,str>, enabled: bool, night: bool, overlay: bool,
-) -> Cow<'a,str> {
-    if !enabled {
-        return scene;
+// The source of truth for a Solid owner is independent of the live A3T module.
+// Normalize comments and whitespace, then compare the complete mask and owner.
+const FACT_SOLID: &str = r#"
+@group(2) @binding(1) var<storage, read> a3t_mask:array<u32>;
+struct A3tStable{
+ @invariant @builtin(position) clip:vec4f,@location(0) p:vec3f,@location(1) n:vec3f,
+ @location(2) paint:vec4f,@location(3) local:vec3f,@location(4) @interpolate(flat) part:f32, @location(5) occlusion:vec2f
+}
+fn a3t_stable(s:Surface)->A3tStable{
+    return A3tStable(s.clip,s.p,s.n,s.paint,s.local,s.part,s.occlusion);
+}
+@vertex fn a3t_owner_vs(a:Facade,@builtin(vertex_index) i:u32)->A3tStable{
+    let packed=Survey(a.p,vec4i(a.normal_material.xyz,127),a.u,a.vw,f32(a.normal_material.w));
+    var s=place(unpack_survey(packed));
+    if a.normal_material.w==37 && a.u>.103 {
+        let word=i>>5u;
+        let first=a3t_mask[0];
+        if word>=first && word-first<arrayLength(&a3t_mask)-1u {
+            if (a3t_mask[1u+word-first] & (1u << (i&31u)))!=0u {
+                s.clip=vec4f(0.,0.,-1.,1.);
+            }
+        }
     }
+    return a3t_stable(s);
+}
+"#;
+
+fn solid_contract(items: &[&str], converted: bool) -> bool {
+    let Some(mut fact) = code(FACT_SOLID) else { return false; };
+    if converted {
+        fact = fact.replacen(OWNER, HELPER, 1);
+    }
+    let Some(want) = declarations(&fact) else { return false; };
+    want.len() == 4 && want.iter().all(|d| items.iter().filter(|a| *a == d).count() == 1)
+}
+
+pub(in crate::gpu) struct SolidProof(bool);
+
+#[inline(never)]
+pub(in crate::gpu) fn candidate<'a>(
+    scene: Cow<'a, str>, night: bool, overlay: bool,
+) -> Option<(Cow<'a,str>, SolidProof)> {
     let mut out = scene.into_owned();
-    assert_eq!(out.matches(OWNER_PREFIX).count(), usize::from(overlay), "K14 unexpected A3T generation");
+    if out.matches(OWNER_PREFIX).count() != usize::from(overlay) {
+        return None;
+    }
     if overlay {
-        assert!(owner(&out, false), "K14 requires the generated Solid owner");
-        let at = out.find(OWNER).expect("K14 generated owner");
+        if !owner(&out, false) { return None; }
+        let active = code(&out)?;
+        let items = declarations(&active)?;
+        if !solid_contract(&items, false) ||
+            active.matches("fn a3t_owner_vs(").count() != 1 {
+            return None;
+        }
+        let at = out.find(OWNER)?;
         out.replace_range(at..at + OWNER.len(), HELPER);
     }
     out.push_str(COMMON);
-    if overlay {
-        out.push_str(ENTRY);
-        assert!(owner(&out, true), "K14 unmatched Solid owner");
-    }
+    if overlay { out.push_str(ENTRY); }
     if night {
         out.push_str(NIGHT);
         out.push_str(FRAGMENTS);
     }
-    Cow::Owned(out)
+    Some((Cow::Owned(out), SolidProof(overlay)))
 }
+
+// Evaluate on the actual Arc daylight module after D1 preparation.
+#[inline(never)]
+pub(in crate::gpu) fn owner_after_d1(scene: &str, proof: &SolidProof) -> bool {
+    let Some(active) = code(scene) else { return false; };
+    let Some(items) = declarations(&active) else { return false; };
+    let expected = usize::from(proof.0);
+    if ["fn a3t_owner_vs(", "fn k14_owner(", "struct K14Owner",
+        "struct A3tStable", "fn a3t_stable(", "a3t_mask:array<"]
+        .into_iter().any(|s| active.matches(s).count() != expected) {
+        return false;
+    }
+    if !proof.0 { return true; }
+    let Some(entry) = code(ENTRY) else { return false; };
+    let Some(decls) = declarations(&entry) else { return false; };
+    owner(scene, true) && solid_contract(&items, true) && decls.len() == 2 &&
+        decls.iter().copied()
+            .all(|item| items.iter().filter(|x| **x == item).count() == 1)
+}
+
+// The parent's specialized pages::source applies one unique replacement.
+// Do not call that infallible parent API unless its prerequisite holds.
+const PAGES_HEAD: &str = r#"fn landscape(s:Surface)->vec4f{
+ let p=select(s.local,s.local+(g.eye.xyz+g.origin.xyz),s.part==3.5);
+ var n=district_normal(s.n,s.local,s.part==3.5);"#;
+pub(in crate::gpu) fn can_specialize(text: &str) -> bool {
+    text.matches(PAGES_HEAD).count() == 1
+}
+
+#[inline(never)]
+pub(in crate::gpu) fn baseline(text: &str, night: bool) -> bool {
+    if !night && !can_specialize(text) { return false; }
+    let Some(active) = code(text) else { return false; };
+    let Some(items) = declarations(&active) else { return false; };
+    let Some(normal) = code(FACT_PLAIN) else { return false; };
+    let Some(expect) = declarations(&normal) else { return false; };
+    expect.len() == 3 && expect.iter().all(|d| items.iter().filter(|a| *a == d).count() == 1)
+        && ["a3t_owner_vs(", "fn k14_", "struct K14"].into_iter().all(|s| !active.contains(s))
+}
+
+#[inline(never)]
 pub(in crate::gpu) fn pages(mut source: String, enabled: bool) -> String {
     if enabled {
         source.push_str(DAY);
@@ -120,6 +202,11 @@ pub(super) fn verify_shared_indices(
             return Err("K14 invalid shared corner");
         }
         let at = id as usize * 24;
+        // B2 private glass normals reserve -128 in signed x or z.
+        // Neither may be addressed by an original triangle, even at equal xyz.
+        if bytes[at + 12] == 0x80 || bytes[at + 14] == 0x80 {
+            return Err("K14 private normal in original stream");
+        }
         if &bytes[at..at+12] != bytemuck::bytes_of(xyz) {
             return Err("K14 shared geometry changed");
         }
@@ -142,6 +229,7 @@ fn code(source: &str) -> Option<String> {
                 depth += 1;
                 raw.push(' ');
             }
+            ('*', Some('/')) if depth == 0 => return None,
             ('*', Some('/')) if depth != 0 => {
                 chars.next();
                 depth -= 1;
@@ -236,6 +324,7 @@ fn declarations(s: &str) -> Option<Vec<&str>> {
 // None = vertex module in day or dusk. Some(false) = City pages.
 // Some(true) = complete sunset or night module. Actual entry names, full
 // active declarations and clip expressions must match before shader creation.
+#[inline(never)]
 pub(in crate::gpu) fn mirror_contract(shader: &str, fragments: Option<bool>) -> bool {
     let Some(active) = code(shader) else { return false };
     let Some(items) = declarations(&active) else { return false };
