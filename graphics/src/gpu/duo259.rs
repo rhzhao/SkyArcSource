@@ -114,7 +114,9 @@ fn flight() {
         .collect();
     
     #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("gpu.open");
-let gpu = pollster::block_on(Gpu::open(None, size));
+#[cfg(all(test, feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+    let _upload261_flight = super::upload261::flight();
+    let gpu = pollster::block_on(Gpu::open(None, size));
     #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] let _mem261_binding = crate::gpu::mem261::attach(&gpu.device);
 
     assert_eq!(gpu.format, OUTPUT);
@@ -179,7 +181,11 @@ let gpu = pollster::block_on(Gpu::open(None, size));
             eprintln!("diagnostic samples={samples} visibility={vis}");
             
     #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] let _mem261_scene = crate::gpu::mem261::scene(period_id,id);
-let render = FlightRenderer::new(&gpu, size, samples, period, false);
+#[cfg(all(test, feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+            let upload261_build = super::upload261::begin(&gpu.device);
+            let render = FlightRenderer::new(&gpu, size, samples, period, false);
+            #[cfg(all(test, feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+            super::upload261::finish(upload261_build,render.renderer.b261.is_some());
     #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("scene.ready");
 
             eprintln!("Arc07 Dev {} period={} build_s={:.4} size={:?} RT=Dev balanced", crate::dev_build_label(),period_id,started.elapsed().as_secs_f64(),size);

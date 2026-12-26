@@ -2,6 +2,8 @@
 mod benchmark;
 #[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
 mod duo259;
+#[cfg(all(test, feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+mod upload261;
 #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))]
 pub(crate) mod mem261;
 #[cfg(all(test, target_os = "macos"))]
@@ -237,7 +239,11 @@ impl Gpu {
         let name = format!("{} / {:?}", info.name, info.backend);
         eprintln!("SkyArc {}    {name}", env!("CARGO_PKG_VERSION"));
         let (device, queue) = adapter
-            .request_device(&w::DeviceDescriptor::default(), None)
+            .request_device(&w::DeviceDescriptor {
+                #[cfg(all(test, feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+                required_features: upload261::features(&adapter, &info),
+                ..w::DeviceDescriptor::default()
+            }, None)
             .await
             .unwrap();
         let config = surface.as_ref().map(|surface| {
@@ -298,6 +304,8 @@ fn view(t: &w::Texture) -> w::TextureView {
     t.create_view(&Default::default())
 }
 fn array<T: Pod>(d: &w::Device, label: &str, data: &[T], usage: w::BufferUsages) -> w::Buffer {
+    #[cfg(all(test, feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+    let usage = upload261::usage(d, label, std::mem::size_of_val(data) as u64, usage);
     d.create_buffer_init(&w::util::BufferInitDescriptor {
         label: Some(label),
         contents: bytemuck::cast_slice(data),
@@ -337,6 +345,8 @@ fn packed_buffer<S, T: Pod>(
 ) -> w::Buffer {
     let bytes = (src.len() * std::mem::size_of::<T>()) as u64;
     let size = bytes.next_multiple_of(w::COPY_BUFFER_ALIGNMENT);
+    #[cfg(all(test, feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+    let usage = upload261::usage(d, label, size, usage);
     let buffer = d.create_buffer(&w::BufferDescriptor {
         size,
         label: Some(label),
