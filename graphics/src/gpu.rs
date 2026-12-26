@@ -7,8 +7,6 @@ mod cloud_bench;
 mod b261;
 mod a3t;
 mod city_bounds;
-#[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-mod f1_dusk;
 mod crowns;
 mod d1_trees;
 mod flight_rays;
@@ -1137,13 +1135,6 @@ impl Renderer {
         // shares twilight's renderer and needs no page variant.
         a3t::Plan::settle(&mut a3t,b261.as_ref().is_some_and(b261::Scene::a3t_owns_districts));
         let (a3t,scene)=a3t::Plan::shader(a3t,scene,&d.limits(),b261.as_ref().and_then(|b|b.a3t.as_ref()));
-        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-        let scene = if atlas.is_none() && !_drone && matches!(samples, 1 | 4)
-            && matches!(twilight_policy, TwilightPolicy::DevFlight(TimeOfDay::Dusk))
-            && !sky_world::plan::studio_attached()
-        {
-            f1_dusk::source(scene)
-        } else { scene };
         let mut e2_pages_ok = true;
         let city_pages = (!night_only).then(|| {
             d.create_shader_module(w::ShaderModuleDescriptor {
