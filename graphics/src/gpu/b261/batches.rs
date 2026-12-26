@@ -232,13 +232,6 @@ impl Scene {
             }
             a1r18_split(id, &mut data, remap.as_deref().ok_or("A1/r18 missing original")?)?;
         }
-        #[cfg(all(test, target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
-        if matches!(id, 5 | 6) {
-            if !packed_leaf || self.k14.is_none() {
-                return Err("A3/r17 requires shared K19 Pack".into());
-            }
-            a3r17_raise(id, &mut data)?;
-        }
         let bounds=data.checked_upload(&l,true,packed_leaf,FACADE_STRIDE)?;
         loader::strict_spheres(&data.clusters)?;
         capacity::capacity(&data.clusters)?;
@@ -726,68 +719,5 @@ fn a1r18_split(id: usize, data: &mut Data, original: &[u32]) -> Result<(), Strin
         "[A1R18] page={id} src={src} kept={dst} roots={pinned} clusters={} leaves={} verified=true",
         r[5], r[4]
     ));
-    Ok(())
-}
-
-// A3/R17. Only on validated and still private R55 Pack pages. The A1
-// complete action has already split p06. No cluster, corner or key merge.
-#[cfg(all(test, target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
-fn a3r17_raise(id: usize, d: &mut Data) -> Result<(), String> {
-    const BANK: &[u8; 23736] = include_bytes!("left17.bin");
-    fn revision(data: &[u8]) -> u32 {
-        let mut c = flate2::Crc::new();
-        c.update(data);
-        c.sum()
-    }
-    if !(5..=6).contains(&id) || &BANK[..8] != b"ARCLFT17" || revision(BANK) != 0xc8e974d2 {
-        return Err("A3/r17 unknown policy".into());
-    }
-    let word = |at: usize| u32::from_le_bytes(BANK[at..at+4].try_into().unwrap());
-    let row = 8 + (id-5)*32;
-    let count = word(row+4) as usize;
-    let keys = word(row+8) as usize;
-    let slots = word(row+12) as usize;
-    let before = word(row+16);
-    let after = word(row+20);
-    let offset = word(row+28) as usize;
-    let end = if id == 6 { BANK.len() } else { word(row+60) as usize };
-    if word(row) as usize != id || count != d.clusters.len() || !(1..256).contains(&keys)
-        || word(row+24) < keys as u32 || offset < 72 || offset % 4 != 0
-        || end > BANK.len() || offset+24*keys+4*slots != end || slots < keys
-        || revision(bytemuck::cast_slice(&d.clusters)) != before
-    {
-        return Err("A3/r17 wrong post-assembly stream".into());
-    }
-    let mut covered = [false; 256];
-    let mut last = None;
-    for i in 0..slots {
-        let code = word(offset+24*keys+4*i);
-        let address = (code & 65535) as usize;
-        let ordinal = (code >> 16) as usize;
-        if ordinal >= keys || address/2 >= count || last.is_some_and(|v| address <= v) {
-            return Err("A3/r17 invalid or repeated slot".into());
-        }
-        last = Some(address);
-        covered[ordinal] = true;
-        let c = &mut d.clusters[address/2];
-        let (sphere, value) = if address & 1 == 0 {
-            (c.own, &mut c.error)
-        } else {
-            (c.parent, &mut c.parent_error)
-        };
-        let start = offset + 24*ordinal;
-        let next = f32::from_bits(word(start+20));
-        if sphere.iter().enumerate().any(|(j,f)| f.to_bits() != word(start+4*j))
-            || (*value).to_bits() != word(start+16) || !(*value > 0. && next > *value && next <= 1.0e8)
-        {
-            return Err("A3/r17 unexpected shared key".into());
-        }
-        *value = next;
-    }
-    if !covered[..keys].iter().all(|&yes| yes) || revision(bytemuck::cast_slice(&d.clusters)) != after {
-        return Err("A3/r17 invalid completed page".into());
-    }
-    // The existing strict sphere, capacity and publication checks follow.
-    eprintln!("[A3/R17] mode=rift page={id} clusters={count} keys={keys} slots={slots} before={before:08x} after={after:08x} verified=true");
     Ok(())
 }
