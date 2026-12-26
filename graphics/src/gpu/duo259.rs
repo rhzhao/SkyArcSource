@@ -13,7 +13,6 @@ use w::hal::metal::flight_time;
 
 mod envelope259;
 mod pipe259;
-mod d1_replay;
 thread_local! { static CAMERA:Cell<Option<(Vec3,Mat4)>>=const{Cell::new(None)}; }
 pub(super) fn override_camera() -> Option<(Vec3, Mat4)> {
     CAMERA.with(|slot| slot.get())
@@ -60,23 +59,12 @@ fn flight() {
     let route = arg("S259_ROUTE", "fixed");
     let fixed = route == "fixed";
     let nora_mode = route == "nora";
-    let d1_leg = match route.as_str() {
-        "tree06" => Some(5usize),
-        "tree07" => Some(6usize),
-        "tree08" => Some(7usize),
-        _ => None,
-    };
-    assert!(fixed || nora_mode || route == "tour" || d1_leg.is_some());
+    assert!(fixed || nora_mode || route == "tour");
     let capture = num("S259_CAPTURE", 0) > 0;
     let inflight = pipe259::depth(capture);
     let size = [num("ARC_WIDTH",1536) as u32,num("ARC_HEIGHT",1081) as u32];
     assert!(size[0] % 64 == 0 && size[1] > 0);
-    let aspect = if d1_leg.is_some() {
-        assert_eq!(size, [1536, 1081], "old tree shot input size");
-        2853f32 / 2007.
-    } else {
-        size[0] as f32 / size[1] as f32
-    };
+    let aspect = size[0] as f32 / size[1] as f32;
     let mut rows = BufWriter::new(fs::File::create(out.join("frames.csv")).unwrap());
     let mut loads = BufWriter::new(fs::File::create(out.join("stream.csv")).unwrap());
     writeln!(rows,"frame,t,leg,period,encode_ms,total_ms,gpu_ms,eye_x,eye_y,eye_z,submit_ms,pending,commands,source_id{}",if inflight.is_some(){pipe259::COLUMNS}else{""}).unwrap();
@@ -140,9 +128,7 @@ fn flight() {
             a..=b
         })
         .collect();
-    let limit = if let Some(k) = d1_leg {
-        ((d1_replay::LEGS[k].seconds + 2.) * 45.) as usize
-    } else if nora_mode { 690 } else { 3451 };
+    let limit = if nora_mode { 690 } else { 3451 };
     assert!(skip < limit && (!fixed || skip == 0));
     let steps = num(
         "S259_N",
@@ -204,28 +190,16 @@ fn flight() {
                 None
             };
             let mut primed = false;
-            let photos: &[usize] = if d1_leg.is_some() {
-                &[] // The caller chooses explicit frame numbers for this route.
-            } else if nora_mode {
+            let photos: &[usize] = if nora_mode {
                 &nora::PHOTOS
             } else {
                 &tour258::PHOTOS
             };
-            let lead = if fixed { warm } else if d1_leg.is_some() { 90 } else { 60 };
+            let lead = if fixed { warm } else { 60 };
             let end = if fixed { warm + steps } else { skip + steps };
             for i in (skip..end).step_by(stride) {
-                let t = (i as f32 - lead as f32) / if d1_leg.is_some() { 45. } else { 30. };
-                let (sample, cam, leg) = if let Some(k) = d1_leg {
-                    d1_replay::fly(&mut s, k, t);
-                    let pose = d1_replay::at(k, t);
-                    let p = s.sample();
-                    let tick = ((t + 2.) * 120.).round();
-                    let expected = d1_replay::at(k, tick / 120. - 2.);
-                    if i > 1 {
-                        assert!((p.p - expected.p).length() < 0.01, "historic tree pose drift at {i}");
-                    }
-                    (p, pose.camera(aspect), d1_replay::number(period_id, k))
-                } else if let Some((p, c)) = fix {
+                let t = (i as f32 - lead as f32) / 30.;
+                let (sample, cam, leg) = if let Some((p, c)) = fix {
                     (
                         p,
                         c,
@@ -245,8 +219,7 @@ fn flight() {
                 };
                 assert!(s.live && s.rays && !sample.arc49);
                 assert_eq!(s.visibility as usize, vis);
-                super::d1_probe::mark(period_id, i);
-                CAMERA.with(|slot| slot.set(if fixed || nora_mode || d1_leg.is_some() { Some(cam) } else { None }));
+                CAMERA.with(|slot| slot.set(if fixed || nora_mode { Some(cam) } else { None }));
                 let live_cam = CAMERA.with(|slot| slot.get()).unwrap_or_else(||Renderer::camera_frame(&sample,settings,aspect));
                 let delta = live_cam.1.to_cols_array().into_iter().zip(cam.1.to_cols_array()).map(|(a,b)|(a-b).abs()).fold(0f32,f32::max);
                 assert!((cam.0-live_cam.0).length() < 0.001 && delta < 0.001,"camera mismatch frame={i} diff={delta}");
@@ -407,9 +380,6 @@ fn flight() {
             rows.flush().unwrap();
             loads.flush().unwrap();
             eprintln!("end {route} {period:?} {id} {}", render.stats());
-            #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
-            render.renderer.d1_proof.finish(render.renderer.d1_trees.as_ref().map(|c| c.r9_state()),
-                &route, period_id, id, samples, render.renderer.street);
 
         }
     }

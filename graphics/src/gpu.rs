@@ -2,16 +2,13 @@
 mod benchmark;
 #[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
 mod duo259;
-#[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
-mod d1_probe;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
 mod city_bounds;
 mod crowns;
-mod d1_trees;
-#[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
-mod d1_proof;
 mod flight_rays;
+#[cfg(not(feature = "survey143"))]
+mod a6r7;
 mod mixsets;
 mod pages;
 mod stream;
@@ -448,8 +445,6 @@ struct Geometry {
     pure35: Box<[bool]>,
     above_water: MirrorFlags,
     stems: crowns::Stems,
-    #[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
-    d1_sites: Option<Box<[d1_probe::Stem]>>,
     v: w::Buffer,
     i: w::Buffer,
     index_format: w::IndexFormat,
@@ -485,8 +480,6 @@ impl Geometry {
             array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
         };
         let stems = crowns::stems(&m);
-        #[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
-        let d1_sites = d1_probe::sites(&m);
         let small = world::stream::small_indices(&m);
         drop(m.vertices);
         let (i, index_format) = if small {
@@ -508,8 +501,6 @@ impl Geometry {
             facade,
             pure35,
             stems,
-            #[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
-            d1_sites,
             len: m.indices.len() as u32,
             cut: m.cut,
             glass_start: m.glass_start,
@@ -642,8 +633,6 @@ pub struct Renderer {
     depth: w::TextureView,
     street: u32,
     avenues: Option<w::Buffer>,
-    #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
-    d1_avenues: Option<Box<[d1_probe::Stem]>>,
     #[cfg(test)]
     test_map_raster: bool,
     crown_cache: crowns::Cache,
@@ -669,6 +658,9 @@ pub struct Renderer {
     mist_pipe: w::RenderPipeline,
     land: Geometry,
     places: Vec<Geometry>,
+    // SKY261_A6R7: far layer of the finite facade ranges, off by default.
+    #[cfg(not(feature = "survey143"))]
+    a6r7: Option<a6r7::Layer>,
     terrain: std::cell::RefCell<stream::Stream>,
     vehicles: Vec<Vehicle>,
     canopy: w::RenderPipeline,
@@ -693,9 +685,6 @@ pub struct Renderer {
     ridge_pipe: w::RenderPipeline,
     mirror_ridge: MirrorPipelines,
     trees: w::RenderPipeline,
-    d1_trees: Option<d1_trees::Experiment>,
-    #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
-    d1_proof: d1_proof::Proof,
     sea_pipe: w::RenderPipeline,
     shade_pipe: w::RenderPipeline,
     plume_pipe: w::RenderPipeline,
@@ -1009,11 +998,19 @@ impl Renderer {
         };
         let land = Geometry::upload(d, terrain);
         let vessels = city.vessels.clone();
+        #[cfg(not(feature = "survey143"))]
+        let a6r7 = if atlas.is_none() { a6r7::Layer::new(d, &city) } else { None };
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
-        #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
-        let d1_avenues = d1_probe::avenues(&city.street_trees);
         let (blocks,street,avenues,base)=Self::upload_city(d,city,grid);
         places.insert(0, base);
+        #[cfg(not(feature = "survey143"))]
+        let a6r7 = a6r7.and_then(|a| a.fits(&places[0]));
+        #[cfg(not(feature = "survey143"))]
+        let scene = if a6r7.as_ref().is_some_and(|a| a.soft()) {
+            std::borrow::Cow::Owned(scene.into_owned() + &world::a6r7_mesh::shader(samples))
+        } else {
+            scene
+        };
         // Both variants use the same scene text and validated grid. Night
         // shares twilight's renderer and needs no page variant.
         let city_pages = (!night_only).then(|| {
@@ -1022,8 +1019,6 @@ impl Renderer {
                 source: w::ShaderSource::Wgsl(pages::source(&scene).into()),
             })
         });
-        let mut scene = scene;
-        let d1_prepared = d1_trees::prepare(&mut scene, samples, atlas.is_none(), twilight_policy);
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Arc daylight"),
             source: w::ShaderSource::Wgsl(scene),
@@ -1288,7 +1283,7 @@ impl Renderer {
                     },
                     fragment: (!fs.is_empty()).then_some(w::FragmentState {
                         module: match &city_pages {
-                            Some(module) if pages::ENTRIES.contains(&fs) => module,
+                            Some(module) if pages::ENTRIES.contains(&fs) || world::a6r7_mesh::PAGE_ENTRIES.contains(&fs) => module,
                             _ => &shader,
                         },
                         entry_point: Some(fs),
@@ -1389,6 +1384,10 @@ impl Renderer {
                     sea,
                 )
             });
+        #[cfg(not(feature = "survey143"))]
+        if let Some(a) = a6r7.as_ref().filter(|a| a.soft()) {
+            a.set_blend(a.entries(city_pages.is_some()).map(|fs| pipe("settlement_vs", fs, &survey, false)));
+        }
         let canopy = pipe("air_vs", "canopy_fs", &packed, true);
         let rotor = atlas.is_none().then(|| pipe("air_vs", "rotor_fs", &packed, true));
         let glass_pipe = pipe("glass_vs", "glass_fs", &[], true);
@@ -1427,8 +1426,6 @@ impl Renderer {
             crowns,
             street,
             avenues,
-            #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
-            d1_avenues,
             #[cfg(test)]
             test_map_raster: false,
             crown_cache: Default::default(),
@@ -1449,6 +1446,8 @@ impl Renderer {
             mist_pipe: pipe("sky_vs", "mist_fs", &[], true),
             land,
             places,
+            #[cfg(not(feature = "survey143"))]
+            a6r7,
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
             vehicles,
             canopy,
@@ -1467,18 +1466,6 @@ impl Renderer {
             ridge_pipe,
             mirror_ridge,
             trees: pipe("grove_vs", "tree_fs", &stems, false),
-            #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
-            d1_proof: d1_proof::Proof::new(
-                match std::env::var("SKY261_D").unwrap_or_default().trim() {
-                    "tree-light" => "Light",
-                    "tree-index" => "Index",
-                    "" if std::env::var("SKY261_D_AUDIT").is_ok_and(|v| v.trim() == "1") => "Audit",
-                    "" | "0" => "Base",
-                    s if s.eq_ignore_ascii_case("base") || s.eq_ignore_ascii_case("off") => "Base",
-                    _ => "Invalid",
-                }, d1_prepared.is_some(),
-                atlas.is_none() && matches!(twilight_policy, TwilightPolicy::DevFlight(_))),
-            d1_trees: d1_prepared.map(|plan| plan.build(d, || pipe("grove_vs", "d1_ambient", &stems, false))),
             sea_pipe,
             shade_pipe,
             district,
@@ -2077,6 +2064,13 @@ impl Renderer {
                     |t| in_view(&reflection_planes, t) && near_enough(t, 0.18),
                 );
             }
+            #[cfg(not(feature = "survey143"))]
+            if let Some(a) = self.a6r7.as_ref().filter(|_| !map && !quad && !model.arc49() && !settings.economy && settings.tracked.is_none()/*A6R7-E2*/) {
+                a.mirror(
+                    &mut r, &self.places[0], &self.city[0].mirror, self.city_pure35.as_ref().map(|c| &c.mirror),
+                    |t| in_view(&reflection_planes, t), |t| near_enough(t, world::a6r7_mesh::MIRROR),
+                );
+            }
             self.land.bind(&mut r);
             for (tiles, flags) in [
                 (&self.land.scenery, &self.land.above_water.scenery),
@@ -2141,6 +2135,14 @@ impl Renderer {
         // The simulator counts actual indexed submissions, excluding effects,
         // aircraft, billboards, shadow and mirror work.
         let mut submitted = 0u64;
+        #[cfg(not(feature = "survey143"))]
+        let a6r7 = self.a6r7.as_ref().filter(|_| !map && !quad && !model.arc49() && !settings.economy && settings.tracked.is_none());
+        #[cfg(not(feature = "survey143"))]
+        let a6r7_near = near_enough;
+        #[cfg(not(feature = "survey143"))]
+        let near_enough = |t: &Tile, ratio: f32| {
+            a6r7_near(t, ratio) && !a6r7.is_some_and(|a| a.blends(&self.places[0], t, (t.center - s.p - eye).length()))
+        };
         // Retain every shell, road and nearby detail during navigation. Restore
         // distant glazing and trim on the first settled frame (also for picking).
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
@@ -2180,6 +2182,16 @@ impl Renderer {
                     },
                 );
             }
+        }
+
+        #[cfg(not(feature = "survey143"))]
+        if let Some(a) = a6r7 {
+            let whole = &self.city[0].main;
+            submitted += a.main(
+                &mut p, &self.places[0], whole, self.city_pure35.as_ref().map_or(whole, |c| &c.main),
+                |t| in_view(&main_planes, t), |t| a6r7_near(t, detail_range),
+                |t| (t.center - s.p - eye).length(),
+            );
         }
 
         if let Some(traffic) = &self.traffic {
@@ -2240,58 +2252,27 @@ impl Renderer {
         let _ = submitted;
         // Keep cutout foliage separate from opaque terrain so the GPU can
         // reject covered fragments before they sample shadows or clouds.
-        #[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
-        if matches!(model, Model::Jet { arc49: false }) && quality != SceneQuality::Economy && !map {
-            #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
-            d1_probe::report(&near[..active_count], s.p, eye, vp, s.time, u.climate[0],
-                self.d1_avenues.as_deref(), self.street, self.avenues.as_ref().map(|b| b.size()));
+        p.set_pipeline(&self.trees);
+        if let Some(avenues) = &self.avenues {
+            p.set_vertex_buffer(0, avenues.slice(..));
+            p.draw(0..24, 0..self.street);
         }
-        let d1_drawn = self.d1_trees.as_ref().is_some_and(|experiment| {
-            if !matches!(model, Model::Jet { arc49: false }) || quality == SceneQuality::Economy || map {
-                return false;
-            }
-            #[cfg(all(test, target_os = "macos"))]
-            if experiment.audit() {
-                let missing: Vec<_> = self.land.tiles.iter()
-                    .filter(|t| visible(t) && fine(t) && !terrain.active.contains_key(&t.id))
-                    .map(|t| t.id).collect();
-                eprintln!("D1 stream t={:.6} resident={} fine_visible={} no_active={missing:?}",
-                    s.time, terrain.active.len(), active_count);
-            }
-            let drawn = experiment.draw(&mut p, &self.trees, self.street, self.avenues.as_ref(),
-                &near[..active_count], s.p, eye, s.time, u.sun[3], u.canopy_origin[3]);
-            #[cfg(all(test, target_os = "macos"))]
-            if !drawn && experiment.audit() && !experiment.observe_only() {
-                eprintln!("D1 fallback t={:.6} period or instance mismatch, using regular draw", s.time);
-            }
-            drawn
-        });
-        if !d1_drawn {
-            #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
-            self.d1_proof.regular(matches!(model, Model::Jet { arc49: false })
-                && quality != SceneQuality::Economy && !map);
-            p.set_pipeline(&self.trees);
-            if let Some(avenues) = &self.avenues {
-                p.set_vertex_buffer(0, avenues.slice(..));
-                p.draw(0..24, 0..self.street);
-            }
-            for (tile, m) in near[..active_count].iter().flatten() {
-                let stride = std::mem::size_of::<Vertex>() as u64;
-                let start = u64::from(m.glass_start) * stride;
-                if m.v.size() > start {
-                    let count = ((m.v.size() - start) / stride) as u32;
-                    let (vertices, instances) = world::grove::ranges(
-                        count,
-                        m.casters.clone(),
-                        tile.center - s.p - eye,
-                        tile.radius,
-                    );
-                    if instances.is_empty() {
-                        continue;
-                    }
-                    p.set_vertex_buffer(0, m.v.slice(start..));
-                    p.draw(vertices, instances);
+        for (tile, m) in near[..active_count].iter().flatten() {
+            let stride = std::mem::size_of::<Vertex>() as u64;
+            let start = u64::from(m.glass_start) * stride;
+            if m.v.size() > start {
+                let count = ((m.v.size() - start) / stride) as u32;
+                let (vertices, instances) = world::grove::ranges(
+                    count,
+                    m.casters.clone(),
+                    tile.center - s.p - eye,
+                    tile.radius,
+                );
+                if instances.is_empty() {
+                    continue;
                 }
+                p.set_vertex_buffer(0, m.v.slice(start..));
+                p.draw(vertices, instances);
             }
         }
         p.set_pipeline(&self.sky_pipe);
