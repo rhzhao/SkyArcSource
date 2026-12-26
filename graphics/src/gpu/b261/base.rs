@@ -76,16 +76,8 @@ impl Scene {
             .map(|c| u64::from(c.count))
             .sum();
         let span = checked_span(mesh, &mask, leaves)?;
-        if let Some(choice)=self.window_choice {
-            let compute=self.compute.as_mut().ok_or("mixed window guard requires GPU selection")?;
-            if !compute.packed || !self.memory.leaf || !self.memory.share {return Err("incompatible window guard configuration".into());}
-            compute.window=Some(super::window_guard::Source::read(mesh,span.clone(),choice,&data,original.as_deref())?);
-        }
         let page = Page::upload(d, self.compute.as_ref(), data, true, original, self.memory,0)?;
         eprintln!("[B261] base {:?} tiles {span:?}, leaf triangles {leaves}, packed vertices {} B, index capacity {} B", self.base_mode, page.vertices.size(),page.output.size());
-        if self.window_choice.is_some() && !self.compute.as_ref().and_then(|c|c.window.as_ref()).is_some_and(|w|w.ready()) {
-            return Err("mixed window program was not certified".into());
-        }
         self.base_span = Some(span);
         self.pages[0] = Some(page);
         Ok(())

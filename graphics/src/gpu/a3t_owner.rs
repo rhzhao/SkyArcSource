@@ -5,130 +5,85 @@ use std::collections::HashSet;
 
 const STRIDE: usize = std::mem::size_of::<FacadeVertex>();
 
-type Law = [u32; 5];
-type RuleSpan = (u32, u32, [f32; 4], f32, [f32; 4], f32);
-fn law(s: [f32; 4], e: f32) -> Law {
-    [s[0], s[1], s[2], s[3], e].map(f32::to_bits)
-}
+type Law=[u32;5];
+type RuleSpan=(u32,u32,[f32;4],f32,[f32;4],f32);
+fn law(s:[f32;4],e:f32)->Law{[s[0],s[1],s[2],s[3],e].map(f32::to_bits)}
 // Walk the current, validated B partition from leaves to roots. R7 never
 // approximates a cut at the CPU and does not use frame results for provenance.
 // The key includes the complete post-MEND and post-facade transition rule.
-fn ancestry(spans: &[RuleSpan], indices: &[u32], flags: &[u8]) -> Option<Vec<u8>> {
+fn ancestry(spans:&[RuleSpan],indices:&[u32],flags:&[u8])->Option<Vec<u8>> {
     use std::collections::HashMap;
-    let mut order = (0..spans.len()).collect::<Vec<_>>();
-    order.sort_unstable_by_key(|&i| spans[i].3.to_bits());
-    let mut parents = HashMap::<Law, u8>::new();
-    let mut claims = vec![0; spans.len()];
-    for i in order {
-        let (first, n, own, error, up, parent) = spans[i];
-        let root = parent == 1e30 || parent == f32::INFINITY;
-        if !(0.0..=1e8).contains(&error)
-            || !(parent > error)
-            || (!root && parent > 1e8)
-            || own[3] < 0.
-            || up[3] < 0.
-            || !own.into_iter().chain(up).all(|v| v.abs() <= 1e8)
-        {
-            return None;
-        }
-        let mut tag = if error == 0. {
-            0
-        } else {
-            let v = parents.get_mut(&law(own, error))?;
-            *v |= 4;
-            *v & 3
+    let mut order=(0..spans.len()).collect::<Vec<_>>();
+    order.sort_unstable_by_key(|&i|spans[i].3.to_bits());
+    let mut parents=HashMap::<Law,u8>::new();
+    let mut claims=vec![0;spans.len()];
+    for i in order{
+        let (first,n,own,error,up,parent)=spans[i];
+        let root=parent==1e30||parent==f32::INFINITY;
+        if !(0.0..=1e8).contains(&error) || !(parent>error) || (!root&&parent>1e8)
+            || own[3]<0. || up[3]<0. || !own.into_iter().chain(up).all(|v|v.abs()<=1e8) {return None;}
+        let mut tag=if error==0. {0} else {
+            let v=parents.get_mut(&law(own,error))?;
+            *v|=4;
+            *v&3
         };
-        if error == 0. {
-            for &j in indices.get(first as usize * 3..first.checked_add(n)? as usize * 3)? {
-                let code = *flags.get(j as usize)?;
-                if code & WARM != 0 {
-                    tag |= if code & SOURCE != 0 { 1 } else { 2 };
-                }
+        if error==0. {
+            for &j in indices.get(first as usize*3..first.checked_add(n)? as usize*3)? {
+                let code=*flags.get(j as usize)?;
+                if code & WARM!=0 { tag|=if code&SOURCE!=0{1}else{2}; }
             }
         }
-        claims[i] = tag;
-        if !root {
-            *parents.entry(law(up, parent)).or_default() |= tag;
-        }
+        claims[i]=tag;
+        if !root { *parents.entry(law(up,parent)).or_default() |= tag; }
     }
-    if parents.values().any(|tag| tag & 4 == 0) {
-        return None;
-    }
+    if parents.values().any(|tag|tag&4==0){return None;}
     Some(claims)
 }
-const WARM: u8 = 1;
-const SOURCE: u8 = 2;
-const CLAIM: u8 = 4;
-const KEEP: u8 = 8;
-const FOREIGN: u8 = 16;
+const WARM:u8=1;
+const SOURCE:u8=2;
+const CLAIM:u8=4;
+const KEEP:u8=8;
+const FOREIGN:u8=16;
 
 // A shared vertex is one draw owner. Extend an unanchored selection to a
 // connected synthetic component only if no authored other pane reaches it.
-fn components(spans: &[RuleSpan], indices: &[u32], flags: &mut [u8], masks: &[u8]) -> Option<()> {
-    const INCLUDED: u8 = 32;
-    let mut edges = Vec::new();
-    for (&(first, n, _, error, _, _), &kind) in spans.iter().zip(masks) {
-        for ids in indices
-            .get(first as usize * 3..first.checked_add(n)? as usize * 3)?
-            .chunks_exact(3)
-        {
-            let [i, j, k] = [ids[0] as usize, ids[1] as usize, ids[2] as usize];
-            let (x, y, z) = (*flags.get(i)?, *flags.get(j)?, *flags.get(k)?);
-            if (x | y | z) & (WARM | SOURCE) != WARM {
-                continue;
-            }
-            if (x & y & z) & WARM == 0 {
-                return None;
-            }
-            let tag = if error == 0. || kind & 1 == 0 {
-                FOREIGN
-            } else if kind == 1 {
-                INCLUDED
-            } else {
-                0
-            };
-            for v in [i, j, k] {
-                flags[v] |= tag;
-            }
-            edges.push([i, j, k]);
-        }
-    }
-    let mut done = false;
-    for _ in 0..64 {
-        let mut any = false;
-        for &[i, j, k] in &edges {
-            let tag = (flags[i] | flags[j] | flags[k]) & (INCLUDED | FOREIGN);
-            for v in [i, j, k] {
-                if flags[v] & tag != tag {
-                    flags[v] |= tag;
-                    any = true;
-                }
-            }
-        }
-        if !any {
-            done = true;
-            break;
-        }
-    }
-    if !done {
-        return None;
-    }
+fn components(spans:&[RuleSpan],indices:&[u32],flags:&mut [u8],masks:&[u8])->Option<()> {
 
-    for [i, j, k] in edges {
-        let tag = flags[i] & (INCLUDED | FOREIGN);
-        if tag == (INCLUDED | FOREIGN) {
-            return None;
+    const INCLUDED:u8=32;
+    let mut edges=Vec::new();
+    for (&(first,n,_,error,_,_),&kind) in spans.iter().zip(masks) {
+        for ids in indices.get(first as usize*3..first.checked_add(n)? as usize*3)?.chunks_exact(3){
+            let [i,j,k]=[ids[0] as usize,ids[1] as usize,ids[2] as usize];
+            let (x,y,z)=(*flags.get(i)?,*flags.get(j)?,*flags.get(k)?);
+            if (x|y|z) & (WARM|SOURCE)!=WARM {continue;}
+            if (x&y&z) & WARM==0 {return None;}
+            let tag=if error==0. || kind&1==0 {FOREIGN} else if kind==1 {INCLUDED} else {0};
+            for v in [i,j,k]{flags[v]|=tag;}
+            edges.push([i,j,k]);
         }
-        if tag == INCLUDED {
-            for v in [i, j, k] {
-                flags[v] |= INHERITED;
+    }
+    let mut done=false;
+    for _ in 0..64 {
+        let mut any=false;
+        for &[i,j,k] in &edges{
+            let tag=(flags[i]|flags[j]|flags[k])&(INCLUDED|FOREIGN);
+            for v in [i,j,k]{
+                if flags[v]&tag!=tag{flags[v]|=tag;any=true;}
             }
         }
+        if !any{done=true;break;}
+    }
+    if !done{return None;}
+
+    for [i,j,k] in edges{
+        let tag=flags[i]&(INCLUDED|FOREIGN);
+        if tag==(INCLUDED|FOREIGN){return None;}
+        if tag==INCLUDED {for v in [i,j,k]{flags[v]|=INHERITED;}}
     }
 
     Some(())
 }
-const INHERITED: u8 = 64;
+const INHERITED:u8=64;
 
 #[derive(Default)]
 pub(crate) struct Tracker {
@@ -184,56 +139,20 @@ fn oriented(ids: &[u32]) -> [u32; 3] {
     a.min([a[1], a[2], a[0]]).min([a[2], a[0], a[1]])
 }
 impl Tracker {
-    pub(crate) fn with_ancestry(precise: bool) -> Self {
-        Self {
-            precise,
-            ..Default::default()
-        }
-    }
-    pub(crate) fn precise(&self) -> bool {
-        self.precise
-    }
+    pub(crate) fn with_ancestry(precise:bool)->Self{ Self{precise,..Default::default()} }
+    pub(crate) fn precise(&self)->bool {self.precise}
     #[allow(dead_code)]
-    pub(crate) fn inherited(&self) -> usize {
-        self.inherited
-    }
+    pub(crate) fn inherited(&self)->usize {self.inherited}
     #[allow(clippy::too_many_arguments)]
     #[allow(dead_code)]
     pub(crate) fn capture(
-        tracker: &mut Option<Self>,
-        page: usize,
-        owner: usize,
-        base: usize,
-        m: &Mesh,
-        vertices: &[u8],
-        indices: &[u32],
-        original: Option<&[u32]>,
-        clusters: impl Iterator<Item = (u32, u32, bool)>,
-    ) {
-        if tracker.as_ref().is_some_and(|t| t.precise) {
-            *tracker = None;
-            return;
-        }
-        Self::capture_dag(
-            tracker,
-            page,
-            owner,
-            base,
-            m,
-            vertices,
-            indices,
-            original,
-            clusters.map(|(first, n, leaf)| {
-                (
-                    first,
-                    n,
-                    [0.; 4],
-                    if leaf { 0. } else { 1. },
-                    [0.; 4],
-                    f32::INFINITY,
-                )
-            }),
-        );
+        tracker:&mut Option<Self>,page:usize,owner:usize,base:usize,m:&Mesh,
+        vertices:&[u8],indices:&[u32],original:Option<&[u32]>,
+        clusters:impl Iterator<Item=(u32,u32,bool)>
+    ){
+        if tracker.as_ref().is_some_and(|t|t.precise){*tracker=None;return;}
+        Self::capture_dag(tracker,page,owner,base,m,vertices,indices,original,
+            clusters.map(|(first,n,leaf)|(first,n,[0.;4],if leaf{0.}else{1.},[0.;4],f32::INFINITY)));
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn capture_dag(
@@ -320,14 +239,12 @@ impl Tracker {
         self.source += leaves.len();
         // Other source glazing must stay in B even if a replacement
         // vertex has a new index or a slightly different paint.
-        let mut foreign = HashSet::new();
-        if self.precise {
+        let mut foreign=HashSet::new();
+        if self.precise{
             for v in &m.vertices {
-                if v.part == 3.5 && v.paint[3] == 37. && v.paint[0] > 0.103 {
-                    let pos = v.p.map(f32::to_bits);
-                    if !positions.contains(&pos) {
-                        foreign.insert(pos);
-                    }
+                if v.part==3.5 && v.paint[3]==37. && v.paint[0]>0.103{
+                    let pos=v.p.map(f32::to_bits);
+                    if !positions.contains(&pos){foreign.insert(pos);}
                 }
             }
         }
@@ -350,16 +267,16 @@ impl Tracker {
             }
             flags.push(code);
         }
-        let mut clusters = clusters;
-        let mut groups = Vec::new();
+        let mut clusters=clusters;
+        let mut groups=Vec::new();
         if self.precise {
             groups.extend(clusters.by_ref());
-            let claims = ancestry(&groups, indices, &flags)?;
-            components(&groups, indices, &mut flags, &claims)?;
+            let claims=ancestry(&groups,indices,&flags)?;
+            components(&groups,indices,&mut flags,&claims)?;
         }
         let mut end = 0;
-        for (first, n, _, error, _, _) in groups.into_iter().chain(clusters) {
-            let leaf = error == 0.;
+        for (first,n,_,error,_,_) in groups.into_iter().chain(clusters) {
+            let leaf=error==0.;
             if first != end || n == 0 {
                 return None;
             }
@@ -378,14 +295,12 @@ impl Tracker {
                 if any & WARM == 0 {
                     continue;
                 }
-                let restored = !leaf && any & INHERITED != 0 && any & SOURCE == 0;
+                let restored= !leaf && any&INHERITED!=0 && any & SOURCE==0;
                 let selected = any & SOURCE != 0 || restored;
-                if restored {
-                    self.inherited += 1;
-                }
+                if restored {self.inherited+=1;}
                 if selected {
                     if (a & b & c) & WARM == 0
-                        || any & (KEEP | FOREIGN) != 0
+                        || any & (KEEP|FOREIGN) != 0
                         || (leaf && !leaves.remove(&oriented(i)))
                     {
                         return None;
