@@ -28,13 +28,78 @@ fn a3_occupancy(tag:f32,cells:vec2f,p:vec3f,fade:f32)->f32 {
 }
 "#;
 
+// Keep the first-round occupancy branch as a controlled comparator. The
+// analytic branch instead applies occupation BEFORE a single footprint mix.
+// The tag is checked inside district_paving's vertical 1..5 branch only.
+const RAW_ROOM: &str = "let room=mix(noise(floor(cells)),.5,fade);";
+const LAMPS: &str = "let lamps=smoothstep(.589,.78,.68*room+.23*room_cluster+.21*level);";
+const ANALYTIC_GATE: &str = r#"let a3_active=g.sun.w<1. && a3_main() && abs((a.w-k)-.25)<.001;
+   let a3_partial=fade<1. && mask>0.;"#;
+const ANALYTIC_ROOM: &str = r#"
+   var a3_raw=.5;
+   if !a3_active || a3_partial {a3_raw=noise(floor(cells));}
+   let room=mix(a3_raw,.5,fade);"#;
+const ANALYTIC_LAMPS: &str = r#"var lit=0.;
+   if a3_active {
+      // E[occupied * L_0] for the resolved, unfiltered room. Do not
+      // multiply this expectation by the old .166 attenuation.
+      let a3_mean=.12690249;
+      var a3_lamp=a3_mean;
+      if a3_partial {
+         let a3_cell=floor(cells);
+         let a3_group=vec2f(floor(a3_cell.x/3.),a3_cell.y+k);
+         let a3_on=occupied_room(a3_cell,a3_group);
+         let a3_single=smoothstep(.589,.78,.68*a3_raw+.23*room_cluster+.21*level);
+         a3_lamp=mix(select(0.,a3_single,a3_on),a3_mean,fade);
+      }
+      lit=(1.-g.sun.w)*a3_lamp;
+   }else{
+      let lamps=smoothstep(.589,.78,.68*room+.23*room_cluster+.21*level);
+      lit=(1.-g.sun.w)*mix(lamps,.166,fade);
+   }"#;
+
+fn analytic(s: &mut String, probe: bool) -> Result<(), &'static str> {
+    for key in [
+        "if k>=1.&&k<=5.&&abs(n.y)<.58{",
+        "let fade=smoothstep(.75,3.8,fp);",
+        "let mask=mix(band.x*band.y,w.x*w.y*4.,fade);",
+        "let room_cluster=noise(floor(cells*vec2f(.25,.5))+vec2f(k,12.));",
+        "let level=noise(vec2f(floor(cells.y),k*7.14));",
+        "fn occupied_room(cell:vec2f,group:vec2f)->bool {",
+        "return (seed^(seed>>16u))<0x66666666u;",
+    ] {
+        if s.matches(key).count() != 1 {
+            return Err(key);
+        }
+    }
+    let mut setup = ANALYTIC_GATE.to_owned();
+    #[cfg(test)]
+    if probe {
+        // The same activation test as the candidate. Colored only where
+        // a room contributes; caller still applies atmospheric fog.
+        setup.push_str(
+            r#"
+   if a3_active && mask>0. {
+      return select(vec3f(.02,.99,.04),vec3f(.03,.55,1.),a3_partial);
+   }"#,
+        );
+    }
+    #[cfg(not(test))]
+    let _ = probe;
+    setup.push_str(ANALYTIC_ROOM);
+    change(s, RAW_ROOM, &setup)?;
+    change(s, LAMPS, ANALYTIC_LAMPS)?;
+    change(s, LIT, "")?;
+    Ok(())
+}
+
 #[cfg(test)]
 const FACADE: &str = r#"
 fn a3_facade(part:f32,tag:f32,n:vec3f)->bool {
  let k=round(tag);
  return a3_main() && part==3.5 && abs(n.y)<.58 &&
-        ((k>=1. && k<=5.) || (k>=32. && k<=35.) || k==37. ||
-         (k>=38. && k<=45.) || k==49. || (k>=54. && k<=59.));
+        (k==0. || (k>=1. && k<=5.) || (k>=32. && k<=35.) || k==37. ||
+         (k>=38. && k<=46.) || k==49. || (k>=54. && k<=60.) || k==64.);
 }
 "#;
 
@@ -58,6 +123,9 @@ fn change(s: &mut String, key: &'static str, new: &str) -> Result<(), &'static s
 fn variant(src: &str, mode: &str) -> Result<String, &'static str> {
     let mut s = src.to_owned();
     match mode {
+        "analytic" => analytic(&mut s, false)?,
+        #[cfg(test)]
+        "analytic_probe" => analytic(&mut s, true)?,
         "occupancy" => {
             // Occupancy only gates the normal room lights. The independently
             // lit ground-floor lobby and the frame terms are not room lights.
@@ -104,6 +172,10 @@ fn variant(src: &str, mode: &str) -> Result<String, &'static str> {
                 &format!(
                     r#"if a3_facade(s.part,s.paint.w,n) {{
     let a3k=round(s.paint.w);
+    if a3k==0. {{return vec4f(1.,1.,1.,1.);}}
+    if a3k==46. {{return vec4f(.37,.20,.07,1.);}}
+    if a3k==60. {{return vec4f(.47,.08,1.,1.);}}
+    if a3k==64. {{return vec4f(1.,.14,.34,1.);}}
     if a3k<=5. {{
        return select(vec4f(.03,.1,1.,1.),vec4f(0.,1.,1.,1.),a3_ordinary(s.paint.w));
     }}

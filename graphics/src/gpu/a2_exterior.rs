@@ -1,4 +1,4 @@
-//! Sky261 A2. Inherit the visible layer on a retired building facade.
+//! Sky261 A2 r2. Inherit the visible layer on a retired building facade.
 //! The survey has shared corners. Keep triangles, indices, normals and base
 //! paint in place, and restore the exact material number before interpolation.
 //! A read-only side table follows the last escape link in flightTree. Rebuild
@@ -10,22 +10,24 @@ type Word = [f32; 4];
 type Point = [f32; 3];
 const NEAR: f32 = 2500.;
 const SAMPLES: usize = 256;
-const RECORDS: usize = 1 + 4 * 6; // box frame + four sides, each with up to two tile owners
+const RECORDS: usize = 1 + 4 * 8; // box frame + four sides, each with up to two tile owners
 const TAG: f32 = 8192.;
 const FACET: Point = [0.6, -0.8, 0.];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Off,
-    Finish,
     Full,
-    Lit,
+    Smooth,
+    Warm,
+    Ordinary,
 }
 fn parse(value: Option<&str>) -> Mode {
     match value {
         Some("1") => Mode::Full,
-        Some("finish") => Mode::Finish,
-        Some("lit") => Mode::Lit,
+        Some("smooth") => Mode::Smooth,
+        Some("warm") => Mode::Warm,
+        Some("ordinary") => Mode::Ordinary,
         _ => Mode::Off,
     }
 }
@@ -36,7 +38,11 @@ fn valid(v: &Vertex) -> bool {
         && v.paint[..3].iter().all(|c| (0. ..=1.).contains(c))
 }
 fn wall(v: &Vertex) -> bool {
-    matches!(v.paint[3], 1.25 | 2.25 | 3.25 | 4.25 | 5.25) && v.n == FACET && valid(v)
+    let k = v.paint[3];
+    let tag = k.round();
+    (((1. ..=5.).contains(&tag) && matches!(k - tag, 0. | 0.25 | 0.375)) || matches!(k, 43. | 44.))
+        && v.n == FACET
+        && valid(v)
 }
 fn cell(a: f32) -> i32 {
     (a / 32.).floor() as i32
@@ -45,8 +51,8 @@ fn cell(a: f32) -> i32 {
 #[derive(Clone, Copy, Default)]
 struct Hit {
     d: f32,
-    owner: usize,
-    paint: Word,
+    owner: u32,
+    vertex: u32,
 }
 
 struct Side {
@@ -61,9 +67,9 @@ impl Side {
         [self.tangent[1], -self.tangent[0]]
     }
     // A Hammersley quadrature on the *physical* wall rectangle. Project each
-    // actual triangle, discarding backfaces, edge-on trim and unrelated planes.
+    // actual triangle, discarding edge-on trim and unrelated planes. The survey is two-sided.
     // Depth along the wall normal picks one exterior material per area sample.
-    fn project(&mut self, pts: [Point; 3], paint: Word, owner: usize) {
+    fn project(&mut self, pts: [Point; 3], vertex: u32, owner: u32) {
         let [tx, tz] = self.tangent;
         let [x, y, z] = self.origin;
         let q = pts.map(|p| {
@@ -82,9 +88,8 @@ impl Side {
         }
         let (du, dv) = (b[0] - a[0], b[1] - a[1]);
         let (eu, ev) = (c[0] - a[0], c[1] - a[1]);
-        // U x Y points into this box, so a front face has negative area.
         let area = du * ev - dv * eu;
-        if area >= -1e-10 {
+        if area.abs() <= 1e-10 {
             return;
         }
         let from = (a[0].min(b[0]).min(c[0]) * SAMPLES as f32) as usize;
@@ -94,53 +99,71 @@ impl Side {
             let v = ((j as u8).reverse_bits() as f32 + 0.5) / 256. - a[1];
             let f = u * ev - v * eu;
             let g = du * v - dv * u;
-            if f > 0. || g > 0. || f + g < area {
+            if f * area < 0. || g * area < 0. || (area - f - g) * area < 0. {
                 continue;
             }
             let d = a[2] + (f * (b[2] - a[2]) + g * (c[2] - a[2])) / area;
             let h = &mut self.samples[j];
             if d > h.d {
-                *h = Hit { d, owner, paint };
+                *h = Hit { d, owner, vertex };
             }
         }
     }
-    fn encode(&self, mesh: &Mesh) -> Option<[Word; 6]> {
-        let mut owners = BTreeMap::<usize, [Word; 2]>::new();
-        let mut count = [0; 2];
+    fn encode(&self, mesh: &Mesh) -> Option<[Word; 8]> {
+        // Row 3 records the area-integral of the per-pane nonlinear
+        // occupancy and clarity. Do not threshold an averaged tint.
+        let mut owners = BTreeMap::<u32, [Word; 3]>::new();
+        let mut count = [0usize; 2];
         for h in self.samples.iter().filter(|h| h.d > 0.) {
-            let glass = match h.paint[3] {
-                32.25 => 1,
-                33. | 34. | 35. | 38. | 39. | 40. | 41. | 42. => 0,
-                _ => return None, // no fake profile for specialist glass, timber or emissive skins
+            let [r, g, b, k] = mesh.vertices.get(h.vertex as usize)?.paint;
+            let (glass, scale) = match k {
+                32. | 32.25 | 37. | 37.25 | 49. => (1, 1.),
+                34. | 42. => (0, 0.78),
+                0. => (0, 0.93), // neutral (0.85 + 0.16*mean grain), subcell mortar omitted
+                33. | 35. | 38. | 39. | 40. | 41. => (0, 1.),
+                _ => return None,
             };
-            let r = &mut owners.entry(h.owner).or_default()[glass];
-            for (a, b) in r[..3].iter_mut().zip(h.paint) {
-                *a += b;
+            let rows = owners.entry(h.owner).or_default();
+            let dst = &mut rows[glass];
+            for (sum, value) in dst[..3].iter_mut().zip([r, g, b]) {
+                *sum += scale * value;
             }
-            r[3] += 1.;
+            dst[3] += 1.;
             count[glass] += 1;
+            if glass == 1 {
+                let smooth = |x: f32, a: f32, b: f32| {
+                    let t = ((x - a) / (b - a)).clamp(0., 1.);
+                    t * t * (3. - 2. * t)
+                };
+                if matches!(k, 37. | 37.25) {
+                    rows[2][0] += smooth(r, 0.103, 0.131);
+                    rows[2][1] += 1.;
+                }
+                if k == 49. {
+                    rows[2][2] += 1.;
+                }
+                rows[2][3] += 1. - smooth(r, 0.049, 0.084);
+            }
         }
-        // Bare, unsupported, weakly associated or multiplanar surfaces retain
-        // their stock material. Never turn the whole building into a pane.
-        if count[0] + count[1] < SAMPLES / 2 || count[0] < 8 || count[1] < 8 || owners.len() > 2 {
+        // At least 8 glass samples and 16 covered samples distinguish a
+        // profile from incidental trim. Keep uncovered areas at stock.
+        if count[1] < 8 || count.iter().sum::<usize>() < 16 || owners.len() > 2 {
             return None;
         }
-        let mut out = [[0.; 4]; 6];
-        for ((id, [mut fill, mut pane]), rows) in owners.into_iter().zip(out.chunks_exact_mut(3)) {
-            let tile = &mesh.scenery[id];
+        let mut out = [[0.; 4]; 8];
+        for ((id, values), rows) in owners.into_iter().zip(out.chunks_exact_mut(4)) {
+            let tile = mesh.scenery.get(id as usize)?;
             let [x, y, z] = tile.center.to_array();
             if tile.reach != NEAR
-                || ![x, y, z, tile.radius].iter().all(|f| f.is_finite())
+                || ![x, y, z, tile.radius].iter().all(|v| v.is_finite())
                 || !(0. ..4096.).contains(&tile.radius)
             {
                 return None;
             }
-            rows[0] = [x, y, z, (tile.reach + tile.radius).powi(2)];
-            for f in fill.iter_mut().chain(&mut pane) {
-                *f /= SAMPLES as f32;
+            rows[0] = [x, y, z, tile.reach + tile.radius];
+            for (row, val) in rows[1..].iter_mut().zip(values) {
+                *row = val.map(|s| s / SAMPLES as f32);
             }
-            rows[1] = fill;
-            rows[2] = pane;
         }
         Some(out)
     }
@@ -172,7 +195,9 @@ impl Block {
         let low = p.iter().map(|q| q[1]).fold(f32::INFINITY, f32::min);
         let high = p.iter().map(|q| q[1]).fold(f32::NEG_INFINITY, f32::max);
         let height = high - low;
-        if !(3. ..350.).contains(&height) || p.iter().any(|q| q[1] != low && q[1] != high) {
+        let bottom = |y: f32| (y - low).abs() < 0.005;
+        let top = |y: f32| (y - high).abs() < 0.005;
+        if !(2. ..350.).contains(&height) || p.iter().any(|q| !bottom(q[1]) && !top(q[1])) {
             return None;
         }
         let center = [0, 2].map(|i| p.iter().map(|q| q[i]).sum::<f32>() * 0.125);
@@ -180,7 +205,7 @@ impl Block {
         for t in triangles {
             for j in 0..3 {
                 let (a, b) = (t[j], t[(j + 1) % 3]);
-                if v(a).p[1] == low && v(b).p[1] == low && v(t[(j + 2) % 3]).p[1] == high {
+                if bottom(v(a).p[1]) && bottom(v(b).p[1]) && top(v(t[(j + 2) % 3]).p[1]) {
                     edges.push((a, b));
                 }
             }
@@ -201,7 +226,11 @@ impl Block {
             }
             let width = (dx * dx + dz * dz).sqrt();
             if !(2. ..200.).contains(&width)
-                || [o, r].iter().any(|q| !p.contains(&[q[0], high, q[2]]))
+                || [o, r].iter().any(|q| {
+                    !p.iter().any(|w| {
+                        (q[0] - w[0]).abs() < 0.005 && (q[2] - w[2]).abs() < 0.005 && top(w[1])
+                    })
+                })
             {
                 return None;
             }
@@ -238,13 +267,21 @@ impl Block {
     }
 }
 
-// Gather only tagged ordinary shells. Shared vertices are assigned once for
+// Gather tagged procedural shells and solid timber backing walls. Shared vertices are assigned once for
 // the connected component, so coverage never interpolates across unrelated IDs.
 fn blocks(mesh: &Mesh) -> Option<Vec<Block>> {
+    if mesh.indices.len() % 3 != 0 || mesh.scenery.len() > u32::MAX as usize {
+        return None;
+    }
+    let mut refs = vec![0u8; mesh.vertices.len()];
+    for &i in &mesh.indices {
+        let n = refs.get_mut(i as usize)?;
+        *n = n.saturating_add(1);
+    }
     let mut edges = BTreeMap::<u32, Vec<usize>>::new();
     let mut tris = Vec::new();
     for tile in &mesh.scenery {
-        if tile.reach <= NEAR {
+        if tile.reach <= NEAR || tile.reach.is_nan() {
             continue;
         }
         let ts = mesh
@@ -286,7 +323,16 @@ fn blocks(mesh: &Mesh) -> Option<Vec<Block>> {
             }
         }
         if let Some(block) = Block::from_component(mesh, &group) {
-            result.push(block);
+            // A new material code must never interpolate onto a different primitive.
+            if block
+                .ids
+                .iter()
+                .map(|&i| refs[i as usize] as usize)
+                .sum::<usize>()
+                == group.len() * 3
+            {
+                result.push(block);
+            }
         }
     }
     Some(result)
@@ -294,7 +340,7 @@ fn blocks(mesh: &Mesh) -> Option<Vec<Block>> {
 
 fn derive(mesh: &Mesh) -> Option<Vec<Block>> {
     let mut blocks = blocks(mesh)?;
-    if blocks.is_empty() || blocks.len() > 4096 {
+    if blocks.is_empty() || blocks.len() > 8192 {
         return None;
     }
     let mut cells = BTreeMap::<(i32, i32), Vec<(usize, usize)>>::new();
@@ -324,7 +370,7 @@ fn derive(mesh: &Mesh) -> Option<Vec<Block>> {
         }
         for tri in ts.chunks_exact(3) {
             let a = mesh.vertices.get(tri[0] as usize)?;
-            if a.part != 3.5 || !(32. ..=49.).contains(&a.paint[3]) {
+            if a.part != 3.5 || !(a.paint[3] == 0. || (32. ..=49.).contains(&a.paint[3])) {
                 continue;
             }
             let b = mesh.vertices.get(tri[1] as usize)?;
@@ -354,7 +400,7 @@ fn derive(mesh: &Mesh) -> Option<Vec<Block>> {
                         {
                             continue;
                         }
-                        side.project(pts, a.paint, id);
+                        side.project(pts, tri[0], id as u32);
                     }
                 }
             }
@@ -366,17 +412,33 @@ fn derive(mesh: &Mesh) -> Option<Vec<Block>> {
 #[derive(Default)]
 pub(super) struct Profiles(Vec<Word>);
 impl Profiles {
-    pub(super) fn append(&self, mut tree: Vec<Word>) -> Vec<Word> {
-        tree.extend_from_slice(&self.0);
+    pub(super) fn append(&self, mut tree: Vec<Word>, arc07: bool) -> Vec<Word> {
+        if arc07 {
+            tree.extend_from_slice(&self.0);
+        }
         tree
     }
 }
-fn build(mesh: &mut Mesh) -> Option<Profiles> {
+fn build(mesh: &mut Mesh, mode: Mode) -> Option<Profiles> {
     let blocks = derive(mesh)?;
     let mut words = vec![];
     let mut edits = vec![];
     let mut faces = 0;
+    let mut kinds = [0usize; 4];
     for b in &blocks {
+        let tag = mesh.vertices[b.ids[0] as usize].paint[3];
+        let kind = if tag >= 43. {
+            3
+        } else if tag.fract() == 0.375 {
+            2
+        } else if tag.fract() == 0.25 {
+            1
+        } else {
+            0
+        };
+        if mode == Mode::Ordinary && kind != 1 {
+            continue;
+        }
         let mut rows = [[0.; 4]; RECORDS];
         let n = b.sides[0].normal();
         rows[0] = [b.center[0], b.center[1], n[0], n[1]];
@@ -385,42 +447,47 @@ fn build(mesh: &mut Mesh) -> Option<Profiles> {
             let Some(data) = s.encode(mesh) else {
                 continue;
             };
-            rows[1 + j * 6..7 + j * 6].copy_from_slice(&data);
+            let matte = data[3][2] + data[7][2];
+            let glass = data[2][3] + data[6][3];
+            if (kind == 2 && matte != glass) || (kind != 2 && matte > 0.) {
+                continue;
+            }
+            rows[1 + j * 8..9 + j * 8].copy_from_slice(&data);
             covered += 1;
         }
         if covered == 0 {
             continue;
         }
+        kinds[kind] += 1;
         edits.push((b.ids, words.len()));
         words.extend(rows);
         faces += covered;
     }
-    if words.is_empty() || words.len() >= 1 << 16 {
+    if words.is_empty() || edits.len() > 8192 {
         return None;
     }
     #[cfg(all(test, target_os = "macos"))]
     eprintln!(
-        "SKY261_A2 ordinary_boxes={} accepted_boxes={} matched_faces={} table_bytes={}",
+        "SKY261_A2 r2 mode={mode:?} candidates={} accepted_boxes={} matched_faces={} table_bytes={} [integer,ordinary,matte,timber]={kinds:?}",
         blocks.len(),
         edits.len(),
         faces,
         16 * words.len()
     );
-    let _ = faces;
+    let _ = (faces, kinds);
     // Every shade path needs the original paint (including the shared roof).
     // The vertex stage decodes this exact eighth-unit tag before interpolation.
     for (ids, base) in edits {
-        let key = (words.len() - base) as f32;
+        let key = ((words.len() - base) / RECORDS) as f32;
         for i in ids {
             let v = &mut mesh.vertices[i as usize];
-            v.paint[3] = -(TAG + 8. * key + v.paint[3]);
+            v.paint[3] = -(TAG + 64. * key + v.paint[3]);
         }
     }
     Some(Profiles(words))
 }
 
-// Install on the fully prepared Dev shader, after city_bounds has validated
-// its own source and grid. All patterns must match before any mesh edit.
+// Install only after city_bounds has validated the unchanged WGSL.
 fn shader(scene: &str, mode: Mode) -> Option<String> {
     if mode == Mode::Off {
         return None;
@@ -439,8 +506,8 @@ fn shader(scene: &str, mode: Mode) -> Option<String> {
  var a2key=0.;
  if v.part==3.5 && v.c.w< -8192. {
     let code= -8192.-v.c.w;
-    a2key=floor(code*.125);
-    payload.w=code-8.*a2key;
+    a2key=floor(code/64.);
+    payload.w=code-64.*a2key;
  }"#,
     )?;
     change(
@@ -459,54 +526,95 @@ fn shader(scene: &str, mode: Mode) -> Option<String> {
         "   c=mix(c,masonry,select(.59,.31,k==5.));",
         r#"   c=mix(c,masonry,select(.59,.31,k==5.));
    let a2=a2_material(a2key,p,n);
-   let cover=sat(a2.wall.w+a2.pane.w);
+   let cover=a2.weight;
    let filmWeight=select(0.,cover,A2_FILM && a2.pane.w>0.);
-   if a2.wall.w>0. {
-      c=mix(c,a2.wall.rgb/a2.wall.w,cover);
-   }
-   if filmWeight>0. {
-      let sourceRatio=a2.pane.w/cover;
-      let scale=sqrt(sourceRatio/(4.*w.x*w.y));
-      let targetWidth=min(w*scale,vec2f(.495));
-      w=mix(w,targetWidth,cover);
-   }"#,
+   var a2film=vec3f(0.);"#,
     )?;
     change(
         "   }else if g.optics.x>.5 && mask>.025 && k!=3. {",
-        r#"   }else if g.optics.x>.5 && mask>.025 && (k!=3. || filmWeight>0.) {
+        r#"      if filmWeight>0. {
+         let soft=sky_from(p,dir)*.092+vec3f(.008,.012,.018);
+         a2film=soft+a2.pane.rgb/a2.pane.w*(.34+.12*sat(n.y));
+      }
+   }else if g.optics.x>.5 && ((mask>.025 && k!=3.) || filmWeight>0.) {
       let sourceTint=a2.pane.rgb/max(a2.pane.w,.0001);
       let coating=mix(coating,sourceTint,filmWeight);"#,
     )?;
     change(
-        r#"      glass=mix(glass,film,select(.42,.69,k==1.||k==5.))+shade*lit*.54;
-   }"#,
-        r#"      let stock=mix(glass,film,select(.42,.69,k==1.||k==5.))+shade*lit*.54;
-      // 32.25 is unframed glazing. Keep its actual daytime/dusk response
-      // and preserve the separate night_scene occupancy and room lighting.
-      let lampsOnPane=select(vec3f(0.),shade*lit*1.41,A2_LIT);
-      glass=mix(select(stock,glass,k==3.),film+lampsOnPane,filmWeight);
-   }"#,
+        "      glass=mix(glass,film,select(.42,.69,k==1.||k==5.))+shade*lit*.54;",
+        r#"      if mask>.025 && k!=3. {glass=mix(glass,film,select(.42,.69,k==1.||k==5.))+shade*lit*.54;}
+      if filmWeight>0. {
+         a2film=film+a2_light(a2,p,n);
+         if A2_WARM && a2.optics.y<a2.pane.w && room>.5 {
+            let suite=floor(cells*vec2f(.333,1.))+floor(p.xz*.012);
+            let occupied=select(0.,1.,occupied_room(floor(cells),suite));
+            a2film+=shade*lit*1.41*occupied*(1.-fade)*(1.-a2.optics.y/a2.pane.w);
+         }
+      }"#,
+    )?;
+    change("   return frontage*(.88+.12*smoothstep(23.,85.,p.y))+vec3f(.355,.195,.068)*lobby*(1.-g.sun.w);",
+        r#"   let stock=frontage*(.88+.12*smoothstep(23.,85.,p.y))+vec3f(.355,.195,.068)*lobby*(1.-g.sun.w);
+   if cover<=0. {return stock;}
+   // Ribs, sills, floor bands and grade darkening already occur in the
+   // projected exterior. Apply the stock attenuation only to genuine gaps.
+   var finish=vec3f(0.);
+   if a2.wall.w>0. {
+      finish=land_radiance(a2.wall.rgb/a2.wall.w,p,n,d,light,3.5,vec3f(0.));
+   }
+   let opening=a2_mask(w,a2.pane.w,panes,aa,fade);
+   return mix(stock,mix(finish,a2film,opening),cover);"#)?;
+    change(
+        "       return tonemap(fog(stone*(1.-.18*s.occlusion.y),s.p));",
+        r#"       let untouched=stone*(1.-.18*s.occlusion.y);
+       if (material==43. || material==44.) && s.occlusion.x>.5 && abs(n.y)<.58 {
+          let wood=a2_material(s.occlusion.x,p,n);
+          if wood.weight>0. {
+             var layer=land_radiance(wood.wall.rgb,p,n,dist,light*vis,3.5,vec3f(0.));
+             if wood.pane.w>0. {
+                let filmWood=facade_glass(p,n,wood.pane.rgb/wood.pane.w,light*vis,footprint,false);
+                layer+=(filmWood+a2_light(wood,p,n))*wood.pane.w;
+             }
+             return tonemap(fog(mix(untouched,layer,wood.weight),s.p));
+          }
+       }
+       return tonemap(fog(untouched,s.p));"#,
     )?;
     source.push_str(&format!(
-        "\nconst A2_FILM:bool={};\nconst A2_LIT:bool={};\n",
-        mode != Mode::Finish,
-        mode == Mode::Lit
+        "\nconst A2_FILM:bool=true;\nconst A2_WARM:bool={};\nconst A2_SMOOTH:bool={};\n",
+        mode == Mode::Warm,
+        mode == Mode::Smooth
     ));
     source.push_str(include_str!("a2_exterior.wgsl"));
     Some(source)
 }
-
-pub(super) fn prepare(city: &mut Mesh, scene: Cow<'static, str>) -> (Profiles, Cow<'static, str>) {
+fn supported(mode: Mode, map: bool, other: Option<&str>, diagnostic: Option<&str>) -> bool {
+    mode != Mode::Off
+        && !map
+        && matches!(other, None | Some("0") | Some(""))
+        && matches!(diagnostic, None | Some("0") | Some("") | Some("base"))
+}
+pub(super) fn prepare(
+    city: &mut Mesh,
+    scene: Cow<'static, str>,
+    map: bool,
+) -> (Profiles, Cow<'static, str>) {
     let mode = if cfg!(target_os = "macos") && !cfg!(feature = "survey143") {
         parse(std::env::var("SKY261_A2").ok().as_deref())
     } else {
         Mode::Off
     };
-    if mode == Mode::Off {
+    if mode == Mode::Off
+        || !supported(
+            mode,
+            map,
+            std::env::var("SKY261_A6").ok().as_deref(),
+            std::env::var("SKY261_A").ok().as_deref(),
+        )
+    {
         return (Profiles::default(), scene);
     }
     if let Some(source) = shader(&scene, mode) {
-        if let Some(profiles) = build(city) {
+        if let Some(profiles) = build(city, mode) {
             return (profiles, source.into());
         }
     }

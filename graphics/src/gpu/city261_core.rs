@@ -36,7 +36,20 @@ pub fn remap(v: &[V], ix: &[u32], mode: &str) -> Option<Vec<u32>> {
 }
 
 pub fn packed<const N: usize>(v: &[[u32; N]], ix: &[u32], mode: &str) -> Option<Vec<u32>> {
-    if !matches!(mode, "d04" | "near" | "plane" | "plane_strict")
+    masked(v, ix, mode, None)
+}
+
+// Filter before selecting representatives. A forbidden source retains its
+// own ID and occupies no slot, including when encountered before a legal
+// pair with identical packed bytes.
+pub fn masked<const N: usize>(
+    v: &[[u32; N]],
+    ix: &[u32],
+    mode: &str,
+    allowed: Option<&[bool]>,
+) -> Option<Vec<u32>> {
+    if allowed.is_some_and(|p| p.len() != v.len())
+        || !matches!(mode, "d04" | "near" | "plane" | "plane_strict")
         || !matches!(N, 6 | 7)
         || v.is_empty()
         || ix.is_empty()
@@ -57,6 +70,10 @@ pub fn packed<const N: usize>(v: &[[u32; N]], ix: &[u32], mode: &str) -> Option<
     match mode {
         "d04" => {
             for (o, &i) in out.iter_mut().zip(ix) {
+                if allowed.is_some_and(|p| !p[i as usize]) {
+                    *o = i;
+                    continue;
+                }
                 let p = slot(v, i as usize, &table);
                 if table[p] == NONE {
                     table[p] = i;
@@ -70,6 +87,10 @@ pub fn packed<const N: usize>(v: &[[u32; N]], ix: &[u32], mode: &str) -> Option<
             let mut to = filled(v.len(), NONE)?;
             let mut last = filled(v.len(), 0u32)?;
             for (k, (&i, o)) in ix.iter().zip(&mut out).enumerate() {
+                if allowed.is_some_and(|p| !p[i as usize]) {
+                    *o = i;
+                    continue;
+                }
                 let r = &mut to[i as usize];
                 if *r == NONE {
                     let p = slot(v, i as usize, &table);
@@ -83,7 +104,9 @@ pub fn packed<const N: usize>(v: &[[u32; N]], ix: &[u32], mode: &str) -> Option<
                 *o = *r;
             }
         }
-        "plane" | "plane_strict" => flat(v, ix, &mut table, &mut out, mode == "plane_strict")?,
+        "plane" | "plane_strict" => {
+            flat(v, ix, &mut table, &mut out, mode == "plane_strict", allowed)?
+        }
         _ => return None,
     }
     Some(out)
@@ -184,6 +207,7 @@ fn flat<const N: usize>(
     table: &mut [u32],
     out: &mut [u32],
     strict: bool,
+    allowed: Option<&[bool]>,
 ) -> Option<()> {
     let mut graph = Incidence {
         strict,
@@ -206,7 +230,7 @@ fn flat<const N: usize>(
     let mut last = filled(v.len(), 0u32)?;
     for (k, (&i, o)) in ix.iter().zip(out).enumerate() {
         let i = i as usize;
-        if graph.head[i] == k as u32 {
+        if graph.head[i] == k as u32 && allowed.is_none_or(|p| p[i]) {
             let p = slot(v, i, table);
             let mut at = table[p];
             let mut best = NONE;
@@ -228,4 +252,84 @@ fn flat<const N: usize>(
         last[*o as usize] = k as u32;
     }
     Some(())
+}
+
+/// Dense GPU-only vertex numbering in first-use order, with each representative
+/// pointing into the ORIGINAL immutable source. All triangle slots remain fixed.
+pub struct Dense {
+    pub source: Vec<u32>,
+    pub index: Vec<u32>,
+}
+
+fn room<T>(capacity: usize) -> Option<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(capacity).ok()?;
+    Some(v)
+}
+
+pub fn renumber(n: usize, mut index: Vec<u32>) -> Option<Dense> {
+    if index.is_empty() || index.len() % 3 != 0 || n >= NONE as usize {
+        return None;
+    }
+    let mut source = room(n.min(index.len()))?;
+    let mut remap = filled(n, NONE)?;
+    for i in &mut index {
+        let slot = remap.get_mut(*i as usize)?;
+        if *slot == NONE {
+            *slot = source.len() as u32;
+            source.push(*i);
+        }
+        *i = *slot;
+    }
+    Some(Dense { source, index })
+}
+
+/// Complete equivalence classes of all six GPU words. Stream through the
+/// original draw order, producing one ID per packed key without storing a
+/// second copy of the packed page. The top 12 bits only filter lookup misses.
+pub fn compact(n: usize, ix: &[u32], key: impl Fn(u32) -> V) -> Option<Dense> {
+    const ID: u32 = (1 << 20) - 1;
+    if n == 0 || n > ID as usize || ix.is_empty() || ix.len() % 3 != 0 || ix.len() >= NONE as usize
+    {
+        return None;
+    }
+    let cap = n.min(ix.len());
+    let size = (2 * cap).next_power_of_two();
+    let mask = size - 1;
+    let mut table = filled(size, NONE)?;
+    let mut source: Vec<u32> = room(cap)?;
+    let mut remap = filled(n, NONE)?;
+    let mut index = room(ix.len())?;
+    for &i in ix {
+        let slot = remap.get_mut(i as usize)?;
+        if *slot == NONE {
+            let mine = key(i);
+            let h = bucket(&mine);
+            let tag = ((h as u64 >> 32) as u32) & !ID;
+            let mut p = h & mask;
+            // Do not stall the upload on a pathological collision chain.
+            // An exhausted probe budget declines the whole replacement.
+            let mut probes = 0;
+            *slot = loop {
+                let entry = table[p];
+                if entry == NONE {
+                    let k = source.len() as u32;
+                    table[p] = tag | k;
+                    source.push(i);
+                    break k;
+                }
+                let k = entry & ID;
+                if (entry & !ID) == tag && key(source[k as usize]) == mine {
+                    break k;
+                }
+                probes += 1;
+                if probes >= 128 {
+                    return None;
+                }
+                p = (p + 1) & mask;
+            };
+        }
+        index.push(*slot);
+    }
+    Some(Dense { source, index })
 }

@@ -10,7 +10,11 @@ fn option(name: &str) -> Option<String> {
         return None;
     }
     let mode = std::env::var(name).ok()?;
-    matches!(mode.as_str(), "d04" | "plane" | "near" | "plane_strict").then_some(mode)
+    match mode.as_str() {
+        "d04" | "plane" | "near" | "plane_strict" => Some(mode),
+        "compact" | "compact_strict" if name == "SKY261_C" => Some(mode),
+        _ => None,
+    }
 }
 
 pub(super) fn local_indices(packed: &[[u32; 6]], ix: &[u32], mode: &str) -> Option<Vec<u32>> {
@@ -18,10 +22,7 @@ pub(super) fn local_indices(packed: &[[u32; 6]], ix: &[u32], mode: &str) -> Opti
 }
 
 fn indices(m: &Mesh, packed: &[[u32; 6]], mode: &str) -> Option<Vec<u32>> {
-    if mode == "plane_strict" {
-        return local_indices(packed, &m.indices, mode);
-    }
-    super::cache261::get(m, packed, mode, || local_indices(packed, &m.indices, mode))
+    local_indices(packed, &m.indices, mode)
 }
 
 fn validate<const N: usize>(v: &[[u32; N]], old: &[u32], new: &[u32]) -> bool {
@@ -54,6 +55,50 @@ pub(super) fn facade(d: &w::Device, m: &Mesh, out: &mut Option<Vec<u32>>) -> Opt
     let mode = option("SKY261_C")?;
     #[cfg(all(test, target_os = "macos"))]
     let start = std::time::Instant::now();
+    let dense = matches!(mode.as_str(), "compact" | "compact_strict");
+    let other =
+        |k| std::env::var(k).is_ok_and(|v| !matches!(v.as_str(), "" | "0" | "off" | "base"));
+    // An auxiliary draw may still use source vertex IDs. On those pages
+    // preserve the full vertex array and use the corresponding R1 index rule.
+    let external_ids = dense
+        && (other("SKY261_B")
+            || (other("SKY261_A") && m.scenery.iter().any(|t| t.reach.is_finite())));
+    let mode = match mode.as_str() {
+        "compact" if external_ids => "d04",
+        "compact_strict" if external_ids => "plane_strict",
+        mode => mode,
+    };
+    if matches!(mode, "compact" | "compact_strict") {
+        let key = |i: u32| {
+            bytemuck::cast::<FacadeVertex, [u32; 6]>(FacadeVertex::encode(&m.vertices[i as usize]))
+        };
+        let n = m.vertices.len();
+        let result = if mode == "compact" {
+            remap261::compact(n, &m.indices, key)
+        } else {
+            let mut packed = Vec::new();
+            packed.try_reserve_exact(n).ok()?;
+            packed.extend((0..u32::try_from(n).ok()?).map(key));
+            let original = local_indices(&packed, &m.indices, "plane_strict")
+                .filter(|ix| validate(&packed, &m.indices, ix))?;
+            drop(packed);
+            remap261::renumber(n, original)
+        };
+        #[cfg(all(test, target_os = "macos"))]
+        if std::env::var("SKY261_C_TRACE").as_deref() == Ok("1") {
+            eprintln!("C1 kind=facade mode={mode} vertices={n} corners={} retained={} active={} cpu_us={}",
+                m.indices.len(),result.as_ref().map_or(n,|x|x.source.len()),result.is_some(),start.elapsed().as_micros());
+        }
+        let result = result?;
+        *out = Some(result.index);
+        return Some(super::packed_buffer(
+            d,
+            "Facade",
+            w::BufferUsages::VERTEX,
+            &result.source,
+            |&i| FacadeVertex::encode(&m.vertices[i as usize]),
+        ));
+    }
     let mut packed: Vec<[u32; 6]> = Vec::new();
     packed.try_reserve_exact(m.vertices.len()).ok()?;
     packed.extend(
@@ -83,14 +128,15 @@ fn mixed_indices(m: &Mesh, packed: &[[u32; 7]], mode: &str) -> Option<Vec<u32>> 
     for &i in m.indices[..first].iter().chain(&m.indices[region.end..]) {
         *permitted.get_mut(i as usize)? = false;
     }
-    let candidate = remap261::packed(packed, src, mode)?;
+    let candidate = remap261::masked(packed, src, mode, Some(&permitted))?;
     let mut out = Vec::new();
     out.try_reserve_exact(m.indices.len()).ok()?;
     out.extend_from_slice(&m.indices);
     for (dst, new) in out[region].iter_mut().zip(candidate) {
-        if permitted[*dst as usize] && permitted[new as usize] {
-            *dst = new;
+        if new != *dst && (!permitted[*dst as usize] || !permitted[new as usize]) {
+            return None;
         }
+        *dst = new;
     }
     validate(packed, &m.indices, &out).then_some(out)
 }
