@@ -2,14 +2,17 @@
 mod benchmark;
 #[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
 mod duo259;
-#[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
-mod sky261_a4;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
+mod b261;
 mod city_bounds;
+#[cfg(all(target_os = "macos", not(feature = "survey143")))]
+mod a3_261;
 mod crowns;
 mod flight_rays;
 mod mixsets;
+#[cfg(all(test, target_os = "macos"))]
+mod sky261_a;
 mod pages;
 mod stream;
 mod surf;
@@ -441,6 +444,8 @@ fn mist_crop(clip: Mat4, dim: [u32; 2], wing_only: bool) -> Option<[u32; 4]> {
 }
 
 struct Geometry {
+    #[cfg(all(test, target_os = "macos"))]
+    a1_detail: Option<Box<sky261_a::Page>>,
     facade: bool,
     pure35: Box<[bool]>,
     above_water: MirrorFlags,
@@ -481,6 +486,8 @@ impl Geometry {
         };
         let stems = crowns::stems(&m);
         let small = world::stream::small_indices(&m);
+        #[cfg(all(test, target_os = "macos"))]
+        let a1_detail = sky261_a::Page::new(d, &m);
         drop(m.vertices);
         let (i, index_format) = if small {
             (
@@ -496,6 +503,8 @@ impl Geometry {
         Self {
             v,
             i,
+            #[cfg(all(test, target_os = "macos"))]
+            a1_detail,
             index_format,
             above_water,
             facade,
@@ -658,6 +667,7 @@ pub struct Renderer {
     mist_pipe: w::RenderPipeline,
     land: Geometry,
     places: Vec<Geometry>,
+    b261: Option<b261::Scene>,
     terrain: std::cell::RefCell<stream::Stream>,
     vehicles: Vec<Vehicle>,
     canopy: w::RenderPipeline,
@@ -979,16 +989,21 @@ impl Renderer {
         #[cfg(not(feature = "survey143"))]
         let districts = Some(127);
         let mut city = world::map_settlements(true,bake,districts);
-        #[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
-        sky261_a4::snapshot(&city);
         let mut places = Vec::new();
+        let mut b261 = b261::Scene::new(d, atlas.is_none());
         #[cfg(not(feature = "survey143"))]
         if districts.is_some() {
-            world::kovik::districts(&mut city, |page| places.push(Geometry::district(d, page)));
+            world::kovik::districts(&mut city, |page| {
+                if let Some(scene) = &mut b261 {
+                    scene.add(d, places.len() + 1, &page);
+                }
+                places.push(Geometry::district(d, page));
+            });
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
         let (terrain, heights) = world::terrain_for(bake);
+        let b261 = b261.and_then(|scene| scene.finish(&terrain));
         // Freeze both visibility data and height texture from these same posts.
         let ridge_mask = {
             let data = world::lighting::horizon::build(heights, bake);
@@ -998,6 +1013,8 @@ impl Renderer {
         let land = Geometry::upload(d, terrain);
         let vessels = city.vessels.clone();
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
+        #[cfg(all(target_os = "macos", not(feature = "survey143")))]
+        let scene = a3_261::for_scene(scene, atlas.is_some());
         let (blocks,street,avenues,base)=Self::upload_city(d,city,grid);
         places.insert(0, base);
         // Both variants use the same scene text and validated grid. Night
@@ -1431,6 +1448,7 @@ impl Renderer {
             mist_pipe: pipe("sky_vs", "mist_fs", &[], true),
             land,
             places,
+            b261,
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
             vehicles,
             canopy,
@@ -1712,6 +1730,9 @@ impl Renderer {
             (t.center - s.p - eye).length_squared() <= (t.reach * ratio + t.radius).powi(2)
         };
         let main_planes = planes(vp);
+        let mut b261_frame = self.b261.as_ref()
+            .filter(|_| matches!(model, Model::Jet { arc49: false }) && quality != SceneQuality::Economy)
+            .and_then(|scene| scene.prepare(gpu, encoder, vp, self.dim[1], main_planes, s.p, s.p + eye, cutoff));
         // The normal non-RT fallback draws a second scene out to 1.9 km.
         // Economy uses the analytic water shading without a mirror pass.
         let mirror_mix = quality.mirror(settings.time_of_day, s.p.y + eye.y);
@@ -2114,16 +2135,30 @@ impl Renderer {
         // Retain every shell, road and nearby detail during navigation. Restore
         // distant glazing and trim on the first settled frame (also for picking).
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
-        #[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
-        if !map && !settings.economy && !s.arc49 && session.is_some_and(|flight|!flight.is_quad()) {
-            if let Some(page)=self.places.first(){
-                sky261_a4::observe(&page.scenery, s.p+eye,vp,s.time,visibility,self.dim,rays,
-                    |t|in_view(&main_planes,t), |t|near_enough(t,detail_range));
-            }
-        }
         for page in &self.places {
             p.set_pipeline(&self.city[page.facade as usize].main);
+            if b261_frame.as_mut().is_some_and(|frame| frame.draw_next(&mut p)) {
+                continue;
+            }
             page.bind(&mut p);
+            #[cfg(all(test, target_os = "macos"))]
+            let near_enough = {
+                let a1 = page.a1_detail.as_deref().filter(|_| {
+                    matches!(model, Model::Jet { arc49: false }) && quality != SceneQuality::Economy
+                });
+                if let Some(detail) = a1 {
+                    if let Some(n) = detail.selective_draw(
+                        self, page, &mut p, s.time,
+                        |t| in_view(&main_planes, t),
+                        |t| near_enough(t, detail_range),
+                    ) {
+                        submitted += n;
+                        continue;
+                    }
+                }
+                let full = a1.is_some_and(sky261_a::Page::full);
+                move |tile: &Tile, ratio: f32| full || near_enough(tile, ratio)
+            };
             if let Some(pure) = if !page.facade {
                 self.city_pure35.as_ref()
             } else {
