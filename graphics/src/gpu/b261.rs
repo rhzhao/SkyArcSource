@@ -9,6 +9,9 @@ use wgpu::{self as w, BufferUsages as U};
 
 mod cpu;
 mod loader;
+mod morph;
+#[path = "b261/morph_gpu.rs"]
+pub(super) mod fade;
 
 const COMPUTE: &str = include_str!("b261/compute.wgsl");
 const SENTINEL: f32 = 1.0e30;
@@ -354,6 +357,7 @@ struct Page {
     vertices: w::Buffer,
     output: w::Buffer,
     batch: Batch,
+    motion: Option<fade::Motion>,
 }
 
 impl Page {
@@ -367,6 +371,7 @@ impl Page {
             return Err("mixed page".into());
         }
         let mut data = loader::load(id, mesh, true)?;
+        let motion = fade::Motion::load(d, id, &mut data);
         let bounds = data.validate(&d.limits(), compute.is_some())?;
         let vertices = array(d, "B261 facades", &data.vertices, U::VERTEX);
         let usage = if compute.is_some() {
@@ -393,6 +398,7 @@ impl Page {
             vertices,
             output,
             batch,
+            motion,
         })
     }
 }
@@ -496,6 +502,9 @@ impl Scene {
                     scratch.len() as u32
                 }
             };
+            if let Some(m) = &page.motion {
+                m.update(&gpu.queue, &cut);
+            }
             draws.push(Draw::Page(page, count));
         }
         #[cfg(all(test, target_os = "macos"))]
@@ -522,6 +531,17 @@ enum Draw<'a> {
     Empty,
     Page(&'a Page, u32),
 }
+impl Scene {
+    pub(super) fn fades(&self) -> bool {
+        fade::wanted() && self.pages.iter().flatten().any(|p| p.motion.is_some())
+    }
+    pub(super) fn set_fade(&self, pipe: &w::RenderPipeline) {
+        for m in self.pages.iter().flatten().filter_map(|p| p.motion.as_ref()) {
+            m.set_pipe(pipe);
+        }
+    }
+}
+
 pub(super) struct Frame<'a> {
     draws: std::vec::IntoIter<Draw<'a>>,
 }
@@ -532,6 +552,9 @@ impl Frame<'_> {
             None | Some(Draw::Original) => false,
             Some(Draw::Empty) => true,
             Some(Draw::Page(page, count)) => {
+                if let Some(m) = &page.motion {
+                    m.bind(pass);
+                }
                 pass.set_vertex_buffer(0, page.vertices.slice(..));
                 pass.set_index_buffer(page.output.slice(..), w::IndexFormat::Uint32);
                 match &page.batch {
@@ -768,6 +791,7 @@ mod tests {
         let batch = compute.upload(&d, &data, &output);
         let vertices = buffer(&d, "B261 test placeholder", 24, U::VERTEX);
         let page = Page {
+            motion: None,
             bounds,
             vertices,
             output,

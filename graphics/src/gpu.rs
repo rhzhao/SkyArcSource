@@ -10,8 +10,6 @@ mod crowns;
 mod flight_rays;
 mod mixsets;
 mod pages;
-#[allow(dead_code)]
-mod b261_gain;
 mod stream;
 mod surf;
 mod traffic;
@@ -1005,6 +1003,8 @@ impl Renderer {
         let land = Geometry::upload(d, terrain);
         let vessels = city.vessels.clone();
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
+        let fades = b261.as_ref().is_some_and(b261::Scene::fades);
+        let scene = if fades { std::borrow::Cow::Owned(scene.into_owned() + b261::fade::SHADER) } else { scene };
         let (blocks,street,avenues,base)=Self::upload_city(d,city,grid);
         places.insert(0, base);
         // Both variants use the same scene text and validated grid. Night
@@ -1202,6 +1202,11 @@ impl Renderer {
             bind_group_layouts: &[base, &sh, &mirror_layout],
             push_constant_ranges: &[],
         });
+        let fade_layout = fades.then(|| d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+            label: Some("B6 city pages"),
+            bind_group_layouts: &[base, &sh, &b261::fade::layout(d)],
+            push_constant_ranges: &[],
+        }));
         let packed = [w::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: w::VertexStepMode::Vertex,
@@ -1266,6 +1271,8 @@ impl Renderer {
                     label: Some(vs),
                     layout: Some(if shade || sky_volume {
                         &light
+                    } else if vs == "facade_morph_vs" {
+                        fade_layout.as_ref().unwrap()
                     } else if vs == "sea_vs" {
                         &water
                     } else {
@@ -1380,6 +1387,15 @@ impl Renderer {
                     sea,
                 )
             });
+        if let Some(scene) = b261.as_ref().filter(|_| fades) {
+            let streams = [facade[0].clone(), w::VertexBufferLayout {
+                array_stride: b261::fade::STRIDE,
+                step_mode: w::VertexStepMode::Vertex,
+                attributes: &b261::fade::ATTRIBUTES,
+            }];
+            let shade = if night_only { "land_fs" } else { pages::ENTRIES[0] };
+            scene.set_fade(&pipe("facade_morph_vs", shade, &streams, false));
+        }
         let canopy = pipe("air_vs", "canopy_fs", &packed, true);
         let rotor = atlas.is_none().then(|| pipe("air_vs", "rotor_fs", &packed, true));
         let glass_pipe = pipe("glass_vs", "glass_fs", &[], true);
