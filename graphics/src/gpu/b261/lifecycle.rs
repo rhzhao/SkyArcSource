@@ -70,16 +70,6 @@ impl Scene {
         Some(self)
     }
     pub(in super::super) fn publish(mut self, places: &mut [Geometry]) -> Option<Self> {
-        #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))]
-        {
-            assert!(self.stage && !self.direct && self.memory.share && self.batches.is_some());
-            assert!(self.base_mode==Mode::Combined && self.base_span.is_some() && self.pages.len()==23 && places.len()==23);
-            let page=self.pages[0].as_mut().expect("mixed page");
-            let original=page.original.take().expect("mixed index");
-            assert!(original==places[0].i && page.vertices==places[0].v && page.output!=original);
-            drop(original);
-            eprintln!("[F39] mix missing tentative original page=0");
-        }
         if places.len() != self.pages.len()
             || places[0].facade
             || self.base_span.as_ref().is_some_and(|s| {

@@ -69,28 +69,6 @@ fn sound(s: vec4<f32>) -> bool {
     return all(b <= vec4<u32>(bitcast<u32>(1e8f))) && s.w >= 0.0;
 }
 
-// Page 00 has a second, explicitly tagged form of the control tail.
-// Records still describe ordinary leaves and one optional replacement per
-// source tile. A queue write makes the two decisions visible together.
-fn reach_shape(n: u32, count: u32) -> bool {
-    let tail = n + 1u + count;
-    return receipts[n].parent == (n + count + 31u) / 32u &&
-           arrayLength(&offsets) == tail + receipts[n].parent;
-}
-fn reach_bit(n: u32, count: u32, id: u32) -> bool {
-    return (offsets[n + 1u + count + id / 32u] & (1u << (id % 32u))) != 0u;
-}
-fn reach_visible(s: vec4<f32>) -> bool {
-    // The original tile already owns the distance/fog cut. Only add a
-    // conservative subcluster side-plane test. Never tighten that cut.
-    let p = s.xyz - cut.origin.xyz;
-    for (var j = 0u; j < 4u; j++) {
-        let plane = cut.side[j];
-        if (dot(plane.xyz, p) + plane.w < -s.w) { return false; }
-    }
-    return true;
-}
-
 // A shared group is evaluated exactly once at exactly one call site.
 // Its consumers read this integer only in a subsequent dispatch.
 @compute @workgroup_size(128)
@@ -108,29 +86,6 @@ fn lod_groups(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!sound(s) || bitcast<u32>(g.error) > bitcast<u32>(1e8f) || g.error <= 0.0) {
         offsets[dst_id] = 2u;
         return;
-    }
-    let n = arrayLength(&clusters);
-    if (arrayLength(&receipts) == n + 1u && receipts[n].own == 0x52453434u) {
-        let r = arrayLength(&rules);
-        if (!reach_shape(n, r)) {
-            offsets[dst_id] = 2u;
-            return;
-        }
-        offsets[dst_id] = select(0u, 1u, reach_bit(n, r, n + id));
-        return;
-    }
-    // Packed mixed-page guard. Tail bits are never part of the scan region.
-    let count = arrayLength(&rules);
-    let tail = arrayLength(&clusters) + 1u + count;
-    if (arrayLength(&offsets) > tail) {
-        if (arrayLength(&offsets) != tail + (count + 31u) / 32u) {
-            offsets[dst_id] = 2u;
-            return;
-        }
-        if ((offsets[tail + id / 32u] & (1u << (id % 32u))) != 0u) {
-            offsets[dst_id] = 0u;
-            return;
-        }
     }
     if (cut.eye.w > 1e29) {
         offsets[dst_id] = 0u;
@@ -221,17 +176,8 @@ fn lod_pick(@builtin(global_invocation_id) gid: vec3<u32>,
                 // Nested spheres and monotone error imply parent <= own in
                 // exact arithmetic. Never trust an inverted floating-point cut.
                 atomicOr(&faults, select(HIDDEN_INVERSION, INVERTED, visible(q.bounds)));
-            } else if (own > parent) {
-                if (receipts[n].own == 0x52453434u) {
-                    let count = arrayLength(&rules);
-                    if (!reach_shape(n, count)) {
-                        atomicOr(&faults, CORRUPT);
-                    } else if (reach_bit(n, count, i) && reach_visible(q.bounds)) {
-                        packet = LIVE | (3u * (q.count & 255u));
-                    }
-                } else if (visible(q.bounds)) {
-                    packet = LIVE | (3u * (q.count & 255u));
-                }
+            } else if (own > parent && visible(q.bounds)) {
+                packet = LIVE | (3u * (q.count & 255u));
             }
         }
     }
