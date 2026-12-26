@@ -203,6 +203,7 @@ impl Scene {
             return Err("mixed district".into());
         }
         let (mut data,mut remap) = super::timed(super::Phase::Source,||self.archive.load(id,mesh,self.memory.share,d.limits().max_buffer_size))?;
+        super::c6::page(id, &mut data, remap.as_mut()); // C6
         let l = d.limits();
         let packed_leaf=self.memory.leaf && self.compute.as_ref().is_some_and(|c|c.packed);
         let bounds=data.checked_upload(&l,true,packed_leaf,FACADE_STRIDE)?;
@@ -219,11 +220,6 @@ impl Scene {
             }
         }
         let b=self.batches.as_mut().unwrap();
-        if self.a3t.is_some() {
-            super::super::a3t::Tracker::capture(&mut self.a3t,id,id-b.originals.len(),
-                b.data.vertices.len()/FACADE_STRIDE as usize,mesh,&data.vertices,&data.indices,
-                remap.as_deref(),data.clusters.iter().map(|q|(q.first,q.count,q.error==0.)));
-        }
         b.pending.push(bounds);
         let offset = append(&mut b.data, data)?;
         debug_assert!(offset.first < b.data.indices.len() as u32 / 3);
