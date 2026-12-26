@@ -1093,6 +1093,7 @@ impl Renderer {
         let scene_trees = flight_rays::SceneTrees::new(&city);
         let (land,ridge_mask,_,heights)=prepared_ground.unwrap_or_else(||prepare_ground(None));
         let b261 = b261.and_then(|scene| scene.finish(d, &city));
+        let b261=b261.and_then(|scene|scene.order_base(d));
         #[cfg(not(feature = "survey143"))]
         let (b261,mut places)=b261::staged::resolve(b261,places);
         let vessels = city.vessels.clone();
@@ -1110,6 +1111,7 @@ impl Renderer {
         }else{Self::upload_city(d,city,grid)});
         places.insert(0, base);
         let b261=b261.and_then(|scene|timed(Phase::Publication,||scene.publish(&mut places)));
+        let b261=b261.map(b261::Scene::retire_base_cut);
         #[cfg(not(feature = "survey143"))]
         b261::startup::settle(&mut places,district_direct,base_direct,b261.is_some(),|base,places|{
             // Embedded district draw streams are generated independently of
@@ -2319,6 +2321,14 @@ impl Renderer {
         for (b261_id,page) in self.places.iter().enumerate() {
             if self.b261.as_ref().is_some_and(b261::Scene::batched) && b261_frame.as_ref().is_some_and(|frame|frame.skip(b261_id)){continue}
             p.set_pipeline(&self.city[page.facade as usize].main);
+            if b261_id==0 && b261_frame.is_some() {
+                if let Some(count)=self.b261.as_ref().and_then(|b|b.ordered_base_draw(
+                    self,page,&mut p,vp,s.p,eye,|t|in_view(&main_planes,t),
+                    |t|near_enough(t,detail_range))) {
+                    submitted+=count;
+                    continue;
+                }
+            }
             if b261_id == 0 && b261_frame.as_ref().is_some_and(|frame| frame.draw_base(
                 &mut p, page, self, |t| in_view(&main_planes, t) && near_enough(t, detail_range), &mut submitted,
             )) {
