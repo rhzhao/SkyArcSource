@@ -13,6 +13,8 @@ use w::hal::metal::flight_time;
 
 mod envelope259;
 mod pipe259;
+// P2 paced261 Mac Dev diagnostic r4
+mod paced261;
 thread_local! { static CAMERA:Cell<Option<(Vec3,Mat4)>>=const{Cell::new(None)}; }
 pub(super) fn override_camera() -> Option<(Vec3, Mat4)> {
     CAMERA.with(|slot| slot.get())
@@ -53,6 +55,10 @@ fn pinned(mut pose: Sample, x: &[f32], aspect: f32) -> (Sample, (Vec3, Mat4)) {
 #[test]
 #[ignore = "Mac Dev serialized offscreen measurements and separate captures"]
 fn flight() {
+    // P2 paced261 Mac Dev diagnostic r4
+    if env::var("SKY261_P2").as_deref() == Ok("1") {
+        return paced261::run();
+    }
     let out = PathBuf::from(env::var_os("S259_OUT").unwrap());
     fs::create_dir_all(&out).unwrap();
     fs::write(out.join("baseline.wgsl"), SCENE).unwrap();
@@ -388,9 +394,6 @@ fn flight() {
             rows.flush().unwrap();
             loads.flush().unwrap();
             eprintln!("end {route} {period:?} {id} {}", render.stats());
-            #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
-            render.renderer.d1_proof.finish(render.renderer.d1_trees.as_ref().map(|c| c.r9_state()),
-                &route, period_id, id, samples, render.renderer.street);
 
         }
     }
