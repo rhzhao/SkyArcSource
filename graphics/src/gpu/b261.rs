@@ -7,7 +7,6 @@ use glam::{Mat4, Vec3, Vec4};
 use wgpu::{self as w, BufferUsages as U};
 
 mod base;
-mod window_guard;
 mod base_loader;
 #[cfg(test)]
 mod cpu;
@@ -230,7 +229,6 @@ fn buffer(d: &w::Device, label: &str, size: u64, usage: U) -> w::Buffer {
 mod slim_tests;
 
 struct Compute {
-    window: Option<window_guard::Source>,
     slim:bool,
     #[cfg(all(test,target_os="macos"))]
     slim_calls:std::cell::Cell<u32>,
@@ -302,7 +300,6 @@ impl Compute {
             U::UNIFORM | U::COPY_DST,
         );
         Some(Self {
-            window: None,
             layout,
             params,
             steps,
@@ -367,14 +364,8 @@ impl Compute {
         let receipts = array(d, "B261 leaf recovery", &plan.receipts, U::STORAGE);
         let groups = array(d, "B261 cut groups", &plan.rules, U::STORAGE);
         let source = array(d, "B261 cluster indices", indices, U::STORAGE);
-        let (_,tail,bytes)=scratch_bytes(n,rules,self.window.is_some(),trim[0]);
-        let offsets = if let (Some(window),Some(start))=(&self.window,tail) {
-            let buffer=buffer(d,"B261 offsets, cut and protected groups",bytes,U::STORAGE | U::COPY_DST);
-            if let Err(why)=window.publish(plan,&buffer,start){
-                eprintln!("[B windows] rejecting mixed page: {why}");
-            }
-            buffer
-        } else {buffer(d, "B261 offsets and cut",bytes,U::STORAGE)};
+        let (_,_,bytes)=scratch_bytes(n,rules,false,trim[0]);
+        let offsets = buffer(d, "B261 offsets and cut",bytes,U::STORAGE);
         let totals = buffer(
             d,
             "B261 block offsets",
@@ -587,10 +578,6 @@ impl Scene {
 
 pub(super) struct Scene {
     pub(super) a3t: Option<super::a3t::Tracker>,
-    window_choice: Option<window_guard::Choice>,
-    ordered_base: Option<window_guard::Published>,
-    #[cfg(all(test, target_os = "macos"))]
-    ordered_bypass: std::cell::Cell<bool>,
     gauge: watch::Gauge,
     observation: std::cell::Cell<FlightObservation>,
     stage:bool,
@@ -612,7 +599,6 @@ impl Scene {
         if !cfg!(all(target_os = "macos", not(feature = "survey143"))) || !flight {
             return None;
         }
-        let window_choice=window_guard::choice().map_err(|e|eprintln!("[B windows] {e}")).ok()?;
         let config=Config{gpu:true,tau:daily::TAU};
         let memory=share::Memory{leaf:true,share:true};
         let (batch,direct)=(daily::BATCH,daily::DIRECT);
@@ -632,10 +618,6 @@ impl Scene {
         Some(Self {
             gauge: watch::Gauge::default(),
             observation: std::cell::Cell::default(),
-            window_choice,
-            ordered_base: None,
-            #[cfg(all(test, target_os = "macos"))]
-            ordered_bypass: std::cell::Cell::new(false),
             archive,
             a3t: None,
             stage,
@@ -669,7 +651,6 @@ impl Scene {
         origin: Vec3,
         eye: Vec3,
         cutoff: f32,
-        raw_eye: Vec3,
     ) -> Option<Frame<'_>> {
         let vp=lens::normalize(vp,Some([width,height]))?;
         let cut = self.config.cut(vp, height, planes, origin, eye, cutoff)?;
@@ -690,11 +671,6 @@ impl Scene {
         let tracing = self.traces.get() > 0;
         #[cfg(not(all(test, target_os = "macos")))]
         let tracing = false;
-        if matches!(draws.first(),Some(Draw::Page(..))) {
-            if let Some(window)=self.compute.as_ref().and_then(|v|v.window.as_ref()) {
-                window.update(&gpu.queue,planes,origin,raw_eye,cutoff);
-            }
-        }
         if tracing {
             #[cfg(all(test, target_os = "macos"))]
             {
@@ -706,8 +682,6 @@ impl Scene {
             self.observation.set(self.observation.get().recorded());
         }
         Some(Frame {
-            #[cfg(all(test, target_os = "macos"))]
-            ordered_trace: tracing.then_some((cut.eye, self.compute.is_some())),
             base_span: self.base_span.clone(),
             draws,
         })
@@ -720,12 +694,11 @@ enum Draw<'a> {
     Page(&'a Page, u32),
 }
 pub(super) struct Frame<'a> {
-    #[cfg(all(test, target_os = "macos"))]
-    ordered_trace: Option<([f32; 4], bool)>,
     base_span: Option<std::ops::Range<usize>>,
     draws: Vec<Draw<'a>>,
 }
 impl Scene {
+    pub(super) fn owns_mixed_page(&self)->bool {self.base_span.is_some()}
     pub(super) fn batched(&self)->bool {self.batches.is_some()}
 }
 impl Frame<'_> {
@@ -791,45 +764,20 @@ fn trace(gpu: &Gpu, compute: Option<&Compute>, cut: &Cut, draws: &mut [Draw<'_>]
             }
         }
     }
-}
-
-// Defer the existing readback report until the main pass has actually
-// submitted page 00. The ticket belongs to this Frame, never to another eye.
-#[cfg(all(test, target_os = "macos"))]
-impl Frame<'_> {
-    pub(super) fn report_ordered(&self, indices: u64, hit: bool) {
-        let Some((eye, gpu)) = self.ordered_trace else { return };
-        debug_assert!(matches!(self.draws.first(), Some(Draw::Original)));
-        debug_assert_eq!(indices % 3, 0);
-        let mut pages = vec![(0usize, indices / 3)];
-        let mut selected = 0u64;
-        for (id, draw) in self.draws.iter().enumerate().skip(1) {
-            if let Draw::Page(_, count) = draw {
-                let n = u64::from(*count / 3);
-                pages.push((id, n));
-                selected += n;
-            }
-        }
-        let path = if hit { "ordered_base_draw" } else { "original_runs" };
-        let triangles = selected + indices / 3;
-        eprintln!("[ordered 00] phase=draw path={path} hit={} page=0 indices={indices} triangles={} district_triangles={selected}",
-            u8::from(hit), indices / 3);
-        eprintln!(
-            "[B261 trace] mode={} eye={:?} gain={} triangles={triangles} pages={pages:?}",
-            if gpu { "mixed" } else { "cpu" }, &eye[..3], eye[3]
-        );
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-impl Scene {
-    pub(super) fn report_missing_frame(&self, indices: u64) {
-        // Model, view or projection bypass. No district readback took place.
-        // Report once per scene without consuming an active-frame ticket.
-        if self.traces.get() > 0 && !self.ordered_bypass.replace(true) {
-            eprintln!("[ordered 00] phase=draw path=original_runs hit=0 page=0 reason=no_b_frame indices={indices} triangles={}", indices / 3);
+    let mut pages = Vec::new();
+    let mut triangles = 0u64;
+    for (id, draw) in draws.iter().enumerate() {
+        if let Draw::Page(_, count) = draw {
+            pages.push((id, *count / 3));
+            triangles += u64::from(*count / 3);
         }
     }
+    eprintln!(
+        "[B261 trace] mode={} eye={:?} gain={} triangles={triangles} pages={pages:?}",
+        if compute.is_some() { "gpu" } else { "cpu" },
+        &cut.eye[..3],
+        cut.eye[3]
+    );
 }
 
 #[cfg(all(test, target_os = "macos"))]

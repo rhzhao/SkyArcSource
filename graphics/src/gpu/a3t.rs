@@ -101,8 +101,95 @@ impl Grid {
         (d..=u).any(|y| (l..=r).any(|x| self.bins[y * X + x].iter().any(|&a| a.close(b, margin))))
     }
 }
+// Retain only a finite k33 frame touching an actually submitted target span.
+// This metadata is rebuilt with the immutable page, never from a stale handle.
+#[derive(Clone)]
+pub(super) struct Tie {
+    pub(super) source: usize,
+    pub(super) hosts: Vec<usize>,
+    pub(super) ix: Range<u32>,
+}
+impl Source {
+    fn tie(&mut self, source:usize, face:Bounds, target:&[FacadeVertex], spans:&[Tile]) {
+        if self.tie_work>MAX_LINKS {return;}
+        self.tie_work+=target.len()/3;
+        if self.tie_work>MAX_LINKS {
+            // The optional extension drops back to the original source policy.
+            self.ties.clear();
+            return;
+        }
+        let start=spans.last().map_or(0,|t| t.far.end as usize).saturating_sub(target.len());
+        let mut hosts=Vec::new();
+        for (id,t) in spans.iter().enumerate().rev() {
+            if t.far.end as usize<=start {break;}
+            let Some(base)=(t.far.start as usize).checked_sub(start) else {continue;};
+            let Some(panes)=target.get(base..t.far.end as usize-start) else {continue;};
+            if panes.chunks_exact(3).any(|v|{
+                let tri=[v[0],v[1],v[2]].map(|x|Vec3::from(x.xyz));
+                face.close(Bounds::points(tri),MARGIN)
+            }) {hosts.push(id);}
+        }
+        if hosts.is_empty() {return;}
+        let begin=self.i.len() as u32;
+        if let Some(last)=self.ties.last_mut() {
+            if last.source==source && last.ix.end==begin && last.hosts==hosts {
+                last.ix.end+=3;
+                return;
+            }
+        }
+        self.ties.push(Tie{source,hosts,ix:begin..begin+3});
+    }
+}
+// The ordinary pass takes priority in runs(). Only an inactive finite
+// frame source reaches this predicate. Its own distance test must survive
+// edits to either sphere, including unequal radii and shifted centers.
+pub(super) fn far_host(
+    mode: super::Mode,
+    source: &Tile,
+    pane: &Tile,
+    visible: impl Fn(&Tile) -> bool,
+    close: impl Fn(&Tile, f32) -> bool,
+) -> bool {
+    let cold = match mode {
+        super::Mode::Solid => super::OUTER / super::REACH,
+        super::Mode::Depth => 1.,
+        _ => return false,
+    };
+    visible(pane) && (!close(source, 1.) || !close(pane, cold))
+}
+// Original slots stay ordered. A live source consumes every slot exactly once.
+// Otherwise only adjacent frame runs whose target survived the same pass remain.
+pub(super) fn runs(
+    spans:&[Tile], ranges:&[Range<u32>], ties:&[Tie],
+    accept:impl Fn(&Tile)->bool, host:impl Fn(&Tile,usize)->bool,
+    mut emit:impl FnMut(Range<u32>),
+){
+    let mut run:Range<u32>=0..0;
+    let mut push=|ix:&Range<u32>|{
+        if run.end!=ix.start {
+            if !run.is_empty(){emit(run.clone());}
+            run.start=ix.start;
+        }
+        run.end=ix.end;
+    };
+    let mut next=0;
+    for (source,(part,ix)) in spans.iter().zip(ranges).enumerate(){
+        let first=next;
+        while next<ties.len() && ties[next].source==source {next+=1;}
+        if ix.is_empty(){continue;}
+        if accept(part){push(ix);}
+        else {
+            for tie in &ties[first..next] {
+                if tie.hosts.iter().copied().any(|id| host(part,id)){push(&tie.ix);}
+            }
+        }
+    }
+    if !run.is_empty(){emit(run);}
+}
 #[derive(Default)]
 pub(super) struct Source {
+    pub(super) ties: Vec<Tie>,
+    pub(super) tie_work: usize,
     pub(super) v: Vec<FacadeVertex>,
     pub(super) i: Vec<u32>,
     pub(super) ranges: Vec<Range<u32>>,
@@ -176,6 +263,7 @@ impl Source {
         sources: &mut Vec<Tile>,
         m: &Mesh,
         target: &[FacadeVertex],
+        targets: &[Tile],
         exterior: &[FacadeVertex],
         used: &[bool],
         mode: super::Mode,
@@ -241,6 +329,9 @@ impl Source {
                 {
                     return None;
                 }
+                if inside && k==33. && t.reach.is_finite() {
+                    self.tie(sources.len(),bounds,target,targets);
+                }
                 if map.is_empty() {
                     map.resize(m.vertices.len(), u32::MAX);
                 }
@@ -287,6 +378,7 @@ impl Source {
             v: array(d, "A3T local trim", &self.v, w::BufferUsages::VERTEX),
             i: array(d, "A3T local trim indices", &self.i, w::BufferUsages::INDEX),
             ranges: self.ranges.clone(),
+            ties: self.ties.clone(),
         })
     }
 }
@@ -294,6 +386,7 @@ pub(super) struct Resident {
     v: w::Buffer,
     i: w::Buffer,
     ranges: Vec<Range<u32>>,
+    ties: Vec<Tie>,
 }
 impl Resident {
     pub(super) fn draw(
@@ -302,30 +395,18 @@ impl Resident {
         pipe: &w::RenderPipeline,
         spans: &[Tile],
         accept: impl Fn(&Tile) -> bool,
+        host: impl Fn(&Tile,usize)->bool,
     ) {
-        let mut run: Range<u32> = 0..0;
         let mut bound = false;
-        for (part, ix) in spans.iter().zip(&self.ranges) {
-            if ix.is_empty() || !accept(part) {
-                continue;
-            }
+        runs(spans,&self.ranges,&self.ties,accept,host,|run| {
             if !bound {
                 p.set_pipeline(pipe);
                 p.set_vertex_buffer(0, self.v.slice(..));
                 p.set_index_buffer(self.i.slice(..), w::IndexFormat::Uint32);
                 bound = true;
             }
-            if run.end != ix.start {
-                if !run.is_empty() {
-                    p.draw_indexed(run.clone(), 0, 0..1);
-                }
-                run.start = ix.start;
-            }
-            run.end = ix.end;
-        }
-        if !run.is_empty() {
             p.draw_indexed(run, 0, 0..1);
-        }
+        });
     }
 }
 
@@ -543,7 +624,7 @@ fn a3t_gain_glass(p:vec3f,n:vec3f,tint:vec3f,light:f32,fp:f32,gain:f32)->vec3f{{
     );
     Some(common + &shader)
 }
-fn selected()->Option<Mode>{Some(Mode::Solid)}
+fn selected()->Option<Mode>{Some(Mode::Depth)}
 fn logging()->bool{false}
 fn require_b()->bool{false}
 pub(super) struct Plan {
@@ -722,6 +803,7 @@ impl Plan {
                 &mut self.sources,
                 m,
                 &self.v[first..],
+                &self.spans,
                 &self.external[exterior..],
                 &used,
                 self.mode,
@@ -1051,13 +1133,13 @@ impl Overlay {
             if let Some(trim) = &self.trim {
                 trim.draw(p, pipe.expect("paired support"), &self.spans, |t| {
                     visible(t) && local(self.mode, t, pooled, &close)
-                });
+                }, |_,_| false);
             }
             if pooled {
                 if let Some(casing) = &self.neighbors {
                     casing.draw(p, pipe.expect("paired neighbors"), &self.sources, |t| {
                         visible(t) && close(t, 1.)
-                    });
+                    }, |source, host| self.spans.get(host).is_some_and(|t|trim::far_host(self.mode,source,t,&visible,&close)));
                 }
             }
         }

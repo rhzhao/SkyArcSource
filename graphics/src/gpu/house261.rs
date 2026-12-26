@@ -1,10 +1,17 @@
-use super::Mesh; use crate::world::Tile; use glam::{Vec3,Mat4}; use std::{collections::HashMap,ops::Range};
+//! Preserve selected source facade sets on the mixed page only.
+//! One immutable plan per city generation. Original index order and ranges win.
+use super::{w, Geometry, Mesh, Renderer, Tile};
+use glam::{Mat4, Vec3};
+use std::{collections::HashMap, ops::Range};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Bounded,
     Anchored,
+    Clipped,
 }
-
+fn selected()->Option<Kind>{Some(Kind::Clipped)}
+fn logging()->bool{false}
 const MAX: usize = 8192;
 const SHORT: f32 = 2500.;
 const PAD: Vec3 = Vec3::new(2.4, 2.5, 2.4);
@@ -577,113 +584,6 @@ impl Schedule {
             revised,
         })
     }
-}
-fn separate_invalid(
-    tiles: &[Tile],
-    pieces: &mut [Piece],
-    offsets: &[usize],
-    gates: &mut Vec<Gate>,
-    dominant: &[(usize, usize)],
-    extents: &[Option<Bounds>],
-    revised: bool,
-) -> Option<()> {
-    let bad = |t: &Tile, g: &Gate| SHORT + t.radius + t.center.distance(g.c) + 0.1 >= g.r2.sqrt();
-    let mut failed = vec![false; gates.len()];
-    for (ti, r) in offsets.windows(2).enumerate() {
-        for p in &pieces[r[0]..r[1]] {
-            let i = dominant[p.id].0;
-            if bad(&tiles[ti], &gates[i]) {
-                if !revised {
-                    return None;
-                }
-                failed[i] = true;
-                gates[i].r2 = 0.;
-            }
-        }
-    }
-    let mut single = if failed.iter().any(|&q| q) {
-        vec![None; extents.len()]
-    } else {
-        Vec::new()
-    };
-    for (ti, r) in offsets.windows(2).enumerate() {
-        for p in &mut pieces[r[0]..r[1]] {
-            let owner = p.id;
-            let i = dominant[owner].0;
-            p.id = i;
-            if !failed[i] {
-                continue;
-            }
-            if single[owner].is_none() && gates.len() < MAX {
-                let b = extents[owner]?;
-                let d = (5000. - b.size().length() * 0.5 - 0.25).max(0.);
-                single[owner] = Some(gates.len());
-                gates.push(Gate {
-                    c: b.center(),
-                    r2: d * d,
-                });
-            }
-            if let Some(k) = single[owner] {
-                p.id = k;
-                if bad(&tiles[ti], &gates[k]) {
-                    gates[k].r2 = 0.;
-                }
-            }
-        }
-    }
-    Some(())
-}
-
-// This code is included in the private CPU schedule module. No GPU functions.
-fn enumerate(
-    m: &Mesh,
-    span: Range<usize>,
-    revised: bool,
-) -> Option<(Vec<super::Band>, Vec<(u32, u32)>, Schedule)> {
-    let s = Schedule::build(
-        m,
-        if revised {
-            Kind::Anchored
-        } else {
-            Kind::Bounded
-        },
-    )?;
-    let mut bands = Vec::new();
-    let mut faces = Vec::new();
-    for (ti, range) in s.offsets.windows(2).enumerate() {
-        let t = &m.scenery[ti];
-        let mut slots = HashMap::new();
-        for piece in &s.pieces[range[0]..range[1]] {
-            let gate = &s.gates[piece.id];
-            if gate.r2 <= 0. {
-                continue;
-            }
-            if !span.contains(&ti)
-                || t.reach != SHORT
-                || t.center.distance(gate.c) + SHORT + t.radius + 0.1 >= gate.r2.sqrt()
-            {
-                return None;
-            }
-            let slot = *slots.entry(piece.id).or_insert_with(|| {
-                let id = bands.len();
-                bands.push(super::Band {
-                    gate: gate.c,
-                    limit2: gate.r2,
-                    tile: t.center,
-                    radius: t.radius,
-                });
-                id
-            });
-            let slot = u32::try_from(slot).ok()?;
-            for first in piece.ix.clone().step_by(3) {
-                faces.push((first, slot));
-            }
-        }
-    }
-    (!faces.is_empty()).then_some((bands, faces, s))
-}
-
-impl Schedule {
     fn pack(&mut self, stream: &[u32], limit: u64) -> Option<Vec<u32>> {
         let count = self
             .pieces
@@ -777,6 +677,282 @@ impl Schedule {
         (n, add)
     }
 }
+// Keep the compact CPU stream private until B has published or replayed.
+// A rejected mixed-page candidate must not invalidate the fallback windows.
+pub(super) struct Pending {
+    clip: Option<ClipList>,
+    kind: Kind,
+    schedule: Schedule,
+    indices: Vec<u32>,
+    layout: (u64, u32, Range<u32>),
+    tiles: Vec<Stamp>,
+    log: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stamp(usize, [u32; 5], Range<u32>);
+fn stamp(t: &Tile) -> Stamp {
+    Stamp(
+        t.id,
+        [t.center.x, t.center.y, t.center.z, t.radius, t.reach].map(f32::to_bits),
+        t.far.clone(),
+    )
+}
+pub(super) struct Plan {
+    clip: Option<ClipList>,
+    schedule: Schedule,
+    packed: w::Buffer,
+    log: bool,
+}
+impl Pending {
+    fn build(m: &Mesh, kind: Kind, limit: u64, log: bool) -> Option<Self> {
+        let Some(mut schedule) = Schedule::build(m, kind) else {
+            eprintln!("[WINDOW] rejected {kind:?} source");
+            return None;
+        };
+        let Some(indices) = schedule.pack(&m.indices, limit) else {
+            eprintln!("[WINDOW] rejected {kind:?} index extent");
+            return None;
+        };
+        let clip = if kind == Kind::Clipped { ClipList::build(m, &indices) } else { None };
+        let n = u32::try_from(m.indices.len()).ok()?;
+        let layout = (
+            u64::try_from(m.vertices.len())
+                .ok()?
+                .checked_mul(super::SURVEY_STRIDE)?,
+            n,
+            m.casters.clone(),
+        );
+        if log {
+            eprintln!(
+                "[WINDOW] {kind:?} 00 prepared {} indices {} pieces",
+                indices.len(),
+                schedule.pieces.len()
+            );
+        }
+        Some(Self {
+            clip,
+            kind,
+            schedule,
+            indices,
+            layout,
+            tiles: m.scenery.iter().map(stamp).collect(),
+            log,
+        })
+    }
+    // Called only when settle() regenerates page 00 from its source, as
+    // opposed to keeping the existing untouched page. Never reread policy.
+    pub(super) fn replay(self, d: &w::Device, m: &Mesh) -> Option<Self> {
+        let (kind, log) = (self.kind, self.log);
+        drop(self);
+        Self::build(m, kind, d.limits().max_buffer_size, log)
+    }
+    fn accept(
+        &self,
+        owned: bool,
+        v_bytes: u64,
+        i_bytes: u64,
+        n: u32,
+        casters: &Range<u32>,
+        tiles: &[Tile],
+        pure_len: usize,
+    ) -> bool {
+        !owned
+            && v_bytes == self.layout.0
+            && i_bytes == u64::from(self.layout.1) * 4
+            && n == self.layout.1
+            && *casters == self.layout.2
+            && tiles.len() + 1 == self.schedule.offsets.len()
+            && pure_len == tiles.len()
+            && self.tiles.len() == tiles.len()
+            && self.tiles.iter().zip(tiles).all(|(a, t)| *a == stamp(t))
+    }
+    pub(super) fn publish(self, places: &[Geometry], d: &w::Device, owned: bool) -> Option<Plan> {
+        if owned {
+            eprintln!(
+                "[WINDOW] B published 00, independent {:?} standby discarded",
+                self.kind
+            );
+            return None;
+        }
+        if !places.first().is_some_and(|p| {
+            !p.facade
+                && p.index_format == w::IndexFormat::Uint32
+                && self.accept(
+                    owned,
+                    p.v.size(),
+                    p.i.size(),
+                    p.len,
+                    &p.casters,
+                    &p.scenery,
+                    p.pure35.len(),
+                )
+        }) {
+            eprintln!("[WINDOW] rejected changed 00 layout, using original page");
+            return None;
+        }
+        let packed = super::array(
+            d,
+            "Mixed page window extension",
+            &self.indices,
+            w::BufferUsages::INDEX,
+        );
+        if self.log {
+            eprintln!("[WINDOW] mixed page published");
+        }
+        Some(Plan {
+            clip: self.clip,
+            schedule: self.schedule,
+            packed,
+            log: self.log,
+        })
+    }
+}
+impl Plan {
+    pub(super) fn new(d: &w::Device, m: &Mesh, flight: bool) -> Option<Pending> {
+        if !flight || !cfg!(all(target_os = "macos", not(feature = "survey143"))) {
+            return None;
+        }
+        Pending::build(m, selected()?, d.limits().max_buffer_size, logging())
+    }
+    pub(super) fn draw(
+        &self,
+        renderer: &Renderer,
+        page: &Geometry,
+        p: &mut w::RenderPass,
+        vp: Mat4,
+        origin: Vec3,
+        offset: Vec3,
+        visible: impl Fn(&Tile) -> bool,
+        near: impl Fn(&Tile) -> bool,
+        _time: f32,
+    ) -> Option<u64> {
+        if !std::ptr::eq(page, renderer.places.first()?) || !(origin + offset).is_finite() {
+            return None;
+        }
+        if self.schedule.revised {
+            review::focal(vp, renderer.dim)?;
+        } else {
+            let rows = vp.transpose();
+            let f = (0.5 * renderer.dim[0] as f32 * rows.x_axis.truncate().length())
+                .max(0.5 * renderer.dim[1] as f32 * rows.y_axis.truncate().length());
+            if !vp.is_finite()
+                || renderer.dim.contains(&0)
+                || !f.is_finite()
+                || f <= 0.
+                || (rows.w_axis.truncate().length_squared() - 1.).abs() > 1e-3
+            {
+                return None;
+            }
+        }
+        let mask = self.schedule.mask(origin, offset);
+        let mut packed = false;
+        let mut fast = false;
+        let (mut n, mut add) = (0u64, 0u64);
+        let view = self.clip.as_ref().and_then(|_| ClipView::new(vp, origin));
+        self.schedule.runs(
+            &page.scenery,
+            &page.pure35,
+            &mask,
+            visible,
+            near,
+            |extra, pure, ix| {
+                let mut emit = |ix: Range<u32>| {
+                    n += ix.len() as u64;
+                    if extra { add += ix.len() as u64; }
+                    if extra != packed {
+                        let buffer = if extra { &self.packed } else { &page.i };
+                        p.set_index_buffer(buffer.slice(..), w::IndexFormat::Uint32);
+                        packed = extra;
+                    }
+                    if let Some(special) = &renderer.city_pure35 {
+                        if pure != fast {
+                            p.set_pipeline(if pure {
+                                &special.main
+                            } else {
+                                &renderer.city[0].main
+                            });
+                            fast = pure;
+                        }
+                    }
+                    p.draw_indexed(ix, 0, 0..1);
+                };
+                if let (Some(list), Some(view)) = (&self.clip, &view) {
+                    list.submit(extra, ix, view, &mut emit);
+                } else {
+                    emit(ix);
+                }
+            },
+        );
+        if self.log {
+            eprintln!(
+                "[WINDOW] 00 t={_time:.4} source_tri={} extra_tri={}",
+                (n - add) / 3,
+                add / 3
+            );
+        }
+        Some(n)
+    }
+}
+
+// AN56 reviewed
+// Split only an unsafe shared gate back into its constituent owners.
+// The original mixed page is always authoritative for each near range.
+fn separate_invalid(
+    tiles: &[Tile],
+    pieces: &mut [Piece],
+    offsets: &[usize],
+    gates: &mut Vec<Gate>,
+    dominant: &[(usize, usize)],
+    extents: &[Option<Bounds>],
+    revised: bool,
+) -> Option<()> {
+    let bad = |t: &Tile, g: &Gate| SHORT + t.radius + t.center.distance(g.c) + 0.1 >= g.r2.sqrt();
+    let mut failed = vec![false; gates.len()];
+    for (ti, r) in offsets.windows(2).enumerate() {
+        for p in &pieces[r[0]..r[1]] {
+            let i = dominant[p.id].0;
+            if bad(&tiles[ti], &gates[i]) {
+                if !revised {
+                    return None;
+                }
+                failed[i] = true;
+                gates[i].r2 = 0.;
+            }
+        }
+    }
+    let mut single = if failed.iter().any(|&q| q) {
+        vec![None; extents.len()]
+    } else {
+        Vec::new()
+    };
+    for (ti, r) in offsets.windows(2).enumerate() {
+        for p in &mut pieces[r[0]..r[1]] {
+            let owner = p.id;
+            let i = dominant[owner].0;
+            p.id = i;
+            if !failed[i] {
+                continue;
+            }
+            if single[owner].is_none() && gates.len() < MAX {
+                let b = extents[owner]?;
+                let d = (5000. - b.size().length() * 0.5 - 0.25).max(0.);
+                single[owner] = Some(gates.len());
+                gates.push(Gate {
+                    c: b.center(),
+                    r2: d * d,
+                });
+            }
+            if let Some(k) = single[owner] {
+                p.id = k;
+                if bad(&tiles[ti], &gates[k]) {
+                    gates[k].r2 = 0.;
+                }
+            }
+        }
+    }
+    Some(())
+}
+
 // A main-view refinement of the original ordered draw list. No occlusion,
 // temporal state, mesh substitution, vertex remapping or added GPU buffers.
 const CLIP_INDICES: usize = 384 * 3;
@@ -889,70 +1065,5 @@ impl ClipList {
             ix.start = best.end;
         }
         if !ix.is_empty() { emit(ix); }
-    }
-}
-
-// Built from a verified archive map. Raw index values are not valid after
-// publication, although the number, order and offsets of triangles survive.
-pub(super) struct Ordered {
-    schedule: Schedule,
-    clip: Option<ClipList>,
-    len: usize,
-    tiles: usize,
-}
-pub(super) fn stage(
-    m: &Mesh, span: Range<usize>, revised: bool, original: &[u32],
-) -> Result<(Vec<super::Band>, Vec<(u32,u32)>, Ordered, Vec<u32>), String> {
-    if revised || span.is_empty() || span.end > m.scenery.len() || original.len()!=m.indices.len() {
-        return Err("expected bounded original mixed-page stream".into());
-    }
-    let (bands, faces, mut schedule) = enumerate(m, span, revised)
-        .ok_or("ordered window ownership changed")?;
-    let mut packed = schedule.pack(&m.indices, u64::MAX)
-        .ok_or("invalid mixed-page extension size")?;
-    if faces.len().checked_mul(3)!=Some(packed.len()) {
-        return Err("ordered window count differs from bounded".into());
-    }
-    // Only original source indices may address m.vertices for static bounds.
-    let clip = ClipList::build(m, &packed);
-    let mut next = 0;
-    for (&(at,slot), dst) in faces.iter().zip(packed.chunks_exact_mut(3)) {
-        let idx = at as usize;
-        if idx < next || idx % 3 != 0 || slot as usize >= bands.len()
-            || m.indices.get(idx..idx+3) != Some(&*dst) {
-            return Err("ordered packed triangles changed".into());
-        }
-        dst.copy_from_slice(&original[idx..idx+3]);
-        next = idx+3;
-    }
-    let bundle = Ordered{schedule,clip,len:original.len(),tiles:m.scenery.len()};
-    Ok((bands, faces, bundle, packed))
-}
-impl Ordered {
-    pub(super) fn runs(
-        &self,
-        tiles: &[Tile], pure: &[bool], len: usize, vp:Mat4, origin:Vec3, offset:Vec3,
-        visible: impl Fn(&Tile)->bool, near: impl Fn(&Tile)->bool,
-        mut emit: impl FnMut(bool,bool,Range<u32>)
-    ) -> Option<u64> {
-        if len!=self.len || tiles.len()!=self.tiles || pure.len()!=tiles.len()
-            || !vp.is_finite() || !(origin+offset).is_finite() {
-            return None;
-        }
-        let mask = self.schedule.mask(origin, offset);
-        let view = self.clip.as_ref().and_then(|_|ClipView::new(vp, origin));
-        let mut n = 0;
-        self.schedule.runs(tiles,pure,&mask,visible,near,|extra,fast,range|{
-            let mut push = |ix:Range<u32>| {
-                n += ix.len() as u64;
-                emit(extra,fast,ix);
-            };
-            if let (Some(list),Some(v))=(&self.clip,&view) {
-                list.submit(extra,range,v,&mut push);
-            } else {
-                push(range);
-            }
-        });
-        Some(n)
     }
 }
