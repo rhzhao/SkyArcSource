@@ -76,6 +76,7 @@ thread_local! {
 }
 #[must_use]
 pub(super) struct Build {
+    generation: Option<Arc<()>>,
     previous: Option<Session>,
     local: PhantomData<Rc<()>>,
 }
@@ -83,20 +84,54 @@ impl Build {
     pub(super) fn begin(device: &w::Device) -> Self {
         let next = device.features().contains(F::MAPPABLE_PRIMARY_BUFFERS)
             .then(|| (device.clone(), Counts::default(), Ledger::default()));
+        let generation = next.as_ref().map(|(_, _, ledger)| ledger.generation.clone());
         let previous = ACTIVE.with(|slot| slot.replace(next));
-        Self { previous, local: PhantomData }
+        Self { generation, previous, local: PhantomData }
     }
-    pub(super) fn finish(self, published: bool) {
+    pub(super) fn finish(self, renderer: &mut super::Renderer, requested: bool) {
         let current = ACTIVE.with(|slot| slot.take());
-        drop(self);
-        let Some((_, c, ledger)) = current else {
-            eprintln!("[UPLOAD261] mode=Ordinary admitted=false published={published} reason=default-device");
-            return;
+        let generation_ok = match (&self.generation, &current) {
+            (Some(id), Some((_, _, ledger))) => Arc::ptr_eq(id, &ledger.generation),
+            (None, None) => true,
+            _ => false,
         };
-        let valid = published && c.b_bytes.iter().zip(c.bytes).all(|(&b, total)| b > 0 && total > b);
-        ledger.finish(valid);
-        eprintln!("[UPLOAD261] mode=Shared admitted={valid} published={published} count={} v={} i={} s={} bv={} bi={} bs={}",
-                  c.count,c.bytes[0],c.bytes[1],c.bytes[2],c.b_bytes[0],c.b_bytes[1],c.b_bytes[2]);
+        drop(self);
+        let published = renderer.b261.is_some();
+        let (valid, ledger) = match current {
+            Some((_, c, book)) => {
+                let valid = generation_ok && published
+                    && c.b_bytes.iter().zip(c.bytes).all(|(&b, total)| b > 0 && total > b);
+                eprintln!("[UPLOAD261] mode=Shared admitted={valid} published={published} count={} v={} i={} s={} bv={} bi={} bs={}",
+                          c.count,c.bytes[0],c.bytes[1],c.bytes[2],c.b_bytes[0],c.b_bytes[1],c.b_bytes[2]);
+                (valid, book)
+            }
+            None => {
+                eprintln!("[UPLOAD261] mode=Ordinary admitted=false published={published} reason=default-device");
+                (false, Ledger::default())
+            }
+        };
+        let result = if !requested {
+            Err("not_requested")
+        } else if !generation_ok {
+            Err("binding_mismatch")
+        } else if let Some(candidate) = renderer.e2_filter.as_ref() {
+            if candidate.bound(&renderer.land, &renderer.places) {
+                ledger.activate(candidate.seal(), published, valid)
+            } else { Err("binding_mismatch") }
+        } else { Err("filter_failed") };
+        let (route, reason) = match result {
+            Ok(path) => (path, "ok"),
+            Err(why) => {
+                // Both the Filter and its optional depth pipeline must leave
+                // together before this Renderer can be observed by any draw.
+                renderer.invalidate_e2_world();
+                ("off", why)
+            }
+        };
+        eprintln!("[E2_SEALED_R12] route={route} b261={published} published={} reason={reason}",
+                  renderer.e2_filter.is_some());
+        #[cfg(all(test, target_os = "macos"))]
+        if let Some(f) = renderer.e2_filter.as_ref() { f.ready(renderer.places.len()); }
     }
 }
 impl Drop for Build {
@@ -121,12 +156,12 @@ pub(super) fn usage(device: &w::Device, label: &str, bytes: u64, usage: U) -> U 
     })
 }
 
-// E2_SEALED_R11. One build, one device, one use. Only the two constructors
+// E2_SEALED_R12. One build, one device, one use. Only the two constructors
 // below can enter this private ledger. No imported buffer can be registered.
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Origin { Survey, Original, Batch, BaseIndex, PageIndex }
+enum Origin { Survey, Original, District, Batch, BaseIndex, PageIndex }
 
 struct Entry {
     handle: w::Buffer,
@@ -139,7 +174,8 @@ struct Entry {
 struct Ledger {
     entries: Vec<Entry>,
     closed: bool,
-    pending: Option<Arc<AtomicBool>>,
+    generation: Arc<()>,
+    pending: Option<(bool, std::sync::Weak<AtomicBool>)>,
 }
 
 pub(super) struct Seal(Arc<AtomicBool>);
@@ -148,14 +184,25 @@ impl Seal {
 }
 
 impl Ledger {
-    fn finish(self, admitted: bool) {
-        if let Some(flag) = self.pending {
-            // A dropped or failed constructor never turns a provisional
-            // certificate into a live one. No renderer is visible before finish.
-            if admitted { flag.store(true, Ordering::Release); }
-            #[cfg(test)]
-            eprintln!("[E2_SEALED_R11] published={admitted}");
+    fn activate(
+        self, key: Option<&Seal>, b261: bool, admitted: bool,
+    ) -> Result<&'static str, &'static str> {
+        // A weak receipt cannot keep an abandoned candidate alive. Successful
+        // publication requires the exact token held by this renderer's Filter.
+        let Some(key) = key else {
+            return if self.pending.is_none() && !self.closed { Ok("immutable") }
+                else { Err("binding_mismatch") };
+        };
+        let (expected, reference) = self.pending.ok_or("binding_mismatch")?;
+        let flag = reference.upgrade().ok_or("binding_mismatch")?;
+        if !self.closed || expected != b261 || !Arc::ptr_eq(&flag, &key.0) || key.live() {
+            return Err("binding_mismatch");
         }
+        if b261 && !admitted { return Err("not_admitted"); }
+        // Original city admission has its own complete proof; the B261
+        // aggregate upload counts cannot certify the original city or vice versa.
+        flag.store(true, Ordering::Release);
+        Ok(if b261 { "shared" } else { "original" })
     }
 
     fn member(&self, h: &w::Buffer, role: Origin, basic: U) -> bool {
@@ -172,6 +219,7 @@ fn completed(d: &w::Device, label: &str, bytes: u64, base: U, handle: &w::Buffer
         || bytes.next_multiple_of(w::COPY_BUFFER_ALIGNMENT) != handle.size() { return; }
     let origin = match (label, stream(label, bytes.max(MIN), base)) {
         ("World survey", Some(0)) => Origin::Survey,
+        ("Facade", Some(0)) => Origin::District,
         ("indices" | "local indices", Some(1)) => Origin::Original,
         ("B261 facades", Some(0)) => Origin::Batch,
         ("B261 original indices", Some(1)) => Origin::BaseIndex,
@@ -227,12 +275,69 @@ pub(super) fn initial_packed<S, T: bytemuck::Pod>(
     buffer
 }
 
-pub(super) type Owners = (bool, Vec<(w::Buffer, w::Buffer)>);
 
+// Release tentative B geometry before startup::settle allocates replay pages.
+pub(super) fn discard_plan(d: &w::Device) {
+    ACTIVE.with(|slot| {
+        let mut active = slot.borrow_mut();
+        let Some((device, _, book)) = active.as_mut() else { return; };
+        if &*device == d && !book.closed {
+            book.entries.retain(|e| matches!(e.origin, Origin::Survey | Origin::District | Origin::Original));
+        }
+    });
+}
+
+// E2_SEALED_R12. Capture only ordinary geometry at the typed call sites.
+// A completed upload label by itself cannot establish page order or ownership.
+struct Original {
+    v: w::Buffer,
+    i: w::Buffer,
+    format: w::IndexFormat,
+    len: u32,
+}
+impl Original {
+    fn copy(g: &super::Geometry) -> Self {
+        Self { v: g.v.clone(), i: g.i.clone(), format: g.index_format, len: g.len }
+    }
+    fn matches(&self, g: &super::Geometry) -> bool {
+        self.v == g.v && self.i == g.i && self.format == g.index_format && self.len == g.len
+    }
+}
+#[derive(Default)]
+pub(super) struct Originals {
+    ground: Option<Original>,
+    base: Option<Original>,
+    districts: Vec<Original>,
+    invalid: bool,
+}
+impl Originals {
+    pub(super) fn ground(&mut self, g: &super::Geometry) {
+        self.invalid |= self.ground.replace(Original::copy(g)).is_some() || g.facade || g.tiles.is_empty();
+    }
+    pub(super) fn base(&mut self, g: &super::Geometry) {
+        self.invalid |= self.base.replace(Original::copy(g)).is_some() || g.facade || !g.tiles.is_empty();
+    }
+    pub(super) fn district(&mut self, id: usize, g: &super::Geometry) {
+        if id != self.districts.len() + 1 || id > 22 || !g.facade {
+            self.invalid = true;
+            return;
+        }
+        self.districts.push(Original::copy(g));
+    }
+    fn matches(&self, land: &super::Geometry, places: &[super::Geometry]) -> bool {
+        !self.invalid && self.districts.len() == 22 && places.len() == 23
+            && self.ground.as_ref().is_some_and(|g| g.matches(land))
+            && self.base.as_ref().is_some_and(|g| g.matches(&places[0]))
+            && self.districts.iter().zip(&places[1..]).all(|(p, g)| p.matches(g))
+    }
+}
+
+pub(super) type Owners = (bool, Vec<(w::Buffer, w::Buffer)>);
 pub(super) fn certify(
     d: &w::Device,
     published: bool,
     owners: Option<&Owners>,
+    original: &Originals,
     land: &super::Geometry,
     places: &[super::Geometry],
 ) -> Option<Seal> {
@@ -241,18 +346,27 @@ pub(super) fn certify(
         let (device, _, book) = active.as_mut()?;
         if book.closed || &*device != d { return None; }
         book.closed = true;
-        let (mixed, frozen) = owners?;
-        let mixed = *mixed;
-        if !published || frozen.len() != 24 || places.len() != 23
-            || !std::iter::once(land).chain(places.iter()).map(|g| (&g.v, &g.i))
-                .eq(frozen.iter().map(|(v, i)| (v, i))) { return None; }
-        if land.facade || land.tiles.is_empty() || places[0].scenery.len() != 628 || !places[0].tiles.is_empty() { return None; }
+        if places.len() != 23 || land.facade || land.tiles.is_empty()
+            || places[0].scenery.len() != 628 || !places[0].tiles.is_empty() { return None; }
+        let mixed = if published {
+            let (mixed, frozen) = owners?;
+            if frozen.len() != 24 || !std::iter::once(land).chain(places.iter())
+                .map(|g| (&g.v, &g.i)).eq(frozen.iter().map(|(v, i)| (v, i))) {
+                return None;
+            }
+            *mixed
+        } else {
+            if owners.is_some() || !original.matches(land, places) { return None; }
+            false
+        };
         for (pos, g) in std::iter::once(land).chain(places.iter()).enumerate() {
+            if g.facade != (pos >= 2) { return None; }
             let (vr, ir) = match pos {
                 0 => (Origin::Survey, Origin::Original),
                 1 if !mixed => (Origin::Survey, Origin::Original),
                 1 => (Origin::Batch, Origin::BaseIndex),
-                _ => (Origin::Batch, Origin::PageIndex),
+                _ if published => (Origin::Batch, Origin::PageIndex),
+                _ => (Origin::District, Origin::Original),
             };
             let step = if g.index_format == w::IndexFormat::Uint32 { 4 } else { 2 };
             if g.len == 0 || g.v.size() == 0
@@ -261,12 +375,9 @@ pub(super) fn certify(
                 return None;
             }
         }
-        // Filter::uploads takes its own strong references to these exact
-        // bindings. Batch vertex aliases are expected, original indices are
-        // checked against the published B261 page at their specific ordinal.
         book.entries.clear();
         let live = Arc::new(AtomicBool::new(false));
-        book.pending = Some(live.clone());
+        book.pending = Some((published, Arc::downgrade(&live)));
         Some(Seal(live))
     })
 }

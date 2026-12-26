@@ -61,7 +61,7 @@ impl Build {
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn report(&self, published: bool, active: bool) {
         if let Some(t) = TRACE.with(|v| v.get()) {
-            eprintln!("SKY261_E2 build published={published} shared_ok={} active={active} shared_vertices={} verify_us={} captured_vertices={} captured_indices={} capture_us={} staged={}",self.shared_ok(),t.shared,t.shared_time.as_micros(),t.vertices,t.indices,t.capture_time.as_micros(),t.held);
+            eprintln!("SKY261_E2 build published={published} shared_ok={} candidate={active} shared_vertices={} verify_us={} captured_vertices={} captured_indices={} capture_us={} staged={}",self.shared_ok(),t.shared,t.shared_time.as_micros(),t.vertices,t.indices,t.capture_time.as_micros(),t.held);
         }
     }
 }
