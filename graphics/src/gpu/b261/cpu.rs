@@ -515,18 +515,4 @@ impl Page {
             Self::Invalid => unreachable!("stage rejected invalid CPU mode"),
         }
     }
-    #[cfg(test)]
-    pub(super) fn update(
-        &mut self,
-        cut: &Cut,
-        capacity: u32,
-        scratch: &mut Vec<u32>,
-        write: impl FnMut(u32, &[u32]),
-    ) -> Option<u32> {
-        let n = self.stage(cut, capacity).ok()?;
-        if n > 0 {
-            self.commit(scratch, write);
-        }
-        Some(n)
-    }
 }

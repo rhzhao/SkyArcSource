@@ -8,6 +8,8 @@ mod b261;
 mod city_bounds;
 mod crowns;
 mod flight_rays;
+#[cfg(all(target_os = "macos", feature = "dev", not(any(feature = "apple-native", feature = "survey143"))))]
+mod c4261;
 mod mixsets;
 mod pages;
 mod stream;
@@ -474,6 +476,8 @@ impl Geometry {
         } else {
             Box::new([])
         };
+        #[cfg(all(target_os = "macos", feature = "dev", not(any(feature = "apple-native", feature = "survey143"))))]
+        let m = if facade { c4261::page(m) } else { m };
         let v = if let Some((v,_))=&stream {v.clone()} else if facade {
             packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode)
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
