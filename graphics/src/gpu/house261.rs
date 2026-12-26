@@ -468,7 +468,7 @@ struct Schedule {
     revised: bool,
 }
 impl Schedule {
-    fn build(m: &Mesh, kind: Kind, _limit: u64) -> Option<Self> {
+    fn build(m: &Mesh, kind: Kind) -> Option<Self> {
         let revised = kind == Kind::Anchored;
         if !m.tiles.is_empty()
             || m.atlas.is_none()
@@ -577,13 +577,6 @@ impl Schedule {
             &extents,
             revised,
         )?;
-        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
-        if kind == Kind::Clipped && _limit > 0 {
-            match paired_liners(m, &town, &gates, &mut pieces, &mut offsets, _limit) {
-                Some(n) => eprintln!("[WINDOW] paired vertical liners, additional triangles={n}"),
-                None => eprintln!("[WINDOW] rejected liner supplement, keeping original schedule"),
-            }
-        }
         Some(Self {
             pieces,
             offsets,
@@ -712,11 +705,11 @@ pub(super) struct Plan {
 }
 impl Pending {
     fn build(m: &Mesh, kind: Kind, limit: u64, log: bool) -> Option<Self> {
-        let Some(mut schedule) = Schedule::build(m, kind, limit) else {
+        let Some(mut schedule) = Schedule::build(m, kind) else {
             eprintln!("[WINDOW] rejected {kind:?} source");
             return None;
         };
-        let Some(indices) = schedule.pack_for_publish(m, kind, limit) else {
+        let Some(indices) = schedule.pack(&m.indices, limit) else {
             eprintln!("[WINDOW] rejected {kind:?} index extent");
             return None;
         };
@@ -1072,110 +1065,5 @@ impl ClipList {
             ix.start = best.end;
         }
         if !ix.is_empty() { emit(ix); }
-    }
-}
-
-// Pair missing vertical returns only with a real extended pane of the same
-// building and the very same tile. This borrows its final gate, never a new
-// reach. The old ordered intervals are copied literally, including k0 caps.
-#[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
-fn paired_liners(
-    m: &Mesh, town: &Footprints, gates: &[Gate], pieces: &mut Vec<Piece>,
-    offsets: &mut Vec<usize>, limit: u64,
-) -> Option<usize> {
-    let wall = |p: [Vec3; 3]| {
-        let n = (p[1] - p[0]).cross(p[2] - p[0]);
-        n.is_finite() && n.y*n.y < (0.58 * 0.58) * n.length_squared()
-    };
-    let mut links = Vec::new();
-    links.try_reserve_exact(town.bounds.len()).ok()?;
-    links.resize(town.bounds.len(), None::<(usize, usize, Bounds)>);
-    let mut merged = Vec::new();
-    merged.try_reserve_exact(pieces.len()).ok()?;
-    let mut next = Vec::new();
-    next.try_reserve_exact(offsets.len()).ok()?;
-    let mut added = 0usize;
-    for (ti, pair) in offsets.windows(2).enumerate() {
-        let base = merged.len();
-        next.push(base);
-        let old = &pieces[pair[0]..pair[1]];
-        if old.is_empty() { continue; }
-        let tile = &m.scenery[ti];
-        let mut found = false;
-        for item in old {
-            for at in (item.ix.start as usize..item.ix.end as usize).step_by(3) {
-                let (k, p) = material(m, at)?;
-                if !pane(k) || !wall(p) { continue; }
-                let Some(owner) = town.owner(p) else { continue };
-                let link = &mut links[owner];
-                if !link.is_some_and(|s| s.0 == ti) {
-                    *link = Some((ti, item.id, Bounds::point(p[0])));
-                }
-                let (_, id, span) = link.as_mut()?;
-                if *id != item.id { return None; }
-                for v in p { span.include(Bounds::point(v)); }
-                found = true;
-            }
-        }
-        let mut at = tile.far.start;
-        for item in old.iter().map(Some).chain(std::iter::once(None)) {
-            let stop = item.map_or(tile.far.end, |p| p.ix.start);
-            if found {
-                for j in (at..stop).step_by(3) {
-                    let Some((k, p)) = material(m, j as usize) else { continue };
-                    if !lining(k) || !wall(p) { continue; }
-                    let Some(owner) = town.owner(p) else { continue };
-                    let Some((stamp, id, span)) = links[owner] else { continue };
-                    if stamp != ti { continue; }
-                    // Require intersection with the window belt. A nearby
-                    // detached sign, pavement or horizontal roof is no witness.
-                    let belt = span.expanded();
-                    let lo = p[0].min(p[1]).min(p[2]);
-                    let hi = p[0].max(p[1]).max(p[2]);
-                    if !lo.cmple(belt.hi).all() || !hi.cmpge(belt.lo).all() { continue; }
-                    let g = gates[id];
-                    let r = g.r2.sqrt();
-                    let budget = 5000.0 - r - 0.25;
-                    if !(budget > 0.0 && SHORT + tile.radius + tile.center.distance(g.c) + 0.1 < r
-                        && p.iter().all(|v| v.distance_squared(g.c) <= budget*budget)) { continue; }
-                    merged.try_reserve(1).ok()?;
-                    append(&mut merged, base, id, j..j+3);
-                    added += 1;
-                }
-            }
-            if let Some(item) = item {
-                merged.try_reserve(1).ok()?;
-                append(&mut merged, base, item.id, item.ix.clone());
-                at = item.ix.end;
-            }
-        }
-    }
-    next.push(merged.len());
-    let count = merged.iter().map(|p| p.ix.len() as u64).sum::<u64>();
-    if count > u32::MAX as u64 || count * 4 > limit { return None; }
-    if added > 0 {
-        *pieces = merged;
-        *offsets = next;
-    }
-    Some(added)
-}
-
-// An index allocation can fail even below the advertised device limit.
-// Retry the original schedule without any supplemental ranges, exactly once.
-impl Schedule {
-    fn pack_for_publish(&mut self, m: &Mesh, _kind: Kind, limit: u64) -> Option<Vec<u32>> {
-        if let Some(indices) = self.pack(&m.indices, limit) {
-            return Some(indices);
-        }
-        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
-        if _kind == Kind::Clipped {
-            eprintln!("[WINDOW] retry original schedule after index packing failure");
-            self.pieces = Vec::new();
-            self.offsets = Vec::new();
-            self.gates = Vec::new();
-            *self = Self::build(m, _kind, 0)?;
-            return self.pack(&m.indices, limit);
-        }
-        None
     }
 }
