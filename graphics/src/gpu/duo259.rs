@@ -197,6 +197,7 @@ fn flight() {
             };
             let lead = if fixed { warm } else { 60 };
             let end = if fixed { warm + steps } else { skip + steps };
+            let mut final_stream = None;
             for i in (skip..end).step_by(stride) {
                 let t = (i as f32 - lead as f32) / 30.;
                 let (sample, cam, leg) = if let Some((p, c)) = fix {
@@ -279,12 +280,16 @@ fn flight() {
                     if let Some(ticket) = recovery { ticket.submitted(); }
                     pipe.pending(render.renderer.map_pending());
                     log_state(&render, period_id, id, i, prep);
-                    writeln!(
-                        loads,
-                        "{i},{t:.6},{leg},{period_id},\"{}\"",
-                        render.stats().replace('"', "'")
-                    )
-                    .unwrap();
+                    if i.saturating_add(stride) >= end {
+                        final_stream = Some((i,t,leg));
+                    } else {
+                        writeln!(
+                            loads,
+                            "{i},{t:.6},{leg},{period_id},\"{}\"",
+                            render.stats().replace('"', "'")
+                        )
+                        .unwrap();
+                    }
                     continue;
                 }
                 let (encode, total, envelope, submit) = objc::rc::autoreleasepool(|| {
@@ -381,6 +386,15 @@ fn flight() {
             }
             if let Some(pipe) = &mut pipe {
                 pipe.drain(&gpu, &mut rows);
+                // The final in-flight snapshot settles in the existing drain.
+                if let Some((i,t,leg)) = final_stream {
+                    writeln!(
+                        loads,
+                        "{i},{t:.6},{leg},{period_id},\"{}\"",
+                        render.stats().replace('"', "'")
+                    )
+                    .unwrap();
+                }
             }
             rows.flush().unwrap();
             loads.flush().unwrap();

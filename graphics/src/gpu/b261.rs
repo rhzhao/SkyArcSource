@@ -408,9 +408,9 @@ impl Compute {
         queue: &w::Queue,
         cut: &Cut,
         draws: &[Draw<'_>],
-    ) {
+    ) -> bool {
         if !draws.iter().any(|d| matches!(d, Draw::Page(..))) {
-            return;
+            return false;
         }
         // Same submission boundary as the renderer's world uniform.
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(cut));
@@ -437,6 +437,7 @@ impl Compute {
                 }
             }
         }
+        true
     }
 }
 
@@ -567,6 +568,7 @@ impl Scene {
         &self, d: &w::Device, e: &mut w::CommandEncoder, last: bool,
     ) -> Option<watch::Ticket> {
         let activity = self.observation.get();
+        if activity == FlightObservation::Clean { return None; }
         if activity.count(last) {
             self.gauge.active();
         }
@@ -678,8 +680,9 @@ impl Scene {
                 trace(gpu, self.compute.as_ref(), &cut, &mut draws);
             }
         } else if let Some(compute) = &self.compute {
-            compute.select(encoder, &gpu.queue, &cut, &draws);
-            self.observation.set(self.observation.get().recorded());
+            if compute.select(encoder, &gpu.queue, &cut, &draws) {
+                self.observation.set(self.observation.get().recorded());
+            }
         }
         Some(Frame {
             base_span: self.base_span.clone(),

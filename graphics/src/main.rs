@@ -121,6 +121,7 @@ fn flight_observation(
 struct Game {
     gpu_stalled: bool,
     b261_ready: bool,
+    b261_soak_done: bool,
     d: Option<Display>,
     s: Session,
     // The quad always flies live. Restore the jet lesson/replay when cycling back.
@@ -189,6 +190,7 @@ impl Game {
             },
             gpu_stalled: false,
             b261_ready: false,
+            b261_soak_done: false,
             keys: HashSet::new(),
             hud: !flags("--clean"),
             fast: !flags("--quality"),
@@ -552,7 +554,7 @@ impl Game {
                 &d.gpu.name,
                 [request, acquired, now, submitted],
             ) {
-                test.streaming(&d.renderer.as_ref().unwrap().stats());
+                self.b261_soak_done = true;
                 return false;
             }
         }
@@ -865,9 +867,22 @@ impl ApplicationHandler<Notice> for Host {
                             let ok = !game.gpu_stalled && end == Drain::Complete && d.limit.done();
                             let trace = game.smoke && ok && flight.is_ok();
                             let limited = !game.fast;
+                            // Publish soak statistics only after the existing bounded
+                            // retirement. A reporting error must not skip renderer drop.
+                            let soak_result = std::mem::ManuallyDrop::new(
+                                if ok && flight.is_ok() && game.b261_soak_done {
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        let test = game.soak.as_ref().expect("completed soak");
+                                        test.streaming(&d.renderer.as_ref().unwrap().stats());
+                                    }))
+                                } else { Ok(()) }
+                            );
                             // Drop without unwinding. A device failure in Queue::drop
                             // is caught independently from the render loop.
                             drop(std::mem::ManuallyDrop::into_inner(game));
+                            if let Err(payload) = std::mem::ManuallyDrop::into_inner(soak_result) {
+                                std::panic::resume_unwind(payload);
+                            }
                             if trace {
                                 eprintln!("Flight queue drained cap_active={limited} pending=0");
                             }
