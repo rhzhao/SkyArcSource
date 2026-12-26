@@ -4,13 +4,13 @@ mod benchmark;
 mod duo259;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
+mod b261;
 mod city_bounds;
-#[cfg(all(target_os = "macos", not(feature = "survey143")))]
-mod a3t;
+#[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+mod f261_shadow;
 mod crowns;
 mod flight_rays;
 mod mixsets;
-mod house261;
 mod pages;
 mod stream;
 mod surf;
@@ -467,13 +467,16 @@ impl Geometry {
         Self::page(d, m, facade)
     }
     fn page(d: &w::Device, m: Mesh, facade: bool) -> Self {
+        Self::prepared(d,m,facade,None)
+    }
+    fn prepared(d:&w::Device,m:Mesh,facade:bool,stream:Option<(w::Buffer,w::Buffer)>)->Self {
         let above_water = MirrorFlags::new(&m, facade);
         let pure35 = if !facade && !m.scenery.is_empty() {
             mixsets::classify_scenery(&m)
         } else {
             Box::new([])
         };
-        let v = if facade {
+        let v = if let Some((v,_))=&stream {v.clone()} else if facade {
             packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode)
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
             packed_buffer(d, "World survey", w::BufferUsages::VERTEX, &m.vertices, SurveyVertex::quantize)
@@ -483,7 +486,7 @@ impl Geometry {
         let stems = crowns::stems(&m);
         let small = world::stream::small_indices(&m);
         drop(m.vertices);
-        let (i, index_format) = if small {
+        let (i, index_format) = if let Some((_,i))=stream {(i,w::IndexFormat::Uint32)} else if small {
             (
                 packed_buffer(d, "local indices", w::BufferUsages::INDEX, &m.indices, |&i| i as u16),
                 w::IndexFormat::Uint16,
@@ -625,6 +628,8 @@ impl SceneBindings {
     }
 }
 pub struct Renderer {
+    #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+    f261_dusk_only: bool,
     pub(crate) post: crate::post::Post,
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     pub(crate) world_triangles: std::cell::Cell<u64>,
@@ -659,7 +664,7 @@ pub struct Renderer {
     mist_pipe: w::RenderPipeline,
     land: Geometry,
     places: Vec<Geometry>,
-    house261: Option<house261::Plan>,
+    b261: Option<b261::Scene>,
     terrain: std::cell::RefCell<stream::Stream>,
     vehicles: Vec<Vehicle>,
     canopy: w::RenderPipeline,
@@ -681,8 +686,6 @@ pub struct Renderer {
     land_pipe: w::RenderPipeline,
     city: [CityPipelines; 2],
     city_pure35: Option<MixedPure35Pipelines>,
-    #[cfg(all(target_os = "macos", not(feature = "survey143")))]
-    a3t: Option<a3t::Overlay>,
     ridge_pipe: w::RenderPipeline,
     mirror_ridge: MirrorPipelines,
     trees: w::RenderPipeline,
@@ -955,6 +958,8 @@ impl Renderer {
         Self::build_with(gpu, size, samples, bake, drone, atlas, TwilightPolicy::PublicApi)
     }
     fn build_with(gpu: &Gpu, size: [u32; 2], samples: u32, bake: world::lighting::Bake, _drone: bool, atlas:Option<u8>, twilight_policy: TwilightPolicy) -> Self {
+        use b261::startup::{timed,Phase};
+        let _b261_start=b261::startup::Construction::begin();
         let night_only = bake == world::lighting::Bake::Night;
         let d = &gpu.device;
         let (msaa, depth) = targets(gpu, size, samples);
@@ -983,36 +988,89 @@ impl Renderer {
         #[cfg(not(feature = "survey143"))]
         let districts = Some(127);
         let mut city = world::map_settlements(true,bake,districts);
+        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+        let e1_fused_range = city.e1_base_range();
         let mut places = Vec::new();
-        #[cfg(all(target_os = "macos", not(feature = "survey143")))]
-        let mut a3t = a3t::Plan::start(atlas.is_some(), _drone);
+        let mut b261 = b261::Scene::new(d, atlas.is_none() && !_drone);
+        let prepare_ground = |check:Option<&b261::Scene>| {
+            let (terrain,heights)=world::terrain_for(bake);
+            let valid=check.is_none_or(|s|s.preflight(&terrain));
+            // Freeze both visibility data and height texture from these same posts.
+        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+        let mut f261_plan = f261_shadow::Plan::new(
+            bake == world::lighting::Bake::Sun(true),
+            bake == world::lighting::Bake::Sun(false),
+            matches!(twilight_policy, TwilightPolicy::DevFlight(TimeOfDay::Dusk)),
+            atlas.is_some(),
+        );
+            let ridge_mask = {
+                let data = world::lighting::horizon::build(heights, bake);
+            #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+            let data = f261_plan.certify(data, world::NODES as usize);
+                let side = if data.len() == 1 {1} else {world::NODES as u32};
+                bytes_map(gpu, side, w::TextureFormat::Rgba8Unorm, bytemuck::cast_slice(&data))
+            };
+            let land = Geometry::upload(d, terrain);
+            (land,ridge_mask,valid,heights)
+        };
+        let prepared_ground=b261.as_ref().map(|scene|prepare_ground(Some(scene)));
+        if prepared_ground.as_ref().is_some_and(|p| !p.2) { b261=None }
+        #[cfg(not(feature = "survey143"))]
+        let mut district_direct=false;
         #[cfg(not(feature = "survey143"))]
         if districts.is_some() {
-            world::kovik::districts(&mut city, |page| {
-                #[cfg(all(target_os = "macos", not(feature = "survey143")))]
-                a3t::Plan::take(&mut a3t, &page);
-                places.push(Geometry::district(d, page));
-            });
+            timed(Phase::Districts,||world::kovik::districts(&mut city, |page| {
+                if b261.as_mut().is_some_and(|scene| !scene.add(d, places.len() + 1, &page)) {
+                    b261=None;
+                }
+                let stream=b261.as_ref().and_then(|s|s.stream(places.len()+1,&page));
+                district_direct|=stream.is_some();
+                let geometry=timed(Phase::Original,||if stream.is_some() {
+                    Geometry::prepared(d,page,true,stream)
+                }else{Geometry::district(d,page)});
+                places.push(geometry);
+            }));
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
-        let (terrain, heights) = world::terrain_for(bake);
-        // Freeze both visibility data and height texture from these same posts.
-        let ridge_mask = {
-            let data = world::lighting::horizon::build(heights, bake);
-            let side = if data.len() == 1 {1} else {world::NODES as u32};
-            bytes_map(gpu, side, w::TextureFormat::Rgba8Unorm, bytemuck::cast_slice(&data))
-        };
-        let land = Geometry::upload(d, terrain);
+        let (land,ridge_mask,_,heights)=prepared_ground.unwrap_or_else(||prepare_ground(None));
+        let b261 = b261.and_then(|scene| scene.finish(d, &city));
         let vessels = city.vessels.clone();
-        let house261 = house261::Plan::new(d, &city, atlas.is_none());
+        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+        let (grid, scene) = if atlas.is_none() && !sky_world::plan::studio_attached() {
+            city_bounds::prepare_e1(&city, e1_fused_range, scene_source())
+        } else {
+            use city_bounds::prepare as unmodified_city;
+            unmodified_city(city.reflection_grid(), scene_source())
+        };
+        #[cfg(not(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143")))))]
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
-        let (blocks,street,avenues,base)=Self::upload_city(d,city,grid);
+        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+        let mut grid = grid;
+        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+        let scene = f261_plan.apply(scene, grid.f261_records());
+        let stream=b261.as_ref().and_then(|s|s.stream(0,&city));
+        #[cfg(not(feature = "survey143"))]
+        let base_direct=stream.is_some();
+        let (blocks,street,avenues,base)=timed(Phase::Original,||if stream.is_some(){
+            Self::upload_prepared_city(d,city,grid,stream)
+        }else{Self::upload_city(d,city,grid)});
         places.insert(0, base);
+        let b261=b261.and_then(|scene|timed(Phase::Publication,||scene.publish(&mut places)));
+        #[cfg(not(feature = "survey143"))]
+        b261::startup::settle(&mut places,district_direct,base_direct,b261.is_some(),|base,places|{
+            // Embedded district draw streams are generated independently of
+            // the destination mesh. Do not append metadata twice to the city.
+            let mut source=if base.is_some(){Mesh::default()}else{
+                world::map_settlements(true,bake,districts)
+            };
+            if districts.is_some(){
+                world::kovik::districts(&mut source,|page|places.push(Geometry::district(d,page)));
+            }
+            places.insert(0,base.unwrap_or_else(||Geometry::upload(d,source)));
+        });
         // Both variants use the same scene text and validated grid. Night
         // shares twilight's renderer and needs no page variant.
-        #[cfg(all(target_os = "macos", not(feature = "survey143")))]
-        let (a3t, scene) = a3t::Plan::shader(a3t, scene, d.limits().max_buffer_size);
         let city_pages = (!night_only).then(|| {
             d.create_shader_module(w::ShaderModuleDescriptor {
                 label: Some("City pages"),
@@ -1302,7 +1360,7 @@ impl Renderer {
                     depth_stencil: (!sky_volume).then_some(w::DepthStencilState {
                         format: DEPTH,
                         depth_write_enabled: shade || (!alpha && vs != "sky_vs"),
-                        depth_compare: if fs == "a3t_gain_fs" { w::CompareFunction::Equal } else if shade {
+                        depth_compare: if shade {
                             w::CompareFunction::LessEqual
                         } else {
                             w::CompareFunction::GreaterEqual
@@ -1341,18 +1399,6 @@ impl Renderer {
                 main,
             }
         };
-        #[cfg(all(target_os = "macos", not(feature = "survey143")))]
-        let a3t = a3t.map(|plan| {
-            let layout = [
-                facade[0].clone(),
-                w::VertexBufferLayout {
-                    array_stride: 16,
-                    step_mode: w::VertexStepMode::Instance,
-                    attributes: &w::vertex_attr_array![4=>Float32x4],
-                },
-            ];
-            plan.upload(d, pipe("a3t_gain_vs", "a3t_gain_fs", &layout, true))
-        });
         let has_mixed_pure35 = !night_only
             && places
                 .iter()
@@ -1416,9 +1462,10 @@ impl Renderer {
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
         let plume_pipe = pipe("plume_vs", "plume_fs", &[], true);
-        let house261 = house261.and_then(|plan| plan.publish(&places));
         Self {
             post: crate::post::Post::new(gpu, size),
+            #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+            f261_dusk_only: f261_plan.dusk_only(),
                     #[cfg(all(target_os = "ios", target_abi = "sim"))]
             world_triangles: std::cell::Cell::new(0),
             mirror,
@@ -1455,7 +1502,7 @@ impl Renderer {
             mist_pipe: pipe("sky_vs", "mist_fs", &[], true),
             land,
             places,
-            house261,
+            b261,
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
             vehicles,
             canopy,
@@ -1471,8 +1518,6 @@ impl Renderer {
             land_pipe,
             city: city_pipelines,
             city_pure35,
-            #[cfg(all(target_os = "macos", not(feature = "survey143")))]
-            a3t,
             ridge_pipe,
             mirror_ridge,
             trees: pipe("grove_vs", "tree_fs", &stems, false),
@@ -1538,6 +1583,9 @@ impl Renderer {
         }
     }
     fn upload_city(d:&w::Device,city:Mesh,grid:city_bounds::Prepared)->(w::Buffer,u32,Option<w::Buffer>,Geometry){
+        Self::upload_prepared_city(d,city,grid,None)
+    }
+    fn upload_prepared_city(d:&w::Device,city:Mesh,grid:city_bounds::Prepared,stream:Option<(w::Buffer,w::Buffer)>)->(w::Buffer,u32,Option<w::Buffer>,Geometry){
         let blocks = array(
             d,
             "City reflection grid",
@@ -1554,7 +1602,7 @@ impl Renderer {
                 w::BufferUsages::VERTEX,
             )
         });
-        (blocks,street,avenues,Geometry::upload(d, city))
+        (blocks,street,avenues,Geometry::prepared(d,city,false,stream))
     }
     pub fn resize(&mut self, gpu: &Gpu, size: [u32; 2]) {
         self.post.resize(gpu, size);
@@ -1654,6 +1702,8 @@ impl Renderer {
     fn draw_scene(&self,gpu:&Gpu,encoder:&mut w::CommandEncoder,
         targets:(&w::TextureView,Option<&w::TextureView>,bool),session:Option<&Session>,s:Sample,
         settings:Settings,overlay:Option<(&crate::hud::Hud,u32)>) {
+        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+        f261_shadow::Plan::assert_period(self.f261_dusk_only, settings.time_of_day == TimeOfDay::Dusk);
         let (output, spatial_depth, advance_terrain) = targets;
         let target = &self.post.target;
 
@@ -1739,6 +1789,9 @@ impl Renderer {
             (t.center - s.p - eye).length_squared() <= (t.reach * ratio + t.radius).powi(2)
         };
         let main_planes = planes(vp);
+        let b261_frame = self.b261.as_ref()
+            .filter(|_| !map && matches!(model, Model::Jet { arc49: false }) && quality != SceneQuality::Economy && settings.tracked.is_none())
+            .and_then(|scene| scene.prepare(gpu, encoder, vp, self.dim[0], self.dim[1], main_planes, s.p, s.p + eye, cutoff));
         // The normal non-RT fallback draws a second scene out to 1.9 km.
         // Economy uses the analytic water shading without a mirror pass.
         let mirror_mix = quality.mirror(settings.time_of_day, s.p.y + eye.y);
@@ -2141,23 +2194,18 @@ impl Renderer {
         // Retain every shell, road and nearby detail during navigation. Restore
         // distant glazing and trim on the first settled frame (also for picking).
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
-        for page in &self.places {
+        for (b261_id,page) in self.places.iter().enumerate() {
+            if self.b261.as_ref().is_some_and(b261::Scene::batched) && b261_frame.as_ref().is_some_and(|frame|frame.skip(b261_id)){continue}
             p.set_pipeline(&self.city[page.facade as usize].main);
-            page.bind(&mut p);
-            if let Some(houses) = self.house261.as_ref().filter(|_| {
-                !map && matches!(model, Model::Jet { arc49: false })
-                    && quality != SceneQuality::Economy && settings.tracked.is_none()
-            }) {
-                if let Some(n) = houses.draw(
-                    self, page, &mut p, vp, s.p + eye,
-                    |t| in_view(&main_planes, t),
-                    |t| near_enough(t, detail_range),
-                    s.time,
-                ) {
-                    submitted += n;
-                    continue;
-                }
+            if b261_id == 0 && b261_frame.as_ref().is_some_and(|frame| frame.draw_base(
+                &mut p, page, self, |t| in_view(&main_planes, t) && near_enough(t, detail_range), &mut submitted,
+            )) {
+                continue;
             }
+            if b261_frame.as_ref().is_some_and(|frame| frame.draw_page(b261_id,&mut p,&mut submitted)) {
+                continue;
+            }
+            page.bind(&mut p);
             if let Some(pure) = if !page.facade {
                 self.city_pure35.as_ref()
             } else {
@@ -2277,14 +2325,6 @@ impl Renderer {
         p.set_pipeline(&self.sky_pipe);
         p.draw(0..3, 0..1);
         // Depth-tested against the complete opaque city, before smoke and glazing.
-        #[cfg(all(target_os = "macos", not(feature = "survey143")))]
-        if let Some(window) = self.a3t.as_ref().filter(|_| {
-            !map && !preview && matches!(model, Model::Jet { arc49: false })
-                && quality != SceneQuality::Economy && settings.tracked.is_none()
-                && matches!(settings.time_of_day, TimeOfDay::Dusk | TimeOfDay::Sunset)
-        }) {
-            window.draw(&mut p, |t| in_view(&main_planes, t), near_enough);
-        }
         p.set_pipeline(&self.beacon_pipe);
         p.set_vertex_buffer(0, self.beacons.slice(..));
         p.draw(0..6, 0..(self.beacons.size() / 16) as u32);

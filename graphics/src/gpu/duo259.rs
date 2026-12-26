@@ -78,7 +78,6 @@ fn flight() {
     .unwrap();
     let settled = num("S259_SETTLE", 1) > 0;
     let mut keys = Vec::with_capacity(256);
-    let mut lens = BufWriter::new(fs::File::create(out.join("camera.tsv")).unwrap());
     let mut log_state = |r: &FlightRenderer, per: usize, id: usize, i: usize, prep: f64| {
         use std::hash::{Hash, Hasher};
         keys.clear();
@@ -164,17 +163,11 @@ fn flight() {
         // runs before using for timing; never reuse between periods.
         for &id in if fixed { &ids[..] } else { &[0usize][..] } {
             let started = Instant::now();
-            let samples = num("S259_SAMPLES",1) as u32;
-            assert!(matches!(samples,1|4));
-            let vis = num("S259_VIS",0);
-            assert!(vis<=3);
-            eprintln!("diagnostic samples={samples} visibility={vis}");
-            let render = FlightRenderer::new(&gpu, size, samples, period, false);
+            let render = FlightRenderer::new(&gpu, size, 1, period, false);
             eprintln!("Arc07 Dev {} period={} build_s={:.4} size={:?} RT=Dev balanced", crate::dev_build_label(),period_id,started.elapsed().as_secs_f64(),size);
             let settings = FlightRenderer::pin_settings(render.period, settings);
             let mut s = Session::new(10, true);
             s.rays = true;
-            s.visibility = vis as u8;
             assert!(s.live && !s.is_quad() && !s.is_arc49());
             let fix = if fixed && id >= 10000 {
                 tour258::fly(&mut s, (id - 10000) as f32 / 10.);
@@ -218,15 +211,11 @@ fn flight() {
                     (p, tour258::camera(&p, aspect), tour258::marker(t))
                 };
                 assert!(s.live && s.rays && !sample.arc49);
-                assert_eq!(s.visibility as usize, vis);
                 CAMERA.with(|slot| slot.set(if fixed || nora_mode { Some(cam) } else { None }));
                 let live_cam = CAMERA.with(|slot| slot.get()).unwrap_or_else(||Renderer::camera_frame(&sample,settings,aspect));
                 let delta = live_cam.1.to_cols_array().into_iter().zip(cam.1.to_cols_array()).map(|(a,b)|(a-b).abs()).fold(0f32,f32::max);
                 assert!((cam.0-live_cam.0).length() < 0.001 && delta < 0.001,"camera mismatch frame={i} diff={delta}");
                 let eye = sample.p + live_cam.0;
-                writeln!(lens,"{period_id}\t{id}\t{i}\t{leg}\t{:?}\t{:?}\t{:?}\t{:?}\t{:?}",
-                    live_cam.0.to_array().map(f32::to_bits), live_cam.1.to_cols_array().map(f32::to_bits),
-                    sample.p.to_array().map(f32::to_bits),s.visibility, size).unwrap();
                 let prep_start = Instant::now();
                 if !primed || settled {
                     let (focus, vel) = sample.streaming_focus(0, cam.0);
@@ -346,9 +335,7 @@ fn flight() {
                         None
                     };
                     if let Some(name) = name {
-                        let movie = env::var_os("S259_MOVIE").is_some();
-                        if movie && !name.starts_with('F') {continue;}
-                        let path = out.join(format!("{name}.{}", if movie {"flight"} else {"png"}));
+                        let path = out.join(format!("{name}.png"));
                         assert!(!path.exists());
                         let reads = flight_time::track_submission(|| {
                             benchmark::save(&gpu, &target, &path);
@@ -362,18 +349,6 @@ fn flight() {
                 }
             }
             CAMERA.with(|slot| slot.set(None));
-            if env::var_os("S259_MOVIE").is_some(){
-                assert!(capture && !fixed && stride==1 && extra.len()==1 && burst==0);
-                VIDEO_STREAM.with(|slot| {
-                    let mut stream=slot.borrow_mut().take().expect("no frames recorded");
-                    let last = *extra[0].end();
-                    assert_eq!(stream.end, last);
-                    assert_eq!(stream.first, *extra[0].start());
-                    drop(stream.child.stdin.take());
-                    assert!(stream.child.wait().unwrap().success());
-                    eprintln!("MOVIE {}..={} at {} fps",stream.first,last,stream.rate);
-                });
-            }
             if let Some(pipe) = &mut pipe {
                 pipe.drain(&gpu, &mut rows);
             }
@@ -387,26 +362,4 @@ fn flight() {
         pipe.finish();
     }
 
-}
-
-struct VideoPipe {child:std::process::Child,first:usize,end:usize,rate:usize}
-thread_local! { static VIDEO_STREAM:std::cell::RefCell<Option<VideoPipe>>=const{std::cell::RefCell::new(None)}; }
-pub(super) fn video_output(bytes:&[u8],w:u32,h:u32,path:&std::path::Path){
-    use std::process::{Command,Stdio};
-    let number:usize=path.file_stem().unwrap().to_str().unwrap().strip_prefix('F').unwrap().parse().unwrap();
-    let rate=if arg("S259_ROUTE","").starts_with("tree"){45}else{30};
-    VIDEO_STREAM.with(|slot|{
-        let mut active=slot.borrow_mut();
-        let pipe=active.get_or_insert_with(||{
-            let file=path.with_file_name("flight.mp4");
-            assert!(!file.exists());
-            let child=Command::new("/Volumes/SkyArcStorage/Library/Arc07-261/video/imageio_ffmpeg/binaries/ffmpeg-macos-aarch64-v7.1")
-              .args(["-loglevel","error","-hide_banner","-f","rawvideo","-video_size",&format!("{w}x{h}"),"-pix_fmt","rgba","-framerate",&rate.to_string(),"-i","pipe:0","-an","-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0","-c:v","libx264","-preset","veryfast","-crf","12","-threads","4","-pix_fmt","yuv420p","-movflags","+faststart","-n"])
-              .arg(&file).stdin(Stdio::piped()).spawn().unwrap();
-            VideoPipe{child,first:number,end:number.wrapping_sub(1),rate}
-        });
-        assert_eq!(pipe.end.wrapping_add(1),number);
-        pipe.child.stdin.as_mut().unwrap().write_all(bytes).unwrap();
-        pipe.end=number;
-    });
 }
