@@ -4,6 +4,138 @@ use super::{array, w, FacadeVertex, Mesh, Tile};
 use glam::Vec3;
 use std::borrow::Cow;
 
+mod trim {
+// Collect original trim and solid faces adjacent to the occupied glazing.
+// A small two-axis grid is temporary. Full 3D separation decides membership.
+// Bind an independent compact stream so B's remapping and fallback never
+// change the interpretation of an index.
+use super::{array,w,FacadeVertex,Mesh,Tile,Vec3,MAX_VERTICES};
+use std::ops::Range;
+const MARGIN:f32=0.105;
+const X:usize=48;
+const Y:usize=24;
+const MAX_LINKS:usize=1<<20;
+#[derive(Clone,Copy)]
+struct Bounds {lo:Vec3,hi:Vec3}
+impl Bounds{
+    fn points([a,b,c]:[Vec3;3])->Self{Self{lo:a.min(b).min(c),hi:a.max(b).max(c)}}
+    fn close(self,b:Self)->bool {
+        (self.lo-b.hi).max(b.lo-self.hi).max(Vec3::ZERO).length_squared() <= MARGIN*MARGIN
+    }
+}
+struct Grid {
+    lo:Vec3,
+    scale:Vec3,
+    axis:usize,
+    whole:Bounds,
+    bins:Vec<Vec<Bounds>>,
+}
+impl Grid {
+    fn span(&self,b:Bounds)->(usize,usize,usize,usize) {
+        let lo=(b.lo-self.lo)*self.scale;
+        let hi=(b.hi-self.lo)*self.scale;
+        ((lo[self.axis] as usize).min(X-1),(hi[self.axis] as usize).min(X-1),
+         (lo.y as usize).min(Y-1),(hi.y as usize).min(Y-1))
+    }
+    fn new(panes:&[FacadeVertex])->Option<Self> {
+        let p=panes.iter().map(|v|Vec3::from(v.xyz));
+        let lo=p.clone().fold(Vec3::splat(f32::INFINITY),Vec3::min);
+        let hi=p.fold(Vec3::splat(f32::NEG_INFINITY),Vec3::max);
+        let extent=(hi-lo).max(Vec3::splat(1.));
+        let scale=Vec3::new(X as f32,Y as f32,X as f32)/extent;
+        let axis=if extent.x>=extent.z{0}else{2};
+        let mut grid=Self{lo,scale,axis,whole:Bounds{lo,hi},bins:vec![vec![];X*Y]};
+        let mut links=0;
+        let margin=Vec3::splat(MARGIN+0.002);
+        for t in panes.chunks_exact(3){
+            let b=Bounds::points([t[0],t[1],t[2]].map(|x|Vec3::from(x.xyz)));
+            let (l,r,d,u)=grid.span(Bounds{lo:b.lo-margin,hi:b.hi+margin});
+            links+=(r-l+1)*(u-d+1);
+            if links>MAX_LINKS{return None;}
+            for y in d..=u {for x in l..=r {grid.bins[y*X+x].push(b);}}
+        }
+        Some(grid)
+    }
+    fn near(&self,b:Bounds)->bool{
+        if !self.whole.close(b){return false;}
+        let (l,r,d,u)=self.span(b);
+        (d..=u).any(|y|(l..=r).any(|x|self.bins[y*X+x].iter().any(|&a|a.close(b))))
+    }
+}
+#[derive(Default)]
+pub(super) struct Source {
+    pub(super) v:Vec<FacadeVertex>,
+    pub(super) i:Vec<u32>,
+    pub(super) ranges:Vec<Range<u32>>,
+}
+impl Source {
+    pub(super) fn add(&mut self,m:&Mesh,t:&Tile,panes:&[FacadeVertex],map:&mut Vec<u32>)->Option<()> {
+        let begin=self.i.len();
+        let grid=Grid::new(panes)?;
+        if map.is_empty(){map.resize(m.vertices.len(),u32::MAX);}
+        for ids in m.indices.get(t.far.start as usize..t.far.end as usize)?.chunks_exact(3){
+            let a=m.vertices.get(ids[0] as usize)?;
+            if !matches!(a.paint[3],0.|33.){continue;}
+            let raw=[a,m.vertices.get(ids[1] as usize)?,m.vertices.get(ids[2] as usize)?];
+            let pos=raw.map(|v|Vec3::from(v.p));
+            if !pos.iter().all(|p|p.is_finite()){return None;}
+            if !grid.near(Bounds::points(pos)){continue;}
+            if self.i.len()+3>MAX_VERTICES{return None;}
+            for (&index,v) in ids.iter().zip(raw) {
+                if v.paint[3]!=a.paint[3] || !v.n.iter().chain(v.paint.iter()).all(|x|x.is_finite())
+                    || Vec3::from(v.p).distance(t.center)>t.radius{return None;}
+                let slot=map.get_mut(index as usize)?;
+                if *slot==u32::MAX {
+                    *slot=u32::try_from(self.v.len()).ok()?;
+                    self.v.push(FacadeVertex::encode(v));
+                }
+                self.i.push(*slot);
+            }
+        }
+        self.ranges.push(begin as u32..self.i.len() as u32);
+        Some(())
+    }
+    pub(super) fn fits(&self,count:usize,limit:u64)->bool{
+        self.ranges.len()==count && std::mem::size_of_val(&self.v[..]) as u64 <=limit &&
+        std::mem::size_of_val(&self.i[..]) as u64 <=limit
+    }
+    pub(super) fn upload(&self,d:&w::Device)->Option<Resident>{
+        if self.i.is_empty(){return None;}
+        Some(Resident{
+            v:array(d,"A3T local trim",&self.v,w::BufferUsages::VERTEX),
+            i:array(d,"A3T local trim indices",&self.i,w::BufferUsages::INDEX),
+            ranges:self.ranges.clone(),
+        })
+    }
+}
+pub(super) struct Resident {
+    v:w::Buffer,
+    i:w::Buffer,
+    ranges:Vec<Range<u32>>,
+}
+impl Resident {
+    pub(super) fn draw(&self,p:&mut w::RenderPass,pipe:&w::RenderPipeline,spans:&[Tile],accept:impl Fn(&Tile)->bool) {
+        let mut run:Range<u32>=0..0;
+        let mut bound=false;
+        for (part,ix) in spans.iter().zip(&self.ranges) {
+            if ix.is_empty()||!accept(part){continue;}
+            if !bound {
+                p.set_pipeline(pipe);
+                p.set_vertex_buffer(0,self.v.slice(..));
+                p.set_index_buffer(self.i.slice(..),w::IndexFormat::Uint32);
+                bound=true;
+            }
+            if run.end!=ix.start{
+                if !run.is_empty(){p.draw_indexed(run.clone(),0,0..1);}
+                run.start=ix.start;
+            }
+            run.end=ix.end;
+        }
+        if !run.is_empty(){p.draw_indexed(run,0,0..1);}
+    }
+}
+
+}
 mod ownership {
     include!("a3t_owner.rs");
 }
@@ -18,6 +150,7 @@ const MAX_VERTICES: usize = 1 << 19;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
+    Solid,
     Extend,
     Rise,
     Depth,
@@ -26,6 +159,7 @@ impl Mode {
     #[allow(dead_code)]
     fn parse(v: &str) -> Option<Self> {
         match v {
+            "solid" => Some(Self::Solid),
             "extend" => Some(Self::Extend),
             "rise" => Some(Self::Rise),
             "depth" => Some(Self::Depth),
@@ -52,7 +186,7 @@ fn extra(src: &str, mode: Mode) -> Option<String> {
     const RET: &str = "return glass+vec3f(.63,.34,.14)*occupied*(1.-fresnel);";
     const EXIT: &str =
         "return tonemap(fog(facade_glass(p,n,c,light*vis,footprint,material==37.),s.p));";
-    if src.contains("a3t_gain")
+    if src.contains("a3t_gain") || src.contains("a3t_solid")
         || ![VS, LS, END, GLASS, OCC, RET, EXIT]
             .into_iter()
             .all(|a| src.matches(a).count() == 1)
@@ -96,6 +230,29 @@ fn extra(src: &str, mode: Mode) -> Option<String> {
         );
         return Some(common);
     }
+    let glass = src.split_once(GLASS)?.1.split_once(RET)?.0;
+
+    let glass = glass.split_once("if framed {")?.0;
+    let lighting = src.split_once(LS)?.1.split_once(END)?.0;
+    if mode==Mode::Solid {
+        // Keep the original opaque pane. Fade only the authored emission
+        // before the original Fresnel term, atmospheric transport and tone map.
+        common.push_str(&format!(r#"
+fn a3t_solid_glass(p:vec3f,n:vec3f,tint:vec3f,light:f32,fp:f32,gain:f32)->vec3f{{
+{glass}
+    {OCC}
+    return glass+vec3f(.63,.34,.14)*(occupied*gain)*(1.-fresnel);
+}}
+@fragment fn a3t_solid_fs(s:Surface)->@location(0) vec4f{{
+{lighting}
+    {END}
+    let gain=1.-smoothstep(3200.,4000.,dist);
+    let direct=a3t_solid_glass(p,n,c,light*vis,footprint,gain);
+    return tonemap(fog(direct,s.p));
+}}
+"#));
+        return Some(common);
+    }
     // Equal replay is confined to the non-pooled main view. Do not change
     // Surface, facade_vs, shadow or mirror entry points. Clone the validated
     // output layout and require invariant clip coordinates on both producers.
@@ -112,10 +269,6 @@ fn a3t_stable(s:Surface)->A3tStable{{
     return a3t_stable(s);
 }}
 "#));
-    let glass = src.split_once(GLASS)?.1.split_once(RET)?.0;
-
-    let glass = glass.split_once("if framed {")?.0;
-    let lighting = src.split_once(LS)?.1.split_once(END)?.0;
     let phase = if mode == Mode::Depth {
         // At a fixed eye the near side of the original sphere is first.
         // A continuous distance offset needs no room or screen quantisation.
@@ -157,6 +310,27 @@ fn a3t_gain_glass(p:vec3f,n:vec3f,tint:vec3f,light:f32,fp:f32,gain:f32)->vec3f{{
     );
     Some(common + &shader)
 }
+fn joined_base(raw:&str,r5:bool)->bool {
+    let mut words=raw.split('+');
+    let first=words.next().unwrap_or("");
+    let cells=matches!(first,"pane"|"group"|"wide");
+    if !cells && !matches!(first,"none"|"glass"|"finish"|"skin"){return false;}
+    let rest:Vec<_>=words.collect();
+    for (i,&word) in rest.iter().enumerate() {
+        if rest[..i].contains(&word) || !match word {
+            "far"|"soft"|"mirror"|"join"|"nomain"=>true,
+            "full"|"noglass"|"nofinish"|"unmerged"|"fabric"=>cells,
+            "unjoined"=>r5&&cells,
+            _=>false
+        } {return false;}
+    }
+    let has=|word:&str|rest.contains(&word);
+    has("join") && !(has("noglass")&&has("nofinish")) &&
+        !(has("unjoined")&&has("unmerged")) && (!has("fabric")||has("unmerged")) &&
+        (!has("nomain") || has("mirror")&&!has("soft")) &&
+        (first!="none" || has("far") || has("soft") || has("mirror"))
+}
+
 fn compatible(get: impl Fn(&str) -> Option<String>) -> bool {
     let on = |key| {
         !matches!(
@@ -170,6 +344,26 @@ fn compatible(get: impl Fn(&str) -> Option<String>) -> bool {
     if on("SKY261_A3") && get("SKY261_A3").as_deref() != Some("analytic") {
         return false;
     }
+    // A6's page-00 path coordinates with district-only A3T by explicit
+    // agreement. Never combine two page-00 owners.
+    let mut joined=false;
+    for name in ["SKY261_A6R4","SKY261_A6R5"] {
+        if let Some(raw)=get(name) {
+            let value=raw.trim();
+            if value.is_empty() || value=="0" || value.eq_ignore_ascii_case("off"){continue;}
+            if raw!=value || joined || !joined_base(value,name=="SKY261_A6R5") ||
+                on("SKY261_B_WINDOW") || on("SKY261_WINDOW") || on("SKY261_B_BASE") {return false;}
+            joined=true;
+        }
+    }
+    // B_WINDOW belongs to the mixed-page B renderer. B_SLIM only changes
+    // how B stages its original streams and is valid for both configurations.
+    if on("SKY261_B_WINDOW") &&
+        (on("SKY261_WINDOW") || !matches!(get("SKY261_B_WINDOW").as_deref(),
+            Some("bounded"|"anchored"|"bounded-far"|"anchored-far"|
+                "bounded-stable"|"anchored-stable"|"bounded-frames"|"anchored-frames")) ||
+         !matches!(get("SKY261_B_BASE").as_deref(),Some("1"))) {return false;}
+    if on("SKY261_B_SLIM") && get("SKY261_B_SLIM").as_deref()!=Some("1"){return false;}
     ![
         "SKY261_A",
         "SKY261_A1",
@@ -207,6 +401,7 @@ fn logging() -> bool {
 }
 
 pub(super) struct Plan {
+    trim:trim::Source,
     pages: usize,
     masks: Vec<Mask>,
     mode: Mode,
@@ -214,6 +409,7 @@ pub(super) struct Plan {
     spans: Vec<Tile>,
 }
 impl Plan {
+    pub(super) fn solid(&self)->bool{self.mode==Mode::Solid}
     pub(super) fn start(flight: bool) -> Option<Self> {
         if !cfg!(all(target_os = "macos", not(feature = "survey143"))) || !flight {
             return None;
@@ -223,6 +419,7 @@ impl Plan {
     fn new(mode: Mode) -> Self {
         Self {
             pages: 0,
+            trim:trim::Source::default(),
             masks: Vec::new(),
             mode,
             v: Vec::new(),
@@ -241,6 +438,7 @@ impl Plan {
             return None;
         }
         self.pages += 1;
+        let mut remap=Vec::new();
         let mut end = 0;
         for t in &m.scenery {
             let r = t.far.clone();
@@ -286,7 +484,7 @@ impl Plan {
                     let d = Vec3::from(v.p).distance(t.center);
                     if !d.is_finite()
                         || d > t.radius
-                        || (self.mode == Mode::Extend && REACH + t.radius + d + 1. > FULL)
+                        || (matches!(self.mode,Mode::Extend|Mode::Solid) && REACH + t.radius + d + 1. > FULL)
                         || !v.paint.iter().chain(v.n.iter()).all(|f| f.is_finite())
                     {
                         return None;
@@ -295,6 +493,7 @@ impl Plan {
                 }
             }
             if begin != self.v.len() {
+                if self.solid(){self.trim.add(m,t,&self.v[begin..],&mut remap)?;}
                 self.spans.push(Tile {
                     center: t.center,
                     radius: t.radius,
@@ -314,6 +513,7 @@ impl Plan {
     ) -> (Option<Self>, Cow<'a, str>) {
         let Some(mut p) = plan.filter(|p| {
             p.pages == 22
+                && (!p.solid() || p.trim.fits(p.spans.len(),limits.max_buffer_size))
                 && !p.spans.is_empty()
                 && std::mem::size_of_val(&p.v[..]) as u64 <= limits.max_buffer_size
                 && p.spans.len() as u64 * 16 <= limits.max_buffer_size
@@ -322,6 +522,7 @@ impl Plan {
         };
         if limits.max_bind_groups >= 3 && limits.max_storage_buffers_per_shader_stage >= 4 {
             p.masks = tracker
+                .filter(|t| t.precise()==p.solid())
                 .and_then(|t| {
                     t.publish(
                         p.pages,
@@ -407,7 +608,9 @@ impl Plan {
                 district.is_some()
             );
         }
-        let (outer, inner, parents) = if self.mode == Mode::Extend {
+        let (outer, inner, parents) = if self.solid(){
+            (pipe("facade_vs","a3t_solid_fs",facade,false),None,None)
+        } else if self.mode == Mode::Extend {
             (pipe("facade_vs", "a3t_far_fs", facade, true), None, None)
         } else {
             let layout = [
@@ -438,11 +641,12 @@ impl Plan {
         };
         Overlay {
             mode: self.mode,
+            trim:self.trim.upload(d),
             v: array(d, "A3T source glazing", &self.v, w::BufferUsages::VERTEX),
             spans: self.spans,
             groups,
             district,
-            stable: (self.mode!=Mode::Extend).then(||pipe("a3t_stable_vs",plain,facade,false)),
+            stable: matches!(self.mode,Mode::Depth|Mode::Rise).then(||pipe("a3t_stable_vs",plain,facade,false)),
             outer,
             inner,
             parents,
@@ -454,6 +658,7 @@ pub(super) struct Space {
     pub(super) pipeline: w::PipelineLayout,
 }
 pub(super) struct Overlay {
+    trim:Option<trim::Resident>,
     mode: Mode,
     v: w::Buffer,
     spans: Vec<Tile>,
@@ -473,6 +678,11 @@ enum Route {
     Retained,
 }
 fn route(mode: Mode, pooled: bool, t: &Tile, close: impl Fn(&Tile, f32) -> bool) -> Route {
+    if mode==Mode::Solid {
+        // Beyond 4 km the unlit original film remains. Never cut a hole by
+        // clipping a simplified B parent without supplying the original pane.
+        return if !close(t,1.) { Route::Outside } else if pooled {Route::Ordinary} else {Route::Off};
+    }
     if !close(t, 1.) {
         return if mode == Mode::Extend && close(t, (OUTER + 1.) / REACH) {
             Route::Outside
@@ -493,6 +703,7 @@ fn route(mode: Mode, pooled: bool, t: &Tile, close: impl Fn(&Tile, f32) -> bool)
     }
 }
 impl Overlay {
+    pub(super) fn solid(&self)->bool{self.mode==Mode::Solid}
     pub(super) fn supported(&self, pooled: bool) -> bool {
         !pooled || self.district.is_some()
     }
@@ -517,7 +728,14 @@ impl Overlay {
         visible: impl Fn(&Tile) -> bool,
         close: impl Fn(&Tile, f32) -> bool,
     ) {
-        if !self.supported(pooled)
+        if self.solid() {
+            let Some(plain)=opaque.filter(|_|self.supported(pooled)) else{return};
+            // The original tile is already present on the unpooled near side.
+            // With B, keep the same adjacent frame support on both sides.
+            if let Some(trim)=&self.trim{
+                trim.draw(p,plain,&self.spans,|t|visible(t)&&(pooled||!close(t,1.)));
+            }
+        } else if !self.supported(pooled)
             || (opaque.is_some() && !pooled)
             || (opaque.is_none() && pooled && self.mode != Mode::Extend)
         {
@@ -533,6 +751,7 @@ impl Overlay {
             let kind = route(self.mode, pooled, t, &close);
             let pipe = match (kind, opaque) {
                 (Route::Ordinary, Some(plain)) => plain,
+                (Route::Outside, Some(_)) if self.solid()=>&self.outer,
                 (Route::Inside, Some(_)) => self.inner.as_ref().expect("paired opaque gain"),
                 (Route::Outside | Route::Retained, None) => &self.outer,
                 _ => {

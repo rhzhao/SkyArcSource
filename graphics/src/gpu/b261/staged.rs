@@ -7,14 +7,12 @@ use std::ops::Range;
 use wgpu as w;
 
 pub(in super::super) fn requested(scene: &Scene) -> bool {
-    scene.batches.is_some()
+    scene.stage
+        && scene.batches.is_some()
         && scene.memory.share
         && scene.memory.leaf
         && !scene.direct
         && scene.compute.as_ref().is_some_and(|c| c.packed)
-        && !(cfg!(test) && ["ATLAS_REFERENCE", "ATLAS_DISTRICTS"].iter()
-            .any(|k| std::env::var_os(k).is_some()))
-        && std::env::var("SKY261_B_STAGE").as_deref() == Ok("1")
 }
 
 pub(super) fn bytes(id: usize, m: &Mesh) -> u64 {

@@ -198,22 +198,41 @@ mod tests {
     }
 }
 
-// Destructive one-way encoding after the full upload boundary validation.
-// A packet reads its entire input before writing it. At each packet boundary
-// the destination cursor never overtakes the source. The caller discards the
-// unpublished page on any failure, including a malformed final range.
-pub(super) fn repack(data: &mut Data) -> Result<(), &'static str> {
-    let words = &mut data.indices;
+// Complete the range check before the first store. Zero shift and a nonempty
+// input make layout total. No caller can observe a partially encoded Data.
+fn checked_ranges(data: &Data) -> Result<(), &'static str> {
+    let mut next = 0usize;
+    if data.indices.is_empty() || data.indices.len() > u32::MAX as usize {
+        return Err("slim source extent");
+    }
+    for c in &data.clusters {
+        if !(1..=128).contains(&c.count) || (c.first as usize).checked_mul(3) != Some(next) {
+            return Err("slim cluster gap or count");
+        }
+        next = next
+            .checked_add(c.count as usize * 3)
+            .ok_or("slim source length")?;
+        if next > data.indices.len() {
+            return Err("slim source overrun");
+        }
+    }
+    if next != data.indices.len() {
+        return Err("slim uncovered suffix");
+    }
+    Ok(())
+}
+
+pub(super) fn repack(mut data: Data) -> Result<Source, &'static str> {
+    checked_ranges(&data)?;
+    let mut words = std::mem::take(&mut data.indices);
     let mut out = 0usize;
     let mut pos = 0usize;
     for c in &mut data.clusters {
-        if !(1..=128).contains(&c.count) || c.first as usize * 3 != pos {
-            return Err("destructive pack cluster range");
-        }
         let end = pos + c.count as usize * 3;
-        let (tag, base) = layout(words.get(pos..end).ok_or("destructive pack source")?, 0)?;
-        c.first = u32::try_from(out).map_err(|_| "destructive pack offset")?;
+        let (tag, base) = layout(&words[pos..end], 0)?;
+        c.first = out as u32;
         c.count |= (base | tag) << 8;
+        // Read each complete pair or triangle before storing its encoding.
         debug_assert!(out <= pos);
         match tag {
             SHORT => {
@@ -248,11 +267,15 @@ pub(super) fn repack(data: &mut Data) -> Result<(), &'static str> {
             }
         }
     }
-    if pos != words.len() || out == 0 {
-        return Err("destructive pack extent");
-    }
+    // Drop spare Vec capacity before building the rule and recovery tables.
+    // The allocator may move this allocation. No pointer is retained.
     words.truncate(out);
-    Ok(())
+    let words = words.into_boxed_slice().into_vec();
+    debug_assert_eq!(words.len(), words.capacity());
+    Ok(Source {
+        clusters: data.clusters,
+        words,
+    })
 }
 
 #[cfg(test)]
@@ -295,13 +318,12 @@ mod repack_tests {
                 row(&v, i, &mut d)
             }
             let source = encode(&d).unwrap();
-            let before = d.indices.as_ptr();
-            repack(&mut d).unwrap();
-            assert_eq!(source.words, d.indices);
-            assert_eq!(before, d.indices.as_ptr());
+            let packed = repack(d).unwrap();
+            assert_eq!(source.words, packed.words);
+            assert_eq!(packed.words.len(), packed.words.capacity());
             assert_eq!(
                 bytemuck::cast_slice::<_, u8>(&source.clusters),
-                bytemuck::cast_slice::<_, u8>(&d.clusters)
+                bytemuck::cast_slice::<_, u8>(&packed.clusters)
             );
         }
         for fault in 0..5 {
@@ -322,7 +344,43 @@ mod repack_tests {
                 _ => d.indices.push(1),
             }
             assert!(encode(&d).is_err());
-            assert!(repack(&mut d).is_err());
+            let first = d.clusters[0].count;
+            let indices = d.indices.clone();
+            assert!(checked_ranges(&d).is_err());
+            assert_eq!(first, d.clusters[0].count);
+            assert_eq!(indices, d.indices);
+            assert!(repack(d).is_err());
         }
+    }
+
+    #[test]
+    fn b261_slim_late_reject_and_exact_capacity() {
+        let mut d = Data {
+            vertices: vec![],
+            indices: vec![],
+            clusters: vec![],
+        };
+        row(&[100, 101, 102], 2, &mut d);
+        row(&[200, 201, 202], 1, &mut d);
+        d.clusters[1].count = 0;
+        assert!(checked_ranges(&d).is_err());
+        assert_eq!((d.clusters[0].count, d.indices[0]), (2, 100));
+        assert!(repack(d).is_err());
+        let mut big = Data {
+            vertices: vec![],
+            indices: Vec::with_capacity(384000),
+            clusters: vec![],
+        };
+        for _ in 0..1000 {
+            row(&[100, 101, 102], 128, &mut big);
+        }
+        assert_eq!(big.indices.len(), 384000);
+        let old = big.indices.capacity();
+        let out = repack(big).unwrap();
+        assert_eq!((out.words.len(), out.words.capacity()), (192000, 192000));
+        eprintln!(
+            "B1/R8 late malformed count rejected before mutation, index capacity {old} -> {} words",
+            out.words.capacity()
+        );
     }
 }

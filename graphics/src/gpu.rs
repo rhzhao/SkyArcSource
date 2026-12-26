@@ -1031,9 +1031,9 @@ impl Renderer {
         let mut city = world::map_settlements(true,bake,districts);
         let e2_build = e2_mirror::Build::enter(atlas.is_some(), samples);
         let mut places = Vec::new();
-        let mut b261 = b261::Scene::new(d, atlas.is_none() && !_drone);
+        let mut b261 = b261::Scene::new(d, atlas.is_none());
         let mut a3t = a3t::Plan::start(atlas.is_none() && !matches!(twilight_policy,TwilightPolicy::DevFlight(TimeOfDay::Day | TimeOfDay::Night)));
-        if a3t.is_some() { if let Some(b)=&mut b261 { b.a3t_track(); } }
+        if let Some(plan)=&a3t { if let Some(b)=&mut b261 { b.a3t_track(plan.solid()); } }
         let prepare_ground = |check:Option<&b261::Scene>| {
             let (terrain,heights)=world::terrain_for(bake);
             let valid=check.is_none_or(|s|s.preflight(&terrain));
@@ -1079,7 +1079,7 @@ impl Renderer {
         #[cfg(not(feature = "survey143"))]
         let (b261,mut places)=b261::staged::resolve(b261,places);
         let vessels = city.vessels.clone();
-        let house261 = house261::Plan::new(d, &city, atlas.is_none(), b261.as_ref().is_some_and(b261::Scene::owns_mixed_page));
+        let house261 = house261::Plan::new(d, &city, atlas.is_none());
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
         let stream=b261.as_ref().and_then(|s|s.stream(0,&city));
         #[cfg(not(feature = "survey143"))]
@@ -1093,6 +1093,7 @@ impl Renderer {
             Self::upload_prepared_city(d,city,grid,stream)
         }else{Self::upload_city(d,city,grid)});
         places.insert(0, base);
+        let mut house261=house261;
         let b261=b261.and_then(|scene|timed(Phase::Publication,||scene.publish(&mut places)));
         #[cfg(not(feature = "survey143"))]
         b261::startup::settle(&mut places,district_direct,base_direct,b261.is_some(),|base,places|{
@@ -1103,6 +1104,9 @@ impl Renderer {
             };
             if districts.is_some(){
                 world::kovik::districts(&mut source,|page|places.push(Geometry::district(d,page)));
+            }
+            if base.is_none() {
+                house261=house261.take().and_then(|plan|plan.replay(d,&source));
             }
             places.insert(0,base.unwrap_or_else(||Geometry::upload(d,source)));
         });
@@ -1528,7 +1532,7 @@ impl Renderer {
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
         let plume_pipe = pipe("plume_vs", "plume_fs", &[], true);
-        let house261 = house261.and_then(|plan| plan.publish(&places));
+        let house261 = house261.and_then(|plan| plan.publish(&places,d,b261.as_ref().is_some_and(b261::Scene::owns_mixed_page)));
         Self {
             post: crate::post::Post::new(gpu, size),
                     #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -2363,8 +2367,8 @@ impl Renderer {
             }
         }
 
-        if let Some(window)=a3t.filter(|_|a3t_pooled) {
-            window.draw(&mut p,true,Some(&self.city[1].main),|t|in_view(&main_planes,t),near_enough);
+        if let Some(window)=a3t.filter(|w|a3t_pooled||w.solid()) {
+            window.draw(&mut p,a3t_pooled,Some(&self.city[1].main),|t|in_view(&main_planes,t),near_enough);
         }
         if let Some(traffic) = &self.traffic {
             submitted += traffic.draw(&mut p, &gpu.queue, s.p + eye, s.time, &main_planes, cutoff);

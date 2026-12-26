@@ -32,6 +32,8 @@ fn selected() -> Option<Kind> {
         "SKY261_A6",
         "SKY261_A6R2",
         "SKY261_A6R3",
+        "SKY261_A6R4",
+        "SKY261_A6R5",
         "SKY261_B_WINDOW",
         "SKY261_D2",
         "SKY261_C_SURVEY",
@@ -47,7 +49,9 @@ fn selected() -> Option<Kind> {
             continue;
         };
         let v = value.trim().to_ascii_lowercase();
-        if matches!(v.as_str(), "" | "0" | "base" | "off" | "false") {
+        if matches!(v.as_str(), "" | "0" | "off")
+            || (!key.starts_with("SKY261_A6") && matches!(v.as_str(), "base" | "false"))
+        {
             continue;
         }
         let h = v.split(':').next().unwrap_or("");
@@ -77,7 +81,6 @@ fn selected() -> Option<Kind> {
     }
     Some(kind)
 }
-
 
 const MAX: usize = 8192;
 const SHORT: f32 = 2500.;
@@ -394,8 +397,18 @@ mod review {
                 }
                 // Overlapping podiums may be closer than the outer surface of a
                 // recessed window's owner. Prefer full strict containment.
-                let inside = d.iter().all(|v| v.max_element() < -0.0001);
-                let tier = if inside {0} else if attached {1} else {2};
+                // A recessed panel may touch the floor or roof. A vertex
+                // on the footprint's boundary must not lose ownership to an
+                // exterior neighbour admitted by the attachment tolerance.
+                let inside = d.iter().all(|v| v.max_element() <= 0.0001)
+                    && d.iter().any(|v| v.min_element() < -0.0001);
+                let tier = if inside {
+                    0
+                } else if attached {
+                    1
+                } else {
+                    2
+                };
                 let candidate = (tier, gaps.iter().sum::<f32>(), closest, i);
                 if candidate < rank {
                     best = Some(i);
@@ -620,7 +633,15 @@ impl Schedule {
                 )
             })
             .collect::<Vec<_>>();
-        separate_invalid(&m.scenery,&mut pieces,&offsets,&mut gates,&dominant,&extents,revised)?;
+        separate_invalid(
+            &m.scenery,
+            &mut pieces,
+            &offsets,
+            &mut gates,
+            &dominant,
+            &extents,
+            revised,
+        )?;
         Some(Self {
             pieces,
             offsets,
@@ -721,73 +742,137 @@ impl Schedule {
         (n, add)
     }
 }
+// Keep the compact CPU stream private until B has published or replayed.
+// A rejected mixed-page candidate must not invalidate the fallback windows.
+pub(super) struct Pending {
+    kind: Kind,
+    schedule: Schedule,
+    indices: Vec<u32>,
+    layout: (u64, u32, Range<u32>),
+    tiles: Vec<Stamp>,
+    log: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stamp(usize, [u32; 5], Range<u32>);
+fn stamp(t: &Tile) -> Stamp {
+    Stamp(
+        t.id,
+        [t.center.x, t.center.y, t.center.z, t.radius, t.reach].map(f32::to_bits),
+        t.far.clone(),
+    )
+}
 pub(super) struct Plan {
     schedule: Schedule,
     packed: w::Buffer,
-    layout: (u64, u32, Range<u32>),
     log: bool,
 }
-impl Plan {
-    pub(super) fn new(d: &w::Device, m: &Mesh, flight: bool, owned: bool) -> Option<Self> {
-        if !flight || !cfg!(all(target_os = "macos", not(feature = "survey143"))) {
-            return None;
-        }
-        let kind = selected()?;
-        if owned {
-            eprintln!("[WINDOW] B owns 00, cannot attach independent {kind:?} schedule");
-            return None;
-        }
+impl Pending {
+    fn build(m: &Mesh, kind: Kind, limit: u64, log: bool) -> Option<Self> {
         let Some(mut schedule) = Schedule::build(m, kind) else {
             eprintln!("[WINDOW] rejected {kind:?} source");
             return None;
         };
-        let Some(ix) = schedule.pack(&m.indices, d.limits().max_buffer_size) else {
+        let Some(indices) = schedule.pack(&m.indices, limit) else {
             eprintln!("[WINDOW] rejected {kind:?} index extent");
             return None;
         };
-        let packed = super::array(
-            d,
-            "Mixed page window extension",
-            &ix,
-            w::BufferUsages::INDEX,
+        let n = u32::try_from(m.indices.len()).ok()?;
+        let layout = (
+            u64::try_from(m.vertices.len())
+                .ok()?
+                .checked_mul(super::SURVEY_STRIDE)?,
+            n,
+            m.casters.clone(),
         );
-        let log = logging();
         if log {
             eprintln!(
-                "[WINDOW] {kind:?} 00 built {} indices {} pieces",
-                ix.len(),
+                "[WINDOW] {kind:?} 00 prepared {} indices {} pieces",
+                indices.len(),
                 schedule.pieces.len()
             );
         }
         Some(Self {
+            kind,
             schedule,
-            packed,
-            layout: (
-                m.vertices.len() as u64 * super::SURVEY_STRIDE,
-                m.indices.len() as u32,
-                m.casters.clone(),
-            ),
+            indices,
+            layout,
+            tiles: m.scenery.iter().map(stamp).collect(),
             log,
         })
     }
-    pub(super) fn publish(self, places: &[Geometry]) -> Option<Self> {
+    // Called only when settle() regenerates page 00 from its source, as
+    // opposed to keeping the existing untouched page. Never reread policy.
+    pub(super) fn replay(self, d: &w::Device, m: &Mesh) -> Option<Self> {
+        let (kind, log) = (self.kind, self.log);
+        drop(self);
+        Self::build(m, kind, d.limits().max_buffer_size, log)
+    }
+    fn accept(
+        &self,
+        owned: bool,
+        v_bytes: u64,
+        i_bytes: u64,
+        n: u32,
+        casters: &Range<u32>,
+        tiles: &[Tile],
+        pure_len: usize,
+    ) -> bool {
+        !owned
+            && v_bytes == self.layout.0
+            && i_bytes == u64::from(self.layout.1) * 4
+            && n == self.layout.1
+            && *casters == self.layout.2
+            && tiles.len() + 1 == self.schedule.offsets.len()
+            && pure_len == tiles.len()
+            && self.tiles.len() == tiles.len()
+            && self.tiles.iter().zip(tiles).all(|(a, t)| *a == stamp(t))
+    }
+    pub(super) fn publish(self, places: &[Geometry], d: &w::Device, owned: bool) -> Option<Plan> {
+        if owned {
+            eprintln!(
+                "[WINDOW] B published 00, independent {:?} standby discarded",
+                self.kind
+            );
+            return None;
+        }
         if !places.first().is_some_and(|p| {
             !p.facade
                 && p.index_format == w::IndexFormat::Uint32
-                && p.v.size() == self.layout.0
-                && p.i.size() == self.layout.1 as u64 * 4
-                && p.len == self.layout.1
-                && p.casters == self.layout.2
-                && p.scenery.len() + 1 == self.schedule.offsets.len()
-                && p.pure35.len() == p.scenery.len()
+                && self.accept(
+                    owned,
+                    p.v.size(),
+                    p.i.size(),
+                    p.len,
+                    &p.casters,
+                    &p.scenery,
+                    p.pure35.len(),
+                )
         }) {
             eprintln!("[WINDOW] rejected changed 00 layout, using original page");
             return None;
         }
+        let packed = super::array(
+            d,
+            "Mixed page window extension",
+            &self.indices,
+            w::BufferUsages::INDEX,
+        );
         if self.log {
             eprintln!("[WINDOW] mixed page published");
         }
-        Some(self)
+        Some(Plan {
+            schedule: self.schedule,
+            packed,
+            log: self.log,
+        })
+    }
+}
+impl Plan {
+    pub(super) fn new(d: &w::Device, m: &Mesh, flight: bool) -> Option<Pending> {
+        if !flight || !cfg!(all(target_os = "macos", not(feature = "survey143"))) {
+            return None;
+        }
+        Pending::build(m, selected()?, d.limits().max_buffer_size, logging())
     }
     pub(super) fn draw(
         &self,

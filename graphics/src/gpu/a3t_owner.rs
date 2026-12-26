@@ -5,11 +5,85 @@ use std::collections::HashSet;
 
 const STRIDE: usize = std::mem::size_of::<FacadeVertex>();
 
+type Law=[u32;5];
+type Arc=(u32,u32,[f32;4],f32,[f32;4],f32);
+fn law(s:[f32;4],e:f32)->Law{[s[0],s[1],s[2],s[3],e].map(f32::to_bits)}
+// Walk the current, validated B partition from leaves to roots. R7 never
+// approximates a cut at the CPU and does not use frame results for provenance.
+// The key includes the complete post-MEND and post-facade transition rule.
+fn ancestry(spans:&[Arc],indices:&[u32],flags:&[u8])->Option<Vec<u8>> {
+    use std::collections::HashMap;
+    let mut order=(0..spans.len()).collect::<Vec<_>>();
+    order.sort_unstable_by_key(|&i|spans[i].3.to_bits());
+    let mut parents=HashMap::<Law,u8>::new();
+    let mut claims=vec![0;spans.len()];
+    for i in order{
+        let (first,n,own,error,up,parent)=spans[i];
+        if !error.is_finite() || error<0. || !(parent>error) || !own.into_iter().chain(up).all(f32::is_finite) {return None;}
+        let mut tag=if error==0. {0} else {*parents.get(&law(own,error))?};
+        if error==0. {
+            for &j in indices.get(first as usize*3..first.checked_add(n)? as usize*3)? {
+                let code=*flags.get(j as usize)?;
+                if code & WARM!=0 { tag|=if code&SOURCE!=0{1}else{2}; }
+            }
+        }
+        claims[i]=tag;
+        if parent<1e20 { *parents.entry(law(up,parent)).or_default() |= tag; }
+    }
+    Some(claims)
+}
+const WARM:u8=1;
+const SOURCE:u8=2;
+const CLAIM:u8=4;
+const KEEP:u8=8;
+
+// A shared vertex is one draw owner. Extend an unanchored selection to a
+// connected synthetic component only if no authored other pane reaches it.
+fn components(spans:&[Arc],indices:&[u32],flags:&mut [u8],masks:&[u8])->Option<()> {
+    const FOREIGN:u8=16;
+    const INCLUDED:u8=32;
+    let mut edges=Vec::new();
+    for (&(first,n,_,error,_,_),&kind) in spans.iter().zip(masks) {
+        for ids in indices.get(first as usize*3..first.checked_add(n)? as usize*3)?.chunks_exact(3){
+            let [i,j,k]=[ids[0] as usize,ids[1] as usize,ids[2] as usize];
+            let (x,y,z)=(*flags.get(i)?,*flags.get(j)?,*flags.get(k)?);
+            if (x|y|z) & (WARM|SOURCE)!=WARM {continue;}
+            if (x&y&z) & WARM==0 {return None;}
+            let tag=if error==0. || kind&1==0 {FOREIGN} else if kind==1 {INCLUDED} else {0};
+            for v in [i,j,k]{flags[v]|=tag;}
+            edges.push([i,j,k]);
+        }
+    }
+    let mut done=false;
+    for _ in 0..64 {
+        let mut any=false;
+        for &[i,j,k] in &edges{
+            let tag=(flags[i]|flags[j]|flags[k])&(INCLUDED|FOREIGN);
+            for v in [i,j,k]{
+                if flags[v]&tag!=tag{flags[v]|=tag;any=true;}
+            }
+        }
+        if !any{done=true;break;}
+    }
+    if !done{return None;}
+
+    for [i,j,k] in edges{
+        let tag=flags[i]&(INCLUDED|FOREIGN);
+        if tag==(INCLUDED|FOREIGN){return None;}
+        if tag==INCLUDED {for v in [i,j,k]{flags[v]|=INHERITED;}}
+    }
+
+    Some(())
+}
+const INHERITED:u8=64;
+
 #[derive(Default)]
 pub(crate) struct Tracker {
     pages: usize,
+    precise: bool,
     source: usize,
     claimed: usize,
+    inherited: usize,
     masks: Vec<Mask>,
 }
 #[derive(Clone)]
@@ -57,8 +131,23 @@ fn oriented(ids: &[u32]) -> [u32; 3] {
     a.min([a[1], a[2], a[0]]).min([a[2], a[0], a[1]])
 }
 impl Tracker {
+    pub(crate) fn with_ancestry(precise:bool)->Self{ Self{precise,..Default::default()} }
+    pub(crate) fn precise(&self)->bool {self.precise}
+    #[allow(dead_code)]
+    pub(crate) fn inherited(&self)->usize {self.inherited}
     #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
     pub(crate) fn capture(
+        tracker:&mut Option<Self>,page:usize,owner:usize,base:usize,m:&Mesh,
+        vertices:&[u8],indices:&[u32],original:Option<&[u32]>,
+        clusters:impl Iterator<Item=(u32,u32,bool)>
+    ){
+        if tracker.as_ref().is_some_and(|t|t.precise){*tracker=None;return;}
+        Self::capture_dag(tracker,page,owner,base,m,vertices,indices,original,
+            clusters.map(|(first,n,leaf)|(first,n,[0.;4],if leaf{0.}else{1.},[0.;4],f32::INFINITY)));
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn capture_dag(
         tracker: &mut Option<Self>,
         page: usize,
         owner: usize,
@@ -67,7 +156,7 @@ impl Tracker {
         vertices: &[u8],
         indices: &[u32],
         original: Option<&[u32]>,
-        clusters: impl Iterator<Item = (u32, u32, bool)>,
+        clusters: impl Iterator<Item = Arc>,
     ) {
         let Some(t) = tracker.as_mut() else { return };
         if t.add(page, owner, base, m, vertices, indices, original, clusters)
@@ -86,7 +175,7 @@ impl Tracker {
         vertices: &[u8],
         indices: &[u32],
         original: Option<&[u32]>,
-        clusters: impl Iterator<Item = (u32, u32, bool)>,
+        clusters: impl Iterator<Item = Arc>,
     ) -> Option<()> {
         if page != self.pages + 1
             || owner == 0
@@ -144,10 +233,6 @@ impl Tracker {
         // position on this page. Newly triangulated parents may have new paint.
         // Claim the whole primitive, then check that every shared vertex is
         // exclusively assigned, including vertices on other materials.
-        const WARM: u8 = 1;
-        const SOURCE: u8 = 2;
-        const CLAIM: u8 = 4;
-        const KEEP: u8 = 8;
         let mut flags = Vec::with_capacity(vertices.len() / STRIDE);
         for bytes in vertices.chunks_exact(STRIDE) {
             let mut code = 0;
@@ -162,8 +247,12 @@ impl Tracker {
             }
             flags.push(code);
         }
+        let groups:Vec<_>=clusters.collect();
+        let claims=if self.precise{ancestry(&groups,indices,&flags)?}else{vec![0;groups.len()]};
+        if self.precise{components(&groups,indices,&mut flags,&claims)?;}
         let mut end = 0;
-        for (first, n, leaf) in clusters {
+        for ((first,n,_,error,_,_),_ancestry) in groups.into_iter().zip(claims) {
+            let leaf=error==0.;
             if first != end || n == 0 {
                 return None;
             }
@@ -182,7 +271,9 @@ impl Tracker {
                 if any & WARM == 0 {
                     continue;
                 }
-                let selected = any & SOURCE != 0;
+                let restored= !leaf && any&INHERITED!=0 && any & SOURCE==0;
+                let selected = any & SOURCE != 0 || restored;
+                if restored {self.inherited+=1;}
                 if selected {
                     if (a & b & c) & WARM == 0
                         || any & KEEP != 0

@@ -398,7 +398,7 @@ fn revision(bytes: &[u8]) -> u32 {
 }
 
 const TABLE: &[u8] = include_bytes!("mend.bin");
-const TABLE_CRC: u32 = 0xf7e47aed;
+const TABLE_CRC: u32 = 0xdc4e61be;
 fn amend(id: usize, clusters: &mut [Cluster], light: bool) -> Checked<()> {
     let bytes=TABLE;
     static VERIFIED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
