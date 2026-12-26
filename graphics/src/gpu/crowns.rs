@@ -192,21 +192,6 @@ fn feeding<G: Casters>(tiles: &Tiles<G>, center: Vec3, sun: Vec3, out: &mut Sour
 }
 
 impl Cache {
-    // Candidate C03, off by default. Read once per renderer.
-    pub(super) fn new() -> Self {
-        let cache = Self::default();
-        if let Some(raw) = std::env::var_os("SKY259_C03") {
-            match raw.to_str() {
-                Some("1" | "tight" | "on") => {
-                    eprintln!("SKY259_C03: tight crown cells");
-                    cache.0.borrow_mut().build.margin = TIGHT;
-                }
-                Some("0" | "off") => {}
-                _ => eprintln!("SKY259_C03={raw:?} is unknown, keeping default crown cells"),
-            }
-        }
-        cache
-    }
     pub(super) fn update(
         &self,
         terrain: &Stream,
@@ -368,7 +353,7 @@ struct Job {
 impl Job {
     fn new(key: Key, from: usize, room: usize, build: &mut Build) -> Self {
         build.reset();
-        let view = View { margin: build.margin, ..View::new(key.center, key.time.sun()) };
+        let view = View::new(key.center, key.time.sun());
         Self {
             key,
             view,
@@ -457,13 +442,7 @@ impl Job {
     }
 }
 
-// Slack around the exact bounds of both cards, in metres. It covers rounding
-// of world coordinates on either processor.
-const TIGHT: Option<f32> = Some(0.05);
-
 struct View {
-    // None keeps the sum of both half heights as the bound.
-    margin: Option<f32>,
     center: Vec3,
     sun: Vec3,
     axis: Vec3,
@@ -475,7 +454,7 @@ impl View {
         let axis = sun.cross(Vec3::Y).normalize();
         let up = axis.cross(sun);
         let origin = Vec2::new(center.dot(axis), center.dot(up));
-        Self { margin: None, center, sun, axis, up, origin }
+        Self { center, sun, axis, up, origin }
     }
     // The cells a stem's silhouette may touch, both ends included. None if it
     // reaches no receiver of this index.
@@ -497,22 +476,8 @@ impl View {
         }
         let uv =
             (Vec2::new(p.dot(self.axis), p.dot(self.up)) - self.origin) / STEP + SIDE as f32 * 0.5;
-        // Seen from the sun, the upright card spans the full height and the flat
-        // one lies a little above the middle. Bound their union, not their sum.
-        let (down, rise) = match self.margin {
-            None => {
-                let e = self.up.y * h * 0.5 + self.sun.y * r;
-                (e, e)
-            }
-            Some(margin) => {
-                let tip = if h < 4. { 0.49 } else { 0.625 };
-                let mid = self.up.y * h * (tip - 0.5);
-                let (card, flat) = (self.up.y * h * 0.5, self.sun.y * r);
-                (card.max(flat - mid) + margin, card.max(flat + mid) + margin)
-            }
-        };
-        let e = Vec2::new(r, rise) / STEP;
-        let lo = (uv - Vec2::new(r, down) / STEP).floor().as_ivec2().max(glam::IVec2::ZERO);
+        let e = Vec2::new(r, self.up.y * h * 0.5 + self.sun.y * r) / STEP;
+        let lo = (uv - e).floor().as_ivec2().max(glam::IVec2::ZERO);
         let hi = (uv + e)
             .floor()
             .as_ivec2()
@@ -535,8 +500,6 @@ const KEEP: usize = 1 << 19;
 // densest forest on the map. Beyond KEEP entries it is returned after use.
 #[derive(Default)]
 struct Build {
-    // Passed on to the view of each job.
-    margin: Option<f32>,
     casters: Vec<(Stem, [u8; 4])>,
     counts: Vec<u32>,
     // Where the next entry of each cell goes.
@@ -885,9 +848,6 @@ mod bounds {
         assert!((HEADERS + HEADERS * SHARE) * STRIDE == 30 << 20);
     }
 }
-
-#[cfg(test)]
-mod oracle;
 
 // Drive the whole cache without a device and read the buffer like the shader.
 #[cfg(test)]
@@ -1253,6 +1213,3 @@ fn crown_rebuild_cpu() {
         );
     }
 }
-
-#[cfg(all(test, not(feature = "survey143")))]
-mod cpu_load;

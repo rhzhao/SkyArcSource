@@ -42,12 +42,7 @@ pub mod session;
 mod traffic;
 pub mod vapour;
 mod world;
-#[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
-mod occlusion259;
 mod period;
-/// Quality routes for the Mac Dev harness. Never in a shipped build.
-#[cfg(all(all(test, feature = "dev", target_os = "macos"), not(feature = "survey143")))]
-pub mod devroute;
 
 #[cfg(any(target_os = "macos",target_os="ios"))]
 pub mod studio;
@@ -58,3 +53,6 @@ mod atlas;
 
 #[cfg(all(feature="apple-native", any(target_os="macos",target_os="ios"),not(feature="survey143")))]
 pub mod apple;
+
+#[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
+pub mod devroute;

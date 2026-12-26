@@ -6,16 +6,11 @@ use glam::Vec3;
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TryRecvError, TrySendError},
+        atomic::{AtomicBool, Ordering},
+        mpsc::{sync_channel, Receiver, SyncSender, TryRecvError, TrySendError},
         Arc,
     },
 };
-
-#[cfg(feature = "dev")]
-mod gaps;
-#[cfg(feature = "dev")]
-pub(crate) use gaps::View;
 
 pub(crate) const SLOTS: usize = 168;
 pub(crate) const DETAIL: f32 = 6400.;
@@ -140,128 +135,6 @@ enum Ready<G> {
     Mesh(Mesh),
     /// Finished by the worker while the budget had never been used up.
     Page(G),
-    /// Finished by the worker at any time, on a lease from `STAGED`.
-    Staged(G, Lease),
-}
-
-pub(crate) type Load<G> = Box<dyn Fn(Mesh) -> Result<G, String> + Send>;
-
-/// Charge of finished pages waiting for admission, on top of `LIMIT`.
-/// A tile that does not fit goes back to the caller as a mesh, as before.
-const STAGED: u64 = 8 * 1024 * 1024;
-/// Charge of old pages waiting for release. The rest is released in place.
-const RETIRED: u64 = LIMIT / 2;
-
-/// A byte allowance. One thread takes leases, any thread may return them, so
-/// the check in `lease` can refuse too much but never exceed `cap`.
-struct Gate {
-    open: AtomicBool,
-    held: AtomicU64,
-    peak: AtomicU64,
-    cap: u64,
-}
-impl Gate {
-    fn new(cap: u64) -> Arc<Self> {
-        Arc::new(Self {
-            open: AtomicBool::new(true),
-            held: AtomicU64::new(0),
-            peak: AtomicU64::new(0),
-            cap,
-        })
-    }
-    fn lease(self: &Arc<Self>, size: u64) -> Option<Lease> {
-        if !self.open.load(Ordering::Acquire)
-            || self.held.load(Ordering::Acquire).saturating_add(size) > self.cap
-        {
-            return None;
-        }
-        let held = self.held.fetch_add(size, Ordering::AcqRel) + size;
-        self.peak.fetch_max(held, Ordering::Relaxed);
-        Some(Lease(self.clone(), size))
-    }
-    #[cfg(any(test, feature = "dev"))]
-    fn usage(&self) -> (u64, u64) {
-        (
-            self.held.load(Ordering::Acquire),
-            self.peak.load(Ordering::Relaxed),
-        )
-    }
-}
-/// Returned on drop, also when a page is refused, late or lost with its scene.
-struct Lease(Arc<Gate>, u64);
-impl Drop for Lease {
-    fn drop(&mut self) {
-        self.0.held.fetch_sub(self.1, Ordering::AcqRel);
-    }
-}
-
-struct Staging<G> {
-    load: Load<G>,
-    gate: Arc<Gate>,
-    room: Arc<Rooms>,
-}
-/// Budget left for each tile when the last plan reached it. Only a hint: a
-/// tile that no longer fits would be copied for nothing, and one refused by an
-/// old plan arrives as a mesh and is uploaded by the caller, never later.
-type Rooms = [AtomicU64; TILE_COUNT];
-fn stage<G>(
-    s: &Staging<G>,
-    size: u64,
-    mesh: Mesh,
-    wanted: &AtomicBool,
-    room: &AtomicU64,
-    again: impl FnOnce() -> Mesh,
-) -> Ready<G> {
-    // Do not copy a tile the camera has left or the budget will refuse. Its
-    // charge is still reported.
-    if size == 0 || !wanted.load(Ordering::Relaxed) || size > room.load(Ordering::Relaxed) {
-        return Ready::Mesh(mesh);
-    }
-    let Some(lease) = s.gate.lease(size) else {
-        return Ready::Mesh(mesh);
-    };
-    match (s.load)(mesh) {
-        Ok(page) => Ready::Staged(page, lease),
-        Err(e) => {
-            eprintln!("Terrain worker copy: {e}, using the render thread");
-            s.gate.open.store(false, Ordering::Release);
-            drop(lease);
-            Ready::Mesh(again())
-        }
-    }
-}
-
-/// Releases pages on its own thread, so that a long survey cannot hold them.
-struct Retire<G> {
-    // The page is dropped before its lease.
-    queue: Sender<(Ready<G>, Lease)>,
-    gate: Arc<Gate>,
-}
-impl<G: Send + 'static> Retire<G> {
-    fn start() -> Option<Self> {
-        let (queue, old) = channel::<(Ready<G>, Lease)>();
-        let thread = std::thread::Builder::new()
-            .name("skyarc-retire".into())
-            .spawn(move || old.into_iter().for_each(drop));
-        if let Err(e) = thread {
-            eprintln!("Terrain release thread unavailable, releasing in place: {e}");
-            return None;
-        }
-        Some(Self {
-            queue,
-            gate: Gate::new(RETIRED),
-        })
-    }
-}
-// A closed queue hands the item back and it is dropped right here.
-fn discard<G>(retire: &Option<Retire<G>>, size: u64, item: Ready<G>) {
-    if let Some(r) = retire {
-        if let Some(lease) = r.gate.lease(size) {
-            let _ = r.queue.send((item, lease));
-            return;
-        }
-    }
-    drop(item);
 }
 
 /// First fill only. The worker may load pages itself while everything it has
@@ -321,12 +194,6 @@ pub(crate) struct Stream<G> {
     complete: Receiver<ResultTile<G>>,
     // Closed for good by `close_early`. False from the start without `Cold`.
     early: Arc<AtomicBool>,
-    // Both None unless started by `helped`.
-    staging: Option<Arc<Gate>>,
-    room: Option<Arc<Rooms>>,
-    retire: Option<Retire<G>>,
-    #[cfg(any(test, feature = "dev"))]
-    staged: usize,
     // Retain at most one over-budget completion, still counted in jobs.
     batch: Vec<(usize, u64, Ready<G>)>,
     jobs: HashSet<usize>,
@@ -346,9 +213,6 @@ pub(crate) struct Stream<G> {
     evicted: usize,
     #[cfg(feature = "dev")]
     misses: usize,
-    // Observes only. None without SKY259_D03G.
-    #[cfg(feature = "dev")]
-    gaps: gaps::Slot,
 }
 impl<G> Stream<G> {
     /// One way. Queued requests lose early loading too. At most one page, the
@@ -356,19 +220,11 @@ impl<G> Stream<G> {
     pub(crate) fn close_early(&self) {
         self.early.store(false, Ordering::Release);
     }
-    /// Also one way, after a failure or for a scene that is gone. A settle
-    /// does not need it: leases do not depend on what the caller loads.
-    fn close_staging(&self) {
-        if let Some(gate) = &self.staging {
-            gate.open.store(false, Ordering::Release);
-        }
-    }
 }
 impl<G> Drop for Stream<G> {
     fn drop(&mut self) {
         // Do not start another early page for a scene that is gone.
         self.close_early();
-        self.close_staging();
         for id in &self.jobs {
             self.wanted[*id].store(false, Ordering::Relaxed);
         }
@@ -378,10 +234,7 @@ impl<G: Page> Stream<G> {
     /// Every page is uploaded by the caller of `advance`.
     #[cfg_attr(not(feature = "dev"), allow(dead_code))]
     pub(crate) fn new(bake: Bake, atlas: Option<u8>) -> Self {
-        let limit = LIMIT;
-        #[cfg(feature = "dev")]
-        let limit = gaps::limit(limit);
-        Self::start(bake, atlas, limit, None)
+        Self::start(bake, atlas, LIMIT, None)
     }
     /// The worker loads the first fill with `load`, which must be safe to
     /// call off the render thread and must not submit GPU work.
@@ -403,38 +256,7 @@ impl<G: Page> Stream<G> {
             }),
         )
     }
-    /// Same tiles, order and budget as `new`. With `load` the worker also
-    /// fills the buffers. With `retire` another thread releases old pages.
-    #[cfg_attr(not(feature = "dev"), allow(dead_code))]
-    pub(crate) fn helped(
-        bake: Bake,
-        atlas: Option<u8>,
-        load: Option<Load<G>>,
-        retire: bool,
-    ) -> Self {
-        let limit = LIMIT;
-        #[cfg(feature = "dev")]
-        let limit = gaps::limit(limit);
-        Self::launch(bake, atlas, limit, None, load, retire)
-    }
-    fn start(bake: Bake, atlas: Option<u8>, limit: u64, cold: Option<Cold<G>>) -> Self {
-        Self::launch(bake, atlas, limit, cold, None, false)
-    }
-    fn launch(
-        bake: Bake,
-        atlas: Option<u8>,
-        limit: u64,
-        mut cold: Option<Cold<G>>,
-        load: Option<Load<G>>,
-        retire: bool,
-    ) -> Self {
-        let staging = load.map(|load| Staging {
-            load,
-            gate: Gate::new(STAGED),
-            room: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
-        });
-        let room = staging.as_ref().map(|s| s.room.clone());
-        let gate = staging.as_ref().map(|s| s.gate.clone());
+    fn start(bake: Bake, atlas: Option<u8>, limit: u64, mut cold: Option<Cold<G>>) -> Self {
         let early = cold.as_ref().map(|c| c.open.clone()).unwrap_or_default();
         let (request, rx) = sync_channel::<usize>(QUEUED);
         let (tx, complete) = sync_channel(READY);
@@ -452,11 +274,7 @@ impl<G: Page> Stream<G> {
                     let payload = current[id].load(Ordering::Relaxed).then(|| {
                         let (size, mesh) = near_tile(id, bake, atlas, &mut remap);
                         let again = || near_tile(id, bake, atlas, &mut remap).1;
-                        let ready = match &staging {
-                            Some(s) => stage(s, size, mesh, &current[id], &s.room[id], again),
-                            None => finish(&mut cold, size, mesh, &current[id], again),
-                        };
-                        (size, ready)
+                        (size, finish(&mut cold, size, mesh, &current[id], again))
                     });
                     if tx.send(ResultTile { id, payload }).is_err() {
                         break;
@@ -473,11 +291,6 @@ impl<G: Page> Stream<G> {
             request,
             complete,
             early,
-            staging: gate,
-            room,
-            retire: if retire { Retire::start() } else { None },
-            #[cfg(any(test, feature = "dev"))]
-            staged: 0,
             batch: Vec::with_capacity(READY),
             jobs: HashSet::with_capacity(IN_FLIGHT),
             wanted,
@@ -493,8 +306,6 @@ impl<G: Page> Stream<G> {
             evicted: 0,
             #[cfg(feature = "dev")]
             misses: 0,
-            #[cfg(feature = "dev")]
-            gaps: gaps::open(bake, atlas, limit),
         }
     }
     fn upload(&mut self, d: &G::Device, id: usize, size: u64, ready: Ready<G>) {
@@ -504,19 +315,10 @@ impl<G: Page> Stream<G> {
             || self.active.len() >= SLOTS
             || self.bytes + size > self.limit
         {
-            return discard(&self.retire, size, ready);
+            return;
         }
         let page = match ready {
             Ready::Page(g) => Ok(g),
-            Ready::Staged(g, lease) => {
-                // From here on `bytes` pays for the page.
-                drop(lease);
-                #[cfg(any(test, feature = "dev"))]
-                {
-                    self.staged += 1;
-                }
-                Ok(g)
-            }
             Ready::Mesh(m) => G::load(d, m),
         };
         match page {
@@ -533,7 +335,6 @@ impl<G: Page> Stream<G> {
                 eprintln!("Terrain tile {id}: {e}");
                 self.limit = self.bytes;
                 self.close_early();
-                self.close_staging();
             }
         }
     }
@@ -546,12 +347,6 @@ impl<G: Page> Stream<G> {
         settle: bool,
     ) {
         self.uploaded = (0, 0);
-        #[cfg(feature = "dev")]
-        {
-            if let Some(g) = &self.gaps {
-                g.borrow_mut().begin(p, self.misses);
-            }
-        }
         if self.stopped {
             return;
         }
@@ -587,32 +382,10 @@ impl<G: Page> Stream<G> {
     fn stop(&mut self) {
         eprintln!("Terrain worker disconnected, retaining the last tiles and base survey");
         self.close_early();
-        self.close_staging();
         self.stopped = true;
         self.jobs.clear();
         self.batch.clear();
         self.candidates.clear();
-    }
-    /// The same eviction as in `step`, but the pages leave this thread.
-    fn retire_outside(&mut self, keep: &[bool; TILE_COUNT]) {
-        let mut gone = [0; SLOTS];
-        let mut count = 0;
-        for &id in self.active.keys().filter(|&&id| !keep[id]) {
-            gone[count] = id;
-            count += 1;
-        }
-        for id in &gone[..count] {
-            let g = self.active.remove(id).unwrap();
-            let size = self.costs[*id].unwrap();
-            self.bytes -= size;
-            self.resident -= g.bytes();
-            self.evicted += 1;
-            discard(&self.retire, size, Ready::Page(g));
-        }
-    }
-    #[cfg(all(test, feature = "dev"))]
-    pub(crate) fn evictions(&self) -> usize {
-        self.evicted
     }
     /// Return the number of completions admitted this step. A deferred page
     /// stays first in line. We learn its cost only when we can upload it so
@@ -650,9 +423,7 @@ impl<G: Page> Stream<G> {
             if !in_range[*id] {
                 self.jobs.remove(id);
                 self.costs[*id] = Some(*size);
-                if let Some((_, size, stale)) = self.batch.pop() {
-                    discard(&self.retire, size, stale);
-                }
+                self.batch.pop();
                 continue;
             }
             if matches!(ready, Ready::Mesh(_)) {
@@ -696,57 +467,26 @@ impl<G: Page> Stream<G> {
             Err(()) => return self.stop(),
         };
         let step_limit = self.limit;
-        #[cfg(feature = "dev")]
-        {
-            if let Some(g) = &self.gaps {
-                g.borrow_mut().planned(&wanted, &self.costs, step_limit);
-            }
-        }
         plan(&mut wanted, &self.costs, step_limit);
-        if let Some(room) = &self.room {
-            // Written before a new tile is requested below.
-            let mut left = step_limit;
-            for &(id, _) in &wanted {
-                room[id].store(left, Ordering::Relaxed);
-                left -= self.costs[id].unwrap_or(0);
-            }
-        }
         keep.fill(false);
         for &(id, _) in &wanted {
             keep[id] = true;
         }
-        #[cfg(feature = "dev")]
-        {
-            if let Some(g) = &self.gaps {
-                let mut g = g.borrow_mut();
-                g.checked(&wanted);
-                // Every page outside the plan goes below, on either path.
-                for &id in self.active.keys().filter(|&&id| !keep[id]) {
-                    g.evicted(id);
-                }
-            }
-        }
         for &id in &self.jobs {
             self.wanted[id].store(keep[id], Ordering::Relaxed);
         }
-        if self.retire.is_some() {
-            self.retire_outside(&keep);
-        } else {
-            self.active.retain(|id, g| {
-                if !keep[*id] {
-                    self.bytes -= self.costs[*id].unwrap();
-                    self.resident -= g.bytes();
-                    self.evicted += 1;
-                }
-                keep[*id]
-            });
-        }
+        self.active.retain(|id, g| {
+            if !keep[*id] {
+                self.bytes -= self.costs[*id].unwrap();
+                self.resident -= g.bytes();
+                self.evicted += 1;
+            }
+            keep[*id]
+        });
         let mut ready = std::mem::take(&mut self.batch);
         for (id, size, page) in ready.drain(..count) {
             if keep[id] {
                 self.upload(d, id, size, page);
-            } else {
-                discard(&self.retire, size, page);
             }
         }
         self.batch = ready;
@@ -800,25 +540,9 @@ impl<G: Page> Stream<G> {
                     .iter()
                     .any(|(id, _)| !self.active.contains_key(id)))
     }
-    /// D03G. The view is only built when gaps are being recorded.
-    #[cfg(feature = "dev")]
-    pub(crate) fn note_view(&self, tiles: &[Tile], view: impl FnOnce() -> View) {
-        if let Some(g) = &self.gaps {
-            g.borrow_mut().scan(self, tiles, &view());
-        }
-    }
     #[cfg(feature = "dev")]
     pub(crate) fn stats(&self) -> String {
-        let mut s = format!("near_tiles={},uploads={},evictions={},resident_bytes={},peak_bytes={},limit_bytes={},fallback_tile_frames={},charged_bytes={}",self.active.len(),self.loaded,self.evicted,self.resident,self.peak,LIMIT,self.misses,self.bytes);
-        if let Some(g) = &self.staging {
-            let (held, peak) = g.usage();
-            s += &format!(",staged_pages={},staged_bytes={held},staged_peak={peak}", self.staged);
-        }
-        if let Some(r) = &self.retire {
-            let (held, peak) = r.gate.usage();
-            s += &format!(",retiring_bytes={held},retiring_peak={peak}");
-        }
-        s
+        format!("near_tiles={},uploads={},evictions={},resident_bytes={},peak_bytes={},limit_bytes={},fallback_tile_frames={},charged_bytes={}",self.active.len(),self.loaded,self.evicted,self.resident,self.peak,LIMIT,self.misses,self.bytes)
     }
 }
 
@@ -1307,231 +1031,6 @@ mod tests {
         s.advance(&true, &view(&[1]), Vec3::ZERO, Vec3::ZERO, true);
         assert_eq!((s.limit, s.bytes, s.loaded), (0, 0, 0));
         assert!(!s.pending() && !s.stopped && s.active.is_empty());
-    }
-    // D03. The real worker and survey, with fake buffers that count bytes.
-    fn d03_map() -> Vec<Tile> {
-        (0..TILE_COUNT)
-            .map(|id| Tile {
-                id,
-                center: Vec3::new(
-                    (id % world::SIDE) as f32 * 1024. + 512. - world::SPAN,
-                    0.,
-                    (id / world::SIDE) as f32 * 1024. + 512. - world::SPAN,
-                ),
-                radius: 760.,
-                reach: 0.,
-                far: 0..0,
-            })
-            .collect()
-    }
-    #[test]
-    fn d03_cuts_and_reversals_settle_on_the_same_land() {
-        const SMALL: u64 = 24 * 1024 * 1024;
-        let tiles = d03_map();
-        let home = Vec3::new(-825., 534., -2490.);
-        let nearby = |s: &Stream<Fake>| {
-            let mut ids: Vec<_> = s.active.keys().copied().collect();
-            // Beyond DETAIL a tile may stay because it was already there.
-            ids.retain(|&id| (tiles[id].center - home).length() < DETAIL);
-            ids.sort_unstable();
-            ids
-        };
-        let plain = Arc::new(Gauge::default());
-        let mut fresh = Stream::<Fake>::start(Bake::Survey, ATLAS, SMALL, None);
-        fresh.advance(&plain, &tiles, home, Vec3::ZERO, true);
-        for (copy, retire) in [(true, false), (false, true), (true, true)] {
-            let gauge = Arc::new(Gauge::default());
-            let device = gauge.clone();
-            let load: Load<Fake> = Box::new(move |m| Ok(Fake::new(&device, m)));
-            let load = copy.then_some(load);
-            let mut s = Stream::launch(Bake::Survey, ATLAS, SMALL, None, load, retire);
-            let start = std::time::Instant::now();
-            let step = |s: &mut Stream<Fake>, p: Vec3, v: Vec3| {
-                assert!(start.elapsed().as_secs() < 60, "worker did not converge");
-                s.advance(&gauge, &tiles, p, v, false);
-                assert!(!s.stopped && s.bytes <= SMALL);
-                assert_eq!(
-                    s.bytes,
-                    s.active.keys().map(|&id| s.costs[id].unwrap()).sum::<u64>()
-                );
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            };
-            while s.loaded < 3 {
-                step(&mut s, home, Vec3::ZERO);
-            }
-            for n in 0..90 {
-                // Cut away and back, then turn around every fifth step.
-                let p = if n / 15 % 2 == 0 { home.with_x(9000.) } else { home };
-                let v = Vec3::X * if n / 5 % 2 == 0 { 430. } else { -430. };
-                step(&mut s, p, v);
-            }
-            step(&mut s, home, Vec3::ZERO);
-            while s.pending() {
-                step(&mut s, home, Vec3::ZERO);
-            }
-            assert!(s.evicted > 0);
-            assert_eq!(s.staging.is_some(), copy);
-            if let Some(gate) = &s.staging {
-                assert!(s.staged > 0 && gate.usage().1 <= STAGED);
-                assert_eq!(gate.usage().0, 0, "a lease outlived its page");
-            }
-            s.advance(&gauge, &tiles, home, Vec3::ZERO, true);
-            if let Some(gate) = &s.staging {
-                assert!(gate.open.load(Ordering::Relaxed), "a settle must not close it");
-            }
-            assert_eq!(nearby(&s), nearby(&fresh));
-            for id in nearby(&s) {
-                let (a, b) = (&s.active[&id].2, &fresh.active[&id].2);
-                assert_eq!(raw(&a.vertices), raw(&b.vertices), "{id}");
-                assert_eq!(a.indices, b.indices, "{id}");
-            }
-            let extra = u64::from(copy) * STAGED + u64::from(retire) * RETIRED;
-            let peak = gauge.0.lock().unwrap().1;
-            assert!(peak <= SMALL + extra, "{peak}");
-            // Worker and release thread give everything back, once.
-            drop(s);
-            while gauge.0.lock().unwrap().0 != 0 {
-                assert!(start.elapsed().as_secs() < 60, "pages leaked");
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-        }
-    }
-    #[test]
-    fn d03_cancelled_oversized_and_failed_copies_return_the_mesh() {
-        let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let staging = |cap, fail: bool| {
-            let made = made.clone();
-            Staging::<u32> {
-                load: Box::new(move |m| {
-                    made.fetch_add(1, Ordering::Relaxed);
-                    if fail { Err("full".into()) } else { Ok(m.cut) }
-                }),
-                gate: Gate::new(cap),
-                room: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
-            }
-        };
-        let mesh = || Mesh { cut: 7, ..Default::default() };
-        let unused = || -> Mesh { panic!("surveyed twice") };
-        let (yes, no) = (AtomicBool::new(true), AtomicBool::new(false));
-        let (room, tight) = (AtomicU64::new(100), AtomicU64::new(3));
-        let s = staging(10, false);
-        assert!(matches!(stage(&s, 4, mesh(), &no, &room, unused), Ready::Mesh(_)));
-        assert!(matches!(stage(&s, 0, mesh(), &yes, &room, unused), Ready::Mesh(_)));
-        assert!(matches!(stage(&s, 11, mesh(), &yes, &room, unused), Ready::Mesh(_)));
-        // The plan has no room for it.
-        assert!(matches!(stage(&s, 4, mesh(), &yes, &tight, unused), Ready::Mesh(_)));
-        assert_eq!((made.load(Ordering::Relaxed), s.gate.usage()), (0, (0, 0)));
-        let first = stage(&s, 6, mesh(), &yes, &room, unused);
-        assert!(matches!(first, Ready::Staged(7, _)));
-        // Full, and open again as soon as the first page is gone.
-        assert!(matches!(stage(&s, 5, mesh(), &yes, &room, unused), Ready::Mesh(_)));
-        discard(&None, 6, first);
-        let second = stage(&s, 5, mesh(), &yes, &room, unused);
-        assert!(matches!(second, Ready::Staged(7, _)));
-        drop(second);
-        assert_eq!(s.gate.usage(), (0, 6));
-        s.gate.open.store(false, Ordering::Release);
-        assert!(matches!(stage(&s, 1, mesh(), &yes, &room, unused), Ready::Mesh(_)));
-        let s = staging(10, true);
-        let Ready::Mesh(m) = stage(&s, 4, mesh(), &yes, &room, mesh) else {
-            panic!("failed page delivered")
-        };
-        assert_eq!((m.cut, s.gate.usage().0), (7, 0));
-        assert!(!s.gate.open.load(Ordering::Relaxed));
-    }
-    fn d03_inject(s: &mut Stream<FakePage>, gate: &Arc<Gate>, ids: &[usize]) {
-        let (tx, rx) = sync_channel(ids.len());
-        s.complete = rx;
-        for &id in ids {
-            assert!(s.jobs.insert(id));
-            let page = Ready::Staged(FakePage, gate.lease(MIN_CHARGE).unwrap());
-            tx.send(ResultTile { id, payload: Some((MIN_CHARGE, page)) }).unwrap();
-        }
-    }
-    #[test]
-    fn d03_late_arrivals_are_freed_and_wanted_ones_admitted_once() {
-        let gate = Gate::new(STAGED);
-        let mut s = Stream::<FakePage>::new(Bake::Survey, ATLAS);
-        s.staging = Some(gate.clone());
-        // Finished for the old view, received after the cut.
-        d03_inject(&mut s, &gate, &[0, 1]);
-        s.advance(&false, &view(&[]), Vec3::ZERO, Vec3::ZERO, false);
-        assert_eq!((s.uploaded, s.active.len(), s.bytes), ((0, 0), 0, 0));
-        assert_eq!(gate.usage().0, 0);
-        assert!(!s.pending() && s.costs[0] == Some(MIN_CHARGE));
-        // In range, but nearer tiles use up the budget first.
-        s.limit = 2 * MIN_CHARGE;
-        d03_inject(&mut s, &gate, &[0, 1, 2]);
-        s.advance(&false, &view(&[0, 1, 2]), Vec3::ZERO, Vec3::ZERO, false);
-        assert_eq!((s.uploaded, s.staged), ((2, 2 * MIN_CHARGE), 2));
-        assert!(!s.active.contains_key(&2) && !s.pending());
-        assert_eq!(gate.usage().0, 0);
-        s.advance(&false, &view(&[0, 1, 2]), Vec3::ZERO, Vec3::ZERO, false);
-        assert_eq!((s.uploaded, s.loaded), ((0, 0), 2));
-    }
-    #[test]
-    fn d03_the_plan_tells_the_worker_what_still_fits() {
-        let mut s = Stream::<FakePage>::new(Bake::Survey, ATLAS);
-        let room: Arc<Rooms> = Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
-        s.room = Some(room.clone());
-        s.limit = 5 * MIN_CHARGE;
-        inject(&mut s, &[(0, Some(2 * MIN_CHARGE)), (1, Some(MIN_CHARGE))]);
-        s.advance(&false, &view(&[0, LAND[0], 1]), Vec3::ZERO, Vec3::ZERO, false);
-        // An unknown tile sees what the nearer ones leave, active or not.
-        let left = [0, LAND[0], 1].map(|id| room[id].load(Ordering::Relaxed) / MIN_CHARGE);
-        assert_eq!(left, [5, 3, 3]);
-        assert_eq!(s.bytes, 3 * MIN_CHARGE);
-    }
-    #[test]
-    fn d03_failure_disconnect_and_drop_close_staging() {
-        let start = || {
-            let mut s = Stream::<FakePage>::new(Bake::Survey, ATLAS);
-            let gate = Gate::new(STAGED);
-            s.staging = Some(gate.clone());
-            (s, gate)
-        };
-        let closed = |g: &Gate| !g.open.load(Ordering::Relaxed);
-        let (mut s, gate) = start();
-        s.upload(&true, 0, MIN_CHARGE, Ready::Mesh(Mesh::default()));
-        assert!(closed(&gate) && s.limit == 0);
-        let (mut s, gate) = start();
-        d03_inject(&mut s, &gate, &[]);
-        s.jobs.insert(0);
-        s.advance(&false, &view(&[0]), Vec3::ZERO, Vec3::ZERO, false);
-        assert!(closed(&gate) && s.stopped);
-        let (s, gate) = start();
-        drop(s);
-        assert!(closed(&gate));
-        // Off by default.
-        let s = Stream::<FakePage>::new(Bake::Survey, ATLAS);
-        assert!(s.staging.is_none() && s.retire.is_none());
-    }
-    #[test]
-    fn d03_releases_are_bounded_and_survive_a_lost_thread() {
-        let gauge = Arc::new(Gauge::default());
-        let page = || {
-            let vertices = vec![vertex(0.); 3];
-            let m = Mesh { vertices, indices: vec![0, 1, 2], ..Default::default() };
-            Ready::Page(Fake::new(&gauge, m))
-        };
-        let alive = || gauge.0.lock().unwrap().0;
-        let Ready::Page(one) = page() else { unreachable!() };
-        let size = one.1;
-        drop(one);
-        let (queue, old) = channel();
-        let gate = Gate::new(size);
-        let retire = Some(Retire { queue, gate: gate.clone() });
-        discard(&retire, size, page());
-        assert_eq!((alive(), gate.usage().0), (size, size));
-        // The allowance is spent, so the second page is released in place.
-        discard(&retire, size, page());
-        assert_eq!(alive(), size);
-        drop(old.recv().unwrap());
-        assert!(old.try_recv().is_err());
-        assert_eq!((alive(), gate.usage().0), (0, 0));
-        drop(old);
-        discard(&retire, size, page());
-        assert_eq!((alive(), gate.usage().0), (0, 0));
     }
     #[test]
     fn stale_completions_do_not_cross_scene_boundaries() {

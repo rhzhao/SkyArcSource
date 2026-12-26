@@ -2,6 +2,7 @@
 use sky_arc::{capture, gpu, hud, session};
 mod window_test;
 mod flight_limit;
+mod direct;
 use gpu::{FlightRenderer, Gpu, Settings};
 use session::Session;
 use sky_sim::{Event, PilotInput, Profile};
@@ -24,24 +25,51 @@ use winit::event_loop::EventLoopProxy;
 enum Notice {
     Show,
     Resize(LogicalSize<u32>),
-    Finished(std::thread::Result<bool>),
+    Finished,
 }
 struct Host {
     args: Vec<String>,
     window: Option<Arc<Window>>,
     output: EventLoopProxy<Notice>,
     input: Option<Sender<WindowEvent>>,
+    flight: Option<direct::Flight>,
+    surface: std::sync::Weak<wgpu::Surface<'static>>,
+    failed: bool,
     visible: bool,
 }
 impl Host {
-    fn request_close(&mut self, el: &ActiveEventLoop) {
+    fn stop_input(&mut self) {
+        if let Some(flight) = &self.flight {
+            flight.request();
+        }
         if let Some(tx) = self.input.take() {
-            // An already closed channel means the worker is finishing. Let
-            // Finished deliver its real result before exiting the event loop.
+            // Wake an idle, paused or occluded flight too.
             let _ = tx.send(WindowEvent::CloseRequested);
-        } else if self.window.is_none() {
+        }
+    }
+    fn request_close(&mut self, el: &ActiveEventLoop) {
+        self.stop_input();
+        // Keep pumping events until the joined worker posts Finished.
+        if self.window.is_none() {
             el.exit();
         }
+    }
+    fn retire(&mut self) {
+        self.stop_input();
+        if let Some(flight) = self.flight.take() {
+            let clean = flight.finish(|| {
+                // Fatal timeout only. The worker may still own a drawable.
+                // Do not run the final Window drop on that worker.
+                std::mem::forget(self.window.take());
+                std::mem::forget(self.surface.upgrade());
+            });
+            self.failed = !clean;
+        }
+    }
+}
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.retire();
     }
 }
 struct Display {
@@ -350,6 +378,7 @@ impl Game {
         &mut self,
         input_rx: &Receiver<WindowEvent>,
         output: &EventLoopProxy<Notice>,
+        stop: &direct::Stop,
     ) -> bool {
         let d = self.d.as_mut().unwrap();
         if (d.period != self.opt.time_of_day || d.dim != d.wanted)
@@ -358,6 +387,7 @@ impl Game {
             self.gpu_stalled = true;
             return false;
         }
+        if stop.requested() { return false; }
         if d.period != self.opt.time_of_day {
             drop(d.renderer.take());
             d.period = self.opt.time_of_day;
@@ -366,6 +396,7 @@ impl Game {
             d.renderer = Some(renderer);
             d.last = Instant::now();
         }
+        if stop.requested() { return false; }
         if d.dim != d.wanted {
             d.dim = d.wanted;
             d.gpu.resize(d.dim);
@@ -399,9 +430,11 @@ impl Game {
             }
         }
         let d = self.d.as_ref().unwrap();
+        if stop.requested() { return false; }
         let request = Instant::now();
         let frame = d.gpu.surface.as_ref().unwrap().get_current_texture();
         let acquired = Instant::now();
+        if stop.requested() { return false; }
         // Consume input received while waiting for VSync. A resize drops
         // this obsolete drawable before reconfiguring the surface.
         for event in input_rx.try_iter() {
@@ -456,6 +489,7 @@ impl Game {
             .then(|| d.hud.prepare(&d.gpu, &self.s, self.opt, (d.dim, d.fps)));
         d.renderer.as_ref().unwrap()
             .draw(&d.gpu, &mut e, &view, &self.s, self.opt, overlay);
+        if stop.requested() { return false; }
         d.gpu.queue.submit(Some(e.finish()));
         if !self.fast {
             d.gpu.queue.on_submitted_work_done(d.limit.mark());
@@ -528,7 +562,7 @@ impl Game {
 
         true
     }
-    fn open(&mut self, _window: Arc<Window>, gpu: Gpu, dim: [u32; 2], start: Instant) {
+    fn open(&mut self, _window: Arc<Window>, gpu: Gpu, dim: [u32; 2], start: Instant, stop: &direct::Stop) {
         let renderer = FlightRenderer::new(&gpu, dim, if self.fast { 1 } else { 4 }, self.opt.time_of_day, self.s.is_quad());
         let hud = hud::Hud::new(&gpu);
         // Own the device and renderer before warmup can submit to the queue.
@@ -553,7 +587,10 @@ impl Game {
         let d = self.d.as_ref().unwrap();
         let gpu = &d.gpu;
         let renderer = d.renderer.as_ref().unwrap();
+        // Display now owns all uploads and the normal drain remains authoritative.
+        if stop.requested() { return; }
         renderer.prime_view(gpu, &self.s, self.opt.camera);
+        if stop.requested() { return; }
         {
             let target = gpu::attachment(
                 &gpu.device,
@@ -566,6 +603,7 @@ impl Game {
             let mut e = gpu.device.create_command_encoder(&Default::default());
             let overlay = Some(d.hud.prepare(gpu, &self.s, self.opt, (dim, 0)));
             renderer.draw(gpu, &mut e, &view, &self.s, self.opt, overlay);
+            if stop.requested() { return; }
             gpu.queue.submit(Some(e.finish()));
             self.gpu_stalled = !flight_limit::drain(gpu, "warmup", self.smoke);
         }
@@ -575,7 +613,7 @@ impl Game {
         );
     }
 
-    fn run(&mut self, input_rx: &Receiver<WindowEvent>, output: &EventLoopProxy<Notice>) {
+    fn run(&mut self, input_rx: &Receiver<WindowEvent>, output: &EventLoopProxy<Notice>, stop: &direct::Stop) {
         while let Ok(event) = input_rx.recv() {
             if matches!(event, WindowEvent::CloseRequested) {
                 return;
@@ -595,7 +633,7 @@ impl Game {
                 {
                     break;
                 }
-                if !frame_scope(|| self.draw_frame(input_rx, output)) {
+                if !frame_scope(|| self.draw_frame(input_rx, output, stop)) {
                     return;
                 }
             }
@@ -735,17 +773,19 @@ impl ApplicationHandler<Notice> for Host {
         self.input = Some(tx);
         let args = std::mem::take(&mut self.args);
         let output = self.output.clone();
-        std::thread::Builder::new()
-            .name("skyarc-flight".into())
-            .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        self.surface = Arc::downgrade(gpu.surface.as_ref().expect("window surface"));
+        let notify = self.output.clone();
+        self.flight = Some(direct::Flight::start(
+                move |stop| {
+                    if stop.requested() { return true; }
                     let mut game = Game::new(&args);
+                    if stop.requested() { return true; }
                     // Complete GPU shutdown outside stack unwinding, even if a
                     // surface or the render loop failed. Preserve the failure.
                     let flight = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        frame_scope(|| game.open(window, gpu, dim, start));
-                        if !game.gpu_stalled && output.send_event(Notice::Show).is_ok() {
-                            game.run(&rx, &output);
+                        frame_scope(|| game.open(window, gpu, dim, start, &stop));
+                        if !stop.requested() && !game.gpu_stalled && output.send_event(Notice::Show).is_ok() {
+                            game.run(&rx, &output, &stop);
                         }
                     }));
                     // No display existed yet if renderer creation itself failed.
@@ -758,6 +798,7 @@ impl ApplicationHandler<Notice> for Host {
                     // Keep the session alive if the final poll itself panics.
                     // Metal draw commands can use unretained resource references.
                     let game = std::mem::ManuallyDrop::new(game);
+                    if stop.abandoned() { return false; }
                     let clean = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         frame_scope(|| {
                             let d = game.d.as_ref().unwrap();
@@ -765,7 +806,7 @@ impl ApplicationHandler<Notice> for Host {
                             // retirement permits destruction but never counts as success.
                             use flight_limit::Drain;
                             let end = flight_limit::finish(&d.gpu, "shutdown", game.smoke);
-                            if end == Drain::Pending {
+                            if end == Drain::Pending || stop.abandoned() {
                                 // Fatal, not a recoverable scene switch. Keep the device
                                 // and its resources alive until this process exits.
                                 eprintln!("Flight shutdown: pending GPU work, retaining session");
@@ -793,10 +834,9 @@ impl ApplicationHandler<Notice> for Host {
                         (Err(first), _) | (_, Err(first)) => std::panic::resume_unwind(first),
                         (Ok(()), Ok(complete)) => complete,
                     }
-                }));
-                let _ = output.send_event(Notice::Finished(result));
-            })
-            .expect("flight worker");
+                },
+                move || { let _ = notify.send_event(Notice::Finished); },
+        ));
     }
     fn user_event(&mut self, el: &ActiveEventLoop, event: Notice) {
         let Some(window) = &self.window else {
@@ -814,13 +854,11 @@ impl ApplicationHandler<Notice> for Host {
             Notice::Resize(size) => {
                 let _ = window.request_inner_size(size);
             }
-            Notice::Finished(Ok(true)) => el.exit(),
-            Notice::Finished(Ok(false)) => panic!("flight GPU queue stalled at shutdown"),
-            Notice::Finished(Err(payload)) => std::panic::resume_unwind(payload),
+            Notice::Finished => el.exit(),
         }
     }
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, e: WindowEvent) {
-        if matches!(e, WindowEvent::CloseRequested) {
+        if matches!(e, WindowEvent::CloseRequested | WindowEvent::Destroyed) {
             self.request_close(el);
             return;
         }
@@ -853,9 +891,7 @@ impl ApplicationHandler<Notice> for Host {
         }
     }
     fn exiting(&mut self, _: &ActiveEventLoop) {
-        if let Some(tx) = self.input.take() {
-            let _ = tx.send(WindowEvent::CloseRequested);
-        }
+        self.retire();
     }
 }
 fn launch_args(mut args: Vec<String>) -> Result<Vec<String>, &'static str> {
@@ -873,17 +909,26 @@ fn launch_args(mut args: Vec<String>) -> Result<Vec<String>, &'static str> {
     }
     Ok(args)
 }
-fn main() {
-    let args = launch_args(std::env::args().skip(1).collect()).unwrap_or_else(|message| {
-        eprintln!("SkyArc: {message}");
-        std::process::exit(2)
-    });
+fn main() -> std::process::ExitCode {
+    use std::process::ExitCode;
+    let exe = std::env::current_exe().ok();
+    let (args, bundled) = direct::args(exe.as_deref(), std::env::args().skip(1).collect());
+    if bundled {
+        eprintln!("SkyArc Dev: starting bundled chase flight");
+    }
+    let args = match launch_args(args) {
+        Ok(args) => args,
+        Err(message) => {
+            eprintln!("SkyArc: {message}");
+            return ExitCode::from(2);
+        }
+    };
     #[cfg(target_os = "macos")]
     if let Some(i) = args.iter().position(|x| x == "--studio") {
         let path = args.get(i + 1).expect("missing studio plan");
         if let Err(e) = sky_arc::studio::load(path) {
             eprintln!("Studio: {e}");
-            std::process::exit(2)
+            return ExitCode::from(2);
         }
         if let Some(i) = args.iter().position(|x| x == "--studio-shot") {
             let arc49 = args.iter().any(|v| v == "--arc49");
@@ -908,7 +953,7 @@ fn main() {
                 s.cur().tick,
                 s.sample().p
             );
-            return;
+            return ExitCode::SUCCESS;
         }
     }
     if args
@@ -916,18 +961,27 @@ fn main() {
         .is_some_and(|x| x == "--shots" || x == "--video")
     {
         capture::run(&args);
-        return;
+        return ExitCode::SUCCESS;
     }
 
     let events = EventLoop::<Notice>::with_user_event().build().unwrap();
     let mut app = Host {
         window: None,
         input: None,
+        flight: None,
+        surface: std::sync::Weak::new(),
+        failed: false,
         visible: false,
         output: events.create_proxy(),
         args,
     };
-    events.run_app(&mut app).unwrap();
+    let result = events.run_app(&mut app);
+    app.retire();
+    if let Err(error) = result {
+        eprintln!("SkyArc Dev: event loop failed: {error}");
+        return ExitCode::FAILURE;
+    }
+    if app.failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 #[cfg(test)]
 mod tests {
