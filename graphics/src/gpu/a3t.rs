@@ -186,7 +186,7 @@ fn extra(src: &str, mode: Mode) -> Option<String> {
     const RET: &str = "return glass+vec3f(.63,.34,.14)*occupied*(1.-fresnel);";
     const EXIT: &str =
         "return tonemap(fog(facade_glass(p,n,c,light*vis,footprint,material==37.),s.p));";
-    if src.contains("a3t_gain")
+    if src.contains("a3t_gain") || src.contains("a3t_solid")
         || ![VS, LS, END, GLASS, OCC, RET, EXIT]
             .into_iter()
             .all(|a| src.matches(a).count() == 1)
@@ -230,22 +230,6 @@ fn extra(src: &str, mode: Mode) -> Option<String> {
         );
         return Some(common);
     }
-    // Equal replay is confined to the non-pooled main view. Do not change
-    // Surface, facade_vs, shadow or mirror entry points. Clone the validated
-    // output layout and require invariant clip coordinates on both producers.
-    const SURFACE:&str="struct Surface{\n @builtin(position) clip:vec4f,@location(0) p:vec3f,@location(1) n:vec3f,\n @location(2) paint:vec4f,@location(3) local:vec3f,@location(4) @interpolate(flat) part:f32, @location(5) occlusion:vec2f\n}";
-    if src.matches(SURFACE).count()!=1 || src.contains("A3tStable") || src.contains("a3t_stable") {return None;}
-    common.push_str(&SURFACE.replace("struct Surface","struct A3tStable").replace("@builtin(position)","@invariant @builtin(position)"));
-    common.push_str(&format!(r#"
-fn a3t_stable(s:Surface)->A3tStable{{
-    return A3tStable(s.clip,s.p,s.n,s.paint,s.local,s.part,s.occlusion);
-}}
-@vertex fn a3t_stable_vs(a:Facade)->A3tStable{{
-{pack}
-    var s=place(unpack_survey(packed));
-    return a3t_stable(s);
-}}
-"#));
     let glass = src.split_once(GLASS)?.1.split_once(RET)?.0;
 
     let glass = glass.split_once("if framed {")?.0;
@@ -269,6 +253,22 @@ fn a3t_solid_glass(p:vec3f,n:vec3f,tint:vec3f,light:f32,fp:f32,gain:f32)->vec3f{
 "#));
         return Some(common);
     }
+    // Equal replay is confined to the non-pooled main view. Do not change
+    // Surface, facade_vs, shadow or mirror entry points. Clone the validated
+    // output layout and require invariant clip coordinates on both producers.
+    const SURFACE:&str="struct Surface{\n @builtin(position) clip:vec4f,@location(0) p:vec3f,@location(1) n:vec3f,\n @location(2) paint:vec4f,@location(3) local:vec3f,@location(4) @interpolate(flat) part:f32, @location(5) occlusion:vec2f\n}";
+    if src.matches(SURFACE).count()!=1 || src.contains("A3tStable") || src.contains("a3t_stable") {return None;}
+    common.push_str(&SURFACE.replace("struct Surface","struct A3tStable").replace("@builtin(position)","@invariant @builtin(position)"));
+    common.push_str(&format!(r#"
+fn a3t_stable(s:Surface)->A3tStable{{
+    return A3tStable(s.clip,s.p,s.n,s.paint,s.local,s.part,s.occlusion);
+}}
+@vertex fn a3t_stable_vs(a:Facade)->A3tStable{{
+{pack}
+    var s=place(unpack_survey(packed));
+    return a3t_stable(s);
+}}
+"#));
     let phase = if mode == Mode::Depth {
         // At a fixed eye the near side of the original sphere is first.
         // A continuous distance offset needs no room or screen quantisation.
@@ -310,6 +310,27 @@ fn a3t_gain_glass(p:vec3f,n:vec3f,tint:vec3f,light:f32,fp:f32,gain:f32)->vec3f{{
     );
     Some(common + &shader)
 }
+fn joined_base(raw:&str,r5:bool)->bool {
+    let mut words=raw.split('+');
+    let first=words.next().unwrap_or("");
+    let cells=matches!(first,"pane"|"group"|"wide");
+    if !cells && !matches!(first,"none"|"glass"|"finish"|"skin"){return false;}
+    let rest:Vec<_>=words.collect();
+    for (i,&word) in rest.iter().enumerate() {
+        if rest[..i].contains(&word) || !match word {
+            "far"|"soft"|"mirror"|"join"|"nomain"=>true,
+            "full"|"noglass"|"nofinish"|"unmerged"|"fabric"=>cells,
+            "unjoined"=>r5&&cells,
+            _=>false
+        } {return false;}
+    }
+    let has=|word:&str|rest.contains(&word);
+    has("join") && !(has("noglass")&&has("nofinish")) &&
+        !(has("unjoined")&&has("unmerged")) && (!has("fabric")||has("unmerged")) &&
+        (!has("nomain") || has("mirror")&&!has("soft")) &&
+        (first!="none" || has("far") || has("soft") || has("mirror"))
+}
+
 fn compatible(get: impl Fn(&str) -> Option<String>) -> bool {
     let on = |key| {
         !matches!(
@@ -330,7 +351,7 @@ fn compatible(get: impl Fn(&str) -> Option<String>) -> bool {
         if let Some(raw)=get(name) {
             let value=raw.trim();
             if value.is_empty() || value=="0" || value.eq_ignore_ascii_case("off"){continue;}
-            if joined || !value.split('+').any(|w|w=="join") ||
+            if joined || !joined_base(value,name=="SKY261_A6R5") ||
                 on("SKY261_B_WINDOW") || on("SKY261_WINDOW") || on("SKY261_B_BASE") {return false;}
             joined=true;
         }
@@ -339,7 +360,8 @@ fn compatible(get: impl Fn(&str) -> Option<String>) -> bool {
     // how B stages its original streams and is valid for both configurations.
     if on("SKY261_B_WINDOW") &&
         (on("SKY261_WINDOW") || !matches!(get("SKY261_B_WINDOW").as_deref(),
-            Some("bounded"|"anchored"|"bounded-far"|"anchored-far")) ||
+            Some("bounded"|"anchored"|"bounded-far"|"anchored-far"|
+                "bounded-stable"|"anchored-stable"|"bounded-frames"|"anchored-frames")) ||
          !matches!(get("SKY261_B_BASE").as_deref(),Some("1"|"both"))) {return false;}
     if on("SKY261_B_SLIM") && get("SKY261_B_SLIM").as_deref()!=Some("1"){return false;}
     ![
