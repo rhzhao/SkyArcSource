@@ -201,6 +201,8 @@ impl Scene {
             return Err("mixed district".into());
         }
         let (mut data,mut remap) = super::timed(super::Phase::Source,||self.archive.load(id,mesh,self.memory.share,d.limits().max_buffer_size))?;
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("dag.loaded",crate::gpu::mem261::v(&data.vertices),crate::gpu::mem261::v(&data.indices),crate::gpu::mem261::v(&data.clusters));
+
         let l = d.limits();
         let packed_leaf=self.memory.leaf && self.compute.as_ref().is_some_and(|c|c.packed);
         let bounds=data.checked_upload(&l,true,packed_leaf,FACADE_STRIDE)?;
@@ -223,7 +225,11 @@ impl Scene {
                 remap.as_deref(),data.clusters.iter().map(|q|(q.first,q.count,q.own,q.error,q.parent,q.parent_error)));
         }
         b.pending.push(bounds);
-        let offset = append(&mut b.data, data)?;
+        
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("batch.previous",crate::gpu::mem261::v(&b.data.vertices),crate::gpu::mem261::v(&b.data.indices),crate::gpu::mem261::v(&b.data.clusters));
+let offset = append(&mut b.data, data)?;
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("batch.appended",crate::gpu::mem261::v(&b.data.vertices),crate::gpu::mem261::v(&b.data.indices),crate::gpu::mem261::v(&b.data.clusters));
+
         debug_assert!(offset.first < b.data.indices.len() as u32 / 3);
         let original = if let Some(indices) = remap.as_mut() {
             for i in &mut *indices {
@@ -236,6 +242,8 @@ impl Scene {
             None
         };
         b.originals.push(original);
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::sizes("district.remapped",remap.as_ref().map_or(0,|v|v.len() as u64*4),0,0);
+
         self.pages.push(None);
         if b.originals.len() >= b.max_pages {
             self.flush_batch(d)?
@@ -249,7 +257,11 @@ impl Scene {
             return Ok(());
         }
         let start = self.pages.len() - count;
-        let data = std::mem::replace(&mut b.data, empty());
+        
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::batch(start);
+
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("batch.flush",crate::gpu::mem261::v(&b.data.vertices),crate::gpu::mem261::v(&b.data.indices),crate::gpu::mem261::v(&b.data.clusters));
+let data = std::mem::replace(&mut b.data, empty());
         b.budget=Budget::default();
         if b.pending.len()!=count { return Err("district bounds count changed".into()) }
         b.members.push((start,std::mem::take(&mut b.pending)));
@@ -278,7 +290,11 @@ impl Scene {
             page.source_bytes,
             page.output.size()
         );
-        self.pages[start] = Some(page);
+        
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::sizes("batch.ready",page.vertices.size(),page.source_bytes,page.output.size());
+
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::end_batch();
+self.pages[start] = Some(page);
         Ok(())
     }
 }

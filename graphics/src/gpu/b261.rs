@@ -335,7 +335,11 @@ impl Compute {
         let source = if self.slim {
             if !self.packed {return Err("slim requires a packed compute kernel".into())}
             data.vertices=Vec::new();
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("gpu.dag.host_v.dropped",crate::gpu::mem261::v(&data.vertices),crate::gpu::mem261::v(&data.indices),crate::gpu::mem261::v(&data.clusters));
+
             let source=pack::repack(data)?;
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("gpu.dag.packed",crate::gpu::mem261::v(&source.words),crate::gpu::mem261::v(&source.clusters),(0,0));
+
             #[cfg(all(test,target_os="macos"))]
             self.slim_calls.set(self.slim_calls.get().saturating_add(1));
             source
@@ -346,7 +350,11 @@ impl Compute {
         };
         let plan=rescue::Plan::build(&source.clusters,source.words.len(),self.packed,vertices);
         if !plan.certified {return Err("uncertified compact source".into())}
-        let (batch,other)=self.upload_plan(d,&plan,&source.words,output);
+        
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("gpu.dag.plan");
+let (batch,other)=self.upload_plan(d,&plan,&source.words,output);
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::sizes("gpu.dag.uploaded",other,source.words.len() as u64*4,output.size());
+
         Ok((batch,source.words.len() as u64*4,other))
     }
 
@@ -492,7 +500,11 @@ impl Page {
             Some(array(d,"B261 original indices",&remap,U::INDEX))
         }else{None};
         debug_assert_eq!(survey,id==0);
-        let vertices = array(d, "B261 facades", &data.vertices, U::VERTEX);
+        
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("gpu.dag.input",crate::gpu::mem261::v(&data.vertices),crate::gpu::mem261::v(&data.indices),crate::gpu::mem261::v(&data.clusters));
+let vertices = array(d, "B261 facades", &data.vertices, U::VERTEX);
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::sizes("gpu.dag.vertex",vertices.size(),0,0);
+
         let compute=compute.ok_or("missing GPU compactor")?;
         let usage=U::INDEX | U::STORAGE;
         #[cfg(all(test,target_os="macos"))]
@@ -503,12 +515,16 @@ impl Page {
             u64::from(capacity)*4,
             usage,
         );
-        let batch = {
+        
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::sizes("gpu.dag.output",output.size(),0,0);
+let batch = {
             let vertex_limit=u32::try_from(data.vertices.len() as u64 / stride)
                 .map_err(|_|"B261 vertex bound overflow")?;
             let (batch,actual,other)=compute.upload_inner(d,data,&output,vertex_limit)?;
             if actual==0 || actual>source_bytes {return Err("invalid packed stream".into())}
             auxiliary=actual+other;
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("gpu.dag.returned");
+
             source_bytes=actual;
             batch
         };
