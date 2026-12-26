@@ -9,7 +9,6 @@ mod city_bounds;
 mod crowns;
 mod flight_rays;
 mod mixsets;
-mod house261;
 mod pages;
 mod stream;
 mod surf;
@@ -466,16 +465,13 @@ impl Geometry {
         Self::page(d, m, facade)
     }
     fn page(d: &w::Device, m: Mesh, facade: bool) -> Self {
-        Self::prepared(d,m,facade,None)
-    }
-    fn prepared(d:&w::Device,m:Mesh,facade:bool,stream:Option<(w::Buffer,w::Buffer)>)->Self {
         let above_water = MirrorFlags::new(&m, facade);
         let pure35 = if !facade && !m.scenery.is_empty() {
             mixsets::classify_scenery(&m)
         } else {
             Box::new([])
         };
-        let v = if let Some((v,_))=&stream {v.clone()} else if facade {
+        let v = if facade {
             packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode)
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
             packed_buffer(d, "World survey", w::BufferUsages::VERTEX, &m.vertices, SurveyVertex::quantize)
@@ -485,7 +481,7 @@ impl Geometry {
         let stems = crowns::stems(&m);
         let small = world::stream::small_indices(&m);
         drop(m.vertices);
-        let (i, index_format) = if let Some((_,i))=stream {(i,w::IndexFormat::Uint32)} else if small {
+        let (i, index_format) = if small {
             (
                 packed_buffer(d, "local indices", w::BufferUsages::INDEX, &m.indices, |&i| i as u16),
                 w::IndexFormat::Uint16,
@@ -661,7 +657,6 @@ pub struct Renderer {
     mist_pipe: w::RenderPipeline,
     land: Geometry,
     places: Vec<Geometry>,
-    house261: Option<house261::Plan>,
     b261: Option<b261::Scene>,
     terrain: std::cell::RefCell<stream::Stream>,
     vehicles: Vec<Vehicle>,
@@ -956,8 +951,6 @@ impl Renderer {
         Self::build_with(gpu, size, samples, bake, drone, atlas, TwilightPolicy::PublicApi)
     }
     fn build_with(gpu: &Gpu, size: [u32; 2], samples: u32, bake: world::lighting::Bake, _drone: bool, atlas:Option<u8>, twilight_policy: TwilightPolicy) -> Self {
-        use b261::startup::{timed,Phase};
-        let _b261_start=b261::startup::Construction::begin();
         let night_only = bake == world::lighting::Bake::Night;
         let d = &gpu.device;
         let (msaa, depth) = targets(gpu, size, samples);
@@ -994,16 +987,12 @@ impl Renderer {
         }
         #[cfg(not(feature = "survey143"))]
         if districts.is_some() {
-            timed(Phase::Districts,||world::kovik::districts(&mut city, |page| {
+            world::kovik::districts(&mut city, |page| {
                 if b261.as_mut().is_some_and(|scene| !scene.add(d, places.len() + 1, &page)) {
                     b261=None;
                 }
-                let stream=b261.as_ref().and_then(|s|s.stream(places.len()+1,&page));
-                let geometry=timed(Phase::Original,||if stream.is_some() {
-                    Geometry::prepared(d,page,true,stream)
-                }else{Geometry::district(d,page)});
-                places.push(geometry);
-            }));
+                places.push(Geometry::district(d, page));
+            });
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
@@ -1017,14 +1006,12 @@ impl Renderer {
         };
         let land = Geometry::upload(d, terrain);
         let vessels = city.vessels.clone();
-        let house261 = house261::Plan::new(d, &city, atlas.is_none());
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
-        let stream=b261.as_ref().and_then(|s|s.stream(0,&city));
-        let (blocks,street,avenues,base)=timed(Phase::Original,||if stream.is_some(){
-            Self::upload_prepared_city(d,city,grid,stream)
-        }else{Self::upload_city(d,city,grid)});
+        let fades = b261.as_ref().is_some_and(b261::Scene::fades);
+        let scene = if fades { std::borrow::Cow::Owned(scene.into_owned() + b261::fade::SHADER) } else { scene };
+        let (blocks,street,avenues,base)=Self::upload_city(d,city,grid);
         places.insert(0, base);
-        let b261=b261.and_then(|scene|timed(Phase::Publication,||scene.publish(&mut places)));
+        let b261=b261.and_then(|scene|scene.publish(&mut places));
         // Both variants use the same scene text and validated grid. Night
         // shares twilight's renderer and needs no page variant.
         let city_pages = (!night_only).then(|| {
@@ -1220,6 +1207,13 @@ impl Renderer {
             bind_group_layouts: &[base, &sh, &mirror_layout],
             push_constant_ranges: &[],
         });
+        // One layout for the pipelines and for every page.
+        let fade_group = fades.then(|| b261::fade::layout(d));
+        let fade_layout = fade_group.as_ref().map(|group| d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+            label: Some("B6 city pages"),
+            bind_group_layouts: &[base, &sh, group],
+            push_constant_ranges: &[],
+        }));
         let packed = [w::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: w::VertexStepMode::Vertex,
@@ -1284,6 +1278,8 @@ impl Renderer {
                     label: Some(vs),
                     layout: Some(if shade || sky_volume {
                         &light
+                    } else if vs.ends_with("_morph_vs") {
+                        fade_layout.as_ref().unwrap()
                     } else if vs == "sea_vs" {
                         &water
                     } else {
@@ -1398,6 +1394,18 @@ impl Renderer {
                     sea,
                 )
             });
+        if let Some(scene) = b261.as_ref().filter(|_| fades) {
+            let change = w::VertexBufferLayout {
+                array_stride: b261::fade::STRIDE,
+                step_mode: w::VertexStepMode::Vertex,
+                attributes: &b261::fade::ATTRIBUTES,
+            };
+            let shade = if night_only { "land_fs" } else { pages::ENTRIES[0] };
+            let districts = pipe("facade_morph_vs", shade, &[facade[0].clone(), change.clone()], false);
+            // As city_pure35, or as city[0] where that does not exist.
+            let shade = if has_mixed_pure35 { pages::ENTRIES[0] } else { "land_fs" };
+            scene.set_fade(d, fade_group.as_ref().unwrap(), [&districts, &pipe("settlement_morph_vs", shade, &[survey[0].clone(), change], false)]);
+        }
         let canopy = pipe("air_vs", "canopy_fs", &packed, true);
         let rotor = atlas.is_none().then(|| pipe("air_vs", "rotor_fs", &packed, true));
         let glass_pipe = pipe("glass_vs", "glass_fs", &[], true);
@@ -1418,7 +1426,6 @@ impl Renderer {
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
         let plume_pipe = pipe("plume_vs", "plume_fs", &[], true);
-        let house261 = house261.and_then(|plan| plan.publish(&places));
         Self {
             post: crate::post::Post::new(gpu, size),
                     #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -1457,7 +1464,6 @@ impl Renderer {
             mist_pipe: pipe("sky_vs", "mist_fs", &[], true),
             land,
             places,
-            house261,
             b261,
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
             vehicles,
@@ -1539,9 +1545,6 @@ impl Renderer {
         }
     }
     fn upload_city(d:&w::Device,city:Mesh,grid:city_bounds::Prepared)->(w::Buffer,u32,Option<w::Buffer>,Geometry){
-        Self::upload_prepared_city(d,city,grid,None)
-    }
-    fn upload_prepared_city(d:&w::Device,city:Mesh,grid:city_bounds::Prepared,stream:Option<(w::Buffer,w::Buffer)>)->(w::Buffer,u32,Option<w::Buffer>,Geometry){
         let blocks = array(
             d,
             "City reflection grid",
@@ -1558,7 +1561,7 @@ impl Renderer {
                 w::BufferUsages::VERTEX,
             )
         });
-        (blocks,street,avenues,Geometry::prepared(d,city,false,stream))
+        (blocks,street,avenues,Geometry::upload(d, city))
     }
     pub fn resize(&mut self, gpu: &Gpu, size: [u32; 2]) {
         self.post.resize(gpu, size);
@@ -2149,7 +2152,6 @@ impl Renderer {
         // distant glazing and trim on the first settled frame (also for picking).
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
         for (b261_id,page) in self.places.iter().enumerate() {
-            if self.b261.as_ref().is_some_and(b261::Scene::batched) && b261_frame.as_ref().is_some_and(|frame|frame.skip(b261_id)){continue}
             p.set_pipeline(&self.city[page.facade as usize].main);
             if b261_id == 0 && b261_frame.as_ref().is_some_and(|frame| frame.draw_base(
                 &mut p, page, self, |t| in_view(&main_planes, t) && near_enough(t, detail_range), &mut submitted,
@@ -2160,20 +2162,6 @@ impl Renderer {
                 continue;
             }
             page.bind(&mut p);
-            if let Some(houses) = self.house261.as_ref().filter(|_| {
-                !map && matches!(model, Model::Jet { arc49: false })
-                    && quality != SceneQuality::Economy && settings.tracked.is_none()
-            }) {
-                if let Some(n) = houses.draw(
-                    self, page, &mut p, vp, s.p + eye,
-                    |t| in_view(&main_planes, t),
-                    |t| near_enough(t, detail_range),
-                    s.time,
-                ) {
-                    submitted += n;
-                    continue;
-                }
-            }
             if let Some(pure) = if !page.facade {
                 self.city_pure35.as_ref()
             } else {

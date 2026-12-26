@@ -474,3 +474,25 @@ pub(super) fn apply_mend(id: usize, clusters: &mut [Cluster]) -> Checked<()> {
     amend(id, clusters, light, TABLE)?;
     strict_spheres(clusters)
 }
+
+// B6/r2, appended by its apply.py. The change of shape needs tables that
+// `load` skips. They are read through the same Input and the same Pin. Only
+// words that have passed are handed out, with the pin they passed, and the caller
+// never reopens the file.
+fn pinned(path: &Path, pin: Pin) -> Checked<(Vec<u32>, (usize, u32))> {
+    let mut f = Input::open(path, pin)?;
+    let mut words = vec![0u32; pin.0 / 4];
+    f.read(bytemuck::cast_slice_mut(&mut words))?;
+    f.finish()?;
+    Ok((words, (pin.0, pin.1)))
+}
+pub(super) fn morph_words(id: usize) -> Checked<(Vec<u32>, (usize, u32))> {
+    if id == 0 {
+        // The hierarchy of B2/r2 with the ends of each change, see bake/main.rs.
+        const BASE: Pin = Pin(261002316, 0x062d2efb);
+        let dir = std::env::var_os("SKY261_B6_DATA").map_or_else(|| PathBuf::from("/Volumes/SkyArcStorage/Diagnostics/Arc07-261/jobs/B6/r2/data"), PathBuf::from);
+        return pinned(&dir.join("page00.lod"), BASE);
+    }
+    let &(_, lod) = DISTRICTS.get(id.wrapping_sub(1)).ok_or("no such district")?;
+    pinned(&root().join(format!("lod/page{id:02}.lod")), lod)
+}

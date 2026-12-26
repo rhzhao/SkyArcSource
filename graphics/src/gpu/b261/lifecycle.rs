@@ -23,7 +23,7 @@ fn complete(mode: Mode, slots: impl Iterator<Item = bool>) -> bool {
 
 impl Scene {
     pub(in super::super) fn preflight(&self, terrain: &Mesh) -> bool {
-        super::timed(super::Phase::Terrain,||loader::terrain_valid(terrain))
+        loader::terrain_valid(terrain)
             .map_err(|e| eprintln!("[B261] original city, terrain: {e}"))
             .is_ok()
     }
@@ -35,9 +35,6 @@ impl Scene {
         if self.base_mode == Mode::Only {
             self.pages.push(None);
             return true;
-        }
-        if self.batches.is_some(){
-            return self.add_batch(d,id,mesh).map_err(|e|eprintln!("[B261] original city, batch {id}: {e}")).is_ok()
         }
         match Page::load(d, self.compute.as_ref(), id, mesh, self.memory) {
             Ok(page) => {
@@ -99,13 +96,11 @@ impl Scene {
         for (slot, source) in self.pages.iter_mut().zip(places) {
             let Some(page) = slot else { continue };
             if let Some(original) = page.original.take() {
-                let replaced=if page.skipped.get()>0 {page.skipped.get()}else{source.v.size()+source.i.size()};
-                delta+=original.size() as i64-replaced as i64;
+                delta += original.size() as i64 - source.v.size() as i64 - source.i.size() as i64;
                 source.v = page.vertices.clone();
                 source.i = original;
                 source.index_format = w::IndexFormat::Uint32;
             }
-            if page.capacity==0 {continue}
             delta += (page.vertices.size() + page.output.size() + page.auxiliary) as i64;
             output += page.output.size();
             vertices += page.vertices.size();

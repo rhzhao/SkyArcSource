@@ -12,15 +12,13 @@ mod base_loader;
 mod cpu;
 mod lens;
 mod lifecycle;
-pub(super) mod startup;
-use startup::{timed,Phase};
-mod pack;
-const PACKED:&str=include_str!("b261/packed.wgsl");
-mod batches;
 mod share;
 mod capacity;
 mod gain;
 mod loader;
+mod morph;
+#[path = "b261/morph_gpu.rs"]
+pub(super) mod fade;
 
 const COMPUTE: &str = include_str!("b261/compute.wgsl");
 const CLASSIC: &str = include_str!("b261/classic.wgsl");
@@ -216,7 +214,6 @@ fn buffer(d: &w::Device, label: &str, size: u64, usage: U) -> w::Buffer {
 }
 
 struct Compute {
-    packed:bool,
     copy_width:u32,
     layout: w::BindGroupLayout,
     params: w::Buffer,
@@ -265,13 +262,7 @@ impl Compute {
             Ok("compact")|Ok("")|Err(_) => (COMPUTE,32),
             _ => { eprintln!("[B261] unknown copy kernel"); return None }
         };
-        let packed=std::env::var("SKY261_B_PACK").as_deref()==Ok("1");
-        if packed && copy_width!=32 {
-            eprintln!("[B261] source packing requires compact copy");
-            return None
-        }
-        let source=if packed {PACKED} else {source};
-        eprintln!("[B261] GPU clusters per copy workgroup {copy_width}, packed source={packed}");
+        eprintln!("[B261] GPU clusters per copy workgroup {copy_width}");
         let module = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("B261 stable cluster compaction"),
             source: w::ShaderSource::Wgsl(source.into()),
@@ -297,25 +288,14 @@ impl Compute {
             params,
             steps,
             copy_width,
-            packed,
         })
     }
 
-    #[cfg(test)]
     fn upload(&self, d: &w::Device, data: &Data, output: &w::Buffer) -> Batch {
-        self.upload_inner(d,data,output).0
-    }
-    fn upload_inner(&self,d:&w::Device,data:&Data,output:&w::Buffer)->(Batch,u64){
         let n = data.clusters.len() as u32;
         let blocks = n.div_ceil(128);
-        let mut valid=true;
-        let encoded=self.packed.then(|| pack::encode(data).unwrap_or_else(|_|{
-            valid=false;
-            pack::Source::poison(data)
-        }));
-        let (records,indices)=encoded.as_ref().map_or((&data.clusters,&data.indices),|s|(&s.clusters,&s.words));
-        let clusters = array(d, "B261 clusters", records, U::STORAGE);
-        let source = array(d, "B261 cluster indices", indices, U::STORAGE);
+        let clusters = array(d, "B261 clusters", &data.clusters, U::STORAGE);
+        let source = array(d, "B261 cluster indices", &data.indices, U::STORAGE);
         let offsets = buffer(d, "B261 offsets", 4 * u64::from(n + 1), U::STORAGE);
         let totals = buffer(
             d,
@@ -341,11 +321,11 @@ impl Compute {
         .map(|b| b.as_entire_binding());
         // The bind group retains the source and scratch buffers.
         let group = bind(d, &self.layout, &resources);
-        (Batch::Gpu {
+        Batch::Gpu {
             group,
             args,
             dispatch: [blocks, 1, n.div_ceil(self.copy_width)],
-        },if valid {source.size()}else{0})
+        }
     }
 
     fn select(
@@ -413,7 +393,6 @@ fn build_profile(clusters: &[Cluster]) -> gain::PageProfile {
 }
 
 struct Page {
-    skipped:std::cell::Cell<u64>,
     capacity: u32,
     original: Option<w::Buffer>,
     source_bytes: u64,
@@ -423,6 +402,7 @@ struct Page {
     vertices: w::Buffer,
     output: w::Buffer,
     batch: Batch,
+    motion: Option<fade::Motion>,
 }
 
 impl Page {
@@ -436,29 +416,31 @@ impl Page {
         if !FacadeVertex::supports(mesh) {
             return Err("mixed page".into());
         }
-        Self::upload(d,compute,timed(Phase::Source,||loader::load(id, mesh, true))?,false,mesh,memory,id)
+        let mut data = loader::load(id, mesh, true)?;
+        let motion = fade::Motion::load(d, id, &mut data)?;
+        Self::upload(d,compute,data,false,mesh,memory,id,motion)
     }
     #[allow(clippy::too_many_arguments)]
-    fn upload(d:&w::Device, compute:Option<&Compute>, mut data:Data, survey:bool, mesh:&Mesh,memory:share::Memory,id:usize) -> Result<Self,String> {
-        timed(Phase::Upload,||{
+    fn upload(d:&w::Device, compute:Option<&Compute>, mut data:Data, survey:bool, mesh:&Mesh,memory:share::Memory,id:usize, motion:Option<fade::Motion>) -> Result<Self,String> {
         let bounds = if survey {
             data.validate_stride(&d.limits(),compute.is_some(),crate::world::survey::SURVEY_STRIDE)?
         } else {
             data.validate(&d.limits(),compute.is_some())?
         };
+        if motion.as_ref().is_some_and(|m| !m.fits(&data)) {return Err("B6 vertex stream changed".into())}
         let profile = build_profile(&data.clusters);
         // Validate the final thresholds, including transition edits, before
         // allocating either side of the compact index stream.
         loader::strict_spheres(&data.clusters)?;
         let leaf=capacity::capacity(&data.clusters)?;
         let capacity=if memory.leaf {leaf} else {data.indices.len() as u32};
-        let mut source_bytes=data.indices.len() as u64*4;
+        let source_bytes=data.indices.len() as u64*4;
         let n=data.clusters.len() as u64;
-        let mut auxiliary=if compute.is_some() {
+        let auxiliary=if compute.is_some() {
             source_bytes+n*64+4*(n+1)+4*(n.div_ceil(128)+1)+20
         }else{0};
         let original=if memory.share {
-            let remap=timed(Phase::Shared,||share::original(&mut data,mesh,survey,d.limits().max_buffer_size))?;
+            let remap=share::original(&mut data,mesh,survey,d.limits().max_buffer_size)?;
             Some(array(d,"B261 original indices",&remap,U::INDEX))
         }else{None};
         debug_assert_eq!(survey,id==0);
@@ -475,18 +457,13 @@ impl Page {
             U::INDEX | usage,
         );
         let batch = if let Some(compute) = compute {
-            let (batch,actual)=compute.upload_inner(d,&data,&output);
-            if actual==0 || actual>source_bytes {return Err("invalid packed stream".into())}
-            auxiliary=auxiliary-source_bytes+actual;
-            source_bytes=actual;
-            batch
+            compute.upload(d, &data, &output)
         } else {
             Batch::Cpu {
                 retained: RefCell::new(cpu::Page::new(data.clusters, data.indices)),
             }
         };
         Ok(Self {
-            skipped:std::cell::Cell::new(0),
             capacity,
             original,
             source_bytes,
@@ -496,14 +473,12 @@ impl Page {
             vertices,
             output,
             batch,
-        })
+            motion,
         })
     }
 }
 
 pub(super) struct Scene {
-    direct: bool,
-    batches:Option<batches::Builder>,
     memory:share::Memory,
     base_mode: base::Mode,
     base_span: Option<std::ops::Range<usize>>,
@@ -533,21 +508,19 @@ impl Scene {
             eprintln!("[B261] original city, A has independent source vertex numbers");
             return None
         }
-        if b6 && (mend || !false) {
+        if b6 && (mend || !true) {
             eprintln!("[B261] original city, request exactly one installed transition path");
             return None
         }
         let compute = if config.gpu {
-            Some(timed(Phase::Compute,||Compute::new(d))?)
+            Some(Compute::new(d)?)
         } else {
             None
         };
         Some(Self {
             config,
-            direct:startup::direct(memory.share),
             compute,
             memory,
-            batches:batches::Builder::read(config.gpu,b6).map_err(|e|eprintln!("[B261] original city, {e}")).ok()?,
             pages: vec![None],
             base_mode: base::Mode::read(),
             base_span: None,
@@ -581,6 +554,7 @@ impl Scene {
                 Some(prof)
             })
             .collect();
+        self.b5_ctrl.borrow_mut().enforce_b6_mutex(self.fades());
         let c=self.b5_ctrl.borrow();
         eprintln!("[B261/B5] mode={} b6_mutex={} profiles={}", c.mode.label(),u8::from(c.b6_horizon_excluded),self.b5_profiles.len());
     }
@@ -683,7 +657,7 @@ impl Scene {
                     continue;
                 }
             }
-            if page.capacity==0 || !page.bounds.visible(&cut) {
+            if !page.bounds.visible(&cut) {
                 empty_pages.push(pid);
                 draws.push(Draw::Empty);
                 continue;
@@ -716,6 +690,9 @@ impl Scene {
                     count
                 }
             };
+            if let Some(m) = &page.motion {
+                m.update(&gpu.queue, &cut);
+            }
             draws.push(Draw::Page(page, count));
         }
         if let Some((frame_id, dec, should_log, _)) = b5_state {
@@ -769,23 +746,31 @@ enum Draw<'a> {
     Empty,
     Page(&'a Page, u32),
 }
+impl Scene {
+    pub(super) fn fades(&self) -> bool {
+        fade::wanted() && self.pages.iter().flatten().any(|p| p.motion.is_some())
+    }
+    pub(super) fn set_fade(&self, d: &w::Device, layout: &w::BindGroupLayout, pipes: [&w::RenderPipeline; 2]) {
+        for m in self.pages.iter().flatten().filter_map(|p| p.motion.as_ref()) {
+            m.set_pipe(d, layout, pipes);
+        }
+    }
+}
+
 pub(super) struct Frame<'a> {
     base_span: Option<std::ops::Range<usize>>,
     draws: Vec<Draw<'a>>,
 }
-impl Scene {
-    pub(super) fn batched(&self)->bool {self.batches.is_some()}
-}
 impl Frame<'_> {
-    pub(super) fn skip(&self,id:usize)->bool {
-        id!=0 && matches!(self.draws.get(id),Some(Draw::Empty))
-    }
     // Called exactly once per original place, after selecting its main pipeline.
     pub(super) fn draw_page(&self,id:usize, pass: &mut w::RenderPass<'_>, submitted:&mut u64) -> bool {
         match self.draws.get(id) {
             None | Some(Draw::Original) => false,
             Some(Draw::Empty) => true,
             Some(Draw::Page(page, count)) => {
+                if let Some(m) = &page.motion {
+                    m.bind(pass);
+                }
                 pass.set_vertex_buffer(0, page.vertices.slice(..));
                 pass.set_index_buffer(page.output.slice(..), w::IndexFormat::Uint32);
                 // GPU count is available only on a separately traced frame.
@@ -970,8 +955,7 @@ mod tests {
 
     #[test]
     fn b261_shader_layout_and_entry_points() {
-        for code in [COMPUTE,CLASSIC,PACKED] {
-        let module = naga::front::wgsl::parse_str(code).unwrap();
+        let module = naga::front::wgsl::parse_str(COMPUTE).unwrap();
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::empty(),
@@ -1003,7 +987,6 @@ mod tests {
         }
     }
 
-    }
     // Geometry only. No textures or rendering. The integration owner schedules
     // this test separately from timings and visual review.
     #[test]
@@ -1029,9 +1012,9 @@ mod tests {
         let batch = compute.upload(&d, &data, &output);
         let vertices = buffer(&d, "B261 test placeholder", 24, U::VERTEX);
         let page = Page {
-            skipped:std::cell::Cell::new(0),
             capacity:data.indices.len() as u32,original:None,source_bytes:bytes,auxiliary:0,
             profile: build_profile(&data.clusters),
+            motion: None,
             bounds,
             vertices,
             output,
@@ -1079,6 +1062,3 @@ mod tests {
 
 #[cfg(all(test, target_os="macos"))]
 mod fault_tests;
-
-#[cfg(all(test,target_os="macos"))]
-mod packed_tests;
