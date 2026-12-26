@@ -9,13 +9,19 @@ mod city_bounds;
 mod f261_shadow;
 #[cfg(target_os = "macos")]
 mod f1_261;
+mod d2_shell;
+mod city261;
 #[cfg(all(target_os = "macos", not(feature = "survey143")))]
 mod a3_261;
 mod crowns;
+mod d1_trees;
 mod flight_rays;
 mod a2_exterior;
+#[cfg(not(feature = "survey143"))]
+mod a6r2;
 mod mixsets;
 mod e2_mirror;
+mod house261;
 mod pages;
 mod stream;
 mod surf;
@@ -447,6 +453,7 @@ fn mist_crop(clip: Mat4, dim: [u32; 2], wing_only: bool) -> Option<[u32; 4]> {
 }
 
 struct Geometry {
+    d2_shell: Option<d2_shell::Guard>,
     facade: bool,
     pure35: Box<[bool]>,
     above_water: MirrorFlags,
@@ -479,25 +486,29 @@ impl Geometry {
         } else {
             Box::new([])
         };
+        let mut c1_draw = None;
         let e2_bounds = e2_mirror::Bounds::new(&m, facade);
         let v = if facade {
-            packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode)
+            city261::facade(d, &m, &mut c1_draw).unwrap_or_else(||
+                packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode))
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
-            packed_buffer(d, "World survey", w::BufferUsages::VERTEX, &m.vertices, SurveyVertex::quantize)
+            city261::survey(d, &m, &mut c1_draw).unwrap_or_else(||
+                packed_buffer(d, "World survey", w::BufferUsages::VERTEX, &m.vertices, SurveyVertex::quantize))
         } else {
             array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
         };
         let stems = crowns::stems(&m);
         let small = world::stream::small_indices(&m);
         drop(m.vertices);
+        let c1_ix = c1_draw.as_deref().unwrap_or(&m.indices);
         let (i, index_format) = if small {
             (
-                packed_buffer(d, "local indices", w::BufferUsages::INDEX, &m.indices, |&i| i as u16),
+                packed_buffer(d, "local indices", w::BufferUsages::INDEX, c1_ix, |&i| i as u16),
                 w::IndexFormat::Uint16,
             )
         } else {
             (
-                array(d, "indices", &m.indices, w::BufferUsages::INDEX),
+                array(d, "indices", c1_ix, w::BufferUsages::INDEX),
                 w::IndexFormat::Uint32,
             )
         };
@@ -507,6 +518,7 @@ impl Geometry {
             index_format,
             above_water,
             e2_bounds,
+            d2_shell: None,
             facade,
             pure35,
             stems,
@@ -667,6 +679,10 @@ pub struct Renderer {
     mist_pipe: w::RenderPipeline,
     land: Geometry,
     places: Vec<Geometry>,
+    // SKY261_A6R2: far layer of the finite facade ranges, off by default.
+    #[cfg(not(feature = "survey143"))]
+    a6r2: Option<a6r2::Layer>,
+    house261: Option<house261::Plan>,
     terrain: std::cell::RefCell<stream::Stream>,
     vehicles: Vec<Vehicle>,
     canopy: w::RenderPipeline,
@@ -692,6 +708,7 @@ pub struct Renderer {
     mirror_ridge: MirrorPipelines,
     e2_filter: Option<e2_mirror::Filter>,
     trees: w::RenderPipeline,
+    d1_trees: Option<d1_trees::Experiment>,
     sea_pipe: w::RenderPipeline,
     shade_pipe: w::RenderPipeline,
     plume_pipe: w::RenderPipeline,
@@ -1001,7 +1018,12 @@ impl Renderer {
         let mut places = Vec::new();
         #[cfg(not(feature = "survey143"))]
         if districts.is_some() {
-            world::kovik::districts(&mut city, |page| places.push(Geometry::district(d, page)));
+            world::kovik::districts(&mut city, |mut page| {
+                let guard = if atlas.is_none() { d2_shell::Guard::prepare(&mut page, true) } else { None };
+                let mut uploaded = Geometry::district(d, page);
+                uploaded.d2_shell = guard;
+                places.push(uploaded);
+            });
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
@@ -1023,12 +1045,23 @@ impl Renderer {
         };
         let land = Geometry::upload(d, terrain);
         let vessels = city.vessels.clone();
+        // D2 R2 page. Keep the visibility table with its exact immutable buffer.
+        let d2_base = if atlas.is_none() { d2_shell::Guard::prepare(&mut city, false) } else { None };
+        let house261 = house261::Plan::new(d, &city, atlas.is_none());
+        #[cfg(not(feature = "survey143"))]
+        let a6r2 = if atlas.is_none() { a6r2::Layer::new(d, &city) } else { None };
         #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
         let (grid, scene) = city_bounds::prepare_e1(&city, e1_fused_range, scene_source());
         #[cfg(not(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143")))))]
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
         #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
         let scene = f261_plan.apply(scene);
+        #[cfg(not(feature = "survey143"))]
+        let scene = if a6r2.as_ref().is_some_and(|a| a.soft()) {
+            std::borrow::Cow::Owned(scene.into_owned() + &world::a6r2_mesh::shader(samples))
+        } else {
+            scene
+        };
         #[cfg(all(target_os = "macos", not(feature = "survey143")))]
         let scene = a3_261::for_scene(scene, atlas.is_some());
         let (a2_profiles, scene) = a2_exterior::prepare(&mut city, scene, atlas.is_some());
@@ -1038,6 +1071,9 @@ impl Renderer {
         let scene = f1_261::prepare(scene, &mut city, atlas.is_some());
         let (blocks,street,avenues,base)=Self::upload_city(d,city,grid);
         places.insert(0, base);
+        places[0].d2_shell = d2_base;
+        #[cfg(not(feature = "survey143"))]
+        let a6r2 = a6r2.filter(|a| a.fits(&places[0]));
         // Both variants use the same scene text and validated grid. Night
         // shares twilight's renderer and needs no page variant.
         let mut e2_pages_ok = true;
@@ -1047,6 +1083,7 @@ impl Renderer {
                 source: w::ShaderSource::Wgsl(e2_mirror::checked_pages(pages::source(&scene), &mut e2_pages_ok).into()),
             })
         });
+        let d1_prepared = d1_trees::prepare(&scene, samples, atlas.is_none());
         let e2_filter = if sky_world::plan::studio_attached() || !e2_pages_ok {
             None
         } else {
@@ -1417,6 +1454,10 @@ impl Renderer {
                     sea,
                 )
             });
+        #[cfg(not(feature = "survey143"))]
+        if let Some(a) = a6r2.as_ref().filter(|a| a.soft()) {
+            a.set_blend(["a6r2_out_fs", "a6r2_in_fs"].map(|fs| pipe("settlement_vs", fs, &survey, false)));
+        }
         let canopy = pipe("air_vs", "canopy_fs", &packed, true);
         let rotor = atlas.is_none().then(|| pipe("air_vs", "rotor_fs", &packed, true));
         let glass_pipe = pipe("glass_vs", "glass_fs", &[], true);
@@ -1475,6 +1516,9 @@ impl Renderer {
             mist_pipe: pipe("sky_vs", "mist_fs", &[], true),
             land,
             places,
+            #[cfg(not(feature = "survey143"))]
+            a6r2,
+            house261,
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
             vehicles,
             canopy,
@@ -1494,6 +1538,7 @@ impl Renderer {
             mirror_ridge,
             e2_filter,
             trees: pipe("grove_vs", "tree_fs", &stems, false),
+            d1_trees: d1_prepared.map(|plan| plan.build(d, &general, &stems, gpu.format)),
             sea_pipe,
             shade_pipe,
             district,
@@ -1757,6 +1802,11 @@ impl Renderer {
             (t.center - s.p - eye).length_squared() <= (t.reach * ratio + t.radius).powi(2)
         };
         let main_planes = planes(vp);
+        let d2_active = matches!(model, Model::Jet { arc49: false }) && quality != SceneQuality::Economy;
+        let d2_projected = |sides: &[glam::Vec4; 4], tile: &Tile| {
+            let center = (tile.center - s.p).extend(1.);
+            sides.iter().all(|plane| plane.dot(center) >= -tile.radius)
+        };
         // The normal non-RT fallback draws a second scene out to 1.9 km.
         // Economy uses the analytic water shading without a mirror pass.
         let mirror_mix = quality.mirror(settings.time_of_day, s.p.y + eye.y);
@@ -2096,6 +2146,24 @@ impl Renderer {
                 } else {
                     None
                 };
+                // D2 R2 mirror. Same shell membership, independent reflected visibility.
+                if let Some(cmds) = page.d2_shell.as_ref().filter(|_| d2_active).and_then(|guard|
+                    guard.plan(&page.scenery, &page.casters, page.len, &page.pure35, pure.is_some(),
+                        Some(&page.above_water.scenery), |t| d2_projected(&reflection_planes, t),
+                        |t| in_view(&reflection_planes, t), |t| near_enough(t, 0.18))
+                ) {
+                    let mut bound = None;
+                    for cmd in cmds {
+                        let key = (cmd.dry, cmd.pure);
+                        if bound != Some(key) {
+                            let pipes = if cmd.pure { pure.unwrap() } else { &self.city[page.facade as usize].mirror };
+                            r.set_pipeline(if cmd.dry { &pipes.opaque } else { &pipes.clipped });
+                            bound = Some(key);
+                        }
+                        r.draw_indexed(cmd.ix, 0, 0..1);
+                    }
+                    continue;
+                }
                 self.city[page.facade as usize].mirror.draw_with(
                     pure,
                     &mut r,
@@ -2104,6 +2172,13 @@ impl Renderer {
                     &page.pure35,
                     |t| in_view(&reflection_planes, t) && near_enough(t, 0.18)
                         && (!page.facade || e2_pass.as_ref().is_none_or(|f| f.sector(&page.e2_bounds, t))),
+                );
+            }
+            #[cfg(not(feature = "survey143"))]
+            if let Some(a) = self.a6r2.as_ref().filter(|_| !map && !quad && !model.arc49() && !settings.economy) {
+                a.mirror(
+                    &mut r, &self.places[0], &self.city[0].mirror, self.city_pure35.as_ref().map(|c| &c.mirror),
+                    |t| in_view(&reflection_planes, t), |t| near_enough(t, world::a6r2_mesh::MIRROR),
                 );
             }
             self.land.bind(&mut r);
@@ -2179,12 +2254,53 @@ impl Renderer {
         // The simulator counts actual indexed submissions, excluding effects,
         // aircraft, billboards, shadow and mirror work.
         let mut submitted = 0u64;
+        #[cfg(not(feature = "survey143"))]
+        let a6r2 = self.a6r2.as_ref().filter(|_| !map && !quad && !model.arc49() && !settings.economy);
+        #[cfg(not(feature = "survey143"))]
+        let a6r2_near = near_enough;
+        #[cfg(not(feature = "survey143"))]
+        let near_enough = |t: &Tile, ratio: f32| {
+            a6r2_near(t, ratio) && !a6r2.is_some_and(|a| a.blends(t, (t.center - s.p - eye).length()))
+        };
         // Retain every shell, road and nearby detail during navigation. Restore
         // distant glazing and trim on the first settled frame (also for picking).
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
         for page in &self.places {
             p.set_pipeline(&self.city[page.facade as usize].main);
             page.bind(&mut p);
+            if let Some(houses) = self.house261.as_ref().filter(|_| {
+                !map && matches!(model, Model::Jet { arc49: false })
+                    && quality != SceneQuality::Economy && settings.tracked.is_none()
+            }) {
+                if let Some(n) = houses.draw(
+                    self, page, &mut p, vp, s.p + eye,
+                    |t| in_view(&main_planes, t),
+                    |t| near_enough(t, detail_range),
+                    s.time,
+                ) {
+                    submitted += n;
+                    continue;
+                }
+            }
+            // D2 R2 main. Supplementary runs choose their own pipeline.
+            if let Some(cmds) = page.d2_shell.as_ref().filter(|_| d2_active).and_then(|guard|
+                guard.plan(&page.scenery, &page.casters, page.len, &page.pure35,
+                    !page.facade && self.city_pure35.is_some(), None,
+                    |t| d2_projected(&main_planes, t), |t| in_view(&main_planes, t),
+                    |t| near_enough(t, detail_range))
+            ) {
+                let mut bound = false;
+                for cmd in cmds {
+                    if bound != cmd.pure {
+                        p.set_pipeline(if cmd.pure { &self.city_pure35.as_ref().unwrap().main }
+                                       else { &self.city[page.facade as usize].main });
+                        bound = cmd.pure;
+                    }
+                    submitted += cmd.ix.len() as u64;
+                    p.draw_indexed(cmd.ix, 0, 0..1);
+                }
+                continue;
+            }
             if let Some(pure) = if !page.facade {
                 self.city_pure35.as_ref()
             } else {
@@ -2218,6 +2334,16 @@ impl Renderer {
                     },
                 );
             }
+        }
+
+        #[cfg(not(feature = "survey143"))]
+        if let Some(a) = a6r2 {
+            let whole = &self.city[0].main;
+            submitted += a.main(
+                &mut p, &self.places[0], whole, self.city_pure35.as_ref().map_or(whole, |c| &c.main),
+                |t| in_view(&main_planes, t), |t| a6r2_near(t, detail_range),
+                |t| (t.center - s.p - eye).length(),
+            );
         }
 
         if let Some(traffic) = &self.traffic {
@@ -2278,27 +2404,47 @@ impl Renderer {
         let _ = submitted;
         // Keep cutout foliage separate from opaque terrain so the GPU can
         // reject covered fragments before they sample shadows or clouds.
-        p.set_pipeline(&self.trees);
-        if let Some(avenues) = &self.avenues {
-            p.set_vertex_buffer(0, avenues.slice(..));
-            p.draw(0..24, 0..self.street);
-        }
-        for (tile, m) in near[..active_count].iter().flatten() {
-            let stride = std::mem::size_of::<Vertex>() as u64;
-            let start = u64::from(m.glass_start) * stride;
-            if m.v.size() > start {
-                let count = ((m.v.size() - start) / stride) as u32;
-                let (vertices, instances) = world::grove::ranges(
-                    count,
-                    m.casters.clone(),
-                    tile.center - s.p - eye,
-                    tile.radius,
-                );
-                if instances.is_empty() {
-                    continue;
+        let d1_drawn = self.d1_trees.as_ref().is_some_and(|experiment| {
+            if !matches!(model, Model::Jet { arc49: false }) || quality == SceneQuality::Economy {
+                return false;
+            }
+            if experiment.audit() {
+                let missing: Vec<_> = self.land.tiles.iter()
+                    .filter(|t| visible(t) && fine(t) && !terrain.active.contains_key(&t.id))
+                    .map(|t| t.id).collect();
+                eprintln!("D1 stream t={:.6} resident={} fine_visible={} no_active={missing:?}",
+                    s.time, terrain.active.len(), active_count);
+            }
+            let drawn = experiment.draw(&mut p, &self.trees, self.street, self.avenues.as_ref(),
+                &near[..active_count], s.p, eye, s.time, u.sun[3]);
+            if !drawn && experiment.audit() && !experiment.observe_only() {
+                eprintln!("D1 fallback t={:.6} invalid instance list", s.time);
+            }
+            drawn
+        });
+        if !d1_drawn {
+            p.set_pipeline(&self.trees);
+            if let Some(avenues) = &self.avenues {
+                p.set_vertex_buffer(0, avenues.slice(..));
+                p.draw(0..24, 0..self.street);
+            }
+            for (tile, m) in near[..active_count].iter().flatten() {
+                let stride = std::mem::size_of::<Vertex>() as u64;
+                let start = u64::from(m.glass_start) * stride;
+                if m.v.size() > start {
+                    let count = ((m.v.size() - start) / stride) as u32;
+                    let (vertices, instances) = world::grove::ranges(
+                        count,
+                        m.casters.clone(),
+                        tile.center - s.p - eye,
+                        tile.radius,
+                    );
+                    if instances.is_empty() {
+                        continue;
+                    }
+                    p.set_vertex_buffer(0, m.v.slice(start..));
+                    p.draw(vertices, instances);
                 }
-                p.set_vertex_buffer(0, m.v.slice(start..));
-                p.draw(vertices, instances);
             }
         }
         p.set_pipeline(&self.sky_pipe);

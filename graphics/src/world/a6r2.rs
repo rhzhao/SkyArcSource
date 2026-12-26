@@ -1,0 +1,989 @@
+//! SKY261_A6R2: grouped far layer for the 2500 m facade veneers, second round.
+//! std only, no renderer handles. Input is static geometry and paint; there is
+//! no light, time of day or camera in here, so nothing can be baked into it.
+//! Colours are linear albedo / glass tint. The live shader does all lighting.
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Face {
+    pub p: [[f32; 3]; 3],
+    pub rgb: [f32; 3],
+    /// Paint w, including the fractional ordinary/low-glare tag.
+    pub k: f32,
+    /// Shaded with a smooth normal that is not the face's own (curved glass).
+    /// A flat group would reflect another part of the sky.
+    pub bent: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    Glass,
+    Opaque,
+    /// Shader-authored walls: copied through, never averaged.
+    Copy,
+    /// Lamps, planting, water, roads: absent beyond the range today as well.
+    Omit,
+}
+pub fn class(k: f32) -> Class {
+    match k.round() as i32 {
+        32 | 37 | 49 | 63 => Class::Glass,
+        0 | 6 | 7 | 11 | 12 | 14 | 18 | 22 | 23 | 29 | 33..=35 | 38..=46 | 64 => Class::Opaque,
+        1..=5 | 54..=60 => Class::Copy,
+        _ => Class::Omit,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    /// Smallest group along the wall and vertically, metres.
+    pub min_cell: [f32; 2],
+    pub sample: f32,
+    /// Veneer depth on each side of the seed plane.
+    pub thick: f32,
+    /// Open air an emitted rectangle may cover: share of it, and m2.
+    pub void: [f32; 2],
+    /// Air across two neighbouring lines of samples (0..2) that cuts a group.
+    pub slot: f32,
+    /// Depth step that ends a group, metres.
+    pub step: f32,
+    /// Glass-free width that separates two panes of one group, metres.
+    pub pier: f32,
+    pub colour_tol: f32,
+    /// Glass quad in front of its backing.
+    pub lift: f32,
+    /// Keep the source when the far layer needs more than this share of it.
+    pub gain: f32,
+    /// Glazing, finish and broad panels a wall must hold to be a facade, m2.
+    /// 4 m2 is about half a pixel at 2500 m (60 degrees, 1080 rows).
+    pub facade: f32,
+    /// Sashes and sills around a pane need no backing below this share of the
+    /// cell when the wall between the windows is still drawn.
+    pub trim: f32,
+    /// Front-visible share a verbatim wall keeps, largest faces first.
+    pub cover: f32,
+    /// Glass and finish outside any wall (bay facets) are kept from here, m2.
+    pub chip: f32,
+    /// `full`: every other face left out above is kept from here, m2. 0 = off.
+    pub extra: f32,
+}
+pub fn finish(k: f32) -> bool {
+    matches!(k.round() as i32, 38..=45 | 64)
+}
+impl Config {
+    /// `full`: roofs, small walls and narrow trim as well.
+    pub fn full(self) -> Self {
+        Self { extra: 2., cover: 0.99, ..self }
+    }
+    pub fn cells(u: f32, v: f32) -> Self {
+        Self {
+            min_cell: [u, v], sample: 0.2, thick: 0.9, void: [0.12, 1.], slot: 0.6, step: 0.3, pier: 1.5,
+            colour_tol: 0.06, lift: 0.04, gain: 0.8, facade: 4., trim: 0.35, cover: 0.95,
+            chip: 0.5, extra: 0.,
+        }
+    }
+}
+/// Glass groups that must not be averaged with each other. scene.wgsl lights
+/// only k=37 above tint .103..131 and has its own branch for exactly 49;
+/// facade_glass() turns clear glass dark between .049 and .084.
+/// The surveyed tints are .024-.065, .082-.095 and .151.
+fn tint(f: &Face) -> u8 {
+    match (f.k.round() as i32, f.rgb[0]) {
+        (37, r) if r >= 0.117 => 0,
+        (37, r) => 1 + (r >= 0.066) as u8,
+        (49, _) => 3,
+        (_, r) => 4 + (r >= 0.066) as u8,
+    }
+}
+/// Material of an averaged backing and the shader gain it replaces. A group
+/// has no paving, no liner noise and no fins: those tags would paint the whole
+/// rectangle. 0 is what most source masonry uses, by day and at night.
+fn plain(k: f32) -> (f32, f64) {
+    match k.round() as i32 {
+        34 | 42 => (0., 0.78),
+        35 => (0., 0.95),
+        33 | 46 => (0., 1.),
+        _ => (k, 1.),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Quad {
+    pub p: [[f32; 3]; 4],
+    pub rgb: [f32; 3],
+    pub k: f32,
+}
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Stats {
+    pub source_tris: usize,
+    pub walls: usize,
+    pub kept_walls: usize,
+    /// Front-visible square metres sampled from the source / emitted.
+    pub glass_src: f64,
+    pub glass_out: f64,
+    pub cover_src: f64,
+    pub cover_out: f64,
+    /// Covered samples in ragged cells that no rectangle represents.
+    pub lost: f64,
+    /// Vertical faces too narrow to form a wall (sill ends, reveals).
+    pub narrow: f64,
+    /// Permanent wall visible between veneers and covered by a backing.
+    pub paved: f64,
+    /// Window trim that gives way to the wall behind it.
+    pub trimmed: f64,
+    /// Railings, kerbs and other walls that are not facades. Absent today.
+    pub minor: f64,
+    /// Warm k=37 glass only, m2. Its area is what the twilight sees.
+    pub lit_src: f64,
+    pub lit_out: f64,
+    /// Roofs, soffits and Omit classes that are not in the result.
+    pub omitted_tris: usize,
+}
+impl Stats {
+    pub fn add(&mut self, o: &Stats) {
+        self.source_tris += o.source_tris;
+        self.walls += o.walls;
+        self.kept_walls += o.kept_walls;
+        self.glass_src += o.glass_src;
+        self.glass_out += o.glass_out;
+        self.cover_src += o.cover_src;
+        self.cover_out += o.cover_out;
+        self.lost += o.lost;
+        self.lit_src += o.lit_src;
+        self.lit_out += o.lit_out;
+        self.narrow += o.narrow;
+        self.minor += o.minor;
+        self.paved += o.paved;
+        self.trimmed += o.trimmed;
+        self.omitted_tris += o.omitted_tris;
+    }
+}
+#[derive(Default)]
+pub struct Far {
+    pub quads: Vec<Quad>,
+    /// Source faces kept verbatim, by index.
+    pub kept: Vec<u32>,
+    pub stats: Stats,
+}
+impl Far {
+    pub fn triangles(&self) -> usize {
+        self.quads.len() * 2 + self.kept.len()
+    }
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f64; 3] {
+    [0, 1, 2].map(|i| a[i] as f64 - b[i] as f64)
+}
+/// Unit normal and area.
+fn normal(f: &Face) -> Option<([f64; 3], f64)> {
+    let (a, b) = (sub(f.p[1], f.p[0]), sub(f.p[2], f.p[0]));
+    let c = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let l = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+    (l > 1e-8 && l.is_finite()).then(|| (c.map(|v| v / l), l * 0.5))
+}
+#[derive(Clone, Copy)]
+struct Plane {
+    n: [f64; 2],
+    o: [f64; 3],
+}
+impl Plane {
+    /// (along the wall, height, outwards)
+    fn uvd(&self, p: [f32; 3]) -> [f64; 3] {
+        let q = [p[0] as f64 - self.o[0], p[1] as f64, p[2] as f64 - self.o[2]];
+        [q[0] * self.n[1] - q[2] * self.n[0], q[1], q[0] * self.n[0] + q[2] * self.n[1]]
+    }
+    fn at(&self, u: f64, y: f64, d: f64) -> [f32; 3] {
+        [
+            (self.o[0] + u * self.n[1] + d * self.n[0]) as f32,
+            y as f32,
+            (self.o[2] - u * self.n[0] + d * self.n[1]) as f32,
+        ]
+    }
+}
+#[derive(Clone, Copy)]
+struct Wall {
+    face: u32,
+    n: [f64; 2],
+    area: f64,
+}
+fn vertical(f: &Face) -> Option<([f64; 2], f64)> {
+    let (n, a) = normal(f)?;
+    let l = n[0].hypot(n[2]);
+    (n[1].abs() < 0.2).then(|| ([n[0] / l, n[2] / l], a))
+}
+
+/// 3 degree bins. The 0.999 normal test spans 2.6, so neighbours suffice.
+const BINS: usize = 120;
+fn bin(n: [f64; 2]) -> usize {
+    let t = n[0].atan2(n[1]) / std::f64::consts::TAU + 0.5;
+    (t * BINS as f64) as usize % BINS
+}
+fn around(b: usize) -> [usize; 3] {
+    [(b + BINS - 1) % BINS, b, (b + 1) % BINS]
+}
+
+fn key(f: &Face) -> [u32; 3] {
+    f.p[0].map(f32::to_bits)
+}
+/// The other half of a quad: the next or previous triangle of the same paint
+/// that shares two corners. One half alone would leave a diagonal wedge.
+pub fn halves(faces: &[Face]) -> Vec<u32> {
+    let mut other: Vec<u32> = (0..faces.len() as u32).collect();
+    let mut i = 0;
+    while i + 1 < faces.len() {
+        let (a, b) = (&faces[i], &faces[i + 1]);
+        let shared = a.p.iter().filter(|p| b.p.contains(p)).count();
+        if shared == 2 && a.k == b.k && a.rgb == b.rgb {
+            (other[i], other[i + 1]) = (i as u32 + 1, i as u32);
+            i += 1;
+        }
+        i += 1;
+    }
+    other
+}
+/// Neighbour faces of walls that cross this tile's border. Both tiles then see
+/// the whole wall and choose the same plane, cuts and depth for it.
+pub fn context(own: &[Face], others: &[Face], cell: f32) -> Vec<Face> {
+    let Some(first) = own.first() else { return vec![] };
+    let at = |v: f32| (v / cell).floor();
+    let home = [at(first.p[0][0]), at(first.p[0][2])];
+    let past = |p: &[f32; 3], m: f32| {
+        [(p[0], home[0]), (p[2], home[1])].iter().any(|&(v, h)| v < h * cell + m || v > (h + 1.) * cell - m)
+    };
+    let mut planes: Vec<Vec<Plane>> = vec![vec![]; BINS];
+    for f in own.iter().filter(|f| class(f.k) != Class::Omit && f.p.iter().any(|p| past(p, 1.5))) {
+        let Some((n, _)) = vertical(f) else { continue };
+        let known = around(bin(n)).iter().flat_map(|&b| &planes[b]).any(|q| {
+            q.n[0] * n[0] + q.n[1] * n[1] > 0.9999 && f.p.iter().all(|&p| q.uvd(p)[2].abs() < 0.2)
+        });
+        if !known {
+            planes[bin(n)].push(Plane { n, o: f.p[0].map(f64::from) });
+        }
+    }
+    let joins = |f: &&Face| {
+        // No wall in the survey is longer than this on one side of a border.
+        if f.p.iter().all(|p| past(p, -150.)) {
+            return false;
+        }
+        vertical(f).is_some_and(|(n, _)| {
+            around(bin(n)).iter().flat_map(|&b| &planes[b]).any(|q| {
+                q.n[0] * n[0] + q.n[1] * n[1] > 0.999 && f.p.iter().all(|&p| q.uvd(p)[2].abs() <= 0.9)
+            })
+        })
+    };
+    others.iter().filter(joins).copied().collect()
+}
+
+/// `faces`: one finite-range tile in `..own`, then `context()` of its
+/// neighbours, which shapes shared walls but is never emitted. `base`: every
+/// nearby wall that is still drawn beyond this tile's range.
+pub fn build(faces: &[Face], own: usize, base: &[Face], cfg: &Config) -> Far {
+    let mut out = Far::default();
+    out.stats.source_tris = own;
+    let halves = halves(&faces[..own]);
+    let mut walls = vec![];
+    let mut permanent: Vec<Vec<(&Face, [f64; 2])>> = vec![vec![]; BINS];
+    for (i, f) in faces.iter().enumerate() {
+        match (class(f.k), normal(f), vertical(f)) {
+            // Authored windows: every face, whatever its size or direction.
+            (Class::Copy, Some(_), v) => {
+                if i < own {
+                    out.kept.push(i as u32);
+                }
+                if let Some((n, _)) = v {
+                    permanent[bin(n)].push((f, n));
+                }
+            }
+            (Class::Glass | Class::Opaque, _, Some((n, area))) => walls.push(Wall { face: i as u32, n, area }),
+            (c, n, _) if i < own => {
+                if c != Class::Omit && cfg.extra > 0. && n.is_some_and(|n| n.1 >= cfg.extra as f64) {
+                    out.kept.push(i as u32);
+                } else {
+                    out.stats.omitted_tris += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    for f in base {
+        if let Some((n, _)) = vertical(f) {
+            permanent[bin(n)].push((f, n));
+        }
+    }
+    // Large faces define the planes; small, noisy normals only join them.
+    // Ties break by position, so neighbouring tiles agree.
+    let order = |a: &Wall, b: &Wall| {
+        b.area.total_cmp(&a.area).then_with(|| key(&faces[a.face as usize]).cmp(&key(&faces[b.face as usize]))).then(a.face.cmp(&b.face))
+    };
+    walls.sort_by(order);
+    let mut bins: Vec<Vec<usize>> = vec![vec![]; BINS];
+    for (i, w) in walls.iter().enumerate() {
+        bins[bin(w.n)].push(i);
+    }
+    let weight = |w: &Wall| {
+        let k = faces[w.face as usize].k;
+        if finish(k) || class(k) == Class::Glass || w.area >= 2. { w.area } else { 0. }
+    };
+    // Facade material per 6 m column and direction. A wall tiled entirely in
+    // small faces is still a wall; loose trim is not worth a search.
+    let column = |w: &Wall| {
+        let p = faces[w.face as usize].p[0];
+        (bin(w.n), (p[0] / 6.).floor() as i32, (p[2] / 6.).floor() as i32)
+    };
+    let mut tiled = std::collections::HashMap::<_, f64>::new();
+    for w in &walls {
+        *tiled.entry(column(w)).or_default() += weight(w);
+    }
+    let leftover = |part: &[Wall], out: &mut Far, tally: fn(&mut Stats) -> &mut f64| {
+        for w in part.iter().filter(|w| (w.face as usize) < own) {
+            let k = faces[w.face as usize].k;
+            let fabric = class(k) == Class::Glass || finish(k);
+            if (fabric && w.area >= cfg.chip as f64) || (cfg.extra > 0. && w.area >= cfg.extra as f64) {
+                out.kept.push(w.face);
+            } else {
+                *tally(&mut out.stats) += w.area;
+            }
+        }
+    };
+    let mut used = vec![false; walls.len()];
+    for seed in 0..walls.len() {
+        if used[seed] {
+            continue;
+        }
+        if walls[seed].area < 0.25 && tiled[&column(&walls[seed])] < cfg.facade as f64 {
+            continue;
+        }
+        let n = walls[seed].n;
+        let plane = Plane { n, o: faces[walls[seed].face as usize].p[0].map(f64::from) };
+        let joins = |f: &Face, m: [f64; 2]| {
+            m[0] * n[0] + m[1] * n[1] > 0.999
+                && f.p.iter().all(|&p| plane.uvd(p)[2].abs() <= cfg.thick as f64)
+        };
+        let mut group = vec![];
+        for b in around(bin(n)) {
+            bins[b].retain(|&i| {
+                let hit = joins(&faces[walls[i].face as usize], walls[i].n);
+                if hit {
+                    used[i] = true;
+                    group.push(walls[i]);
+                }
+                !hit
+            });
+        }
+        if !used[seed] {
+            // The seed itself leans out of its own slab: keep it verbatim.
+            used[seed] = true;
+            bins[bin(n)].retain(|&i| i != seed);
+            if (walls[seed].face as usize) < own {
+                out.kept.push(walls[seed].face);
+            }
+            // Its neighbours still form a wall of their own.
+            if group.is_empty() {
+                continue;
+            }
+        }
+        let span = |f: &Face| {
+            let u = f.p.map(|p| plane.uvd(p)[0]);
+            (u[0].min(u[1]).min(u[2]), u[0].max(u[1]).max(u[2]))
+        };
+        group.sort_by(|a, b| {
+            let (x, y) = (span(&faces[a.face as usize]).0, span(&faces[b.face as usize]).0);
+            x.total_cmp(&y).then(a.face.cmp(&b.face))
+        });
+        let mut shell: Option<Vec<Face>> = None;
+        let mut start = 0;
+        let mut end = f64::NEG_INFINITY;
+        for i in 0..=group.len() {
+            let s = group.get(i).map(|w| span(&faces[w.face as usize]));
+            if i > start && s.is_none_or(|s| s.0 > end + 1.5) {
+                let part = &group[start..i];
+                if !part.iter().any(|w| (w.face as usize) < own) {
+                    // Only a neighbour's.
+                } else if part.iter().map(weight).sum::<f64>() < cfg.facade as f64 {
+                    leftover(part, &mut out, |s| &mut s.minor);
+                } else {
+                    let shell = shell.get_or_insert_with(|| {
+                        let near = around(bin(n));
+                        let near = near.iter().flat_map(|&b| &permanent[b]);
+                        near.filter(|(f, m)| joins(f, *m)).map(|(f, _)| **f).collect()
+                    });
+                    // Local plane: the seed may stand far away along the street.
+                    let lead = part.iter().min_by(|a, b| order(a, b)).unwrap();
+                    let own_plane = Plane { n: lead.n, o: faces[lead.face as usize].p[0].map(f64::from) };
+                    if !wall(faces, &halves, part, shell, own_plane, cfg, &mut out) {
+                        leftover(part, &mut out, |s| &mut s.narrow);
+                    }
+                }
+                start = i;
+                end = f64::NEG_INFINITY;
+            }
+            if let Some(s) = s {
+                end = end.max(s.1);
+            }
+        }
+    }
+    let rest: Vec<Wall> = (0..walls.len()).filter(|&i| !used[i]).map(|i| walls[i]).collect();
+    leftover(&rest, &mut out, |s| &mut s.narrow);
+    // Source order again: it decides ties between coplanar faces.
+    out.kept.sort_unstable();
+    out.kept.dedup();
+    out
+}
+
+const EMPTY: u32 = u32::MAX;
+const SHELL: u32 = u32::MAX - 1;
+
+struct Grid {
+    w: usize,
+    h: usize,
+    id: Vec<u32>,
+    d: Vec<f32>,
+    /// Outermost permanent surface, also where a veneer hides it.
+    behind: Vec<f32>,
+}
+/// Stratified offset. A fixed lattice would alias with regular mullions.
+fn jitter(x: usize, y: usize) -> [f64; 2] {
+    let mut h = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 13;
+    [(h & 0xffff) as f64 / 65536., (h >> 16) as f64 / 65536.]
+}
+impl Grid {
+    fn draw(&mut self, f: &Face, id: u32, pl: &Plane, org: [f64; 2], s: f64) {
+        let v = f.p.map(|p| pl.uvd(p));
+        let q = v.map(|a| [(a[0] - org[0]) / s, (a[1] - org[1]) / s]);
+        let det = (q[1][0] - q[0][0]) * (q[2][1] - q[0][1]) - (q[2][0] - q[0][0]) * (q[1][1] - q[0][1]);
+        if det.abs() < 1e-9 {
+            return;
+        }
+        let lim = |i: usize, top: usize| {
+            let lo = q[0][i].min(q[1][i]).min(q[2][i]).floor().max(0.) as usize;
+            let hi = q[0][i].max(q[1][i]).max(q[2][i]).ceil().clamp(0., top as f64) as usize;
+            lo..hi
+        };
+        for y in lim(1, self.h) {
+            for x in lim(0, self.w) {
+                let j = jitter(x, y);
+                let c = [x as f64 + j[0] - q[0][0], y as f64 + j[1] - q[0][1]];
+                let b = (c[0] * (q[2][1] - q[0][1]) - (q[2][0] - q[0][0]) * c[1]) / det;
+                let g = ((q[1][0] - q[0][0]) * c[1] - c[0] * (q[1][1] - q[0][1])) / det;
+                if b < 0. || g < 0. || b + g > 1. {
+                    continue;
+                }
+                let d = (v[0][2] + b * (v[1][2] - v[0][2]) + g * (v[2][2] - v[0][2])) as f32;
+                let i = y * self.w + x;
+                if id == SHELL {
+                    self.behind[i] = self.behind[i].max(d);
+                }
+                if self.id[i] == EMPTY || d > self.d[i] {
+                    self.id[i] = id;
+                    self.d[i] = d;
+                }
+            }
+        }
+    }
+}
+/// Cut at the emptiest line at least `min` samples on. The first near-minimum
+/// wins, so equal bays give equal groups and never drift out of phase.
+fn cuts(glass: &[f32], min: usize) -> Vec<usize> {
+    let (n, min) = (glass.len(), min.max(1));
+    let mut v = vec![0];
+    let mut at = 0;
+    while n - at >= 2 * min {
+        let range = at + min..(at + 2 * min).min(n - min + 1);
+        let low = glass[range.clone()].iter().copied().fold(f32::MAX, f32::min);
+        at = range.into_iter().find(|&i| glass[i] <= low + 0.02).unwrap();
+        v.push(at);
+    }
+    v.push(n);
+    v
+}
+type Rect = [f64; 4]; // u0,y0,u1,y1 in samples
+#[derive(Clone, Copy)]
+struct Patch {
+    r: Rect,
+    rgb: [f64; 3],
+    n: f64,
+    k: f32,
+    d: f32,
+    bin: u8,
+}
+fn join(list: Vec<Patch>, tol: f64) -> Vec<Patch> {
+    let mut v = list;
+    for axis in 0..2 {
+        let cross = 1 - axis;
+        v.sort_by(|a, b| a.r[cross].total_cmp(&b.r[cross]).then(a.r[axis].total_cmp(&b.r[axis])));
+        let mut next: Vec<Patch> = vec![];
+        for q in v {
+            if let Some(p) = next.last_mut() {
+                let near = |a: f64, b: f64| (a - b).abs() < 0.51;
+                if p.k == q.k && p.bin == q.bin && (p.d - q.d).abs() < 0.05 && (p.n < 0.) == (q.n < 0.)
+                    && near(p.r[cross], q.r[cross])
+                    && near(p.r[cross + 2], q.r[cross + 2])
+                    && near(p.r[axis + 2], q.r[axis])
+                    && (0..3).all(|i| (p.rgb[i] - q.rgb[i]).abs() < tol)
+                {
+                    let n = p.n + q.n;
+                    p.rgb = [0, 1, 2].map(|i| (p.rgb[i] * p.n + q.rgb[i] * q.n) / n);
+                    // The outer one of the two: never behind what either covers.
+                    p.d = p.d.max(q.d);
+                    p.n = n;
+                    p.r[axis + 2] = q.r[axis + 2];
+                    continue;
+                }
+            }
+            next.push(q);
+        }
+        v = next;
+    }
+    v
+}
+
+/// False when the group is too slim to be a wall; the caller keeps its faces.
+fn wall(faces: &[Face], halves: &[u32], group: &[Wall], shell: &[Face], pl: Plane, cfg: &Config, out: &mut Far) -> bool {
+    let own = halves.len();
+    let mut lo = [f64::MAX; 2];
+    let mut hi = [f64::MIN; 2];
+    for w in group {
+        for p in faces[w.face as usize].p {
+            let q = pl.uvd(p);
+            for i in 0..2 {
+                lo[i] = lo[i].min(q[i]);
+                hi[i] = hi[i].max(q[i]);
+            }
+        }
+    }
+    // Tall jambs count by area (cfg.facade), not by width alone.
+    if hi[0] - lo[0] < 0.6 || hi[1] - lo[1] < 0.6 {
+        return false;
+    }
+    out.stats.walls += 1;
+    let s = cfg.sample as f64;
+    let dim = [0, 1].map(|i| ((hi[i] - lo[i]) / s).ceil().max(1.) as usize);
+    let len = dim[0] * dim[1];
+    let mut g = Grid { w: dim[0], h: dim[1], id: vec![EMPTY; len], d: vec![0.; len], behind: vec![f32::NEG_INFINITY; len] };
+    for w in group {
+        g.draw(&faces[w.face as usize], w.face, &pl, lo, s);
+    }
+    for f in shell {
+        let u = f.p.map(|p| pl.uvd(p)[0]);
+        if u[0].max(u[1]).max(u[2]) > lo[0] && u[0].min(u[1]).min(u[2]) < hi[0] {
+            g.draw(f, SHELL, &pl, lo, s);
+        }
+    }
+    let glassy = |id: u32| id < SHELL && class(faces[id as usize].k) == Class::Glass;
+    let (mut col, mut row) = (vec![0f32; g.w], vec![0f32; g.h]);
+    let mut seen = vec![];
+    for y in 0..g.h {
+        for x in 0..g.w {
+            let id = g.id[y * g.w + x];
+            if id >= SHELL {
+                continue;
+            }
+            if glassy(id) {
+                col[x] += 1. / g.h as f32;
+                row[y] += 1. / g.w as f32;
+            }
+            if (id as usize) < own {
+                seen.push(id);
+            }
+        }
+    }
+    let cell_area = s * s;
+    seen.sort_unstable();
+    let mut front: Vec<(u32, usize)> = seen.chunk_by(|a, b| a == b).map(|r| (r[0], r.len())).collect();
+    let count = |f: &[(u32, usize)], test: &dyn Fn(u32) -> bool| {
+        f.iter().filter(|e| test(e.0)).map(|e| e.1).sum::<usize>() as f64 * cell_area
+    };
+    let lit = |id: u32| glassy(id) && tint(&faces[id as usize]) == 0;
+    out.stats.glass_src += count(&front, &glassy);
+    out.stats.lit_src += count(&front, &lit);
+    out.stats.cover_src += count(&front, &|_| true);
+    if front.is_empty() {
+        // Entirely behind the permanent shell, or a neighbour's part.
+        return true;
+    }
+    let curved = count(&front, &|id| faces[id as usize].bent) > 0.02 * count(&front, &|_| true);
+    // Verbatim choice: all glass, then the largest faces until enough of the
+    // wall is covered. A fixed size limit would empty a finely tiled wall.
+    // Quads stay whole, so the order goes by both halves together.
+    let quad = |id: u32| id.min(halves[id as usize]);
+    let mut size = std::collections::HashMap::<u32, usize>::new();
+    for &(id, n) in &front {
+        *size.entry(quad(id)).or_default() += n;
+    }
+    front.sort_by_key(|&(id, _)| (!glassy(id), std::cmp::Reverse(size[&quad(id)]), quad(id), id));
+    let goal = seen.len() as f64 * cfg.cover as f64;
+    let mut sum = 0;
+    let need = front.iter().position(|&(_, n)| { sum += n; sum as f64 >= goal }).map_or(front.len(), |i| i + 1);
+    let glasses = front.iter().filter(|e| glassy(e.0)).count();
+    let last = quad(front[need.max(glasses) - 1].0);
+    let mut keep = need.max(glasses);
+    while keep < front.len() && quad(front[keep].0) == last {
+        keep += 1;
+    }
+    front.truncate(keep);
+    let there: std::collections::HashSet<u32> = front.iter().map(|e| e.0).collect();
+    front.extend(there.iter().map(|&id| halves[id as usize]).filter(|h| !there.contains(h)).map(|h| (h, 0)));
+    front.sort_unstable();
+    let steps = [0, 1].map(|i| (cfg.min_cell[i] as f64 / s).round().max(1.) as usize);
+    let (us, vs) = (cuts(&col, steps[0]), cuts(&row, steps[1]));
+    let (mut backs, mut panes) = (vec![], vec![]);
+    let (mut lost, mut paved, mut trimmed) = (0usize, 0usize, 0usize);
+    for v in vs.windows(2) {
+        for u in us.windows(2) {
+            let root = [u[0], v[0], u[1], v[1]];
+            let mut stack = vec![root];
+            while let Some(c) = stack.pop() {
+                let [a, b, c] = cell(faces, own, &g, root, c, cfg, &mut stack, &mut backs, &mut panes);
+                lost += a;
+                paved += b;
+                trimmed += c;
+            }
+        }
+    }
+    let backs = join(backs, cfg.colour_tol as f64);
+    let panes = join(panes, 0.02);
+    if curved || (backs.len() + panes.len()) * 2 > (front.len() as f32 * cfg.gain) as usize {
+        out.stats.kept_walls += 1;
+        out.stats.cover_out += count(&front, &|_| true);
+        out.stats.glass_out += count(&front, &glassy);
+        out.stats.lit_out += count(&front, &lit);
+        out.kept.extend(front.iter().map(|e| e.0));
+        return true;
+    }
+    out.stats.lost += lost as f64 * cell_area;
+    out.stats.paved += paved as f64 * cell_area;
+    out.stats.trimmed += trimmed as f64 * cell_area;
+    let area = |r: &Rect| (r[2] - r[0]) * (r[3] - r[1]) * cell_area;
+    let total = |keep: &dyn Fn(&Patch) -> bool| panes.iter().filter(|p| keep(p)).map(|p| area(&p.r)).sum::<f64>();
+    out.stats.glass_out += total(&|_| true);
+    out.stats.lit_out += total(&|p| p.bin == 0);
+    // Glass always lies over a backing, except in all-glass cells.
+    out.stats.cover_out += backs.iter().map(|p| area(&p.r)).sum::<f64>() + total(&|p| p.n < 0.);
+    for (list, lift) in [(backs, 0.), (panes, cfg.lift as f64)] {
+        for q in list {
+            let [a, b, c, e] = q.r;
+            let at = |x: f64, y: f64| {
+                pl.at((lo[0] + x * s).min(hi[0]), (lo[1] + y * s).min(hi[1]), q.d as f64 + lift)
+            };
+            out.quads.push(Quad {
+                p: [at(a, b), at(c, b), at(c, e), at(a, e)],
+                rgb: q.rgb.map(|v| v as f32),
+                k: q.k,
+            });
+        }
+    }
+    true
+}
+
+/// Separable fit: mean width over glazed courses, then the exact area.
+/// Ribbons stay horizontal, fins vertical and punched windows punched.
+fn fit(sum: [f64; 2], n: usize, rows: usize, area: f64, r: Rect) -> Rect {
+    let size = [r[2] - r[0], r[3] - r[1]];
+    let w = (n as f64 / rows as f64).max(area / size[1]).min(size[0]);
+    let half = [w * 0.5, (area / w).min(size[1]) * 0.5];
+    // Rounding can turn a full-width pane's clamp limits around by one ulp.
+    let m = [0, 1].map(|i| {
+        let (lo, hi) = (r[i] + half[i], r[i + 2] - half[i]);
+        if lo < hi { (sum[i] / n as f64).clamp(lo, hi) } else { (r[i] + r[i + 2]) * 0.5 }
+    });
+    [m[0] - half[0], m[1] - half[1], m[0] + half[0], m[1] + half[1]]
+}
+#[derive(Clone, Copy, Default)]
+struct Tint {
+    bin: u8,
+    n: usize,
+    rgb: [f64; 3],
+    at: [f64; 2],
+    k: f32,
+    best: usize,
+}
+/// Divide one pane between glass groups that the shader treats differently:
+/// each keeps its own tint, material, area and side of the pane.
+fn divide(r: Rect, mut t: Vec<Tint>, d: f32, bare: bool, panes: &mut Vec<Patch>) {
+    let all: usize = t.iter().map(|t| t.n).sum();
+    // Slivers join the largest group. Warm glass may not vanish or spread.
+    let main = t.iter().max_by_key(|t| (t.bin != 0, t.n)).unwrap().bin;
+    let (small, mut rest): (Vec<Tint>, Vec<Tint>) =
+        t.drain(..).partition(|t| t.bin != main && t.n * if t.bin == 0 { 50 } else { 20 } < all);
+    let host = rest.iter_mut().find(|t| t.bin == main).unwrap();
+    let grown = host.n + small.iter().map(|t| t.n).sum::<usize>();
+    // Colour stays that of the host's own samples.
+    host.rgb = host.rgb.map(|v| v * grown as f64 / host.n as f64);
+    host.n = grown;
+    let axis = usize::from(r[3] - r[1] > r[2] - r[0]);
+    rest.sort_by(|a, b| (a.at[axis] / a.n as f64).total_cmp(&(b.at[axis] / b.n as f64)));
+    let mut from = r[axis];
+    for t in rest {
+        let mut q = r;
+        q[axis] = from;
+        from += (r[axis + 2] - r[axis]) * t.n as f64 / all as f64;
+        q[axis + 2] = from;
+        let n = t.n as f64;
+        // Negative weight marks glass without a backing; join() keeps the
+        // two kinds apart, so its ratios stay valid.
+        panes.push(Patch { r: q, rgb: t.rgb.map(|v| v / n), n: if bare { -n } else { n }, k: t.k, d, bin: t.bin });
+    }
+}
+
+/// One group. Returns own samples left unrepresented, wall samples covered and
+/// trim that gave way. Only samples of `..own` faces are ever emitted.
+#[allow(clippy::too_many_arguments)]
+fn cell(
+    faces: &[Face], own: usize, g: &Grid, root: [usize; 4], c: [usize; 4], cfg: &Config,
+    stack: &mut Vec<[usize; 4]>, backs: &mut Vec<Patch>, panes: &mut Vec<Patch>,
+) -> [usize; 3] {
+    let mut b = [usize::MAX, usize::MAX, 0, 0];
+    let (mut n, mut wall_seen) = (0usize, 0usize);
+    for y in c[1]..c[3] {
+        for x in c[0]..c[2] {
+            let id = g.id[y * g.w + x];
+            wall_seen += (id == SHELL) as usize;
+            if (id as usize) < own {
+                n += 1;
+                b = [b[0].min(x), b[1].min(y), b[2].max(x + 1), b[3].max(y + 1)];
+            }
+        }
+    }
+    if n == 0 {
+        return [0; 3];
+    }
+    let size = [b[2] - b[0], b[3] - b[1]];
+    let mut air = [vec![0f32; size[0]], vec![0f32; size[1]]];
+    // Opaque depth per column and row: sum, count.
+    let mut deep = [vec![[0f64; 2]; size[0]], vec![[0f64; 2]; size[1]]];
+    let mut depths = vec![];
+    let mut hidden = vec![];
+    let (mut ng, mut other, mut shell) = (0usize, 0usize, 0usize);
+    let mut finished = false;
+    let mut opaque = [0f64; 4];
+    let mut by_k: Vec<(f32, usize)> = vec![];
+    let mut glass_col = vec![0usize; size[0]];
+    for y in b[1]..b[3] {
+        for x in b[0]..b[2] {
+            let i = y * g.w + x;
+            let id = g.id[i];
+            let q = [x - b[0], y - b[1]];
+            if id == EMPTY {
+                air[0][q[0]] += 1. / size[1] as f32;
+                air[1][q[1]] += 1. / size[0] as f32;
+                continue;
+            }
+            if id == SHELL {
+                shell += 1;
+                continue;
+            }
+            if id as usize >= own {
+                other += 1;
+                continue;
+            }
+            let f = &faces[id as usize];
+            hidden.push(g.behind[i]);
+            finished |= finish(f.k);
+            if class(f.k) == Class::Glass {
+                ng += 1;
+                glass_col[q[0]] += 1;
+                continue;
+            }
+            depths.push(g.d[i]);
+            for a in 0..2 {
+                deep[a][q[a]][0] += g.d[i] as f64;
+                deep[a][q[a]][1] += 1.;
+            }
+            let (k, gain) = plain(f.k);
+            for i in 0..3 {
+                opaque[i] += f.rgb[i] as f64 * gain;
+            }
+            opaque[3] += 1.;
+            // Metal keeps its tag only where the wall is mostly metal.
+            let k = if f.k.round() == 33. { 33. } else { k };
+            match by_k.iter_mut().find(|e| e.0 == k) {
+                Some(e) => e.1 += 1,
+                None => by_k.push((k, 1)),
+            }
+        }
+    }
+    let mut split = |axis: usize, at: usize| {
+        let (mut p, mut q) = (b, b);
+        p[axis + 2] = b[axis] + at;
+        q[axis] = b[axis] + at;
+        stack.extend([p, q]);
+        [0; 3]
+    };
+    let area = size[0] * size[1];
+    // 1. A passage, slot or notch: cut in its middle. Each side then finds its
+    // own outline. Two lines hold a gap that is narrower than a sample.
+    for (axis, air) in air.iter().enumerate() {
+        let last = air.len();
+        if last >= 4 {
+            let gap = |i: usize| air[i] + air[i + 1];
+            let i = (1..last - 2).max_by(|&i, &j| gap(i).total_cmp(&gap(j)).then(j.cmp(&i))).unwrap();
+            if gap(i) >= cfg.slot {
+                return split(axis, i + 1);
+            }
+        }
+    }
+    // 2. A step of the wall: a single depth would sink one side into the
+    // building or pull it off the corner.
+    for axis in 0..2 {
+        let list = &deep[axis];
+        let all = list.iter().fold([0f64; 2], |a, v| [a[0] + v[0], a[1] + v[1]]);
+        let mut left = [0f64; 2];
+        let mut best = (0f64, 0, 0f64);
+        for (i, v) in list.iter().enumerate().take(list.len() - 1) {
+            left = [left[0] + v[0], left[1] + v[1]];
+            let right = [all[0] - left[0], all[1] - left[1]];
+            if left[1] < 25. || right[1] < 25. {
+                continue;
+            }
+            let jump = left[0] / left[1] - right[0] / right[1];
+            let gain = jump * jump * left[1] * right[1];
+            if gain > best.0 {
+                best = (gain, i + 1, jump.abs());
+            }
+        }
+        if best.2 >= cfg.step as f64 {
+            return split(axis, best.1);
+        }
+    }
+    // Glass without its own frame here: the frame depth of the group, also
+    // across a tile border, then its own.
+    for (c, frames) in [(c, true), (root, true), (c, false)] {
+        if !depths.is_empty() {
+            break;
+        }
+        for y in c[1]..c[3] {
+            for i in y * g.w + c[0]..y * g.w + c[2] {
+                let id = g.id[i];
+                if id < SHELL && if frames { class(faces[id as usize].k) == Class::Opaque } else { (id as usize) < own } {
+                    depths.push(g.d[i]);
+                }
+            }
+        }
+    }
+    let mid = depths.len() / 2;
+    let median = *depths.select_nth_unstable_by(mid, f32::total_cmp).1;
+    // The source stood in front of the permanent wall here. So must this.
+    let q = (hidden.len() * 49 / 50).min(hidden.len() - 1);
+    let depth = median.max(*hidden.select_nth_unstable_by(q, f32::total_cmp).1 + 0.04);
+    let mut touching = false;
+    for y in b[1]..b[3] {
+        for i in y * g.w + b[0]..y * g.w + b[2] {
+            // A visible wall behind is covered, one in front hides the quad.
+            // Only a coincident surface would flicker.
+            let gap = g.d[i] - depth;
+            touching |= g.id[i] == SHELL && gap > -0.03 && gap < cfg.lift + 0.03;
+        }
+    }
+    let void = area - n - shell - other;
+    let holes = void as f32 > cfg.void[0] * area as f32
+        || void as f32 * cfg.sample * cfg.sample > cfg.void[1];
+    // 3. Punched windows in a wall that is still there. Counted over the whole
+    // cell: the wall has to be visible, not merely assumed behind the sash.
+    let open = ((c[2] - c[0]) * (c[3] - c[1])) as f32;
+    let trim = n - ng;
+    let bare = ng > 0 && !finished && !touching && other == 0 && !holes
+        && (trim as f32) < cfg.trim * open
+        && (n + wall_seen) as f32 >= 0.85 * open
+        && wall_seen as f32 >= 0.3 * open;
+    // Outline: move each side in by the air in its own line of samples.
+    let mut r = b.map(|v| v as f64);
+    for a in 0..2 {
+        let (first, last) = (air[a][0] as f64, air[a][size[a] - 1] as f64);
+        if size[a] > 1 {
+            r[a] += first;
+            r[a + 2] -= last;
+        } else {
+            r[a] += first * 0.5;
+            r[a + 2] -= first * 0.5;
+        }
+    }
+    if !bare && (touching || n < shell / 2 || holes || other * 50 > area) {
+        // Follow steps, gables and gaps instead of paving across them.
+        let axis = usize::from(size[1] > size[0]);
+        if size[axis] as f32 * cfg.sample > 1.0 {
+            return split(axis, size[axis] / 2);
+        }
+        if touching || other > 0 || n * 4 < area {
+            return [n, 0, 0];
+        }
+        // Too small to divide: same place, exact area.
+        let shrink = ((n + shell) as f64 / ((r[2] - r[0]) * (r[3] - r[1]))).sqrt().min(1.);
+        for a in 0..2 {
+            let (m, h) = ((r[a] + r[a + 2]) * 0.5, (r[a + 2] - r[a]) * 0.5 * shrink);
+            r[a] = m - h;
+            r[a + 2] = m + h;
+        }
+    }
+    let share = ng as f64 / (n + shell) as f64;
+    let full = !bare && share >= 0.96;
+    // Frameless glass with the wall between it has nothing to back it with.
+    let bare = bare || (!full && opaque[3] == 0.);
+    if !bare && !full {
+        by_k.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.total_cmp(&b.0)));
+        let metal = by_k.iter().find(|e| e.0 == 33.).map_or(0, |e| e.1);
+        let k = if metal as f64 >= opaque[3] * 2. / 3. { 33. } else { by_k.iter().find(|e| e.0 != 33.).map_or(0., |e| e.0) };
+        backs.push(Patch { r, rgb: [0, 1, 2].map(|i| opaque[i] / opaque[3]), n: opaque[3], k, d: depth, bin: 255 });
+    }
+    if ng > 0 && (bare || share > 0.02) {
+        // Panes on both sides of a broad pier stay two panes.
+        let gap = (cfg.pier / cfg.sample) as usize;
+        let glazed: Vec<usize> = (0..size[0]).filter(|&x| glass_col[x] * 50 > size[1]).collect();
+        let mut edges = vec![b[0]];
+        edges.extend(glazed.windows(2).filter(|w| w[1] - w[0] > gap && !full).map(|w| b[0] + (w[0] + w[1]) / 2));
+        edges.push(b[2]);
+        for e in edges.windows(2) {
+            let mut tints: Vec<Tint> = vec![];
+            let mut ks: Vec<(u8, f32, usize)> = vec![];
+            let (mut sum, mut m, mut rows) = ([0f64; 2], 0usize, 0usize);
+            for y in b[1]..b[3] {
+                let before = m;
+                for x in e[0]..e[1] {
+                    let id = g.id[y * g.w + x];
+                    if id as usize >= own || class(faces[id as usize].k) != Class::Glass {
+                        continue;
+                    }
+                    let f = &faces[id as usize];
+                    let at = [x as f64 + 0.5, y as f64 + 0.5];
+                    m += 1;
+                    sum = [sum[0] + at[0], sum[1] + at[1]];
+                    let bin = tint(f);
+                    let i = tints.iter().position(|t| t.bin == bin).unwrap_or_else(|| {
+                        tints.push(Tint { bin, ..Default::default() });
+                        tints.len() - 1
+                    });
+                    let t = &mut tints[i];
+                    t.n += 1;
+                    t.rgb = [0, 1, 2].map(|i| t.rgb[i] + f.rgb[i] as f64);
+                    t.at = [t.at[0] + at[0], t.at[1] + at[1]];
+                    match ks.iter_mut().find(|e| e.0 == bin && e.1 == f.k) {
+                        Some(e) => e.2 += 1,
+                        None => ks.push((bin, f.k, 1)),
+                    }
+                }
+                rows += (m > before) as usize;
+            }
+            if m == 0 {
+                continue;
+            }
+            for (bin, k, n) in ks {
+                let t = tints.iter_mut().find(|t| t.bin == bin).unwrap();
+                if n > t.best {
+                    (t.best, t.k) = (n, k);
+                }
+            }
+            let mut room = r;
+            if edges.len() > 2 {
+                room[0] = r[0].max(e[0] as f64);
+                room[2] = r[2].min(e[1] as f64);
+            }
+            let fits = (m as f64).min((room[2] - room[0]) * (room[3] - room[1]));
+            let pane = if full { r } else { fit(sum, m, rows, fits, room) };
+            divide(pane, tints, depth, bare || full, panes);
+        }
+    }
+    if bare { [0, 0, trim] } else { [0, shell, 0] }
+}
+
+#[cfg(test)]
+#[path = "a6r2_tests.rs"]
+mod tests;
