@@ -157,22 +157,22 @@ fn b261_metal_recovery_guarded_batches() {
     let compute = Compute::new(&d).unwrap();
     let data = district_batch();
     let limit = capacity::capacity(&data.clusters).unwrap();
-    let bytes = u64::from(limit) * 4;
-    let output = buffer(
-        &d,
-        "B261 R4 leaf capacity",
-        bytes,
-        U::INDEX | U::STORAGE | U::COPY_SRC | U::COPY_DST,
-    );
-    let stage = buffer(
-        &d,
-        "B261 R4 diagnostic",
-        bytes + 24,
-        U::MAP_READ | U::COPY_DST,
-    );
     let leaves = expected(&data, &cut(SENTINEL, 10., 0.));
-    let fresh = vec![u32::MAX; limit as usize];
-    let validate = |plan: &rescue::Plan, words: &[u32], cases: &[(Cut, u32)]| {
+    let check = |limit: u32, trim:[u32;2], plan: &rescue::Plan, words: &[u32], cases: &[(Cut, u32)]| {
+        let bytes = u64::from(limit) * 4;
+        let output = buffer(
+            &d,
+            "B261 R4 leaf capacity",
+            bytes,
+            U::INDEX | U::STORAGE | U::COPY_SRC | U::COPY_DST,
+        );
+        let stage = buffer(
+            &d,
+            "B261 R4 diagnostic",
+            bytes + 40,
+            U::MAP_READ | U::COPY_DST,
+        );
+        let fresh = vec![u32::MAX; limit as usize];
         let (
             Batch::Gpu {
                 args,
@@ -180,11 +180,9 @@ fn b261_metal_recovery_guarded_batches() {
                 dispatch,
             },
             _,
-        ) = compute.upload_plan(&d, plan, words, &output)
-        else {
-            unreachable!()
-        };
+        ) = compute.upload_for_shape(&d, plan, words, &output, trim);
         assert_eq!(dispatch, [1, 2, 1, 143u32.div_ceil(compute.copy_width)]);
+        let mut cumulative = [0u32;4];
         for &(view, status) in cases {
             queue.write_buffer(&output, 0, bytemuck::cast_slice(&fresh));
             queue.write_buffer(&compute.params, 0, bytemuck::bytes_of(&view));
@@ -197,11 +195,17 @@ fn b261_metal_recovery_guarded_batches() {
                     p.dispatch_workgroups(groups, 1, 1);
                 }
             }
-            encoder.copy_buffer_to_buffer(&args, 0, &stage, 0, 24);
-            encoder.copy_buffer_to_buffer(&output, 0, &stage, 24, bytes);
+            encoder.copy_buffer_to_buffer(&args, 0, &stage, 0, 40);
+            encoder.copy_buffer_to_buffer(&output, 0, &stage, 40, bytes);
             queue.submit(Some(encoder.finish()));
             let actual = read_u32(&d, &stage);
             let valid = (status & 4) == 0;
+            if status != 0 {
+                cumulative[usize::from(!valid)] += 1;
+                cumulative[2] |= status;
+                if cumulative[3] == 0 { cumulative[3] = status; }
+            }
+            assert_eq!(actual[6..10], cumulative, "cumulative fault counts");
             let answer = if !valid {
                 vec![]
             } else if status != 0 {
@@ -215,19 +219,29 @@ fn b261_metal_recovery_guarded_batches() {
                 "R4 command {view:?}"
             );
             assert!(
-                actual[6..6 + answer.len()] == answer,
+                actual[10..10 + answer.len()] == answer,
                 "R4 leaf ordering or decode, status={status}"
             );
             assert!(
-                actual[6 + answer.len()..].iter().all(|&v| v == u32::MAX),
+                actual[10 + answer.len()..].iter().all(|&v| v == u32::MAX),
                 "R4 stray index write, status={status}"
             );
         }
+    };
+    let validate = |plan: &rescue::Plan, words:&[u32], cases:&[(Cut,u32)]| {
+        check(limit, [0,0], plan, words, cases)
     };
     let fine = cut(SENTINEL, 10., 0.);
     let coarse = cut(1., 10., 0.);
     let hidden = cut(1., 9.75, 0.);
     let (mut plan, mut words) = source_plan(&data, compute.packed);
+    // Short output: reject an oversized draw, then permit a zero draw
+    // and reject again. Short offsets or block totals must never be read.
+    check(limit - 1, [0,0], &plan, &words, &[(fine,6), (hidden,0), (fine,6)]);
+    check(limit + 32, [0,0], &plan, &words, &[(fine,0), (coarse,0)]);
+    for trim in [[1,0],[0,1]] {
+        check(limit + 32, trim, &plan, &words, &[(fine,4), (hidden,4), (coarse,4)]);
+    }
     // Exactly tangent to both a clipping plane and cutoff. Cover legal
     // empty, recovery, and visible-again with the same output allocation.
     validate(
@@ -259,6 +273,8 @@ fn b261_metal_recovery_guarded_batches() {
     plan.records[68].parent = u32::MAX;
     plan.records[67].bounds[3] = -1.;
     validate(&plan, &words, &[(coarse, 1), (fine, 1)]);
+    check(limit + 32, [0,0], &plan, &words, &[(fine,1), (coarse,1)]);
+    check(limit - 1, [0,0], &plan, &words, &[(coarse,5), (fine,5)]);
     // An independently damaged certificate cannot be used for recovery.
     let (mut plan, words) = source_plan(&data, compute.packed);
     plan.receipts[130].leaf = u32::MAX;
