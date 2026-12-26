@@ -22,14 +22,21 @@ const EMPTY: Entry = Entry {
 // duplicate, but a full bit comparison is required to merge.
 #[inline(always)]
 fn slot(x: &Row) -> usize {
-    let k = x[0] ^ x[1].rotate_left(11) ^ x[2].rotate_left(21);
+    let k = x[0]
+        ^ x[1].rotate_left(11)
+        ^ x[2].rotate_left(21)
+        ^ x[9].rotate_left(13)
+        ^ x[6].rotate_left(3)
+        ^ x[7].rotate_left(9)
+        ^ x[8].rotate_left(25);
+    let k = k ^ (k >> 16);
     (k.wrapping_mul(0x9e3779b1) >> (32 - SLOTS.trailing_zeros())) as usize
 }
 
 // Recognize exactly one stored face per original group of 3 or 4 vertices.
 // If triangle order within a face or the asset format changes, reject the
 // entire page. On failure the caller must restore the uniform part words.
-fn plan(v: &mut [Row], ix: &[u32]) -> bool {
+pub(super) fn plan(v: &mut [Row], ix: &[u32]) -> bool {
     let mut total = 0;
     let mut k = 0;
     while k < ix.len() {

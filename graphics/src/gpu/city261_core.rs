@@ -130,14 +130,27 @@ fn normal<const N: usize>(v: &[[u32; N]], c: &[u32]) -> [f32; 3] {
         u[0] * w[1] - u[1] * w[0],
     ];
     // The ratio of the shortest altitude to the longest side is
-    // |cross| / longest_side^2. This test is independent of units and
-    // vertex order. f64 covers squared products of all finite f32 inputs.
+    // |cross| / longest_side^2. Also require 16 f32 spacings of altitude
+    // at the largest absolute coordinate among all nine inputs. A single
+    // city-coordinate ULP can otherwise turn a needle by ninety degrees.
+    // f64 covers squared products of all finite f32 inputs.
     let squared = |q: [f64; 3]| q[0] * q[0] + q[1] * q[1] + q[2] * q[2];
     let edge2 = squared(u)
         .max(squared(w))
         .max(squared([0, 1, 2].map(|i| d[i] - b[i])));
     let cross2 = squared(n);
-    if !cross2.is_finite() || cross2 <= 1e-12 * edge2 * edge2 {
+    let scale = a
+        .into_iter()
+        .chain(b)
+        .chain(d)
+        .map(f64::abs)
+        .fold(0., f64::max);
+    // Unbiased exponent is max(biased, 1) - 127, with 23 fraction bits.
+    // Use the spacing of the top bin at f32::MAX, and 2^-149 at zero.
+    let exponent = ((scale as f32).to_bits() >> 23).max(1) as u64;
+    let ulp = f64::from_bits((exponent + 1023 - 127 - 23) << 52);
+    let floor2 = (1e-12 * edge2).max(256. * ulp * ulp);
+    if !cross2.is_finite() || cross2 <= floor2 * edge2 {
         [0.; 3]
     } else {
         let length = cross2.sqrt();
@@ -190,9 +203,12 @@ impl Incidence<'_> {
                 if along || against {
                     let cosine = dot(self.normals[a as usize / 3], self.normals[b as usize / 3]);
                     // A triangle lies on the other side iff the edge-oriented
-                    // normals oppose. Reject co-oriented overlaps in strict mode.
+                    // normals oppose. Both modes reject reverse-winding
+                    // overlays. Strict additionally rejects same-winding
+                    // overlays. Reversing a valid neighbour is always safe.
                     if cosine.abs() <= 0.99999
-                        || (self.strict && ((along && cosine >= 0.) || (against && cosine <= 0.)))
+                        || (against && cosine <= 0.)
+                        || (self.strict && along && cosine >= 0.)
                     {
                         return Some(false);
                     }

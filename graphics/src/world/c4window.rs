@@ -1,6 +1,8 @@
 //! Reuse earlier identical KOVIK005 records while streaming one draw page.
 //! This is local to the decoder. No table travels with the page or to disk.
 use super::{Mesh, Vertex};
+#[path = "c4plane.rs"]
+mod c4plane;
 const MARK: u32 = 1 << 31;
 const CAP: usize = 256;
 const GAP: u32 = 64;
@@ -21,11 +23,12 @@ pub(super) fn mode() -> u8 {
         Some("decode_corner") => 2,
         Some("decode_local") => 3,
         Some("decode_tile") => 4,
+        Some("decode_plane") => 5,
         _ => 0,
     }
 }
 
-pub(super) struct Window {
+pub(crate) struct Window {
     source: u32,
     tile: (i32, i32),
     floor: u32,
@@ -33,9 +36,10 @@ pub(super) struct Window {
     resume: u32,
     fallback: bool,
     slots: [Slot; CAP],
+    history: c4plane::History,
 }
 impl Window {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             source: 0,
             tile: (0, 0),
@@ -44,6 +48,7 @@ impl Window {
             resume: 0,
             fallback: false,
             slots: [EMPTY; CAP],
+            history: c4plane::History::new(),
         }
     }
     #[inline(always)]
@@ -89,6 +94,25 @@ impl Window {
             self.restore(m, n);
         }
         let first = m.vertices.len() - n;
+        let (ids, out) = self.resolve::<LEVEL>(&mut m.vertices, first, n);
+        m.vertices.truncate(out);
+        let [a, b, c, d] = ids;
+        m.indices.extend([a, b, c]);
+        // During decoding only, tag the final corner so an incomplete page
+        // can still be expanded if a later material forces a fallback.
+        if n == 4 {
+            m.indices
+                .extend([a, c, if self.fallback { d } else { d | MARK }]);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn resolve<const LEVEL: u8>(
+        &mut self,
+        v: &mut [Vertex],
+        first: usize,
+        n: usize,
+    ) -> ([u32; 4], usize) {
         let mut ids = [u32::MAX; 4];
         let read = self.source;
         self.source += n as u32;
@@ -101,19 +125,33 @@ impl Window {
                 // normalization. The complete raw-vertex check below also
                 // enforces the same detail tag. Re-entering a tile starts
                 // a new run rather than reviving any previous run.
-                let p = m.vertices[first].p;
+                let p = v[first].p;
                 let tile = ((p[0] / 448.).floor() as i32, (p[2] / 448.).floor() as i32);
                 if self.tile != tile {
                     self.tile = tile;
                     self.floor = read;
                 }
             }
-            let v: &mut [Row] = bytemuck::cast_slice_mut::<Vertex, Row>(&mut m.vertices);
+            let v: &mut [Row] = bytemuck::cast_slice_mut::<Vertex, Row>(v);
+            let pos = if LEVEL == 5 {
+                c4plane::points(&v[first..first + n])
+            } else {
+                [[0.; 3]; 4]
+            };
             let mut out = first;
             let mut borrowed = 0u8;
             for j in 0..n {
                 let row = v[first + j];
-                let key = row[0] ^ row[1].rotate_left(11) ^ row[2].rotate_left(21);
+                let x = &row;
+                let k = x[0]
+                    ^ x[1].rotate_left(11)
+                    ^ x[2].rotate_left(21)
+                    ^ x[9].rotate_left(13)
+                    ^ x[6].rotate_left(3)
+                    ^ x[7].rotate_left(9)
+                    ^ x[8].rotate_left(25);
+                let k = k ^ (k >> 16);
+                let key = k;
                 let slot = (key.wrapping_mul(0x9e3779b1) >> (32 - CAP.trailing_zeros())) as usize;
                 let e = &mut self.slots[slot];
                 let now = read + j as u32;
@@ -128,9 +166,13 @@ impl Window {
                             && e.dest as usize >= first.saturating_sub(GAP as usize)))
                     && v[e.dest as usize] == row
                     && !ids.contains(&e.dest)
+                    && (LEVEL != 5 || self.history.allows(e.last, e.dest, v, &ids, pos, n, j))
                 {
                     ids[j] = e.dest;
                     borrowed |= 1 << j;
+                    if LEVEL == 5 {
+                        e.dest = u32::MAX;
+                    }
                 } else {
                     if out != first + j {
                         v[out] = row;
@@ -139,7 +181,7 @@ impl Window {
                     ids[j] = e.dest;
                     out += 1;
                 }
-                e.last = now;
+                e.last = if LEVEL == 5 { read } else { now };
             }
             if LEVEL == 1 {
                 self.misses = if borrowed != 0 {
@@ -152,18 +194,13 @@ impl Window {
                     self.misses = 0;
                 }
             }
-            m.vertices.truncate(out);
+            if LEVEL == 5 {
+                self.history.note(read, ids);
+            }
+            return (ids, out);
         }
-        let [a, b, c, d] = ids;
-        m.indices.extend([a, b, c]);
-        // During decoding only, tag the final corner so an incomplete page
-        // can still be expanded if a later material forces a fallback.
-        if n == 4 {
-            m.indices
-                .extend([a, c, if self.fallback { d } else { d | MARK }]);
-        }
+        (ids, first + n)
     }
-
     pub(super) fn finish(&mut self, m: &mut Mesh) {
         if !self.fallback {
             for i in &mut m.indices {

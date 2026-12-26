@@ -8,13 +8,16 @@ mod city_bounds;
 mod cache261;
 mod city261;
 mod crowns;
+mod c6_page;
 mod flight_rays;
 #[cfg(all(target_os = "macos", feature = "dev", not(any(feature = "apple-native", feature = "survey143"))))]
 mod c4261;
 mod mixsets;
+mod c6_key;
 mod c5_local_index;
 mod c4span;
 mod c4io;
+mod c1pack;
 mod pages;
 mod stream;
 mod surf;
@@ -449,8 +452,12 @@ fn mist_crop(clip: Mat4, dim: [u32; 2], wing_only: bool) -> Option<[u32; 4]> {
     Some([start.x, start.y, end.x - start.x, end.y - start.y])
 }
 
+include!("gpu/cache261_geometry.rs");
+c2_geometry! {
 struct Geometry {
     facade: bool,
+    /// Drawn with c6_key::VS, else with facade_vs.
+    c6_key: bool,
     pure35: Box<[bool]>,
     above_water: MirrorFlags,
     stems: crowns::Stems,
@@ -466,6 +473,7 @@ struct Geometry {
     tiles: Vec<Tile>,
     scenery: Vec<Tile>,
 }
+}
 impl Geometry {
     fn upload(d: &w::Device, m: Mesh) -> Self {
         Self::page(d, m, false)
@@ -476,13 +484,6 @@ impl Geometry {
         Self::page(d, m, facade)
     }
     fn page(d: &w::Device, m: Mesh, facade: bool) -> Self {
-        Self::page_with_buffers(d, m, facade, None)
-    }
-    fn page_with_buffers(
-        d: &w::Device, m: Mesh, facade: bool,
-        cached: Option<(w::Buffer, w::Buffer, w::IndexFormat)>,
-    ) -> Self {
-        let mut c2_index = None;
         let above_water = MirrorFlags::new(&m, facade);
         let pure35 = if !facade && !m.scenery.is_empty() {
             mixsets::classify_scenery(&m)
@@ -492,19 +493,17 @@ impl Geometry {
         let mut c1_draw = None;
         #[cfg(all(target_os = "macos", feature = "dev", not(any(feature = "apple-native", feature = "survey143"))))]
         let m = if facade { c4261::page(m) } else { m };
+        let m = if facade { c6_page::page(m) } else { m };
+        let (m, c6_key) = if facade { c6_key::page(m) } else { (m, false) };
         let c4_io = c4io::prepare(&m, facade);
+        let c4_io = c4_io.or_else(|| c1pack::prepare(&m, facade));
         let v = if facade {
             if let Some(source) = c4_io.as_ref().and_then(c4io::Plan::source) {
                 packed_buffer(d, "Facade (C4)", w::BufferUsages::VERTEX, source, |&id|
                     FacadeVertex::encode(&m.vertices[id as usize]))
             } else {
-            if let Some((v, i, format)) = cached {
-                c2_index = Some((i, format));
-                v
-            } else {
             city261::facade(d, &m, &mut c1_draw).unwrap_or_else(||
                 packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode))
-            }
             }
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
             city261::survey(d, &m, &mut c1_draw).unwrap_or_else(||
@@ -520,12 +519,14 @@ impl Geometry {
             c5_upload
         };
         let small = world::stream::small_indices(&m);
+        let small = small || city261::narrow(facade, c1_draw.as_deref());
+        let c1_draw = if facade { c6_page::after(&m, c1_draw.as_deref()).or(c1_draw) } else { c1_draw };
         drop(m.vertices);
         let c1_ix = c1_draw.as_deref().unwrap_or(&m.indices);
         let (i, index_format) = if let Some(plan) = c4_io.as_ref() {
             (plan.indices(d, &m.indices), w::IndexFormat::Uint16)
         } else {
-        let (i, index_format) = if let Some(pair) = c2_index { pair } else if small {
+        let (i, index_format) = if small {
             (
                 packed_buffer(d, "local indices", w::BufferUsages::INDEX, c1_ix, |&i| i as u16),
                 w::IndexFormat::Uint16,
@@ -547,6 +548,7 @@ impl Geometry {
             partitions,
             above_water,
             facade,
+            c6_key,
             pure35,
             stems,
             len: m.indices.len() as u32,
@@ -557,6 +559,10 @@ impl Geometry {
             tiles: m.tiles,
             scenery: m.scenery,
         }
+    }
+    /// Entry of Renderer::city.
+    fn pipes(&self) -> usize {
+        self.facade as usize + self.c6_key as usize
     }
     fn bind(&self, p: &mut w::RenderPass) {
         p.set_vertex_buffer(0, self.v.slice(..));
@@ -731,7 +737,7 @@ pub struct Renderer {
     sky_pipe: w::RenderPipeline,
     air_pipe: w::RenderPipeline,
     land_pipe: w::RenderPipeline,
-    city: [CityPipelines; 2],
+    city: Vec<CityPipelines>,
     city_pure35: Option<MixedPure35Pipelines>,
     ridge_pipe: w::RenderPipeline,
     mirror_ridge: MirrorPipelines,
@@ -1036,7 +1042,9 @@ impl Renderer {
         let mut places = Vec::new();
         #[cfg(not(feature = "survey143"))]
         if districts.is_some() && !cache261::load(d, &mut city, &mut places) {
-            world::kovik::districts(&mut city, |page| places.push(Geometry::district(d, page)));
+            world::kovik::districts(&mut city, |page| {
+                places.push(Geometry::district(d, page));
+            });
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
@@ -1058,6 +1066,12 @@ impl Renderer {
             d.create_shader_module(w::ShaderModuleDescriptor {
                 label: Some("City pages"),
                 source: w::ShaderSource::Wgsl(pages::source(&scene).into()),
+            })
+        });
+        let key_pages = places.iter().any(|p| p.c6_key).then(|| {
+            d.create_shader_module(w::ShaderModuleDescriptor {
+                label: Some("City pages, first corner"),
+                source: w::ShaderSource::Wgsl(c6_key::source(&scene, night_only).into()),
             })
         });
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
@@ -1317,13 +1331,14 @@ impl Renderer {
                         &general
                     }),
                     vertex: w::VertexState {
-                        module: &shader,
+                        module: key_pages.as_ref().filter(|_| vs == c6_key::VS).unwrap_or(&shader),
                         entry_point: Some(vs),
                         buffers,
                         compilation_options: Default::default(),
                     },
                     fragment: (!fs.is_empty()).then_some(w::FragmentState {
                         module: match &city_pages {
+                            _ if c6_key::ENTRIES.contains(&fs) => key_pages.as_ref().unwrap(),
                             Some(module) if pages::ENTRIES.contains(&fs) => module,
                             _ => &shader,
                         },
@@ -1370,7 +1385,9 @@ impl Renderer {
             }
         };
         let city_pipes = |vs: &str, depth_vs: &str, layout: &[w::VertexBufferLayout]| {
-            let [plain, clipped] = if vs == "facade_vs" && !night_only {
+            let [plain, clipped] = if vs == c6_key::VS {
+                c6_key::ENTRIES
+            } else if vs == "facade_vs" && !night_only {
                 pages::ENTRIES
             } else {
                 ["land_fs", "mirror_land_fs"]
@@ -1393,6 +1410,7 @@ impl Renderer {
                 let land = scope.spawn(|| pipe("land_vs", "land_fs", &packed, false));
                 let town = scope.spawn(|| city_pipes("settlement_vs", "district_vs", &survey));
                 let facades = scope.spawn(|| city_pipes("facade_vs", "facade_depth_vs", &facade));
+                let keyed = scope.spawn(|| key_pages.is_some().then(|| city_pipes(c6_key::VS, "facade_depth_vs", &facade)));
                 let mixed_pure35 = scope.spawn(|| {
                     has_mixed_pure35.then(|| {
                         let [plain, clipped] = pages::ENTRIES;
@@ -1419,7 +1437,7 @@ impl Renderer {
                     clouds,
                     reflected,
                     land.join().unwrap(),
-                    [town.join().unwrap(), facades.join().unwrap()],
+                    [town.join().unwrap(), facades.join().unwrap()].into_iter().chain(keyed.join().unwrap()).collect::<Vec<_>>(),
                     mixed_pure35.join().unwrap(),
                     deck,
                     sea,
@@ -2032,7 +2050,7 @@ impl Renderer {
             if is_scene {
                 let light_planes = planes(district);
                 for page in &self.places {
-                    p.set_pipeline(&self.city[page.facade as usize].depth);
+                    p.set_pipeline(&self.city[page.pipes()].depth);
                     page.bind(&mut p);
                     runs(
                         &page.scenery,
@@ -2090,7 +2108,7 @@ impl Renderer {
                 } else {
                     None
                 };
-                self.city[page.facade as usize].mirror.draw_with(
+                self.city[page.pipes()].mirror.draw_with(
                     pure,
                     &mut r,
                     &page.partitions,
@@ -2168,7 +2186,7 @@ impl Renderer {
         // distant glazing and trim on the first settled frame (also for picking).
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
         for page in &self.places {
-            p.set_pipeline(&self.city[page.facade as usize].main);
+            p.set_pipeline(&self.city[page.pipes()].main);
             page.bind(&mut p);
             if let Some(pure) = if !page.facade {
                 self.city_pure35.as_ref()

@@ -17,11 +17,28 @@ use std::{
     path::Path,
 };
 
-const MAGIC: &[u8; 8] = b"C2FUL\0\0\x02";
+const MAGIC: &[u8; 8] = b"C2FUL\0\0\x03";
 const BLOCK: usize = 256 * 1024;
 const MAX_META: usize = 131072;
 const _: () = assert!(size_of::<FacadeVertex>() == 24 && cfg!(target_endian = "little"));
 
+include!("cache261_contract.rs");
+// Verify the exact installed file before applying the preflight proof.
+// A later source edit always takes its own content key.
+fn decoder_version(src: &[u8]) -> Digest {
+    let actual = super::digest(src);
+    if actual == C2_INSTALLED {
+        C2_LEVEL_ZERO
+    } else {
+        actual
+    }
+}
+fn production_source(src: &str) -> &[u8] {
+    // The optional test-only verifier below never feeds a cache payload.
+    src.split_once("\n// C2_OFFLINE_VERIFIER\n")
+        .map_or(src, |(body, _)| body)
+        .as_bytes()
+}
 struct Source<'a> {
     bytes: &'a [u8],
     key: Digest,
@@ -47,8 +64,8 @@ impl<'a> Source<'a> {
         let key = stamp(&[
             MAGIC,
             revision(),
-            include_bytes!("cache261_full.rs"),
-            include_bytes!("../world/kovik.rs"),
+            production_source(include_str!("cache261_full.rs")),
+            &decoder_version(include_bytes!("../world/kovik.rs")),
             include_bytes!("../world.rs"),
             mode.as_bytes(),
             &id.to_le_bytes(),
@@ -205,21 +222,13 @@ struct Page<B> {
     dry: Box<[bool]>,
 }
 impl Page<w::Buffer> {
-    fn geometry(self, d: &w::Device) -> Geometry {
-        // Only district facades may enter this path. The loaded streams
-        // move into the regular constructor without any CPU-sized stand-in.
+    fn geometry(self) -> Geometry {
         let format = if self.small {
             w::IndexFormat::Uint16
         } else {
             w::IndexFormat::Uint32
         };
-        let mut page =
-            Geometry::page_with_buffers(d, Mesh::default(), true, Some((self.v, self.i, format)));
-        page.len = self.len;
-        page.casters = 0..self.len;
-        page.scenery = self.scenery;
-        page.above_water.scenery = self.dry;
-        page
+        Geometry::page_with_buffers(self.v, self.i, format, self.len, self.scenery, self.dry)
     }
 }
 struct Layer<B> {
@@ -440,7 +449,7 @@ fn prepare<U: Upload>(d: &U, src: &Source, file: &mut File) -> io::Result<Layer<
 }
 
 fn layer<U: Upload>(device: &U, dir: &Path, src: &Source) -> Option<Layer<U::Buffer>> {
-    let name = format!("c2-full-v2-{}-{}.layer", src.mode, hex(src.key));
+    let name = format!("c2-full-v3-{}-{}.layer", src.mode, hex(src.key));
     let path = dir.join(name);
     if let Ok(layer) = read(device, src, &path) {
         trace("full", src.mode, "hit", &path);
@@ -464,6 +473,14 @@ fn layer<U: Upload>(device: &U, dir: &Path, src: &Source) -> Option<Layer<U::Buf
     staged
 }
 
+fn embedded(studio: bool, has_pages: bool, present: impl FnMut(&str) -> bool) -> bool {
+    !studio
+        && !has_pages
+        && !["ATLAS_REFERENCE", "ATLAS_DISTRICTS", "ATLAS_CLAY"]
+            .into_iter()
+            .any(present)
+}
+
 pub(in crate::gpu) fn load(d: &w::Device, city: &mut Mesh, out: &mut Vec<Geometry>) -> bool {
     if std::env::var("SKY261_C2").as_deref() != Ok("full") {
         return false;
@@ -471,24 +488,20 @@ pub(in crate::gpu) fn load(d: &w::Device, city: &mut Mesh, out: &mut Vec<Geometr
     let Ok(mode) = std::env::var("SKY261_C") else {
         return false;
     };
+    if !embedded(sky_world::plan::studio_attached(), !out.is_empty(), |k| {
+        std::env::var_os(k).is_some()
+    }) {
+        return false;
+    }
     let Some(dir) = directory("full", &mode) else {
         return false;
     };
-    // These candidates require the original per-page CPU mesh. An atlas
-    // override or an already populated set also takes the original path.
-    if !out.is_empty()
-        || ["ATLAS_REFERENCE", "ATLAS_DISTRICTS", "ATLAS_CLAY"]
-            .iter()
-            .any(|name| std::env::var_os(name).is_some())
-    {
-        return false;
-    }
     for (id, (bytes, lights)) in kovik::c2_layers().into_iter().enumerate() {
         let stage = Source::new(bytes, id as u32, &mode)
             .ok()
             .and_then(|src| layer(d, &dir, &src));
         if let Some(layer) = stage {
-            out.extend(layer.pages.into_iter().map(|p| p.geometry(d)));
+            out.extend(layer.pages.into_iter().map(Page::geometry));
             kovik::c2_restore(city, layer.tail);
         } else {
             kovik::c2_original(city, bytes, &mut |m| out.push(Geometry::district(d, m)));
@@ -502,6 +515,7 @@ pub(in crate::gpu) fn load(d: &w::Device, city: &mut Mesh, out: &mut Vec<Geometr
     true
 }
 
+// C2_OFFLINE_VERIFIER
 // Explicit CPU-only preparation in the same Dev test executable that will
 // read the files. No adapter, GPU queue or renderer is requested.
 #[cfg(all(test, target_os = "macos"))]
@@ -517,6 +531,10 @@ fn c2_prepare() {
             .iter()
             .all(|k| std::env::var_os(k).is_none()),
         "C2 prepares only the embedded district layers"
+    );
+    assert!(
+        !sky_world::plan::studio_attached(),
+        "C2 cannot prepare Studio overlays"
     );
     let mode = std::env::var("SKY261_C").expect("SKY261_C=d04|near|plane|plane_strict");
     let dir = directory("full", &mode).expect("SKY261_C2=full and existing absolute SKY261_C2_DIR");
@@ -541,7 +559,7 @@ fn c2_prepare() {
     let mut seen = 0;
     for (id, (bytes, _)) in kovik::c2_layers().into_iter().enumerate() {
         let src = Source::new(bytes, id as u32, &mode).expect("valid KOVIK005");
-        let path = dir.join(format!("c2-full-v2-{}-{}.layer", src.mode, hex(src.key)));
+        let path = dir.join(format!("c2-full-v3-{}-{}.layer", src.mode, hex(src.key)));
         let mut generated = None;
         publish(&path, |file| {
             generated = Some(prepare(&Cpu, &src, file)?);

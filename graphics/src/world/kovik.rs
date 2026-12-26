@@ -111,10 +111,12 @@ fn flush(batch: &mut Mesh, emit: &mut dyn FnMut(Mesh)) {
 pub(crate) mod c4options;
 #[cfg(all(target_os = "macos", feature = "dev", not(feature = "apple-native")))]
 #[path = "c4window.rs"]
-mod c4window;
+pub(crate) mod c4window;
 #[cfg(all(target_os = "macos", feature = "dev", not(feature = "apple-native")))]
 #[path = "c1full.rs"]
 mod c1full;
+#[cfg(all(target_os = "macos", feature = "dev", not(feature = "apple-native")))]
+pub(crate) fn c4_late() -> bool { false && c4options::base_only() }
 
 fn append_city(
     scene: &mut Mesh,
@@ -128,11 +130,13 @@ fn append_city(
             return decode_city_c4::<8>(scene, instance, bytes, emit);
         }
         let mode = c4window::mode();
+        let mode = if mode != 0 && c4_late() { 0 } else { mode };
         match mode {
             1 => return decode_city_c4::<1>(scene, instance, bytes, emit),
             2 => return decode_city_c4::<2>(scene, instance, bytes, emit),
             3 => return decode_city_c4::<3>(scene, instance, bytes, emit),
             4 => return decode_city_c4::<4>(scene, instance, bytes, emit),
+            5 => return decode_city_c4::<5>(scene, instance, bytes, emit),
             _ => (),
         }
     }

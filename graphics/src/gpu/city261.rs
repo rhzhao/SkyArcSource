@@ -5,6 +5,53 @@ use super::{array, w, FacadeVertex, Mesh, SurveyVertex};
 #[path = "city261_core.rs"]
 mod remap261;
 
+// Keep in sync between the upload and decoder modules. The installer
+// verifies both definitions before wiring the optional decoder.
+fn external_ids() -> bool {
+    let active =
+        |name| std::env::var(name).is_ok_and(|v| !matches!(v.as_str(), "" | "0" | "off" | "base"));
+    let b = std::env::var("SKY261_B").is_ok_and(|value| {
+        let n = match value.as_bytes().first() {
+            Some(b'g' | b'c') => &value[1..],
+            Some(b'1') if value == "1" => &value,
+            _ => return false,
+        };
+        n.parse::<f32>()
+            .is_ok_and(|t| t == 0. || (0.001..=10_000.).contains(&t))
+    });
+    (b && std::env::var("SKY261_B_BASE").as_deref() != Ok("only"))
+        || [
+            "SKY261_C6_PAGE",
+            "SKY261_C6_KEY",
+            "SKY261_C6",
+            "SKY261_C5",
+            "SKY261_A1",
+            "SKY261_A2",
+            "SKY261_A5",
+            "SKY261_A6",
+            "SKY261_A6R2",
+            "SKY261_D2",
+            "SKY261_D2_PACK",
+        ]
+        .into_iter()
+        .any(active)
+        || (active("SKY261_A") && std::env::var("SKY261_A").as_deref() != Ok("full"))
+}
+
+fn dense_mode() -> Option<String> {
+    option("SKY261_C")
+        .filter(|value| matches!(value.as_str(), "compact" | "compact_strict") && !external_ids())
+}
+
+// The original source may need wide indices even when the new dense
+// stream no longer does. 0xffff must never be emitted as a Metal index.
+pub(super) fn narrow(facade: bool, draw: Option<&[u32]>) -> bool {
+    facade
+        && draw.is_some_and(|ix| {
+            !ix.is_empty() && dense_mode().is_some() && ix.iter().all(|&id| id < u16::MAX as u32)
+        })
+}
+
 fn option(name: &str) -> Option<String> {
     if !cfg!(all(target_os = "macos", not(feature = "survey143"))) {
         return None;
@@ -58,18 +105,8 @@ pub(super) fn facade(d: &w::Device, m: &Mesh, out: &mut Option<Vec<u32>>) -> Opt
     #[cfg(all(test, target_os = "macos"))]
     let start = std::time::Instant::now();
     let dense = matches!(mode.as_str(), "compact" | "compact_strict");
-    let other =
-        |k| std::env::var(k).is_ok_and(|v| !matches!(v.as_str(), "" | "0" | "off" | "base"));
-    // An auxiliary draw may still use source vertex IDs. On those pages
-    // preserve the full vertex array and use the corresponding R1 index rule.
-    let source_lod = other("SKY261_B") && std::env::var("SKY261_B_BASE").as_deref() != Ok("only");
-    let external_ids = dense
-        && (source_lod
-            || other("SKY261_C6_PAGE")
-            || other("SKY261_C6_KEY")
-            || other("SKY261_C5")
-            || other("SKY261_A5")
-            || (other("SKY261_A") && m.scenery.iter().any(|t| t.reach.is_finite())));
+    // Preserve the complete source array for other draws with their own indices.
+    let external_ids = dense && external_ids();
     let mode = match mode.as_str() {
         "compact" if external_ids => "d04",
         "compact_strict" if external_ids => "plane_strict",
@@ -167,4 +204,25 @@ pub(super) fn survey(d: &w::Device, m: &Mesh, out: &mut Option<Vec<u32>>) -> Opt
     trace(&mode, "survey", m, result.as_deref(), start);
     *out = Some(result?);
     Some(array(d, "World survey", &packed, w::BufferUsages::VERTEX))
+}
+
+// C1_IO's optional bridge reuses the same packed equivalence classes but
+// postpones dense renumbering to C4's per-segment table. The returned IDs
+// still address the source and must only be used to encode draw vertices.
+#[allow(dead_code)]
+pub(super) fn pack_source(m: &Mesh) -> Option<Vec<u32>> {
+    let mode = dense_mode()?;
+    let rule = if mode == "compact_strict" {
+        "plane_strict"
+    } else {
+        "d04"
+    };
+    let mut packed = Vec::new();
+    packed.try_reserve_exact(m.vertices.len()).ok()?;
+    packed.extend(
+        m.vertices
+            .iter()
+            .map(|v| bytemuck::cast::<FacadeVertex, [u32; 6]>(FacadeVertex::encode(v))),
+    );
+    local_indices(&packed, &m.indices, rule).filter(|ix| validate(&packed, &m.indices, ix))
 }

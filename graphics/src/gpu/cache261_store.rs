@@ -10,7 +10,7 @@ use std::{
     },
 };
 
-const INDEX: &[u8; 8] = b"C2IND\0\0\x02";
+const INDEX: &[u8; 8] = b"C2IND\0\0\x03";
 const HEADER: usize = 8 + 32 + 8 + 32;
 // KOVIK005 flushes before the next primitive at one million vertices. Accept
 // at most three extra vertices and two triangles per four source vertices.
@@ -21,34 +21,74 @@ const MAX_T: usize = 65_536;
 fn supported(mode: &str) -> bool {
     matches!(mode, "d04" | "near" | "plane" | "plane_strict")
 }
-fn conflict(request: &str, mut active: impl FnMut(&str) -> bool) -> Option<&'static str> {
-    // Other layout or ordering experiments have their own ID domains.
-    // Do not silently replace what they are measuring.
+fn conflict(request: &str, mut read: impl FnMut(&str) -> Option<String>) -> Option<&'static str> {
+    let active = |s: Option<String>| s.filter(|v| !matches!(v.as_str(), "" | "0" | "base" | "off"));
+    // C4/r3 accepts precisely these eight modes. A typo is not a layout.
+    if matches!(
+        read("SKY261_C4").as_deref(),
+        Some(
+            "auto"
+                | "local"
+                | "corner"
+                | "decode"
+                | "decode_corner"
+                | "decode_local"
+                | "decode_tile"
+                | "decode_plane"
+        )
+    ) {
+        return Some("SKY261_C4");
+    }
     for key in [
-        "SKY261_C4",
+        "SKY261_C1_IO",
         "SKY261_C4_IO",
         "SKY261_C5",
         "SKY261_C6",
-        "SKY261_C6_PAGE",
         "SKY261_C6_KEY",
         "SKY261_C6_B6",
     ] {
-        if active(key) {
+        if active(read(key)).is_some() {
             return Some(key);
         }
     }
+    if let Some(page) = active(read("SKY261_C6_PAGE")) {
+        // These two run on the returned C1 stream and current tile ranges.
+        // Neither output nor any result of the reordering is cached.
+        if request != "index" || !matches!(page.as_str(), "order" | "keep") {
+            return Some("SKY261_C6_PAGE");
+        }
+    }
     if request == "full" {
+        if active(read("SKY261_B")).is_some() && read("SKY261_B_BASE").as_deref() != Some("only") {
+            return Some("SKY261_B");
+        }
         for key in [
             "SKY261_A",
+            "SKY261_A1",
             "SKY261_A2",
+            "SKY261_A3",
+            "SKY261_A3T",
+            "SKY261_A4",
             "SKY261_A5",
             "SKY261_A6",
+            "SKY261_A6R2",
+            "SKY261_A6R3",
             "SKY261_HOUSE",
-            "SKY261_B",
+            "SKY261_B5",
             "SKY261_B6",
+            "SKY261_D",
+            "SKY261_D1",
+            "SKY261_D2",
+            "SKY261_D3",
+            "SKY261_E",
+            "SKY261_E1",
             "SKY261_E2",
+            "SKY261_E3",
+            "SKY261_F",
+            "SKY261_F1",
+            "SKY261_F2",
         ] {
-            if active(key) {
+            if active(read(key)).is_some() {
                 return Some(key);
             }
         }
@@ -76,7 +116,7 @@ pub(super) fn directory(request: &str, mode: &str) -> Option<PathBuf> {
         return None;
     }
     if let Some(_key) = conflict(request, |k| {
-        std::env::var_os(k).is_some_and(|v| !matches!(v.to_str(), Some("" | "0" | "off" | "base")))
+        std::env::var_os(k).map(|v| v.to_string_lossy().into_owned())
     }) {
         #[cfg(all(test, target_os = "macos"))]
         if std::env::var("SKY261_C2_TRACE").as_deref() == Ok("1") {
@@ -158,26 +198,15 @@ pub(super) fn input(m: &Mesh, packed: &[[u32; 6]], mode: &str) -> Option<Digest>
     {
         return None;
     }
-    let mut meta = Vec::new();
-    meta.try_reserve_exact(4 + 9 * m.scenery.len()).ok()?;
-    meta.extend([m.cut, m.glass_start, m.casters.start, m.casters.end]);
-    for t in &m.scenery {
-        meta.extend(t.center.to_array().map(f32::to_bits));
-        meta.extend([
-            t.radius.to_bits(),
-            t.reach.to_bits(),
-            t.far.start,
-            t.far.end,
-        ]);
-        meta.extend([t.id as u32, ((t.id as u64) >> 32) as u32]);
-    }
+    // C1 local_indices receives only packed, indices and mode.
+    // Keep live source eligibility and per-corner safety checks, but a
+    // different camera reach, culling sphere or split cannot change C1.
     Some(stamp(&[
         INDEX,
         revision(),
         mode.as_bytes(),
         bytemuck::cast_slice(packed),
         bytemuck::cast_slice(&m.indices),
-        bytemuck::cast_slice(&meta),
     ]))
 }
 
@@ -275,7 +304,7 @@ pub(super) fn indices_checked(
     key: Digest,
     local: impl FnOnce() -> Option<Vec<u32>>,
 ) -> Option<Vec<u32>> {
-    let path = dir.join(format!("c2-index-v2-{mode}-{}.idx", hex(key)));
+    let path = dir.join(format!("c2-index-v3-{mode}-{}.idx", hex(key)));
     if let Ok(ix) = read_indices(&path, key, m, packed) {
         trace("index", mode, "hit", &path);
         return Some(ix);

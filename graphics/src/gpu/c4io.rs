@@ -14,6 +14,7 @@ pub(super) enum Plan {
 ))]
 fn mode() -> Option<&'static str> {
     let value = std::env::var("SKY261_C4_IO").ok()?;
+    // The shared selector has already yielded to C6_PAGE, C6_KEY or C6.
     crate::world::kovik::c4options::mode()?;
     // Selective A1 runs bind a second subset buffer and use base_vertex=0.
     if !matches!(
@@ -21,10 +22,12 @@ fn mode() -> Option<&'static str> {
         "" | "0" | "off" | "base" | "full"
     ) || [
         "SKY261_C5",
-        "SKY261_C6",
-        "SKY261_C6_KEY",
-        "SKY261_C6_PAGE",
         "SKY261_A5",
+        "SKY261_A6",
+        "SKY261_A6R2",
+        "SKY261_D2",
+        "SKY261_D2_PACK",
+        "SKY261_C1_IO",
     ]
     .iter()
     .any(|k| std::env::var(k).is_ok_and(|v| !matches!(v.as_str(), "" | "0" | "off" | "base")))

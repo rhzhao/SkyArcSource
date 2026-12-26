@@ -1,4 +1,4 @@
-//! C2 v2. Store immutable geometry data only. Inactive tests and any
+//! C2 v3. Store immutable geometry data only. Inactive tests and any
 //! invalid source or cache state fall back to the ordinary C1 route.
 use super::Mesh;
 

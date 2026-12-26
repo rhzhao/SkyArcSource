@@ -9,11 +9,54 @@ const ID: u32 = (1 << 20) - 1;
 const MAX: usize = 1_000_003;
 type Row = [u32; 11];
 
+// Keep in sync between the upload and decoder modules. The installer
+// verifies both definitions before wiring the optional decoder.
+fn external_ids() -> bool {
+    let active =
+        |name| std::env::var(name).is_ok_and(|v| !matches!(v.as_str(), "" | "0" | "off" | "base"));
+    let b = std::env::var("SKY261_B").is_ok_and(|value| {
+        let n = match value.as_bytes().first() {
+            Some(b'g' | b'c') => &value[1..],
+            Some(b'1') if value == "1" => &value,
+            _ => return false,
+        };
+        n.parse::<f32>()
+            .is_ok_and(|t| t == 0. || (0.001..=10_000.).contains(&t))
+    });
+    (b && std::env::var("SKY261_B_BASE").as_deref() != Ok("only"))
+        || [
+            "SKY261_C6_PAGE",
+            "SKY261_C6_KEY",
+            "SKY261_C6",
+            "SKY261_C5",
+            "SKY261_A1",
+            "SKY261_A2",
+            "SKY261_A5",
+            "SKY261_A6",
+            "SKY261_A6R2",
+            "SKY261_D2",
+            "SKY261_D2_PACK",
+        ]
+        .into_iter()
+        .any(active)
+        || (active("SKY261_A") && std::env::var("SKY261_A").as_deref() != Ok("full"))
+}
+
 pub(super) fn active() -> bool {
-    !cfg!(feature = "survey143")
-        && std::env::var("SKY261_C").as_deref() == Ok("decode")
-        && (std::env::var("SKY261_B_BASE").as_deref() == Ok("only")
-            || !std::env::var("SKY261_B").is_ok_and(|b| super::c4options::active_cluster(&b)))
+    let requested =
+        std::env::var("SKY261_C").as_deref() == Ok("decode") && !cfg!(feature = "survey143");
+    if !requested {
+        return false;
+    }
+    // B2/r4 checks the original 44-byte city Mesh even in base-only
+    // mode. The later upload compressor can still run after that check.
+    let allowed = !external_ids()
+        && !std::env::var("SKY261_B").is_ok_and(|b| super::c4options::active_cluster(&b));
+    #[cfg(all(test, target_os = "macos"))]
+    if !allowed && std::env::var("SKY261_C_TRACE").as_deref() == Ok("1") {
+        eprintln!("C1 mode=decode active=false reason=source-ids");
+    }
+    allowed
 }
 
 pub(super) struct Window {
@@ -110,7 +153,12 @@ impl Window {
             ids[j] = loop {
                 let e = self.slots[p];
                 if e == NONE {
-                    let id = (first + new) as u32;
+                    // ID itself is reserved: an all-one tag plus ID is NONE.
+                    let id = first.checked_add(new)?;
+                    if id >= ID as usize {
+                        return None;
+                    }
+                    let id = id as u32;
                     from[new] = first + j;
                     new += 1;
                     self.slots[p] = tag | id;

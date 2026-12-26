@@ -131,7 +131,8 @@ pub(crate) fn pack(ix: &[u32], vertices: usize, tile_ends: &[u32]) -> Option<Pac
             // Estimate the next tile's cost from this page. A bad estimate
             // changes only draw boundaries. The hard bound below always wins.
             let fill = source.len() - base;
-            let expected = (stop - pos) * vertices * 11 / (ix.len() * 10);
+            let expected =
+                (((stop - pos) as u64 * vertices as u64 * 11) / (ix.len() as u64 * 10)) as usize;
             align = fill >= LIMIT as usize / 2 && fill + expected > LIMIT as usize;
         }
         let mut end = (pos + 96).min(stop);
