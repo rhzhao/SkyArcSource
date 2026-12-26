@@ -543,7 +543,7 @@ fn a3t_gain_glass(p:vec3f,n:vec3f,tint:vec3f,light:f32,fp:f32,gain:f32)->vec3f{{
     );
     Some(common + &shader)
 }
-fn selected()->Option<Mode>{Some(Mode::Cross)}
+fn selected()->Option<Mode>{Some(Mode::Depth)}
 fn logging()->bool{false}
 fn require_b()->bool{false}
 pub(super) struct Plan {
