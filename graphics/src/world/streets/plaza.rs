@@ -344,12 +344,7 @@ pub(super) fn build(m: &mut Mesh, lots: &mut Lots) {
                     let cut = if side > 0. && row == rows - 1 { 4 } else { 0 };
                     for i in 0..=count - cut {
                         let u = (i as f32 - count as f32 * 0.5) * 2.78;
-                        b.part(
-                            m,
-                            [x + u, 0.012, z + s * 2.67],
-                            [0.17, 0.022, 5.11],
-                            BAY_LINE,
-                        );
+                        b.part(m, [x + u, 0.012, z + s * 2.67], [0.17, 0.022, 5.11], BAY_LINE);
                         if i == count - cut {
                             break;
                         }

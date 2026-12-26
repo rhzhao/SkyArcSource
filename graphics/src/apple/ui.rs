@@ -777,12 +777,7 @@ pub(super) fn route_ids(drone: bool) -> Vec<u8> {
     if drone {
         QUAD_ROUTES.iter().map(|r| r.0).collect()
     } else {
-        SCENE_ROUTES
-            .iter()
-            .chain(&AIRPORT_ROUTES)
-            .chain(&DEMO_ROUTES)
-            .copied()
-            .collect()
+        SCENE_ROUTES.iter().chain(&AIRPORT_ROUTES).chain(&DEMO_ROUTES).copied().collect()
     }
 }
 
@@ -794,12 +789,7 @@ fn route(drone: bool, id: u8) -> Option<(u8, &'static str, Glyph)> {
 /// 158 `stations` (地面观景机位) by preset. Ids are `Session::stations`.
 pub(super) fn stations(route: u8) -> &'static [(u8, &'static str)] {
     match route {
-        15 => &[
-            (8, "南湾全景"),
-            (11, "海岸丘陵"),
-            (12, "群岛"),
-            (20, "岩岸"),
-        ],
+        15 => &[(8, "南湾全景"), (11, "海岸丘陵"), (12, "群岛"), (20, "岩岸")],
         14 => &[
             (9, "中心城区全景"),
             (15, "滨河大道"),
@@ -934,37 +924,20 @@ fn menu(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
     y += bh + gap;
     let choices = R::new(x, y, bw, bh * 0.86);
     if cfg!(any()) {
-        c.segments(
-            choices,
-            &["Arc 07", "Arc 49", "无人机"],
-            if s.drone { 2 } else { usize::from(s.arc49) },
-            13.,
-            |i| Action::Aircraft(i as u8),
-        );
+        c.segments(choices, &["Arc 07", "Arc 49", "无人机"],
+            if s.drone { 2 } else { usize::from(s.arc49) }, 13.,
+            |i| Action::Aircraft(i as u8));
     } else {
-        c.segments(
-            choices,
-            &["Arc 07", "无人机"],
-            usize::from(s.drone),
-            13.,
-            |i| Action::Aircraft((i * 2) as u8),
-        );
+        c.segments(choices, &["Arc 07", "无人机"], usize::from(s.drone), 13.,
+            |i| Action::Aircraft((i * 2) as u8));
     }
     y += bh * 0.86 + 10.0 * k;
     let hw = (bw - gap) * 0.5;
-    c.button(
-        R::new(x, y, hw, bh * 0.8),
-        "地图",
-        14.,
-        Style::Plain,
-        Some(Action::Map),
-    );
+    c.button(R::new(x, y, hw, bh * 0.8), "地图", 14., Style::Plain, Some(Action::Map));
     c.button(
         R::new(x + hw + gap, y, hw, bh * 0.8),
         if s.cold { "冷启动" } else { "掠海起飞" },
-        13.,
-        Style::Plain,
-        Some(Action::Cold),
+        13., Style::Plain, Some(Action::Cold),
     );
 
     // Bottom-right: time of day + quality.
@@ -1284,81 +1257,62 @@ struct Layout {
     rest_y: f32,
     pad_left: f32,
     pad_right: f32,
-    vertical: Option<(f32, f32)>,
-    horizontal: Option<(f32, f32)>,
+    vertical: Option<(f32,f32)>,
+    horizontal: Option<(f32,f32)>,
     stick_start: f32,
 }
 
 fn layout(s: &Ui, w: f32, h: f32) -> Layout {
-    let (l, t, r, b) = insets(w, h);
+    let (l, t, r, b) = insets(w,h);
     let side: f32 = if w >= 850.0 { 26.0 } else { 18.0 };
-    let mut leading = l.max(side);
-    let mut trailing = r.max(side);
-    let mut top = t.max(9.);
-    let mut bottom = b.max(if h > 500. { 17. } else { 9. });
-    let (mut pad_left, mut pad_right) = (leading, trailing);
-    let (safe_top, safe_bottom) = s
-        .regions
-        .as_ref()
-        .map_or((0., 0.), |z| (z.top.max(0.), z.bottom.max(0.)));
-    let usable_h = (h - safe_top - safe_bottom).max(0.);
-    let third = safe_top + usable_h / 3.;
-    let mut vertical = None;
-    let mut horizontal = None;
-    if let Some(z) = s.regions.as_ref() {
+    let mut leading=l.max(side);
+    let mut trailing=r.max(side);
+    let mut top=t.max(9.);
+    let mut bottom=b.max(if h>500. {17.} else {9.});
+    let (mut pad_left,mut pad_right)=(leading,trailing);
+    let (safe_top,safe_bottom) = s.regions.as_ref().map_or((0.,0.), |z| (z.top.max(0.),z.bottom.max(0.)));
+    let usable_h = (h-safe_top-safe_bottom).max(0.);
+    let third = safe_top+usable_h/3.;
+    let mut vertical=None;
+    let mut horizontal=None;
+    if let Some(z)=s.regions.as_ref() {
         // The Duo cover can report an inset on the opposite side from its
         // reserved camera rectangle. Prefer the view-space obstruction once
         // available, but keep symmetric insets and cold-start hints intact.
-        let (mut left, mut right) = (z.left, z.right);
-        if (left > 0.) != (right > 0.) && z.divider.is_none() {
-            let inset = left.max(right);
-            let mut edge = [false; 2];
-            for &[x, y, dx, dy] in &z.occlusions {
-                if dx > 0. && dy > 0. && y + dy > 0. && y < h && (y <= 1. || y + dy >= h - 1.) {
-                    edge[0] |= x.abs() <= 1. && (x + dx - inset).abs() <= 1.;
-                    edge[1] |= (x + dx - w).abs() <= 1. && (w - x - inset).abs() <= 1.;
+        let (mut left,mut right)=(z.left,z.right);
+        if (left>0.) != (right>0.) && z.divider.is_none() {
+            let inset=left.max(right);
+            let mut edge=[false;2];
+            for &[x,y,dx,dy] in &z.occlusions {
+                if dx>0. && dy>0. && y+dy>0. && y<h && (y<=1. || y+dy>=h-1.) {
+                    edge[0] |= x.abs()<=1. && (x+dx-inset).abs()<=1.;
+                    edge[1] |= (x+dx-w).abs()<=1. && (w-x-inset).abs()<=1.;
                 }
             }
-            if edge == [true, false] {
-                (left, right) = (inset, 0.);
-            }
-            if edge == [false, true] {
-                (left, right) = (0., inset);
-            }
+            if edge==[true,false] { (left,right)=(inset,0.); }
+            if edge==[false,true] { (left,right)=(0.,inset); }
         }
-        leading = side.max(left + 6.);
-        trailing = side.max(right + 6.);
+        leading=side.max(left+6.);
+        trailing=side.max(right+6.);
         // The 158 overlay extended only horizontally through the safe area.
-        top = z.top.max(0.) + 9.;
-        bottom = safe_bottom + if usable_h > 500. { 17. } else { 9. };
-        if let Some([x, y, dx, dy]) = z.divider {
-            if dx > dy && y > 0. && y + dy < h {
-                horizontal = Some((y, y + dy));
-            }
-            if dx <= dy && x > 0. && x + dx < w {
-                vertical = Some((x, x + dx));
-            }
+        top=z.top.max(0.)+9.;
+        bottom=safe_bottom+if usable_h>500. {17.} else {9.};
+        if let Some([x,y,dx,dy])=z.divider {
+            if dx>dy && y>0. && y+dy<h { horizontal=Some((y,y+dy)); }
+            if dx<=dy && x>0. && x+dx<w { vertical=Some((x,x+dx)); }
         }
-        for &[x, y, dx, dy] in &z.occlusions {
-            if x + dx <= 0. || x >= w || y + dy <= 0. || y >= h {
-                continue;
-            }
-            if x < 0.2 * w {
-                leading = leading.max(x + dx + 6.);
-            } else if x + dx > 0.8 * w {
-                trailing = trailing.max(w - x + 6.);
-            } else if y < 48. {
-                top = top.max(y + dy + 6.);
-            }
+        for &[x,y,dx,dy] in &z.occlusions {
+            if x+dx<=0. || x>=w || y+dy<=0. || y>=h {continue;}
+            if x < 0.2*w {leading=leading.max(x+dx+6.);}
+            else if x+dx > 0.8*w {trailing=trailing.max(w-x+6.);}
+            else if y<48. {top=top.max(y+dy+6.);}
         }
-        pad_left = if right > 0. { side.max(left) } else { side };
-        pad_right = side.max(right + 6.);
+        pad_left=if right>0. {side.max(left)} else {side};
+        pad_right=side.max(right+6.);
     }
     let available = w - leading - trailing;
-    let half = vertical.map_or(available * 0.5, |(x, end)| {
-        (x - leading).min(w - trailing - end) - 6.
-    });
-    let top_of_pads = (top + 52.).max(horizontal.map_or(0., |(_, y)| y + 7.));
+    let half = vertical.map_or(available*0.5, |(x,end)| (x-leading).min(w-trailing-end)-6.);
+    let top_of_pads = (top+52.).max(horizontal.map_or(0.,|(_,y)| y+7.));
     let room = h - bottom - top_of_pads;
     let large = s.large;
     let desired = (if large { 178.0f32 } else { 148.0 })
@@ -1366,16 +1320,10 @@ fn layout(s: &Ui, w: f32, h: f32) -> Layout {
         .min((usable_h * if large { 0.39 } else { 0.329 }).max(100.0));
     let pads = (half - 2.0).min(desired).min(room).max(82.0);
     let floor = h - bottom;
-    let zone_top = (top + 56.)
-        .max(third)
-        .max(horizontal.map_or(0., |(_, end)| end + 7.));
+    let zone_top = (top + 56.).max(third).max(horizontal.map_or(0., |(_, end)| end + 7.));
     // The throttle column starts under the toolbar. Beside a vertical fold
     // the telemetry strip sits on the left, so start under that instead.
-    let column = if vertical.is_some() {
-        top_of_pads.max(top + 93.)
-    } else {
-        top_of_pads
-    };
+    let column = if vertical.is_some() { top_of_pads.max(top + 93.) } else { top_of_pads };
     // 30 % more ring and travel, unless the stick surface, the half of the
     // screen or a usable throttle above the yaw bar needs the space.
     let mut stick = (pads * STICK_SCALE)
@@ -1397,19 +1345,13 @@ fn layout(s: &Ui, w: f32, h: f32) -> Layout {
             .clamp(high, low);
         (y, (y - above - column).min(travel).max(40.), tight)
     };
-    if let Some(z) = s.regions.as_ref() {
+    if let Some(z)=s.regions.as_ref() {
         let (y, track, _) = rest(stick);
         let start = third.min(y - LEVER_RISE - LEVER_CHROME - track);
-        for &[x, y, dx, dy] in &z.occlusions {
-            if y + dy + 7. <= start || y >= h || x + dx <= 0. || x >= w {
-                continue;
-            }
-            if x < w * 0.21 {
-                pad_left = pad_left.max(x + dx + 6.);
-            }
-            if x + dx > w * 0.79 {
-                pad_right = pad_right.max(w - x + 6.);
-            }
+        for &[x,y,dx,dy] in &z.occlusions {
+            if y+dy+7.<=start || y>=h || x+dx<=0. || x>=w {continue;}
+            if x<w*0.21 {pad_left=pad_left.max(x+dx+6.);}
+            if x+dx>w*0.79 {pad_right=pad_right.max(w-x+6.);}
         }
     }
     // Both thumbs rest at the same distance from the screen centre. A lone
@@ -1443,26 +1385,18 @@ fn layout(s: &Ui, w: f32, h: f32) -> Layout {
         pad_right,
         vertical,
         horizontal,
-        stick_start: third,
+        stick_start:third,
     }
 }
 
 /// Fixed touch surface; the visual stick follows the thumb.
 fn stick_zone(lay: &Layout, w: f32, h: f32, left: bool) -> R {
     let half = w * 0.5;
-    let y = (lay.top + 56.0)
-        .max(lay.stick_start)
-        .max(lay.horizontal.map_or(0., |(_, end)| end + 7.));
+    let y = (lay.top + 56.0).max(lay.stick_start).max(lay.horizontal.map_or(0.,|(_,end)|end+7.));
     let (x, end) = if left {
-        (
-            lay.pad_left,
-            lay.vertical.map_or(half, |(x, _)| half.min(x - 6.)),
-        )
+        (lay.pad_left, lay.vertical.map_or(half,|(x,_)|half.min(x-6.)))
     } else {
-        (
-            lay.vertical.map_or(half, |(_, x)| half.max(x + 6.)),
-            w - lay.pad_right,
-        )
+        (lay.vertical.map_or(half,|(_,x)|half.max(x+6.)), w - lay.pad_right)
     };
     R::new(x, y, (end - x).max(1.0), (h - lay.bottom - y).max(1.0))
 }
@@ -1485,31 +1419,16 @@ pub(super) fn stick_response(x: f32, y: f32, diameter: f32) -> (f32, f32) {
 /// than the travel gets that direction compressed into the room there is, so
 /// full deflection stays reachable and the knob stays on the glass. The
 /// other directions keep the fine travel, and the grip itself is neutral.
-pub(super) fn stick_input(
-    start: Vec2,
-    p: Vec2,
-    d: f32,
-    zone: [f32; 4],
-    size: Vec2,
-) -> (Vec2, Vec2) {
+pub(super) fn stick_input(start: Vec2, p: Vec2, d: f32, zone: [f32; 4], size: Vec2) -> (Vec2, Vec2) {
     let range = (d * 0.355).max(1.0);
     let left = zone[0] + zone[2] * 0.5 < size.x * 0.5;
     // Side margins are at least 18 pt outside the surface.
-    let side = 14.0
-        + if left {
-            start.x - zone[0]
-        } else {
-            zone[0] + zone[2] - start.x
-        };
+    let side = 14.0 + if left { start.x - zone[0] } else { zone[0] + zone[2] - start.x };
     let down = size.y - 2.0 - start.y;
     let delta = p - start;
     let fit = |room: f32| room.max(8.0).min(range);
     let reach = Vec2::new(
-        if (delta.x < 0.0) == left {
-            fit(side)
-        } else {
-            range
-        },
+        if (delta.x < 0.0) == left { fit(side) } else { range },
         if delta.y > 0.0 { fit(down) } else { range },
     );
     let out = if reach == Vec2::splat(range) {
@@ -1816,47 +1735,11 @@ fn glyph(c: &Canvas, g: Glyph, x: f32, y: f32, s: f32, col: Rgba) {
             let base = if fog { 0.02 } else { 0.18 };
             if !fog {
                 // Sun peeking out behind the upper right of the cloud.
-                arc(
-                    c,
-                    x + s * 0.16,
-                    y - s * 0.12,
-                    s * 0.17,
-                    PI * 0.95,
-                    PI * 2.2,
-                    col,
-                    lw,
-                );
+                arc(c, x + s * 0.16, y - s * 0.12, s * 0.17, PI * 0.95, PI * 2.2, col, lw);
             }
-            arc(
-                c,
-                x - s * 0.2,
-                y + base - s * 0.12,
-                s * 0.15,
-                PI * 0.5,
-                PI * 1.5,
-                col,
-                lw,
-            );
-            arc(
-                c,
-                x - s * 0.02,
-                y + base - s * 0.2,
-                s * 0.2,
-                PI * 1.05,
-                PI * 1.95,
-                col,
-                lw,
-            );
-            arc(
-                c,
-                x + s * 0.2,
-                y + base - s * 0.12,
-                s * 0.15,
-                PI * 1.5,
-                PI * 2.5,
-                col,
-                lw,
-            );
+            arc(c, x - s * 0.2, y + base - s * 0.12, s * 0.15, PI * 0.5, PI * 1.5, col, lw);
+            arc(c, x - s * 0.02, y + base - s * 0.2, s * 0.2, PI * 1.05, PI * 1.95, col, lw);
+            arc(c, x + s * 0.2, y + base - s * 0.12, s * 0.15, PI * 1.5, PI * 2.5, col, lw);
             c.line(&[p(-0.2, base + 0.03), p(0.2, base + 0.03)], col, lw);
             if fog {
                 c.line(&[p(-0.38, 0.2), p(0.3, 0.2)], col, lw);
@@ -1869,26 +1752,8 @@ fn glyph(c: &Canvas, g: Glyph, x: f32, y: f32, s: f32, col: Rgba) {
                 c.line(&[p(-0.44, v), p(len - 0.1, v)], col, lw);
             }
             let r = s * 0.11;
-            arc(
-                c,
-                x + (0.3 - 0.1) * s,
-                y - 0.22 * s - r,
-                r,
-                PI * 0.5,
-                PI * 2.2,
-                col,
-                lw,
-            );
-            arc(
-                c,
-                x + (0.42 - 0.1) * s,
-                y + r,
-                r,
-                PI * -0.2,
-                PI * 1.5,
-                col,
-                lw,
-            );
+            arc(c, x + (0.3 - 0.1) * s, y - 0.22 * s - r, r, PI * 0.5, PI * 2.2, col, lw);
+            arc(c, x + (0.42 - 0.1) * s, y + r, r, PI * -0.2, PI * 1.5, col, lw);
         }
         Glyph::Gauge => {
             use std::f32::consts::PI;
@@ -1896,13 +1761,7 @@ fn glyph(c: &Canvas, g: Glyph, x: f32, y: f32, s: f32, col: Rgba) {
             arc(c, cx, cy, s * 0.4, PI, PI * 2.0, col, lw);
             for a in [1.15f32, 1.5, 1.85] {
                 let a = a * PI;
-                c.circle(
-                    cx + s * 0.29 * a.cos(),
-                    cy + s * 0.29 * a.sin(),
-                    s * 0.04,
-                    Some(col),
-                    None,
-                );
+                c.circle(cx + s * 0.29 * a.cos(), cy + s * 0.29 * a.sin(), s * 0.04, Some(col), None);
             }
             c.line(&[(cx, cy), p(0.22, -0.12)], col, lw);
             c.circle(cx, cy, s * 0.07, Some(col), None);
@@ -1932,29 +1791,12 @@ fn glyph(c: &Canvas, g: Glyph, x: f32, y: f32, s: f32, col: Rgba) {
             }
         }
         Glyph::Building => {
-            c.line(
-                &[p(-0.4, 0.4), p(-0.4, -0.12), p(-0.06, -0.12), p(-0.06, 0.4)],
-                col,
-                lw,
-            );
-            c.line(
-                &[p(-0.06, 0.4), p(-0.06, -0.4), p(0.36, -0.4), p(0.36, 0.4)],
-                col,
-                lw,
-            );
+            c.line(&[p(-0.4, 0.4), p(-0.4, -0.12), p(-0.06, -0.12), p(-0.06, 0.4)], col, lw);
+            c.line(&[p(-0.06, 0.4), p(-0.06, -0.4), p(0.36, -0.4), p(0.36, 0.4)], col, lw);
             c.line(&[p(-0.46, 0.4), p(0.44, 0.4)], col, lw);
-            for (u, v) in [
-                (0.08, -0.22),
-                (0.22, -0.22),
-                (0.08, 0.0),
-                (0.22, 0.0),
-                (-0.24, 0.08),
-            ] {
+            for (u, v) in [(0.08, -0.22), (0.22, -0.22), (0.08, 0.0), (0.22, 0.0), (-0.24, 0.08)] {
                 let (wx, wy) = p(u, v);
-                c.rect(
-                    R::new(wx - s * 0.04, wy - s * 0.04, s * 0.08, s * 0.08),
-                    col,
-                );
+                c.rect(R::new(wx - s * 0.04, wy - s * 0.04, s * 0.08, s * 0.08), col);
             }
         }
         Glyph::Mountain => c.line(
@@ -1985,18 +1827,7 @@ fn glyph(c: &Canvas, g: Glyph, x: f32, y: f32, s: f32, col: Rgba) {
                 Some((col, lw)),
             );
             c.rect(R::new(x - s * 0.28, y - s * 0.28, s * 0.26, s * 0.18), col);
-            c.line(
-                &[
-                    p(0.06, -0.1),
-                    p(0.3, -0.1),
-                    p(0.3, 0.3),
-                    p(0.4, 0.3),
-                    p(0.4, -0.22),
-                    p(0.28, -0.36),
-                ],
-                col,
-                lw * 0.8,
-            );
+            c.line(&[p(0.06, -0.1), p(0.3, -0.1), p(0.3, 0.3), p(0.4, 0.3), p(0.4, -0.22), p(0.28, -0.36)], col, lw * 0.8);
         }
     }
 }
@@ -2156,11 +1987,7 @@ fn toolbar(c: &mut Canvas, s: &Ui, lay: &Layout) {
             }
         } else {
             c.text(handle, Wt::Mono, TOOL * 0.295, x + 13.0, cy, Al::L, SEA);
-            let act = if s.live {
-                Action::Handle
-            } else {
-                Action::Takeover
-            };
+            let act = if s.live { Action::Handle } else { Action::Takeover };
             c.hit(R::new(x, y, handle_w, TOOL), act);
         }
         x += handle_w;
@@ -2235,32 +2062,21 @@ fn toolbar(c: &mut Canvas, s: &Ui, lay: &Layout) {
         Some(with_a(DARK, 0.78 * a)),
         Some(([1.0, 1.0, 1.0, 0.21 * a], 0.8)),
     );
-    glyph(
-        c,
-        Glyph::Eye(!s.clean),
-        er.cx(),
-        cy,
-        TOOL * 0.45,
-        with_a(WHITE, a),
-    );
+    glyph(c, Glyph::Eye(!s.clean), er.cx(), cy, TOOL * 0.45, with_a(WHITE, a));
     c.hit(er, Action::Clean);
 }
 
 // The toolbar can fit before the centred telemetry clears the flyout.
 // Decide from the measured text width, including drone and wide values.
 fn strip_fits(s: &Ui, lay: &Layout, w: f32, width: f32) -> bool {
-    if let Some((edge, _)) = lay.vertical {
+    if let Some((edge,_)) = lay.vertical {
         return !left_page(s.flyout) && lay.leading + width + 6. <= edge;
     }
     if s.flyout == 0 {
         return true;
     }
     let panel = flyout_width(lay, w);
-    let side = if left_page(s.flyout) {
-        lay.leading
-    } else {
-        lay.trailing
-    };
+    let side = if left_page(s.flyout) { lay.leading } else { lay.trailing };
     (w - width) * 0.5 >= side + panel + 6.
 }
 
@@ -2289,11 +2105,7 @@ fn strip(c: &Canvas, s: &Ui, lay: &Layout) {
         .collect();
     let lead = if power { 13.0 + 8.0 } else { 0.0 };
     let tw = lead + widths.iter().sum::<f32>() + 8.0 * (parts.len() - 1) as f32;
-    let x = if lay.vertical.is_some() {
-        lay.leading
-    } else {
-        c.w * 0.5 - tw * 0.5 - 13.
-    };
+    let x = if lay.vertical.is_some() {lay.leading} else {c.w*0.5-tw*0.5-13.};
     let r = R::new(x, lay.top + TOOL + 7.0, tw + 26.0, 34.0);
     if !strip_fits(s, lay, c.w, r.w) {
         return;
@@ -2479,12 +2291,7 @@ fn pedals(c: &mut Canvas, s: &Ui, r: R) {
         c.rect(R::new(x, r.cy() - 1.5, (kx - r.cx()).abs(), 3.0), LIT);
     }
     let kh = if s.rudder { 14.0 } else { 8.0 };
-    c.round(
-        R::new(kx - 10.5, r.cy() - kh * 0.5, 21.0, kh),
-        kh * 0.5,
-        Some(MARK),
-        None,
-    );
+    c.round(R::new(kx - 10.5, r.cy() - kh * 0.5, 21.0, kh), kh * 0.5, Some(MARK), None);
     c.zone(r, Action::Rudder);
 }
 
@@ -2500,12 +2307,7 @@ fn power(c: &mut Canvas, s: &Ui, r: R, lay: &Layout) {
     c.text(&pct, Wt::Mono, 14.0, r.cx(), r.y + 7.0 + 9.0, Al::C, MARK);
     let bar = R::new(r.cx() - 29.0, r.y + LEVER_HEAD, 58.0, th);
     let bb = bar.bottom();
-    c.round(
-        R::new(bar.cx() - 2.0, bar.y, 4.0, th),
-        2.0,
-        Some(TRACK),
-        None,
-    );
+    c.round(R::new(bar.cx() - 2.0, bar.y, 4.0, th), 2.0, Some(TRACK), None);
     if level > 0.0 {
         let half = if hot { 4.0 } else { 2.0 };
         c.round(
@@ -2516,10 +2318,7 @@ fn power(c: &mut Canvas, s: &Ui, r: R, lay: &Layout) {
         );
     }
     // Afterburner line at 100 %.
-    c.rect(
-        R::new(bar.cx() - 13.5, bb - th * 5.0 / 6.0 - 2.0, 27.0, 2.0),
-        LIT,
-    );
+    c.rect(R::new(bar.cx() - 13.5, bb - th * 5.0 / 6.0 - 2.0, 27.0, 2.0), LIT);
     let (gw, gh) = if held { (37.0, 12.0) } else { (31.0, 8.0) };
     c.round(
         R::new(bar.cx() - gw * 0.5, bb - th * level - gh * 0.5, gw, gh),
@@ -2583,17 +2382,9 @@ fn quad_sticks(c: &mut Canvas, s: &Ui, lay: &Layout) {
     let d = lay.pads;
     let y = h - lay.bottom - d;
     for (i, left) in [true, false].into_iter().enumerate() {
-        let x = if left {
-            lay.pad_left
-        } else {
-            w - lay.pad_right - d
-        };
+        let x = if left { lay.pad_left } else { w - lay.pad_right - d };
         let r = R::new(x, y, d, d);
-        let label = if left {
-            "升降 · 转向"
-        } else {
-            "前后 · 平移"
-        };
+        let label = if left { "升降 · 转向" } else { "前后 · 平移" };
         let lw = c.measure(label, Wt::Bold, 12.0) + 24.0;
         let lr = R::new(r.cx() - lw * 0.5, y - 7.0 - 26.0, lw, 26.0);
         instrument(c, lr, 13.0);
@@ -2631,15 +2422,7 @@ fn loading(c: &mut Canvas, s: &Ui) {
     instrument(c, r, 22.0);
     let sx = r.x + 18.0 + 10.0;
     arc(c, sx, r.cy(), 8.0, 0.0, 4.6, SEA, 2.0);
-    c.text(
-        &text,
-        Wt::Regular,
-        17.0,
-        sx + 10.0 + 14.0,
-        r.cy(),
-        Al::L,
-        WHITE,
-    );
+    c.text(&text, Wt::Regular, 17.0, sx + 10.0 + 14.0, r.cy(), Al::L, WHITE);
     let br = R::new(r.right() - 18.0 - bw, r.cy() - 17.0, bw, 34.0);
     c.round(br, 8.0, Some(with_a(SEA, 0.15)), None);
     c.text("返回", Wt::Regular, 17.0, br.cx(), br.cy(), Al::C, SEA);
@@ -2807,11 +2590,7 @@ fn pages(s: &Ui) -> (&'static str, Option<u8>, Vec<Row>) {
                     Hand,
                 ),
                 item(
-                    if s.large {
-                        "标准摇杆"
-                    } else {
-                        "加大摇杆"
-                    },
+                    if s.large { "标准摇杆" } else { "加大摇杆" },
                     Glyph::Magnify,
                     Large,
                 ),
@@ -2884,11 +2663,7 @@ fn pages(s: &Ui) -> (&'static str, Option<u8>, Vec<Row>) {
             }
             if !s.drone {
                 rows.push(item(
-                    if s.panel.dim {
-                        "仪表增亮"
-                    } else {
-                        "仪表调暗"
-                    },
+                    if s.panel.dim { "仪表增亮" } else { "仪表调暗" },
                     Glyph::Sun,
                     Mfd(3),
                 ));
@@ -2925,18 +2700,14 @@ fn row_height(r: &Row) -> f32 {
 
 /// Panel frame, scroll viewport and content height.
 fn flyout_width(lay: &Layout, w: f32) -> f32 {
-    let avail = lay
-        .vertical
-        .map_or(w - lay.leading - lay.trailing, |(a, b)| {
-            (a - lay.leading).min(w - lay.trailing - b) - 10.
-        });
+    let avail=lay.vertical.map_or(w-lay.leading-lay.trailing,|(a,b)| (a-lay.leading).min(w-lay.trailing-b)-10.);
     326f32.min(avail)
 }
 
 fn panel_frame(s: &Ui, lay: &Layout, w: f32, h: f32, rows: &[Row]) -> (R, R, f32) {
     let width = flyout_width(lay, w);
     let top = lay.top + TOOL + 7.0;
-    let max_h = 136f32.max(568f32.min(lay.horizontal.map_or(h, |(a, _)| a) - top - lay.bottom));
+    let max_h = 136f32.max(568f32.min(lay.horizontal.map_or(h,|(a,_)|a) - top - lay.bottom));
     let content = rows.iter().map(row_height).sum::<f32>() + 5.0 * (rows.len().max(1) - 1) as f32;
     let chrome = 3.0 + TOOL + 7.0 + 11.0;
     let vh = content.min(max_h - chrome).max(0.0);
@@ -2983,14 +2754,7 @@ fn flyout(c: &mut Canvas, s: &Ui, lay: &Layout) {
         tx = pr.x + 10.0 + TOOL;
     }
     c.text(title, Wt::Bold, 17.0, tx, hy + TOOL * 0.5, Al::L, WHITE);
-    icon(
-        c,
-        pr.right() - 10.0 - TOOL,
-        hy,
-        Glyph::Close,
-        WHITE,
-        Action::Flyout(0),
-    );
+    icon(c, pr.right() - 10.0 - TOOL, hy, Glyph::Close, WHITE, Action::Flyout(0));
 
     let off = s.scroll.clamp(0.0, (content - view.h).max(0.0));
     let mut targets: Vec<(R, Action)> = Vec::new();
@@ -3111,15 +2875,7 @@ fn flight(c: &mut Canvas, s: &Ui, _ins: (f32, f32, f32, f32)) {
             let r = reset_frame(s, &lay, w, h, rw, panel);
             instrument(c, r, 22.0);
             glyph(c, Glyph::Replay, r.x + 22.0, r.cy(), 16.0, WHITE);
-            c.text(
-                "重新开始",
-                Wt::Bold,
-                TOOL * 0.32,
-                r.x + 36.0,
-                r.cy(),
-                Al::L,
-                WHITE,
-            );
+            c.text("重新开始", Wt::Bold, TOOL * 0.32, r.x + 36.0, r.cy(), Al::L, WHITE);
             c.hit(r, Action::Reset);
         }
     }
@@ -3205,14 +2961,7 @@ fn apple_hit_regions() {
         clean: true,
         ..Ui::default()
     });
-    for (w, h) in [
-        (667, 375),
-        (678, 466),
-        (720, 375),
-        (720, 420),
-        (812, 375),
-        (1280, 800),
-    ] {
+    for (w, h) in [(667, 375), (678, 466), (720, 375), (720, 420), (812, 375), (1280, 800)] {
         for state in &states {
             let (px, hits) = paint(state, w, h, 1.);
             assert_eq!(px.len(), 4 * w * h);
@@ -3234,21 +2983,11 @@ fn apple_hit_regions() {
                 }
             }
             if state.mode == 0 && !state.loading {
-                let ids: Vec<_> = hits
-                    .iter()
-                    .filter_map(|hit| match hit.action {
-                        Action::Aircraft(id) => Some(id),
-                        _ => None,
-                    })
-                    .collect();
-                assert_eq!(
-                    ids,
-                    if cfg!(any()) {
-                        vec![0, 1, 2]
-                    } else {
-                        vec![0, 2]
-                    }
-                );
+                let ids: Vec<_> = hits.iter().filter_map(|hit| match hit.action {
+                    Action::Aircraft(id) => Some(id),
+                    _ => None,
+                }).collect();
+                assert_eq!(ids, if cfg!(any()) { vec![0, 1, 2] } else { vec![0, 2] });
             }
             if state.mode == 2 && !state.loading {
                 // Buttons are pushed after the stick surface so they win.
@@ -3270,71 +3009,51 @@ fn apple_hit_regions() {
 #[cfg(test)]
 #[test]
 fn legacy_sensor_and_fold_layout() {
-    let mut s = Ui {
-        mode: 2,
-        regions: Some(super::FlightRegions {
-            left: 84.,
-            right: 0.,
-            top: 0.,
-            bottom: 34.,
-            occlusions: vec![[0., 0., 85., 48.]],
-            divider: Some([335., 0., 8., 466.]),
-        }),
-        ..Ui::default()
-    };
-    let l = layout(&s, 678., 466.);
-    assert_eq!(
-        (l.leading, l.trailing, l.pad_left, l.pad_right),
-        (91., 18., 18., 18.)
-    );
-    assert!(stick_zone(&l, 678., 466., true).right() < 335.);
-    assert!(stick_zone(&l, 678., 466., false).x > 343.);
-    assert!(flyout_width(&l, 678.) + l.leading < 335.);
-    assert_eq!((l.top, l.bottom), (9., 43.));
-    assert!((stick_zone(&l, 678., 466., true).y - 144.).abs() < 0.001);
-    for x in [300., 375.] {
-        s.regions.as_mut().unwrap().divider = Some([x, 0., 8., 466.]);
-        let lay = layout(&s, 678., 466.);
-        let left = stick_zone(&lay, 678., 466., true);
-        let right = stick_zone(&lay, 678., 466., false);
-        assert!(left.right() <= 339. && right.x >= 339.);
-        assert!(left.bottom() <= 423. && right.bottom() <= 423.);
+    let mut s=Ui { mode:2, regions:Some(super::FlightRegions {
+        left: 84., right:0., top:0., bottom:34., occlusions:vec![[0.,0.,85.,48.]],
+        divider: Some([335.,0.,8.,466.]),
+    }), ..Ui::default() };
+    let l=layout(&s,678.,466.);
+    assert_eq!((l.leading,l.trailing,l.pad_left,l.pad_right),(91.,18.,18.,18.));
+    assert!(stick_zone(&l,678.,466.,true).right()<335.);
+    assert!(stick_zone(&l,678.,466.,false).x>343.);
+    assert!(flyout_width(&l,678.)+l.leading<335.);
+    assert_eq!((l.top, l.bottom),(9.,43.));
+    assert!((stick_zone(&l,678.,466.,true).y - 144.).abs()<0.001);
+    for x in [300.,375.] {
+        s.regions.as_mut().unwrap().divider=Some([x,0.,8.,466.]);
+        let lay=layout(&s,678.,466.);
+        let left=stick_zone(&lay,678.,466.,true);
+        let right=stick_zone(&lay,678.,466.,false);
+        assert!(left.right()<=339. && right.x>=339.);
+        assert!(left.bottom()<=423. && right.bottom()<=423.);
     }
-    s.regions = Some(super::FlightRegions {
-        divider: Some([0., 330., 951., 9.]),
-        occlusions: vec![[900., 530., 51., 110.]],
-        ..Default::default()
-    });
-    let l = layout(&s, 951., 669.);
-    assert_eq!((l.top, l.bottom, l.pad_right), (9., 17., 57.));
-    assert!(stick_zone(&l, 951., 669., true).y > 339.);
-    assert!(panel_frame(&s, &l, 951., 669., &[]).0.bottom() < 330.);
+    s.regions=Some(super::FlightRegions {divider:Some([0.,330.,951.,9.]),
+        occlusions:vec![[900.,530.,51.,110.]], ..Default::default()});
+    let l=layout(&s,951.,669.);
+    assert_eq!((l.top,l.bottom,l.pad_right),(9.,17.,57.));
+    assert!(stick_zone(&l,951.,669.,true).y>339.);
+    assert!(panel_frame(&s,&l,951.,669.,&[]).0.bottom()<330.);
 }
 
 #[test]
 fn cover_camera_in_view_coordinates() {
-    let mut s = Ui {
-        mode: 2,
-        regions: Some(super::FlightRegions {
-            right: 84.,
-            bottom: 34.,
-            ..Default::default()
-        }),
-        ..Ui::default()
+    let mut s=Ui { mode:2,regions:Some(super::FlightRegions{
+        right:84.,bottom:34.,..Default::default()
+    }), ..Ui::default() };
+    let positions=|u:&Ui| {
+        let l=layout(u,678.,466.);
+        (l.leading,l.trailing,l.pad_left,l.pad_right)
     };
-    let positions = |u: &Ui| {
-        let l = layout(u, 678., 466.);
-        (l.leading, l.trailing, l.pad_left, l.pad_right)
-    };
-    assert_eq!(positions(&s), (18., 90., 18., 90.)); // no sensor data yet
-    s.regions.as_mut().unwrap().occlusions = vec![[29.33, 29.33, 37., 37.], [0., 0., 84., 82.]];
-    assert_eq!(positions(&s), (90., 18., 18., 18.)); // actual Duo cover in landscape
-    s.regions.as_mut().unwrap().left = 84.;
-    assert_eq!(positions(&s), (90., 90., 84., 90.)); // ordinary symmetric insets
-    let region = s.regions.as_mut().unwrap();
-    region.right = 0.;
-    region.occlusions = vec![[594., 384., 84., 82.]];
-    assert_eq!(positions(&s), (18., 90., 18., 90.)); // opposite rotation
+    assert_eq!(positions(&s),(18.,90.,18.,90.)); // no sensor data yet
+    s.regions.as_mut().unwrap().occlusions=vec![[29.33,29.33,37.,37.],[0.,0.,84.,82.]];
+    assert_eq!(positions(&s),(90.,18.,18.,18.)); // actual Duo cover in landscape
+    s.regions.as_mut().unwrap().left=84.;
+    assert_eq!(positions(&s),(90.,90.,84.,90.)); // ordinary symmetric insets
+    let region=s.regions.as_mut().unwrap();
+    region.right=0.;
+    region.occlusions=vec![[594.,384.,84.,82.]];
+    assert_eq!(positions(&s),(18.,90.,18.,90.)); // opposite rotation
 }
 
 #[test]
@@ -3386,11 +3105,7 @@ fn legacy_touch_layout() {
 #[test]
 fn telemetry_flyout_clearance() {
     for flyout in 0..=6 {
-        let s = Ui {
-            mode: 2,
-            flyout,
-            ..Ui::default()
-        };
+        let s = Ui { mode: 2, flyout, ..Ui::default() };
         for (w, h) in [(667., 375.), (720., 420.), (960., 676.), (1280., 800.)] {
             let lay = layout(&s, w, h);
             for width in [182., 246., 320.] {
@@ -3399,13 +3114,9 @@ fn telemetry_flyout_clearance() {
                     assert!(visible);
                 } else {
                     let (r, _, _) = panel_frame(&s, &lay, w, h, &pages(&s).2);
-                    assert_eq!(
-                        visible,
-                        r.right() + 6. <= (w - width) * 0.5 || (w + width) * 0.5 + 6. <= r.x
-                    );
-                    if w <= 720. {
-                        assert!(!visible);
-                    }
+                    assert_eq!(visible, r.right() + 6. <= (w - width) * 0.5 ||
+                        (w + width) * 0.5 + 6. <= r.x);
+                    if w <= 720. { assert!(!visible); }
                 }
             }
         }
@@ -3435,9 +3146,7 @@ fn legacy_weather_menu() {
         let names: Vec<_> = rows.iter().map(title).collect();
         assert_eq!(names[..4], ["时段", "画质", "天气与反射", "能见度"]);
         for (row, to, shown) in [(&rows[2], 4, "海雾"), (&rows[3], 6, "3.5 公里")] {
-            let Row::Item { page, value, .. } = row else {
-                panic!()
-            };
+            let Row::Item { page, value, .. } = row else { panic!() };
             assert_eq!((*page, value.as_str()), (Some(to), shown));
         }
         // Nothing in settings is a dead row.
@@ -3448,41 +3157,17 @@ fn legacy_weather_menu() {
     }
     for (quality, rt) in [(1, true), (1, false), (0, false)] {
         for weather in 0..3u8 {
-            let s = Ui {
-                mode: 2,
-                flyout: 4,
-                weather,
-                quality,
-                rt,
-                ..Ui::default()
-            };
+            let s = Ui { mode: 2, flyout: 4, weather, quality, rt, ..Ui::default() };
             let (name, parent, rows) = pages(&s);
             assert_eq!((name, parent), ("天气与反射", Some(2)));
             assert_eq!(rows.len(), 4);
             for (i, row) in rows[..3].iter().enumerate() {
-                let Row::Item {
-                    title,
-                    checked,
-                    action,
-                    ..
-                } = row
-                else {
-                    panic!()
-                };
+                let Row::Item { title, checked, action, .. } = row else { panic!() };
                 assert_eq!(title.as_str(), WEATHER[i]);
                 assert_eq!(*checked, i == weather as usize);
                 assert_eq!(*action, Some(Action::Weather(i as u8)));
             }
-            let Row::Item {
-                title,
-                value,
-                checked,
-                action,
-                ..
-            } = &rows[3]
-            else {
-                panic!()
-            };
+            let Row::Item { title, value, checked, action, .. } = &rows[3] else { panic!() };
             let want = match (quality, rt) {
                 (0, _) => ("省电模式 · 光追已关闭", "", false, None),
                 (_, true) => ("场景光追与反射", "已开启", true, Some(Action::RT)),
@@ -3492,25 +3177,12 @@ fn legacy_weather_menu() {
         }
     }
     for range in 0..4u8 {
-        let s = Ui {
-            mode: 2,
-            flyout: 6,
-            range,
-            ..Ui::default()
-        };
+        let s = Ui { mode: 2, flyout: 6, range, ..Ui::default() };
         let (name, parent, rows) = pages(&s);
         assert_eq!((name, parent), ("能见度", Some(2)));
         assert_eq!(rows.len(), 4);
         for (i, row) in rows.iter().enumerate() {
-            let Row::Item {
-                title,
-                checked,
-                action,
-                ..
-            } = row
-            else {
-                panic!()
-            };
+            let Row::Item { title, checked, action, .. } = row else { panic!() };
             assert_eq!(title.as_str(), RANGE[i]);
             assert_eq!(*checked, i == range as usize);
             assert_eq!(*action, Some(Action::Visibility(i as u8)));
@@ -3519,29 +3191,14 @@ fn legacy_weather_menu() {
     // Every option is touchable, including the 720×420 minimum Mac window.
     for (w, h) in [(667, 375), (720, 420), (1280, 800)] {
         for (flyout, want) in [
-            (
-                4,
-                (0..3)
-                    .map(Action::Weather)
-                    .chain([Action::RT])
-                    .collect::<Vec<_>>(),
-            ),
+            (4, (0..3).map(Action::Weather).chain([Action::RT]).collect::<Vec<_>>()),
             (6, (0..4).map(Action::Visibility).collect()),
             (2, vec![Action::Flyout(4), Action::Flyout(6)]),
         ] {
-            let s = Ui {
-                mode: 2,
-                flyout,
-                quality: 1,
-                rt: true,
-                ..Ui::default()
-            };
+            let s = Ui { mode: 2, flyout, quality: 1, rt: true, ..Ui::default() };
             let (_, hits) = paint(&s, w, h, 1.);
             for a in want {
-                assert!(
-                    hits.iter().any(|h| h.action == a),
-                    "{w}x{h} flyout {flyout}: {a:?}"
-                );
+                assert!(hits.iter().any(|h| h.action == a), "{w}x{h} flyout {flyout}: {a:?}");
             }
         }
     }
@@ -3565,9 +3222,7 @@ fn page_actions(s: &Ui) -> Vec<Action> {
         match r {
             Row::Periods => want.extend((0..4).map(Action::Period)),
             Row::Item { page: Some(p), .. } => want.push(Action::Flyout(*p)),
-            Row::Item {
-                action: Some(a), ..
-            } => want.push(*a),
+            Row::Item { action: Some(a), .. } => want.push(*a),
             Row::Item { .. } => {}
         }
     }
@@ -3580,37 +3235,13 @@ fn page_actions(s: &Ui) -> Vec<Action> {
 fn legacy_route_menus() {
     use Action::*;
     let titles = |s: &Ui| pages(s).2.iter().map(row_title).collect::<Vec<_>>();
-    let s = Ui {
-        mode: 2,
-        flyout: 1,
-        route: 1,
-        ..Ui::default()
-    };
+    let s = Ui { mode: 2, flyout: 1, route: 1, ..Ui::default() };
     assert_eq!(
         titles(&s),
-        [
-            "时段",
-            "滨海城区",
-            "掠海",
-            "南部海湾",
-            "冷启动",
-            "机场与山海",
-            "飞行演示",
-            "从头播放",
-            "返回开始菜单"
-        ]
+        ["时段", "滨海城区", "掠海", "南部海湾", "冷启动", "机场与山海", "飞行演示", "从头播放", "返回开始菜单"]
     );
     let acts = page_actions(&s);
-    for a in [
-        Route(14),
-        Route(1),
-        Route(15),
-        Route(16),
-        Flyout(8),
-        Flyout(9),
-        Replay,
-        Home,
-    ] {
+    for a in [Route(14), Route(1), Route(15), Route(16), Flyout(8), Flyout(9), Replay, Home] {
         assert!(acts.contains(&a), "{a:?}");
     }
     // Only the scene being flown is checked.
@@ -3618,143 +3249,53 @@ fn legacy_route_menus() {
         .2
         .iter()
         .filter_map(|r| match r {
-            Row::Item {
-                checked: true,
-                action,
-                ..
-            } => *action,
+            Row::Item { checked: true, action, .. } => *action,
             _ => None,
         })
         .collect();
     assert_eq!(checked, [Route(1)]);
-    let s8 = Ui {
-        flyout: 8,
-        ..s.clone()
-    };
+    let s8 = Ui { flyout: 8, ..s.clone() };
     assert_eq!(pages(&s8).0, "机场与山海");
     assert_eq!(pages(&s8).1, Some(1));
-    assert_eq!(
-        titles(&s8),
-        ["跑道起飞", "进近着陆", "航站楼", "高山湖", "林海", "海岸线"]
-    );
-    let s9 = Ui {
-        flyout: 9,
-        ..s.clone()
-    };
+    assert_eq!(titles(&s8), ["跑道起飞", "进近着陆", "航站楼", "高山湖", "林海", "海岸线"]);
+    let s9 = Ui { flyout: 9, ..s.clone() };
     assert_eq!((pages(&s9).0, pages(&s9).1), ("飞行演示", Some(1)));
-    assert_eq!(
-        titles(&s9),
-        ["爬升", "穿云", "跨音速", "翼尖涡流", "幕墙飞越"]
-    );
+    assert_eq!(titles(&s9), ["爬升", "穿云", "跨音速", "翼尖涡流", "幕墙飞越"]);
     // All 15 jet scenes and 10 drone scenes are offered once.
     let mut jets: Vec<_> = [1, 8, 9]
         .into_iter()
-        .flat_map(|flyout| {
-            page_actions(&Ui {
-                flyout,
-                ..s.clone()
-            })
-        })
-        .filter_map(|a| match a {
-            Route(id) => Some(id),
-            _ => None,
-        })
+        .flat_map(|flyout| page_actions(&Ui { flyout, ..s.clone() }))
+        .filter_map(|a| match a { Route(id) => Some(id), _ => None })
         .collect();
     jets.sort();
     let mut all: Vec<_> = ROUTES.iter().map(|r| r.0).collect();
     all.sort();
     assert_eq!(jets, all);
-    let d = Ui {
-        mode: 2,
-        flyout: 1,
-        drone: true,
-        live: true,
-        route: 14,
-        ..Ui::default()
-    };
+    let d = Ui { mode: 2, flyout: 1, drone: true, live: true, route: 14, ..Ui::default() };
     assert_eq!(
         titles(&d),
-        [
-            "时段",
-            "返回开始菜单",
-            "中央公园",
-            "掠海",
-            "冷启动",
-            "南部海湾",
-            "机场跑道",
-            "航站楼",
-            "海岸线",
-            "林海",
-            "高山湖",
-            "云层上空"
-        ]
+        ["时段", "返回开始菜单", "中央公园", "掠海", "冷启动", "南部海湾", "机场跑道", "航站楼", "海岸线", "林海", "高山湖", "云层上空"]
     );
     assert_eq!(route_ids(true).len(), 10);
     assert_eq!(scene_name(&d), "中央公园");
-    assert_eq!(
-        scene_name(&Ui {
-            drone: true,
-            ..Ui::default()
-        }),
-        "无人机"
-    );
-    assert_eq!(
-        scene_name(&Ui {
-            route: 16,
-            ..Ui::default()
-        }),
-        "冷启动"
-    );
+    assert_eq!(scene_name(&Ui { drone: true, ..Ui::default() }), "无人机");
+    assert_eq!(scene_name(&Ui { route: 16, ..Ui::default() }), "冷启动");
 
     // 地面观景机位 only during a replay of a scene that has stations.
-    for (route, live, want) in [
-        (15, false, true),
-        (15, true, false),
-        (1, false, false),
-        (19, false, true),
-    ] {
-        let st = Ui {
-            mode: 2,
-            flyout: 2,
-            route,
-            live,
-            ..Ui::default()
-        };
-        assert_eq!(
-            page_actions(&st).contains(&Flyout(7)),
-            want,
-            "{route} {live}"
-        );
+    for (route, live, want) in [(15, false, true), (15, true, false), (1, false, false), (19, false, true)] {
+        let st = Ui { mode: 2, flyout: 2, route, live, ..Ui::default() };
+        assert_eq!(page_actions(&st).contains(&Flyout(7)), want, "{route} {live}");
     }
-    let st = Ui {
-        mode: 2,
-        flyout: 7,
-        route: 14,
-        view: 30,
-        ..Ui::default()
-    };
+    let st = Ui { mode: 2, flyout: 7, route: 14, view: 30, ..Ui::default() };
     let (name, parent, rows) = pages(&st);
     assert_eq!((name, parent, rows.len()), ("观景机位", Some(2), 29));
     assert_eq!(row_title(&rows[0]), "返回跟踪视角");
     assert!(page_actions(&st).contains(&Station(31)));
     assert_eq!(viewpoint(&st), "体育场");
-    assert!(matches!(
-        &rows[3],
-        Row::Item {
-            checked: true,
-            action: Some(Station(30)),
-            ..
-        }
-    ));
+    assert!(matches!(&rows[3], Row::Item { checked: true, action: Some(Station(30)), .. }));
 
     // Cockpit: 仪表特写, chart range, data, tanks and the dimmer.
-    let mut seat = Ui {
-        mode: 2,
-        flyout: 2,
-        view: 7,
-        live: true,
-        ..Ui::default()
-    };
+    let mut seat = Ui { mode: 2, flyout: 2, view: 7, live: true, ..Ui::default() };
     let t = titles(&seat);
     for want in ["仪表特写", "航图 7 km", "飞行数据", "油箱分布", "仪表调暗"] {
         assert!(t.iter().any(|x| x == want), "{want}");
@@ -3771,19 +3312,10 @@ fn legacy_route_menus() {
         assert!(t.iter().any(|x| x == want), "{want}");
     }
     // Outside the cockpit only the dimmer stays; drones have none.
-    let out = Ui {
-        view: 1,
-        ..seat.clone()
-    };
+    let out = Ui { view: 1, ..seat.clone() };
     assert!(!page_actions(&out).contains(&Mfd(0)) && page_actions(&out).contains(&Mfd(3)));
-    let quad = Ui {
-        drone: true,
-        view: 7,
-        ..seat.clone()
-    };
-    assert!(!page_actions(&quad)
-        .iter()
-        .any(|a| matches!(a, Mfd(_) | Instruments)));
+    let quad = Ui { drone: true, view: 7, ..seat.clone() };
+    assert!(!page_actions(&quad).iter().any(|a| matches!(a, Mfd(_) | Instruments)));
 }
 
 /// Every action of every menu page is touchable, scrolling where needed, on
@@ -3804,17 +3336,7 @@ fn every_menu_row_is_reachable() {
             if drone && matches!(flyout, 5 | 7 | 8 | 9) {
                 continue; // not offered to the drone
             }
-            states.push(Ui {
-                mode: 2,
-                flyout,
-                drone,
-                live,
-                route,
-                view,
-                quality: 1,
-                rt: true,
-                ..Ui::default()
-            });
+            states.push(Ui { mode: 2, flyout, drone, live, route, view, quality: 1, rt: true, ..Ui::default() });
         }
     }
     let fold = |divider: [f32; 4]| super::FlightRegions {
@@ -3832,38 +3354,23 @@ fn every_menu_row_is_reachable() {
         (951, 669, None),
         (1280, 800, None),
         (678, 466, Some(fold([335., 0., 8., 466.]))),
-        (
-            951,
-            669,
-            Some(super::FlightRegions {
-                divider: Some([0., 330., 951., 9.]),
-                ..Default::default()
-            }),
-        ),
+        (951, 669, Some(super::FlightRegions {
+            divider: Some([0., 330., 951., 9.]),
+            ..Default::default()
+        })),
     ];
     for (w, h, regions) in sizes {
         for base in &states {
-            let base = Ui {
-                regions: regions.clone(),
-                ..base.clone()
-            };
+            let base = Ui { regions: regions.clone(), ..base.clone() };
             let max = flyout_overflow(&base, w as f32, h as f32);
             let lay = layout(&base, w as f32, h as f32);
             let (pr, view, _) = panel_frame(&base, &lay, w as f32, h as f32, &pages(&base).2);
-            assert!(
-                view.h >= 48.0,
-                "{w}x{h} flyout {}: viewport {}",
-                base.flyout,
-                view.h
-            );
+            assert!(view.h >= 48.0, "{w}x{h} flyout {}: viewport {}", base.flyout, view.h);
             assert!(pr.x >= 0. && pr.right() <= w as f32 && pr.bottom() <= h as f32);
             let mut found = vec![];
             let mut scroll = 0.0f32;
             loop {
-                let s = Ui {
-                    scroll,
-                    ..base.clone()
-                };
+                let s = Ui { scroll, ..base.clone() };
                 let (_, hits) = paint(&s, w, h, 1.);
                 for hit in &hits {
                     let full = hit.w >= w as f32 * 0.9 && hit.h >= h as f32 * 0.9;
@@ -3913,14 +3420,7 @@ fn replay_and_cockpit_toolbar() {
             (false, false, 30),
             (true, true, 1),
         ] {
-            let s = Ui {
-                mode: 2,
-                drone,
-                live,
-                view,
-                route: 14,
-                ..Ui::default()
-            };
+            let s = Ui { mode: 2, drone, live, view, route: 14, ..Ui::default() };
             let (_, hits) = paint(&s, w, h, 1.);
             let has = |a: Action| hits.iter().any(|h| h.action == a);
             assert_eq!(has(Takeover), !drone && !live, "{w}x{h} {live}");
@@ -3946,90 +3446,36 @@ fn capture_legacy_hud() {
     // H14 飞行场景 (滨海城区 replay), H15 观景机位, H16 cockpit settings,
     // H17 机场与山海, all at the 667×375 phone size like H01.
     for i in 1..=17 {
-        let (w, h, scale) = match i {
-            8 | 9 => (2853, 2007, 3.),
-            10 => (1280, 800, 1.),
-            13 => (1440, 840, 2.),
-            _ => (1334, 750, 2.),
+        let (w,h,scale) = match i {
+            8|9 => (2853,2007,3.),
+            10 => (1280,800,1.),
+            13 => (1440,840,2.),
+            _ => (1334,750,2.),
         };
-        let mut s = Ui {
-            mode: 2,
-            quality: 1,
-            rt: true,
-            mps: 208.,
-            mach: 0.62,
-            throttle: 91,
-            left: i == 2,
-            large: i == 2,
-            drone: i == 3,
-            agl: if i == 3 { 34. } else { 395. },
-            paused: i == 4,
-            debug: i == 4,
-            fps: 45,
-            flyout: if i == 5 || i == 6 { 2 } else { 0 },
-            loading: i == 7,
-            finished: i == 9,
-            live: !matches!(i, 14 | 15 | 17),
-            ..Ui::default()
-        };
+        let mut s = Ui{mode:2, quality:1, rt:true, mps:208., mach:0.62, throttle:91,
+            left:i==2, large:i==2, drone:i==3, agl:if i==3 {34.} else {395.}, paused:i==4, debug:i==4, fps:45, flyout:if i==5||i==6 {2} else {0},
+            loading:i==7,finished:i==9,live:!matches!(i,14|15|17),..Ui::default()};
         match i {
-            11 => {
-                s.flyout = 4;
-                s.weather = 1;
-            }
-            12 => {
-                s.flyout = 6;
-                s.range = 3;
-            }
-            13 => {
-                s.flyout = 2;
-                s.weather = 2;
-                s.range = 1;
-            }
-            14 => {
-                s.flyout = 1;
-                s.route = 14;
-            }
-            15 => {
-                s.flyout = 7;
-                s.route = 14;
-                s.view = 30;
-            }
-            16 => {
-                s.flyout = 2;
-                s.route = 1;
-                s.view = 7;
-                s.live = true;
-            }
-            17 => {
-                s.flyout = 8;
-                s.route = 18;
-            }
+            11 => { s.flyout=4; s.weather=1; }
+            12 => { s.flyout=6; s.range=3; }
+            13 => { s.flyout=2; s.weather=2; s.range=1; }
+            14 => { s.flyout=1; s.route=14; }
+            15 => { s.flyout=7; s.route=14; s.view=30; }
+            16 => { s.flyout=2; s.route=1; s.view=7; s.live=true; }
+            17 => { s.flyout=8; s.route=18; }
             _ => {}
         }
-        if i == 6 {
-            s.scroll = flyout_overflow(&s, w as f32 / scale, h as f32 / scale);
-        }
-        let (mut img, hits) = paint(&s, w, h, scale);
-        let mut file = std::fs::File::create(out.join(format!("H{i:02}.txt"))).unwrap();
-        for h in hits {
-            writeln!(file, "{:?} {} {} {} {}", h.action, h.x, h.y, h.w, h.h).unwrap();
-        }
-        assert!(img.chunks_exact(4).any(|p| p[3] > 0));
+        if i==6 {s.scroll=flyout_overflow(&s,w as f32/scale,h as f32/scale);}
+        let (mut img,hits)=paint(&s,w,h,scale);
+        let mut file=std::fs::File::create(out.join(format!("H{i:02}.txt"))).unwrap();
+        for h in hits { writeln!(file,"{:?} {} {} {} {}",h.action,h.x,h.y,h.w,h.h).unwrap(); }
+        assert!(img.chunks_exact(4).any(|p|p[3]>0));
         for p in img.chunks_exact_mut(4) {
-            p.swap(0, 2);
-            let a = u32::from(p[3]);
-            if a > 0 {
-                for k in &mut p[..3] {
-                    *k = ((u32::from(*k) * 255 + a / 2) / a).min(255) as u8;
-                }
-            }
+            p.swap(0,2);
+            let a=u32::from(p[3]);
+            if a>0 { for k in &mut p[..3] { *k=((u32::from(*k)*255+a/2)/a).min(255) as u8; } }
         }
-        let mut enc = png::Encoder::new(
-            std::fs::File::create(out.join(format!("H{i:02}.png"))).unwrap(),
-            w as u32,
-            h as u32,
-        );
+        let mut enc=png::Encoder::new(std::fs::File::create(out.join(format!("H{i:02}.png"))).unwrap(),w as u32,h as u32);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         enc.write_header().unwrap().write_image_data(&img).unwrap();
@@ -4038,23 +3484,13 @@ fn capture_legacy_hud() {
 
 #[cfg(test)]
 fn apart(a: R, b: R) -> bool {
-    a.right() <= b.x + 0.01
-        || b.right() <= a.x + 0.01
-        || a.bottom() <= b.y + 0.01
-        || b.bottom() <= a.y + 0.01
+    a.right() <= b.x + 0.01 || b.right() <= a.x + 0.01 || a.bottom() <= b.y + 0.01 || b.bottom() <= a.y + 0.01
 }
 
 #[cfg(test)]
 fn duo_regions() -> Vec<(f32, f32, Option<super::FlightRegions>)> {
     let zone = |left: f32, right: f32, occlusions: Vec<[f32; 4]>, divider| {
-        Some(super::FlightRegions {
-            left,
-            right,
-            bottom: 34.,
-            occlusions,
-            divider,
-            ..Default::default()
-        })
+        Some(super::FlightRegions { left, right, bottom: 34., occlusions, divider, ..Default::default() })
     };
     let fold = |x: f32| Some([x, 0., 8., 466.]);
     let camera = vec![[0., 0., 85., 48.]];
@@ -4069,26 +3505,13 @@ fn duo_regions() -> Vec<(f32, f32, Option<super::FlightRegions>)> {
         // Cover: camera inset on either side.
         (678., 466., zone(0., 84., vec![], None)),
         (678., 466., zone(0., 84., vec![[0., 0., 84., 82.]], None)),
-        (
-            678.,
-            466.,
-            zone(84., 0., vec![[594., 384., 84., 82.]], None),
-        ),
+        (678., 466., zone(84., 0., vec![[594., 384., 84., 82.]], None)),
         // Inner: flat, book fold and tabletop, one with a low obstruction.
         (678., 466., zone(84., 0., camera.clone(), fold(335.))),
         (678., 466., zone(84., 0., camera.clone(), fold(300.))),
         (678., 466., zone(84., 0., camera, fold(375.))),
         (951., 669., zone(0., 0., vec![], Some([0., 330., 951., 9.]))),
-        (
-            951.,
-            669.,
-            zone(
-                0.,
-                0.,
-                vec![[900., 530., 51., 110.]],
-                Some([0., 330., 951., 9.]),
-            ),
-        ),
+        (951., 669., zone(0., 0., vec![[900., 530., 51., 110.]], Some([0., 330., 951., 9.]))),
     ]
 }
 
@@ -4099,34 +3522,13 @@ fn duo_regions() -> Vec<(f32, f32, Option<super::FlightRegions>)> {
 fn stick_scale_and_mirrored_yaw() {
     for (w, h, regions) in duo_regions() {
         for (left, large) in [(false, false), (false, true), (true, false), (true, true)] {
-            let s = Ui {
-                mode: 2,
-                left,
-                large,
-                regions: regions.clone(),
-                ..Ui::default()
-            };
+            let s = Ui { mode: 2, left, large, regions: regions.clone(), ..Ui::default() };
             let lay = layout(&s, w, h);
-            let at = format!(
-                "{w}x{h} left {left} large {large} {:?}",
-                regions.as_ref().map(|r| r.divider)
-            );
-            assert!(
-                (lay.stick - lay.pads * 1.3).abs() < 0.01,
-                "{at}: {} vs {}",
-                lay.stick,
-                lay.pads
-            );
-            let off_centre = regions
-                .as_ref()
-                .and_then(|r| r.divider)
-                .is_some_and(|d| d[0] == 300. || d[0] == 375.);
+            let at = format!("{w}x{h} left {left} large {large} {:?}", regions.as_ref().map(|r| r.divider));
+            assert!((lay.stick - lay.pads * 1.3).abs() < 0.01, "{at}: {} vs {}", lay.stick, lay.pads);
+            let off_centre = regions.as_ref().and_then(|r| r.divider).is_some_and(|d| d[0] == 300. || d[0] == 375.);
             if !off_centre {
-                assert!(
-                    (lay.rest[0] + lay.rest[1] - w).abs() < 0.01,
-                    "{at}: {:?}",
-                    lay.rest
-                );
+                assert!((lay.rest[0] + lay.rest[1] - w).abs() < 0.01, "{at}: {:?}", lay.rest);
             }
             let f = hand_frames(&lay, w, h, left);
             let stick = lay.rest[usize::from(!left)];
@@ -4138,10 +3540,7 @@ fn stick_scale_and_mirrored_yaw() {
             assert!(lay.throttle >= LEVER_MIN, "{at}: throttle {}", lay.throttle);
             if !large && lay.horizontal.is_none() {
                 // Standard size loses nothing against the 158 track.
-                assert!(
-                    (lay.throttle - (lay.pads * 0.93).max(94.)).abs() < 0.01 && !lay.tight,
-                    "{at}"
-                );
+                assert!((lay.throttle - (lay.pads * 0.93).max(94.)).abs() < 0.01 && !lay.tight, "{at}");
             }
             // Buttons start at the outer safe edge.
             if left {
@@ -4155,14 +3554,8 @@ fn stick_scale_and_mirrored_yaw() {
             let ring = R::new(stick - d * 0.5, lay.rest_y - d * 0.5, d, d);
             let all = [ring, f.yaw, f.power, f.brake, f.gear];
             for (i, r) in all.iter().enumerate() {
-                assert!(
-                    r.x >= lay.pad_left - 0.01 && r.right() <= w - lay.pad_right + 0.01,
-                    "{at}: {i}"
-                );
-                assert!(
-                    r.y >= lay.top + TOOL && r.bottom() <= h - lay.bottom + 0.01,
-                    "{at}: {i}"
-                );
+                assert!(r.x >= lay.pad_left - 0.01 && r.right() <= w - lay.pad_right + 0.01, "{at}: {i}");
+                assert!(r.y >= lay.top + TOOL && r.bottom() <= h - lay.bottom + 0.01, "{at}: {i}");
                 if let Some([x, y, dx, dy]) = regions.as_ref().and_then(|r| r.divider) {
                     assert!(apart(*r, R::new(x, y, dx, dy)), "{at}: {i} on the fold");
                 }
@@ -4172,14 +3565,8 @@ fn stick_scale_and_mirrored_yaw() {
             }
             // The resting ring lies inside its own touch surface.
             let zone = stick_zone(&lay, w, h, left);
-            assert!(
-                ring.x >= zone.x - 0.01 && ring.right() <= zone.right() + 0.01,
-                "{at}"
-            );
-            assert!(
-                ring.y >= zone.y - 0.01 && ring.bottom() <= zone.bottom() + 0.01,
-                "{at}"
-            );
+            assert!(ring.x >= zone.x - 0.01 && ring.right() <= zone.right() + 0.01, "{at}");
+            assert!(ring.y >= zone.y - 0.01 && ring.bottom() <= zone.bottom() + 0.01, "{at}");
         }
     }
     // Same finger movement, 1/1.3 of the relative travel.
@@ -4199,12 +3586,7 @@ fn stick_scale_and_mirrored_yaw() {
 fn small_windows_converge() {
     for (w, h) in [(568., 320.), (500., 375.), (375., 812.), (480., 300.)] {
         for (left, large) in [(false, false), (true, false), (false, true), (true, true)] {
-            let s = Ui {
-                mode: 2,
-                left,
-                large,
-                ..Ui::default()
-            };
+            let s = Ui { mode: 2, left, large, ..Ui::default() };
             let lay = layout(&s, w, h);
             assert!(lay.stick >= 82. && lay.stick <= lay.pads * 1.3 + 0.01);
             let f = hand_frames(&lay, w, h, left);
@@ -4214,10 +3596,7 @@ fn small_windows_converge() {
             let all = [ring, f.yaw, f.power, f.brake, f.gear];
             for (i, r) in all.iter().enumerate() {
                 assert!(r.x >= -0.01 && r.right() <= w + 0.01, "{w}x{h} {i}");
-                assert!(
-                    r.y >= lay.top + TOOL && r.bottom() <= h - lay.bottom + 0.01,
-                    "{w}x{h} {i}"
-                );
+                assert!(r.y >= lay.top + TOOL && r.bottom() <= h - lay.bottom + 0.01, "{w}x{h} {i}");
                 for q in &all[..i] {
                     assert!(apart(*r, *q), "{w}x{h} left {left} large {large}: {i}");
                 }
@@ -4232,15 +3611,7 @@ fn small_windows_converge() {
 fn both_thumbs_reach_their_controls() {
     for (w, h, regions) in duo_regions() {
         for (left, large) in [(false, false), (true, false), (false, true), (true, true)] {
-            let s = Ui {
-                mode: 2,
-                left,
-                large,
-                debug: true,
-                finished: true,
-                regions: regions.clone(),
-                ..Ui::default()
-            };
+            let s = Ui { mode: 2, left, large, debug: true, finished: true, regions: regions.clone(), ..Ui::default() };
             let lay = layout(&s, w, h);
             let (_, hits) = paint(&s, w as usize, h as usize, 1.);
             // Same lookup as Client::pointer: the last region drawn wins.
@@ -4251,10 +3622,7 @@ fn both_thumbs_reach_their_controls() {
                     .expect("a control")
             };
             let (stick, hand) = (lay.rest[usize::from(!left)], lay.rest[usize::from(left)]);
-            assert_eq!(
-                touch(stick, lay.rest_y).action,
-                Action::Stick(lay.stick.round() as u16)
-            );
+            assert_eq!(touch(stick, lay.rest_y).action, Action::Stick(lay.stick.round() as u16));
             let f = hand_frames(&lay, w, h, left);
             // Full yaw both ways without leaving the bar, neutral between.
             for (side, want) in [(-1f32, -1f32), (0., 0.), (1., 1.)] {
@@ -4269,20 +3637,9 @@ fn both_thumbs_reach_their_controls() {
             let dry = bar + lay.throttle / 6.;
             // Both halves of the handle at either end, and a finger that
             // lifts 5 pt short of idle still closes the throttle.
-            for (y, want) in [
-                (bar - 7., 1.2),
-                (bar + 0.1, 1.2),
-                (dry, 1.),
-                (end - 5., 0.),
-                (end, 0.),
-                (end + 7., 0.),
-            ] {
+            for (y, want) in [(bar - 7., 1.2), (bar + 0.1, 1.2), (dry, 1.), (end - 5., 0.), (end, 0.), (end + 7., 0.)] {
                 let t = touch(hand, y);
-                assert_eq!(
-                    t.action,
-                    Action::Lever,
-                    "{w}x{h} left {left} large {large} at {y}"
-                );
+                assert_eq!(t.action, Action::Lever, "{w}x{h} left {left} large {large} at {y}");
                 assert!((lever_response(y - t.y, t.h) - want).abs() < 0.01);
             }
             assert_eq!(touch(f.brake.cx(), f.brake.cy()).action, Action::Brake);
@@ -4295,10 +3652,7 @@ fn both_thumbs_reach_their_controls() {
                 .collect();
             for (i, (a, r)) in buttons.iter().enumerate() {
                 for (b, q) in &buttons[..i] {
-                    assert!(
-                        apart(*r, *q),
-                        "{w}x{h} left {left} large {large}: {a:?} over {b:?}"
-                    );
+                    assert!(apart(*r, *q), "{w}x{h} left {left} large {large}: {a:?} over {b:?}");
                 }
             }
         }
@@ -4312,13 +3666,7 @@ fn both_thumbs_reach_their_controls() {
 fn edge_grips_keep_full_travel() {
     for (w, h, regions) in duo_regions() {
         for (left, large) in [(false, false), (true, false), (false, true), (true, true)] {
-            let s = Ui {
-                mode: 2,
-                left,
-                large,
-                regions: regions.clone(),
-                ..Ui::default()
-            };
+            let s = Ui { mode: 2, left, large, regions: regions.clone(), ..Ui::default() };
             let lay = layout(&s, w, h);
             let at = format!("{w}x{h} left {left} large {large}");
             let z = stick_zone(&lay, w, h, left);
@@ -4326,9 +3674,7 @@ fn edge_grips_keep_full_travel() {
             let input = |a: Vec2, p: Vec2| stick_input(a, p, d, zone, size);
             // Positions carry rounding; the plain response sees exact offsets.
             let plain = |a: Vec2, v: Vec2| {
-                input(a, a + v)
-                    .0
-                    .abs_diff_eq(Vec2::from(stick_response(v.x, v.y, d)), 1e-3)
+                input(a, a + v).0.abs_diff_eq(Vec2::from(stick_response(v.x, v.y, d)), 1e-3)
             };
             let range = d * 0.355;
             let rest = Vec2::new(lay.rest[usize::from(!left)], lay.rest_y);
@@ -4341,19 +3687,13 @@ fn edge_grips_keep_full_travel() {
             }
             // Outer bottom corner of the surface, the worst grip there is.
             let out = if left { -1. } else { 1. };
-            let grip = Vec2::new(
-                if left { z.x + 1. } else { z.right() - 1. },
-                z.bottom() - 1.,
-            );
+            let grip = Vec2::new(if left { z.x + 1. } else { z.right() - 1. }, z.bottom() - 1.);
             let edge = Vec2::new(if left { 1. } else { w - 1. }, h - 1.);
             assert_eq!(input(grip, grip), (Vec2::ZERO, Vec2::ZERO));
             assert_eq!(input(grip, grip + Vec2::new(out * 2., 2.)).0, Vec2::ZERO);
             let (side, tip) = input(grip, Vec2::new(edge.x, grip.y));
             assert!((side.x - out).abs() < 1e-3 && side.y == 0., "{at}: {side}");
-            assert!(
-                (0. ..=w).contains(&(grip.x + tip.x)),
-                "{at}: knob off the glass"
-            );
+            assert!((0. ..=w).contains(&(grip.x + tip.x)), "{at}: knob off the glass");
             let (down, tip) = input(grip, Vec2::new(grip.x, edge.y));
             assert!((down.y - 1.).abs() < 1e-3 && down.x == 0., "{at}: {down}");
             assert!(grip.y + tip.y <= h, "{at}: knob off the glass");
@@ -4365,10 +3705,7 @@ fn edge_grips_keep_full_travel() {
             let mut last = 0.;
             for i in 0..=40 {
                 let v = input(grip, grip + Vec2::new(out * i as f32, 0.)).0.x * out;
-                assert!(
-                    v >= last - 1e-4 && v <= 1.0001,
-                    "{at} at {i}: {v} after {last}"
-                );
+                assert!(v >= last - 1e-4 && v <= 1.0001, "{at} at {i}: {v} after {last}");
                 last = v;
             }
         }
@@ -4386,15 +3723,7 @@ fn restart_clears_the_debug_panel() {
     }
     for (w, h, regions) in sizes {
         for (left, large) in [(false, false), (true, false), (false, true), (true, true)] {
-            let s = Ui {
-                mode: 2,
-                left,
-                large,
-                debug: true,
-                finished: true,
-                regions: regions.clone(),
-                ..Ui::default()
-            };
+            let s = Ui { mode: 2, left, large, debug: true, finished: true, regions: regions.clone(), ..Ui::default() };
             let lay = layout(&s, w, h);
             let at = format!("{w}x{h} left {left} large {large}");
             for (pw, lines) in [(MONITOR, 5), (153., 4)] {
@@ -4403,12 +3732,7 @@ fn restart_clears_the_debug_panel() {
                 assert!(apart(r, panel), "{at}: restart over the panel");
                 let f = hand_frames(&lay, w, h, left);
                 let d = lay.stick;
-                let ring = R::new(
-                    lay.rest[usize::from(!left)] - d * 0.5,
-                    lay.rest_y - d * 0.5,
-                    d,
-                    d,
-                );
+                let ring = R::new(lay.rest[usize::from(!left)] - d * 0.5, lay.rest_y - d * 0.5, d, d);
                 for q in [ring, f.yaw, f.power, f.brake, f.gear] {
                     assert!(apart(r, q), "{at}: restart over a control");
                 }
@@ -4427,21 +3751,8 @@ fn debug_panel_shows_the_build() {
     let mut sizes = duo_regions();
     sizes.extend([(568., 320., None), (500., 375., None), (375., 812., None)]);
     for (w, h, regions) in sizes {
-        for (drone, left, large) in [
-            (false, false, false),
-            (false, true, false),
-            (false, true, true),
-            (true, false, false),
-        ] {
-            let s = Ui {
-                mode: 2,
-                drone,
-                left,
-                large,
-                debug: true,
-                regions: regions.clone(),
-                ..Ui::default()
-            };
+        for (drone, left, large) in [(false, false, false), (false, true, false), (false, true, true), (true, false, false)] {
+            let s = Ui { mode: 2, drone, left, large, debug: true, regions: regions.clone(), ..Ui::default() };
             let lay = layout(&s, w, h);
             // 10 pt mono is about 6 pt a character.
             for text in [label, "A1 0.10.40 · Build 236"] {
@@ -4452,27 +3763,19 @@ fn debug_panel_shows_the_build() {
                 let (bug, r) = monitor_frame(&s, &lay, w, h, (pw, monitor_height(lines.len() + 3)));
                 assert_eq!(bug.is_some(), lay.slim);
                 let at = format!("{w}x{h} drone {drone} left {left} large {large}");
-                assert!(
-                    r.x >= 0. && r.right() <= w && r.y >= lay.top + TOOL && r.bottom() <= h,
-                    "{at}"
-                );
+                assert!(r.x >= 0. && r.right() <= w && r.y >= lay.top + TOOL && r.bottom() <= h, "{at}");
                 if let Some((a, b)) = lay.vertical {
                     assert!(r.right() <= a || r.x >= b, "{at}: on the fold");
                 }
                 if !drone {
                     let lever = hand_frames(&lay, w, h, left).power;
                     assert!(apart(r, lever), "{at}: panel on the throttle");
-                    assert!(
-                        bug.is_none_or(|b| apart(b, lever)),
-                        "{at}: button on the throttle"
-                    );
+                    assert!(bug.is_none_or(|b| apart(b, lever)), "{at}: button on the throttle");
                 }
             }
             let bug = |debug| {
                 let (_, hits) = paint(&Ui { debug, ..s.clone() }, w as usize, h as usize, 1.);
-                hits.iter()
-                    .find(|q| q.action == Action::Debug)
-                    .map(|q| (q.x, q.y))
+                hits.iter().find(|q| q.action == Action::Debug).map(|q| (q.x, q.y))
             };
             assert_eq!(bug(true), bug(false));
             assert!(bug(true).is_some());
@@ -4502,22 +3805,14 @@ fn flight_controls_have_one_hue() {
             let lay = layout(&s, w as f32, h as f32);
             let f = hand_frames(&lay, w as f32, h as f32, left);
             let d = lay.stick;
-            let ring = R::new(
-                lay.rest[usize::from(!left)] - d * 0.5,
-                lay.rest_y - d * 0.5,
-                d,
-                d,
-            );
+            let ring = R::new(lay.rest[usize::from(!left)] - d * 0.5, lay.rest_y - d * 0.5, d, d);
             let (px, _) = paint(&s, w, h, 1.);
             for r in [ring, f.yaw, f.power, f.brake, f.gear] {
                 for y in r.y.ceil() as usize..r.bottom() as usize {
                     for x in r.x.ceil() as usize..r.right() as usize {
                         let p = &px[4 * (y * w + x)..][..4];
                         // Premultiplied BGRA: the navy base is the only tint.
-                        assert!(
-                            p[0] as i32 - p[2] as i32 <= 26 && p[2] <= p[0].saturating_add(3),
-                            "{p:?} at {x},{y}"
-                        );
+                        assert!(p[0] as i32 - p[2] as i32 <= 26 && p[2] <= p[0].saturating_add(3), "{p:?} at {x},{y}");
                     }
                 }
                 let centre = &px[4 * (r.cy() as usize * w + r.x as usize + 6)..][..4];

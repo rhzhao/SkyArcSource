@@ -1,16 +1,18 @@
-#[cfg(all(
-    test,
-    not(any(target_os = "ios", target_os = "visionos")),
-    not(feature = "survey143")
-))]
+#[cfg(all(test, not(any(target_os = "ios", target_os = "visionos")), not(feature = "survey143")))]
 mod benchmark;
 #[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
 mod duo259;
-mod city_bounds;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
+mod b261;
+mod city_bounds;
+mod cache261;
+mod city261;
+#[cfg(all(target_os = "macos", not(feature = "survey143")))]
+mod a3_261;
 mod crowns;
 mod flight_rays;
+mod a2_exterior;
 mod mixsets;
 #[cfg(all(test, target_os = "macos"))]
 mod sky261_a;
@@ -18,7 +20,7 @@ mod pages;
 mod stream;
 mod surf;
 mod traffic;
-use crate::world::survey::{FacadeVertex, MirrorFlags, SurveyVertex, FACADE_STRIDE, SURVEY_STRIDE};
+use crate::world::survey::{FacadeVertex, MirrorFlags, SurveyVertex, SURVEY_STRIDE, FACADE_STRIDE};
 use crate::{
     session::{point, velocity, Sample, Session},
     world::{self, Mesh, Tile, Vertex},
@@ -57,13 +59,9 @@ enum SceneQuality {
 }
 impl SceneQuality {
     fn resolve(economy: bool, preview: bool, rays_requested: bool) -> Self {
-        if economy || preview {
-            Self::Economy
-        } else if rays_requested {
-            Self::Rays
-        } else {
-            Self::Raster
-        }
+        if economy || preview { Self::Economy }
+        else if rays_requested { Self::Rays }
+        else { Self::Raster }
     }
 
     fn mirror(self, time: TimeOfDay, elevation: f32) -> f32 {
@@ -84,12 +82,7 @@ fn scene_quality_overrides_rays_only_for_economy_and_preview() {
     }
     assert_eq!(SceneQuality::resolve(false, false, true), Rays);
     assert_eq!(SceneQuality::resolve(false, false, false), Raster);
-    for time in [
-        TimeOfDay::Day,
-        TimeOfDay::Dusk,
-        TimeOfDay::Sunset,
-        TimeOfDay::Night,
-    ] {
+    for time in [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset, TimeOfDay::Night] {
         assert_eq!(Economy.mirror(time, 10.), 0.);
         assert!(Rays.mirror(time, 565.) > 0.99);
     }
@@ -100,32 +93,19 @@ fn scene_quality_overrides_rays_only_for_economy_and_preview() {
 // the Build156 RT-off flight ranges otherwise. Economy and map drag pass 0.
 fn mirror_weight(height: f32, time: TimeOfDay, rays: bool) -> f32 {
     let look = time.look();
-    (if rays {
-        look.mirror_with_rays
-    } else {
-        look.mirror_fallback
-    })
-    .weight(height)
+    (if rays { look.mirror_with_rays } else { look.mirror_fallback }).weight(height)
 }
 
 #[test]
 fn mirror_fades_before_the_pass_stops() {
-    for time in [
-        TimeOfDay::Day,
-        TimeOfDay::Dusk,
-        TimeOfDay::Sunset,
-        TimeOfDay::Night,
-    ] {
+    for time in [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset, TimeOfDay::Night] {
         if time == TimeOfDay::Sunset {
             assert!(!time.direct_sun() && time.sun().y < 0.);
             assert_eq!(time.bake(), TimeOfDay::Night.bake());
         } else {
             assert_eq!(time.sun(), time.bake().direction(time.daylight()));
         }
-        assert_eq!(
-            mirror_weight(800., time, true),
-            mirror_weight(800., TimeOfDay::Night, true)
-        );
+        assert_eq!(mirror_weight(800., time, true), mirror_weight(800., TimeOfDay::Night, true));
         assert!(mirror_weight(1051., time, true) == 0. && mirror_weight(539., time, true) == 1.);
         for rays in [true, false] {
             let w = |h| mirror_weight(h, time, rays);
@@ -168,14 +148,8 @@ fn scene_source() -> std::borrow::Cow<'static, str> {
         }
         return shader.into();
     }
-    #[cfg(any())]
-    {
-        arc49::textured(SCENE, 11).into()
-    }
     #[cfg(not(any()))]
-    {
-        SCENE.into()
-    }
+    { SCENE.into() }
 }
 pub const OUTPUT: w::TextureFormat = w::TextureFormat::Rgba8UnormSrgb;
 const DEPTH: w::TextureFormat = w::TextureFormat::Depth32Float;
@@ -238,7 +212,7 @@ impl Gpu {
         let surface = window.map(|win| instance.create_surface(win).unwrap());
         Self::connect(instance, surface, size).await
     }
-    #[cfg(target_vendor = "apple")]
+    #[cfg(target_vendor="apple")]
     pub(crate) unsafe fn apple(layer: *mut std::ffi::c_void, size: [u32; 2]) -> Self {
         let instance = Self::instance();
         // SAFETY: UIView owns this CAMetalLayer throughout the bound session.
@@ -374,10 +348,7 @@ fn packed_buffer<S, T: Pod>(
     if size > 0 {
         let mut mapped = buffer.slice(..).get_mapped_range_mut();
         let (payload, padding) = mapped.split_at_mut(bytes as usize);
-        for (target, item) in bytemuck::cast_slice_mut::<u8, T>(payload)
-            .iter_mut()
-            .zip(src)
-        {
+        for (target, item) in bytemuck::cast_slice_mut::<u8, T>(payload).iter_mut().zip(src) {
             *target = encode(item);
         }
         padding.fill(0);
@@ -509,22 +480,13 @@ impl Geometry {
         } else {
             Box::new([])
         };
+        let mut c1_draw = None;
         let v = if facade {
-            packed_buffer(
-                d,
-                "Facade",
-                w::BufferUsages::VERTEX,
-                &m.vertices,
-                FacadeVertex::encode,
-            )
+            city261::facade(d, &m, &mut c1_draw).unwrap_or_else(||
+                packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode))
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
-            packed_buffer(
-                d,
-                "World survey",
-                w::BufferUsages::VERTEX,
-                &m.vertices,
-                SurveyVertex::quantize,
-            )
+            city261::survey(d, &m, &mut c1_draw).unwrap_or_else(||
+                packed_buffer(d, "World survey", w::BufferUsages::VERTEX, &m.vertices, SurveyVertex::quantize))
         } else {
             array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
         };
@@ -533,20 +495,15 @@ impl Geometry {
         #[cfg(all(test, target_os = "macos"))]
         let a1_detail = sky261_a::Page::new(d, &m);
         drop(m.vertices);
+        let c1_ix = c1_draw.as_deref().unwrap_or(&m.indices);
         let (i, index_format) = if small {
             (
-                packed_buffer(
-                    d,
-                    "local indices",
-                    w::BufferUsages::INDEX,
-                    &m.indices,
-                    |&i| i as u16,
-                ),
+                packed_buffer(d, "local indices", w::BufferUsages::INDEX, c1_ix, |&i| i as u16),
                 w::IndexFormat::Uint16,
             )
         } else {
             (
-                array(d, "indices", &m.indices, w::BufferUsages::INDEX),
+                array(d, "indices", c1_ix, w::BufferUsages::INDEX),
                 w::IndexFormat::Uint32,
             )
         };
@@ -717,6 +674,7 @@ pub struct Renderer {
     mist_pipe: w::RenderPipeline,
     land: Geometry,
     places: Vec<Geometry>,
+    b261: Option<b261::Scene>,
     terrain: std::cell::RefCell<stream::Stream>,
     vehicles: Vec<Vehicle>,
     canopy: w::RenderPipeline,
@@ -801,12 +759,7 @@ fn targets(gpu: &Gpu, size: [u32; 2], samples: u32) -> (Option<w::TextureView>, 
 fn bytes_map(gpu: &Gpu, size: u32, format: w::TextureFormat, data: &[u8]) -> w::TextureView {
     rect_map(gpu, [size, size], format, data)
 }
-fn rect_map(
-    gpu: &Gpu,
-    [width, height]: [u32; 2],
-    format: w::TextureFormat,
-    data: &[u8],
-) -> w::TextureView {
+fn rect_map(gpu: &Gpu, [width, height]: [u32; 2], format: w::TextureFormat, data: &[u8]) -> w::TextureView {
     view(&gpu.device.create_texture_with_data(
         &gpu.queue,
         &w::TextureDescriptor {
@@ -989,28 +942,15 @@ impl FlightRenderer {
 }
 impl Renderer {
     pub fn new(gpu: &Gpu, size: [u32; 2], samples: u32) -> Self {
-        Self::build(
-            gpu,
-            size,
-            samples,
-            world::lighting::Bake::Survey,
-            false,
-            None,
-        )
+        Self::build(gpu, size, samples, world::lighting::Bake::Survey, false,None)
     }
     pub fn for_period(gpu: &Gpu, size: [u32; 2], samples: u32, period: TimeOfDay) -> Self {
         Self::for_vehicle(gpu, size, samples, period, false)
     }
     /// Keep the host's initial vehicle hint for compatibility. The session
     /// selects the active vehicle on every draw, including after a reload.
-    pub fn for_vehicle(
-        gpu: &Gpu,
-        size: [u32; 2],
-        samples: u32,
-        period: TimeOfDay,
-        drone: bool,
-    ) -> Self {
-        Self::build(gpu, size, samples, period.bake(), drone, None)
+    pub fn for_vehicle(gpu: &Gpu, size: [u32; 2], samples: u32, period: TimeOfDay, drone: bool) -> Self {
+        Self::build(gpu, size, samples, period.bake(), drone,None)
     }
     pub(crate) fn for_single_period_flight(
         gpu: &Gpu,
@@ -1019,46 +959,15 @@ impl Renderer {
         period: TimeOfDay,
         drone: bool,
     ) -> Self {
-        Self::build_with(
-            gpu,
-            size,
-            samples,
-            period.bake(),
-            drone,
-            None,
-            TwilightPolicy::DevFlight(period),
-        )
+        Self::build_with(gpu, size, samples, period.bake(), drone, None, TwilightPolicy::DevFlight(period))
     }
-    pub(crate) fn atlas(gpu: &Gpu, size: [u32; 2], period: TimeOfDay) -> Self {
-        Self::build(gpu, size, 1, period.bake(), false, Some(127))
+    pub(crate) fn atlas(gpu:&Gpu,size:[u32;2],period:TimeOfDay)->Self{
+        Self::build(gpu,size,1,period.bake(),false,Some(127))
     }
-    fn build(
-        gpu: &Gpu,
-        size: [u32; 2],
-        samples: u32,
-        bake: world::lighting::Bake,
-        drone: bool,
-        atlas: Option<u8>,
-    ) -> Self {
-        Self::build_with(
-            gpu,
-            size,
-            samples,
-            bake,
-            drone,
-            atlas,
-            TwilightPolicy::PublicApi,
-        )
+    fn build(gpu: &Gpu, size: [u32; 2], samples: u32, bake: world::lighting::Bake, drone: bool, atlas:Option<u8>) -> Self {
+        Self::build_with(gpu, size, samples, bake, drone, atlas, TwilightPolicy::PublicApi)
     }
-    fn build_with(
-        gpu: &Gpu,
-        size: [u32; 2],
-        samples: u32,
-        bake: world::lighting::Bake,
-        _drone: bool,
-        atlas: Option<u8>,
-        twilight_policy: TwilightPolicy,
-    ) -> Self {
+    fn build_with(gpu: &Gpu, size: [u32; 2], samples: u32, bake: world::lighting::Bake, _drone: bool, atlas:Option<u8>, twilight_policy: TwilightPolicy) -> Self {
         let night_only = bake == world::lighting::Bake::Night;
         let d = &gpu.device;
         let (msaa, depth) = targets(gpu, size, samples);
@@ -1086,34 +995,35 @@ impl Renderer {
         let districts = atlas;
         #[cfg(not(feature = "survey143"))]
         let districts = Some(127);
-        let mut city = world::map_settlements(true, bake, districts);
+        let mut city = world::map_settlements(true,bake,districts);
         let mut places = Vec::new();
+        let mut b261 = b261::Scene::new(d, atlas.is_none());
         #[cfg(not(feature = "survey143"))]
         if districts.is_some() {
-            world::kovik::districts(&mut city, |page| places.push(Geometry::district(d, page)));
+            world::kovik::districts(&mut city, |page| {
+                if let Some(scene) = &mut b261 {
+                    scene.add(d, places.len() + 1, &page);
+                }
+                places.push(Geometry::district(d, page));
+            });
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
         let (terrain, heights) = world::terrain_for(bake);
+        let b261 = b261.and_then(|scene| scene.finish(&terrain));
         // Freeze both visibility data and height texture from these same posts.
         let ridge_mask = {
             let data = world::lighting::horizon::build(heights, bake);
-            let side = if data.len() == 1 {
-                1
-            } else {
-                world::NODES as u32
-            };
-            bytes_map(
-                gpu,
-                side,
-                w::TextureFormat::Rgba8Unorm,
-                bytemuck::cast_slice(&data),
-            )
+            let side = if data.len() == 1 {1} else {world::NODES as u32};
+            bytes_map(gpu, side, w::TextureFormat::Rgba8Unorm, bytemuck::cast_slice(&data))
         };
         let land = Geometry::upload(d, terrain);
         let vessels = city.vessels.clone();
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
-        let (blocks, street, avenues, base) = Self::upload_city(d, city, grid);
+        #[cfg(all(target_os = "macos", not(feature = "survey143")))]
+        let scene = a3_261::for_scene(scene, atlas.is_some());
+        let (a2_profiles, scene) = a2_exterior::prepare(&mut city, scene);
+        let (blocks,street,avenues,base)=Self::upload_city(d,city,grid);
         places.insert(0, base);
         // Both variants use the same scene text and validated grid. Night
         // shares twilight's renderer and needs no page variant.
@@ -1167,11 +1077,7 @@ impl Renderer {
         });
         let crowns = d.create_buffer(&w::BufferDescriptor {
             label: Some("Sun ray crown index"),
-            size: if night_only {
-                16
-            } else {
-                (crowns::WORDS * 16) as u64
-            },
+            size: if night_only { 16 } else { (crowns::WORDS * 16) as u64 },
             usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1257,7 +1163,7 @@ impl Renderer {
                 let flight_bvh = array(
                     d,
                     "Aircraft reflection trees",
-                    &scene_trees.with_vehicle(model, &proxy),
+                    &a2_profiles.append(scene_trees.with_vehicle(model, &proxy)),
                     w::BufferUsages::STORAGE,
                 );
                 let group = |frame| shared.group(d, frame, &blocks, &crowns, &flight_bvh);
@@ -1283,11 +1189,7 @@ impl Renderer {
         ));
         let vessel_depth = view(&attachment(
             d,
-            [if night_only {
-                1
-            } else {
-                world::vessels::side(vessels.len())
-            }; 2],
+            [if night_only {1} else {world::vessels::side(vessels.len())};2],
             DEPTH,
             1,
             w::TextureUsages::TEXTURE_BINDING,
@@ -1302,8 +1204,7 @@ impl Renderer {
                 tex(w::TextureSampleType::Depth),
             ],
         );
-        let (weather, shadow_group) =
-            weather_target(d, size, &sh, &shadow, &compare, &district, &vessel_depth);
+        let (weather, shadow_group) = weather_target(d, size, &sh, &shadow, &compare, &district, &vessel_depth);
         let general = d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[base, &sh],
@@ -1435,17 +1336,9 @@ impl Renderer {
             make(vs, fs, buffers, alpha, samples)
         };
         // Reflections always have one sample, even with a 4x main target.
-        let mirrors = |vs: &str,
-                       fs: &str,
-                       clipped: &str,
-                       layout: &[w::VertexBufferLayout],
-                       main: &w::RenderPipeline| {
+        let mirrors = |vs: &str, fs: &str, clipped: &str, layout: &[w::VertexBufferLayout], main: &w::RenderPipeline| {
             MirrorPipelines {
-                opaque: if samples == 1 {
-                    main.clone()
-                } else {
-                    make(vs, fs, layout, false, 1)
-                },
+                opaque: if samples == 1 { main.clone() } else { make(vs, fs, layout, false, 1) },
                 clipped: make(vs, clipped, layout, false, 1),
             }
         };
@@ -1506,9 +1399,7 @@ impl Renderer {
                 )
             });
         let canopy = pipe("air_vs", "canopy_fs", &packed, true);
-        let rotor = atlas
-            .is_none()
-            .then(|| pipe("air_vs", "rotor_fs", &packed, true));
+        let rotor = atlas.is_none().then(|| pipe("air_vs", "rotor_fs", &packed, true));
         let glass_pipe = pipe("glass_vs", "glass_fs", &[], true);
         let windscreen = pipe("windscreen_vs", "windscreen_fs", &[], true);
         // The reflection and primary views use the same target format,
@@ -1522,13 +1413,7 @@ impl Renderer {
             )
         };
         let ridge_pipe = pipe("ridge_vs", "ridge_fs", &survey, false);
-        let mirror_ridge = mirrors(
-            "ridge_vs",
-            "ridge_fs",
-            "mirror_ridge_fs",
-            &survey,
-            &ridge_pipe,
-        );
+        let mirror_ridge = mirrors("ridge_vs", "ridge_fs", "mirror_ridge_fs", &survey, &ridge_pipe);
         let shade_pipe = pipe("shadow_vs", "", &packed, false);
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
@@ -1571,6 +1456,7 @@ impl Renderer {
             mist_pipe: pipe("sky_vs", "mist_fs", &[], true),
             land,
             places,
+            b261,
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
             vehicles,
             canopy,
@@ -1650,11 +1536,7 @@ impl Renderer {
             ),
         }
     }
-    fn upload_city(
-        d: &w::Device,
-        city: Mesh,
-        grid: city_bounds::Prepared,
-    ) -> (w::Buffer, u32, Option<w::Buffer>, Geometry) {
+    fn upload_city(d:&w::Device,city:Mesh,grid:city_bounds::Prepared)->(w::Buffer,u32,Option<w::Buffer>,Geometry){
         let blocks = array(
             d,
             "City reflection grid",
@@ -1671,7 +1553,7 @@ impl Renderer {
                 w::BufferUsages::VERTEX,
             )
         });
-        (blocks, street, avenues, Geometry::upload(d, city))
+        (blocks,street,avenues,Geometry::upload(d, city))
     }
     pub fn resize(&mut self, gpu: &Gpu, size: [u32; 2]) {
         self.post.resize(gpu, size);
@@ -1762,46 +1644,15 @@ impl Renderer {
         settings: Settings,
         overlay: Option<(&crate::hud::Hud, u32)>,
     ) {
-        self.draw_scene(
-            gpu,
-            encoder,
-            targets,
-            Some(session),
-            session.sample(),
-            settings,
-            overlay,
-        );
+        self.draw_scene(gpu,encoder,targets,Some(session),session.sample(),settings,overlay);
     }
-    pub(crate) fn draw_map(
-        &self,
-        gpu: &Gpu,
-        encoder: &mut w::CommandEncoder,
-        output: &w::TextureView,
-        pose: Sample,
-        settings: Settings,
-        pick_depth: Option<&w::TextureView>,
-    ) {
-        self.draw_scene(
-            gpu,
-            encoder,
-            (output, pick_depth, true),
-            None,
-            pose,
-            settings,
-            None,
-        );
+    pub(crate) fn draw_map(&self,gpu:&Gpu,encoder:&mut w::CommandEncoder,output:&w::TextureView,pose:Sample,settings:Settings,pick_depth:Option<&w::TextureView>) {
+        self.draw_scene(gpu,encoder,(output,pick_depth,true),None,pose,settings,None);
     }
     #[allow(clippy::too_many_arguments)]
-    fn draw_scene(
-        &self,
-        gpu: &Gpu,
-        encoder: &mut w::CommandEncoder,
-        targets: (&w::TextureView, Option<&w::TextureView>, bool),
-        session: Option<&Session>,
-        s: Sample,
-        settings: Settings,
-        overlay: Option<(&crate::hud::Hud, u32)>,
-    ) {
+    fn draw_scene(&self,gpu:&Gpu,encoder:&mut w::CommandEncoder,
+        targets:(&w::TextureView,Option<&w::TextureView>,bool),session:Option<&Session>,s:Sample,
+        settings:Settings,overlay:Option<(&crate::hud::Hud,u32)>) {
         let (output, spatial_depth, advance_terrain) = targets;
         let target = &self.post.target;
 
@@ -1820,16 +1671,9 @@ impl Renderer {
         };
         let aspect = self.dim[0] as f32 / self.dim[1] as f32;
         let cabin = !map && settings.camera == 7;
-        let (eye, vp) = if session.is_some() {
-            Self::camera_frame(&s, settings, aspect)
-        } else {
-            let rotation = glam::Quat::from_rotation_y(-settings.orbit)
-                * glam::Quat::from_rotation_x(settings.look);
-            (
-                Vec3::ZERO,
-                Mat4::perspective_infinite_reverse_rh(settings.map_fov, aspect, 0.15)
-                    * Mat4::from_quat(rotation.conjugate()),
-            )
+        let (eye,vp)=if session.is_some(){Self::camera_frame(&s,settings,aspect)}else{
+            let rotation=glam::Quat::from_rotation_y(-settings.orbit)*glam::Quat::from_rotation_x(settings.look);
+            (Vec3::ZERO,Mat4::perspective_infinite_reverse_rh(settings.map_fov,aspect,0.15)*Mat4::from_quat(rotation.conjugate()))
         };
         #[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
         let (eye,vp) = duo259::override_camera().unwrap_or((eye,vp));
@@ -1846,9 +1690,7 @@ impl Renderer {
         // Freeze tile residency across a stereo pair and any companion display.
         let (focus, drift) = s.streaming_focus(settings.camera, eye);
         if advance_terrain {
-            self.terrain
-                .borrow_mut()
-                .advance(&gpu.device, &self.land.tiles, focus, drift, false);
+            self.terrain.borrow_mut().advance(&gpu.device, &self.land.tiles, focus, drift, false);
         }
         let terrain = self.terrain.borrow();
         #[cfg(debug_assertions)]
@@ -1881,7 +1723,7 @@ impl Renderer {
             ]
             .map(|a| a / a.truncate().length().max(1e-5))
         };
-        let visibility = session.map_or(0., Session::visibility_m);
+        let visibility = session.map_or(0.,Session::visibility_m);
         let cutoff = if visibility > 0. {
             visibility * 1.35
         } else {
@@ -1896,6 +1738,9 @@ impl Renderer {
             (t.center - s.p - eye).length_squared() <= (t.reach * ratio + t.radius).powi(2)
         };
         let main_planes = planes(vp);
+        let mut b261_frame = self.b261.as_ref()
+            .filter(|_| !map && matches!(model, Model::Jet { arc49: false }) && quality != SceneQuality::Economy && settings.tracked.is_none())
+            .and_then(|scene| scene.prepare(gpu, encoder, vp, self.dim[1], main_planes, s.p, s.p + eye, cutoff));
         // The normal non-RT fallback draws a second scene out to 1.9 km.
         // Economy uses the analytic water shading without a mirror pass.
         let mirror_mix = quality.mirror(settings.time_of_day, s.p.y + eye.y);
@@ -1907,14 +1752,8 @@ impl Renderer {
         } else {
             mirror_mix
         };
-        let empty = sky_sim::Frame {
-            tick: 0,
-            side_g: 0.,
-            state: [0.; 76],
-            extra: [0.; 20],
-            end: sky_sim::End::Flying,
-        };
-        let f = session.map_or(&empty, Session::cur);
+        let empty=sky_sim::Frame{tick:0,side_g:0.,state:[0.;76],extra:[0.;20],end:sky_sim::End::Flying};
+        let f = session.map_or(&empty,Session::cur);
         let look = settings.time_of_day.look();
         let sun = settings.time_of_day.sun();
         let light = Mat4::orthographic_rh(-12., 12., -12., 12., 0.01, 2250.)
@@ -1965,27 +1804,23 @@ impl Renderer {
             pavement: sky_world::FIELD,
             parallel_field: sky_world::PARALLEL,
             climate: [
-                session.map_or(0., |v| v.weather as f32),
-                session.map_or(0., |v| v.wind()[0]),
-                session.map_or(0., |v| v.wind()[2]),
+                session.map_or(0.,|v|v.weather as f32),
+                session.map_or(0.,|v|v.wind()[0]),
+                session.map_or(0.,|v|v.wind()[2]),
                 f.state[26],
             ],
             atmosphere: [
                 visibility,
                 look.purple_sky,
-                if !direct || quality == SceneQuality::Economy {
-                    0.
-                } else {
-                    world::lighting::eclipse(s.p, sun)
-                },
+                if !direct || quality == SceneQuality::Economy { 0. } else { world::lighting::eclipse(s.p, sun) },
                 mirror_mix,
             ],
             optics: [
                 // -1: economy, 0: manual RT off, 1: scene rays.
                 quality as i8 as f32,
                 u8::from(cfg!(target_os = "ios")) as f32,
-                session.map_or(0., |v| v.cloud_drift[0]),
-                session.map_or(0., |v| v.cloud_drift[1]),
+                session.map_or(0.,|v|v.cloud_drift[0]),
+                session.map_or(0.,|v|v.cloud_drift[1]),
             ],
             flight: [
                 s.p.y,
@@ -2015,12 +1850,7 @@ impl Renderer {
             district: district.to_cols_array(),
             eye: eye.extend(s.time).to_array(),
             origin: s.p.extend(0.).to_array(),
-            canopy_origin: [
-                crown_origin.x,
-                crown_origin.y,
-                u8::from(map) as f32,
-                look.bits() as f32,
-            ],
+            canopy_origin: [crown_origin.x, crown_origin.y, u8::from(map) as f32, look.bits() as f32],
             sun: sun.extend(look.intensity).to_array(),
             controls: s.act,
             flap: [s.flap[0], s.flap[1], s.wheel[0], u8::from(quad) as f32],
@@ -2030,14 +1860,10 @@ impl Renderer {
             size: [
                 self.dim[0] as f32,
                 self.dim[1] as f32,
-                if session.is_some_and(|v| v.live) {
-                    1.
-                } else {
-                    0.
-                },
+                if session.is_some_and(|v|v.live) { 1. } else { 0. },
                 if session.is_some_and(|v| v.live && v.finished()) {
                     2.
-                } else if session.is_some_and(|v| v.paused) {
+                } else if session.is_some_and(|v|v.paused) {
                     1.
                 } else {
                     0.
@@ -2082,19 +1908,14 @@ impl Renderer {
             );
         }
         if settings.fx && spray_count > 0 {
-            gpu.queue.write_buffer(
-                &self.instances,
-                0,
-                bytemuck::cast_slice(&history[..spray_count]),
-            );
+            gpu.queue
+                .write_buffer(&self.instances, 0, bytemuck::cast_slice(&history[..spray_count]));
         }
         // Keep projected detail for wide close-ups. Ground observation posts
         // often look entirely away from the sim aircraft. Do not submit
         // its body, glazing or exhaust there. Shadows and reflections retain
         // their own view and the light proxy even when the aircraft is offscreen.
-        let air_visible = session.is_some()
-            && !(quad && settings.camera == 0)
-            && main_planes.iter().all(|a| a.w >= -15.);
+        let air_visible = session.is_some() && !(quad && settings.camera == 0) && main_planes.iter().all(|a| a.w >= -15.);
         let plane = vehicle.jet.as_ref().map_or(proxy, |jet| {
             if eye.length() > 108. || (eye.length() > 37. && self.samples == 1) {
                 &jet.medium
@@ -2156,7 +1977,7 @@ impl Renderer {
                 let [x, y, w] = world::vessels::tile(i, self.vessels.len());
                 pass.set_scissor_rect(x, y, w, w);
                 let slot = i as u32;
-                pass.draw_indexed(boat.indices.clone(), 0, slot..slot + 1);
+                pass.draw_indexed(boat.indices.clone(), 0, slot..slot+1);
             }
         }
         for (is_scene, target, pipe) in [
@@ -2192,28 +2013,18 @@ impl Renderer {
                     page.bind(&mut p);
                     runs(
                         &page.scenery,
-                        |t| {
-                            page.casters.contains(&t.far.start)
-                                && light_planes.iter().all(|plane| {
-                                    plane.dot((t.center - s.p).extend(1.)) >= -t.radius
-                                })
-                        },
+                        |t| page.casters.contains(&t.far.start) && light_planes.iter().all(|plane|
+                            plane.dot((t.center - s.p).extend(1.)) >= -t.radius),
                         |ix| p.draw_indexed(ix, 0, 0..1),
                     );
                 }
             } else {
-                if proxy_end > 0 {
-                    proxy.draw(&mut p, 0..proxy_end);
-                }
+                if proxy_end > 0 { proxy.draw(&mut p, 0..proxy_end); }
             }
         }
         let mut sea = world::water::visible(
-            &self.water,
-            Vec3::new(eye.x, -s.p.y, eye.z),
-            &main_planes,
-            cutoff,
-        )
-        .peekable();
+            &self.water, Vec3::new(eye.x, -s.p.y, eye.z), &main_planes, cutoff,
+        ).peekable();
         if mirror_mix > 0. && sea.peek().is_some() {
             let reflect = Mat4::from_translation(Vec3::Y * (-2. * s.p.y))
                 * Mat4::from_scale(Vec3::new(1., -1., 1.));
@@ -2247,9 +2058,7 @@ impl Renderer {
             r.set_pipeline(&self.reflected[0]);
             let reflection_planes = planes(vp * reflect);
             if !rays && reflection_planes.iter().all(|a| a.w >= -15.) {
-                if proxy_end > 0 {
-                    proxy.draw(&mut r, 0..proxy_end);
-                }
+                if proxy_end > 0 { proxy.draw(&mut r, 0..proxy_end); }
             }
             for page in &self.places {
                 page.bind(&mut r);
@@ -2272,8 +2081,7 @@ impl Renderer {
                 (&self.land.scenery, &self.land.above_water.scenery),
                 (&self.land.tiles, &self.land.above_water.tiles),
             ] {
-                self.mirror_ridge
-                    .draw(&mut r, tiles, flags, |t| in_view(&reflection_planes, t));
+                self.mirror_ridge.draw(&mut r, tiles, flags, |t| in_view(&reflection_planes, t));
             }
             r.set_pipeline(&self.reflected[1]);
             r.draw(0..3, 0..1);
@@ -2319,9 +2127,7 @@ impl Renderer {
             let deck = &jet.deck;
             deck.draw(&mut p, 0..deck.len)
         } else if air_visible && quad {
-            if proxy_end > 0 {
-                proxy.draw(&mut p, 0..proxy_end);
-            }
+            if proxy_end > 0 { proxy.draw(&mut p, 0..proxy_end); }
         } else if air_visible {
             plane.draw(&mut p, 0..plane.glass_start);
             if end > plane.cut {
@@ -2336,13 +2142,12 @@ impl Renderer {
         let mut submitted = 0u64;
         // Retain every shell, road and nearby detail during navigation. Restore
         // distant glazing and trim on the first settled frame (also for picking).
-        let detail_range = if preview {
-            (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.)
-        } else {
-            1.
-        };
+        let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
         for page in &self.places {
             p.set_pipeline(&self.city[page.facade as usize].main);
+            if b261_frame.as_mut().is_some_and(|frame| frame.draw_next(&mut p)) {
+                continue;
+            }
             page.bind(&mut p);
             #[cfg(all(test, target_os = "macos"))]
             let near_enough = {
@@ -2412,10 +2217,7 @@ impl Renderer {
         runs(
             &self.land.scenery,
             |t| in_view(&main_planes, t),
-            |ix| {
-                submitted += ix.len() as u64;
-                p.draw_indexed(ix, 0, 0..1)
-            },
+            |ix| { submitted += ix.len() as u64; p.draw_indexed(ix, 0, 0..1) },
         );
         runs(
             &self.land.tiles,
@@ -2451,9 +2253,7 @@ impl Renderer {
             p.draw_indexed(range, 0, 0..1);
         }
         if night {
-            if let Some(traffic) = &self.traffic {
-                traffic.lights(&mut p);
-            }
+            if let Some(traffic) = &self.traffic { traffic.lights(&mut p); }
         }
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
         self.world_triangles.set(submitted / 3);
@@ -2508,16 +2308,8 @@ impl Renderer {
             p.draw(0..6 * 2 * 37, 0..spray_count as u32);
         }
         if !cabin && air_visible {
-            p.set_pipeline(if quad {
-                self.rotor.as_ref().unwrap()
-            } else {
-                &self.canopy
-            });
-            let transparent = if quad {
-                plane.cut..plane.len
-            } else {
-                plane.glass_start..plane.cut
-            };
+            p.set_pipeline(if quad { self.rotor.as_ref().unwrap() } else { &self.canopy });
+            let transparent = if quad { plane.cut..plane.len } else { plane.glass_start..plane.cut };
             plane.draw(&mut p, transparent);
         }
         if air_visible && !quad && !cabin && u.power[2] > 0.001 {
@@ -2574,9 +2366,9 @@ fn shaders_are_valid_even_without_a_gpu() {
                 shader_stage: entry.stage,
                 entry_point: entry.name.clone(),
             };
-            let code =
-                naga::back::spv::write_vec(&module, &info, &Default::default(), Some(&pipeline))
-                    .unwrap_or_else(|err| panic!("{}: {err:?}", entry.name));
+            let code = naga::back::spv::write_vec(
+                &module, &info, &Default::default(), Some(&pipeline),
+            ).unwrap_or_else(|err| panic!("{}: {err:?}", entry.name));
             assert_eq!(code.first(), Some(&0x0723_0203));
         }
     }
@@ -2723,12 +2515,8 @@ mod static_upload_tests {
 
 // Suppress the residual spool signal when leaving the boost detent.
 // A single value drives the material, reflection proxy and plume draw.
-fn visual_power(mut power: [f32; 4], lever: f32) -> [f32; 4] {
-    power[2] = if lever > 1. {
-        power[2].clamp(0., 1.)
-    } else {
-        0.
-    };
+fn visual_power(mut power: [f32;4], lever: f32) -> [f32;4] {
+    power[2] = if lever > 1. { power[2].clamp(0., 1.) } else { 0. };
     power
 }
 
@@ -2736,9 +2524,9 @@ fn visual_power(mut power: [f32; 4], lever: f32) -> [f32; 4] {
 fn dry_throttle_has_no_emission_even_after_boost() {
     let p = [200., 1., 0.75, 40.];
     for t in [0., 0.29, 0.9, 1.] {
-        assert_eq!(visual_power(p, t), [200., 1., 0., 40.]);
+        assert_eq!(visual_power(p,t), [200.,1.,0.,40.]);
     }
-    assert_eq!(visual_power(p, 1.2), p);
+    assert_eq!(visual_power(p,1.2), p);
 }
 
 #[test]

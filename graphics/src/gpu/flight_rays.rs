@@ -114,11 +114,7 @@ impl SceneTrees {
                 color += Vec3::new(r, g, b) / 3.;
             }
             color = if part == 2 {
-                if model.arc49() {
-                    Vec3::new(0.096, 0.065, 0.032)
-                } else {
-                    Vec3::new(0.034, 0.096, 0.155)
-                }
+                Vec3::new(0.034, 0.096, 0.155)
             } else {
                 color.max(Vec3::ZERO).powf(1.78)
             };

@@ -21,8 +21,7 @@ pub fn frame_time(index: usize) -> f32 {
 #[test]
 fn fixed_marker_boundaries() {
     for index in 0..690 {
-        let id = 1 + PHOTOS
-            .windows(2)
+        let id = 1 + PHOTOS.windows(2)
             .filter(|pair| index * 2 >= 120 + pair[0] + pair[1])
             .count();
         assert_eq!(marker(frame_time(index)), id);
@@ -226,11 +225,7 @@ fn continuous_nora() {
             );
         }
         assert!(
-            !s.is_arc49()
-                && !s.is_quad()
-                && !s.finished()
-                && f.p.distance(p.p) < 0.001
-                && p.q.is_normalized(),
+            !s.is_arc49() && !s.is_quad() && !s.finished() && f.p.distance(p.p) < 0.001 && p.q.is_normalized(),
             "{t}"
         );
         assert!(f.act[3] < 0.001 && p.v.x > 140. && p.q.dot(last.q) > 0.9999);

@@ -214,9 +214,7 @@ pub fn segments(session: &Session, s: Sample) -> Vec<[f32; 12]> {
                 ),
                 2 => (
                     34.,
-                    m.root
-                        * (0.26 + 0.37 * m.wing)
-                        * (0.74 + 0.26 * (m.distance * 0.43 + side).sin()),
+                    m.root * (0.26 + 0.37 * m.wing) * (0.74 + 0.26 * (m.distance * 0.43 + side).sin()),
                     0.18 + 0.039 * d,
                     0.26,
                 ),
@@ -238,8 +236,7 @@ pub fn segments(session: &Session, s: Sample) -> Vec<[f32; 12]> {
             } * ramp(0., if lane == 2 { 6. } else { 16. }, d);
             let (x, y, z) = match lane {
                 2 => (
-                    (2.081)
-                        + (0.84 + 1.3 * m.wing) * (1. - (-d * 0.18).exp()),
+                    (2.081) + (0.84 + 1.3 * m.wing) * (1. - (-d * 0.18).exp()),
                     0.107 + 0.28 * lift * ramp(0., 5., d),
                     -3.405,
                 ),

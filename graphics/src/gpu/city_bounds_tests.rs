@@ -531,11 +531,7 @@ fn the_table_is_built_only_when_the_grid_is_uploaded() {
     assert!(gpu.contains("let (grid, scene) = city_bounds::prepare("));
     assert_eq!(gpu.matches("pages::source(&scene)").count(), 1);
     let daylight = gpu.split_once("label: Some(\"Arc daylight\")").unwrap().1;
-    assert!(daylight
-        .split_once("})")
-        .unwrap()
-        .0
-        .contains("ShaderSource::Wgsl(scene)"));
+    assert!(daylight.split_once("})").unwrap().0.contains("ShaderSource::Wgsl(scene)"));
     assert!(gpu.contains("Self::upload_city(d,city,grid)"));
     assert!(gpu.contains("city_bounds::prepare(city.reflection_grid(), scene_source())"));
     let at = gpu.find("\"City reflection grid\"").unwrap();
@@ -582,6 +578,7 @@ fn occupied_tail_and_invalid_grids_keep_the_original_shader_per_renderer() {
     assert!(Prepared::new(make(), text(), Mode::On).1.contains(ON_LINE));
 }
 
+
 #[test]
 fn missing_neighbour_disables_base_exits_until_relisted() {
     let mut grid = small(&[(400, 300, 50., 30.)]);
@@ -600,8 +597,7 @@ fn missing_neighbour_disables_base_exits_until_relisted() {
 #[test]
 fn unknown_table_reader_prevents_activation() {
     let scene = super::super::SCENE;
-    let extra =
-        format!("{scene}\nfn another() -> f32 {{return blocks[arrayLength(&blocks)-16384u].x;}}");
+    let extra = format!("{scene}\nfn another() -> f32 {{return blocks[arrayLength(&blocks)-16384u].x;}}");
     assert_eq!(enable(extra.clone().into()), extra);
     assert!(enable(scene.into()).contains(ON_LINE));
 }
@@ -623,8 +619,9 @@ fn centered(x: usize, z: usize, y: f32, h: f32) -> Vec<[f32; 4]> {
 fn rejected_scene_leaves_grid_tail_untouched() {
     let raw = centered(400, 300, 50., 30.);
     let scene = super::super::SCENE;
-    let extra =
-        format!("{scene}\nfn another() -> f32 {{ return blocks[arrayLength(&blocks)-16384u].x; }}");
+    let extra = format!(
+        "{scene}\nfn another() -> f32 {{ return blocks[arrayLength(&blocks)-16384u].x; }}"
+    );
     for bad_scene in [Cow::Borrowed("no switch"), Cow::Owned(extra)] {
         let (prep, out) = Prepared::new(raw.clone(), bad_scene.clone(), Mode::On);
         assert!(!prep.active);
@@ -656,11 +653,7 @@ fn spaced_indirect_and_experiment_readers_prevent_activation() {
     for snippet in bypasses {
         let bad = format!("{scene}\n{snippet}");
         assert!(!can_enable(&bad), "bypass accepted: {snippet}");
-        assert_eq!(
-            enable(Cow::Owned(bad.clone())),
-            bad,
-            "enable accepted: {snippet}"
-        );
+        assert_eq!(enable(Cow::Owned(bad.clone())), bad, "enable accepted: {snippet}");
         let (prep, out) = Prepared::new(raw.clone(), Cow::Owned(bad.clone()), Mode::On);
         assert!(!prep.active, "Prepared activated on: {snippet}");
         assert_eq!(out, bad);
@@ -715,22 +708,16 @@ fn rewrite_rejects_short_grid_and_preserves_paving() {
 
 #[test]
 fn active_dev_shader_and_raw_both_accept_the_table() {
-    for src in [
-        super::super::scene_source(),
-        Cow::Borrowed(super::super::SCENE),
-    ] {
+    for src in [super::super::scene_source(), Cow::Borrowed(super::super::SCENE)] {
         assert!(can_enable(&src));
-        let (grid, text) = Prepared::new(centered(400, 300, 50., 30.), src, Mode::On);
+        let (grid, text) = Prepared::new(centered(400,300,50.,30.), src, Mode::On);
         assert!(grid.active && text.contains(ON_LINE));
-        assert_eq!(slot(grid.records(), 400, 300, 0), [80.05, 19.]);
+        assert_eq!(slot(grid.records(), 400,300,0), [80.05,19.]);
         for shader in [text.to_string(), super::super::pages::source(&text)] {
             let module = naga::front::wgsl::parse_str(&shader).unwrap();
             naga::valid::Validator::new(
-                naga::valid::ValidationFlags::all(),
-                naga::valid::Capabilities::empty(),
-            )
-            .validate(&module)
-            .unwrap();
+                naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty(),
+            ).validate(&module).unwrap();
         }
     }
 }
@@ -738,18 +725,10 @@ fn active_dev_shader_and_raw_both_accept_the_table() {
 #[test]
 fn unchanged_reader_count_cannot_authorize_a_new_tail_access() {
     let scene = super::super::SCENE;
-    let changed = scene
-        .replacen("nothing blocks", "nothing obstructs", 1)
-        .replacen(
-            "let up=blocks[hdr+2u];",
-            "let check=blocks[hdr+8u].x; let up=blocks[hdr+2u];",
-            1,
-        );
+    let changed = scene.replacen("nothing blocks", "nothing obstructs", 1)
+        .replacen("let up=blocks[hdr+2u];", "let check=blocks[hdr+8u].x; let up=blocks[hdr+2u];", 1);
     assert_ne!(scene, changed);
-    assert_eq!(
-        scene.matches("blocks").count(),
-        changed.matches("blocks").count()
-    );
+    assert_eq!(scene.matches("blocks").count(), changed.matches("blocks").count());
     let raw = centered(400, 300, 50., 30.);
     let (g, out) = Prepared::new(raw.clone(), Cow::Owned(changed.clone()), Mode::On);
     assert!(!g.active);

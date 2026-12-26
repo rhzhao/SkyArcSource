@@ -904,8 +904,7 @@ impl Mesh {
                 v.n = transform(v.n).to_array();
             }
             if (matches!(o.kind, 0 | 1 | 4 | 7 | 8) || h > 44.)
-                && (v.paint[3] == 32. || (1.0..=5.0).contains(&v.paint[3]))
-            {
+                && (v.paint[3] == 32. || (1.0..=5.0).contains(&v.paint[3])) {
                 v.paint[3] += super::district::ORDINARY;
             }
             if h > 44. && v.part == SHELL {
@@ -926,8 +925,7 @@ mod tests {
             assert!(v.p[1] > 0. && v.n[1] > 0., "road {:?} {:?}", v.p, v.n);
         }
         for p in sky_world::plan::plots() {
-            if super::super::district::razed_site(super::super::district::studio06::PLOTS, p.x, p.z)
-            {
+            if super::super::district::razed_site(super::super::district::studio06::PLOTS, p.x, p.z) {
                 continue;
             }
             let start = m.vertices.len();

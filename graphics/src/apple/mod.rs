@@ -15,13 +15,13 @@ mod mirror_crop;
 mod mixsets;
 #[cfg(test)]
 use scene::runs;
-mod lab218;
 mod notes;
+mod lab218;
 mod pipeline;
+mod ray;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "../../../bench/render020/proxy/metal/probe.rs"]
 mod proxy_metal_check;
-mod ray;
 pub(crate) mod render;
 #[cfg(all(test, target_os = "macos"))]
 mod review;
@@ -306,12 +306,8 @@ impl Client {
         let trial = trial::Trial::new(&args);
         lab218::init(&args, trial.is_some());
         let drone = trial.is_none() && args.iter().any(|s| s == "--drone");
-        let arc49 = cfg!(any())
-            && !drone
-            && trial.as_ref().map_or_else(
-                || args.iter().any(|s| s == "--arc49"),
-                |t| t.inspecting_arc49(),
-            );
+        let arc49 = cfg!(any()) && !drone && trial.as_ref().map_or_else(
+            || args.iter().any(|s| s == "--arc49"), |t| t.inspecting_arc49());
         let mut c = Self {
             gpu: Renderer::new(layer).expect("Apple Metal renderer"),
             painter: instruments::Painter::default(),
@@ -414,10 +410,7 @@ impl Client {
             // A restart replays a route-menu flight (158 `deck.choose`).
             Reset if self.ui.replay && self.session.is_some() => self.action(Replay),
             Replay => {
-                let id = self
-                    .session
-                    .as_ref()
-                    .map_or(self.ui.route.max(1), |s| s.demo as u8 + 1);
+                let id = self.session.as_ref().map_or(self.ui.route.max(1), |s| s.demo as u8 + 1);
                 self.action(Route(id))
             }
             Fly | Start | Reset => {
@@ -517,11 +510,7 @@ impl Client {
                 if self.trial.is_none() && !self.verify {
                     host::control_default(
                         a == Hand,
-                        Some(if a == Hand {
-                            self.ui.left
-                        } else {
-                            self.ui.large
-                        }),
+                        Some(if a == Hand { self.ui.left } else { self.ui.large }),
                     );
                 }
             }
@@ -580,16 +569,7 @@ impl Client {
     fn enter(&mut self, next: Session) {
         self.ui.drone = next.is_quad();
         self.ui.arc49 = next.is_arc49();
-        eprintln!(
-            "SkyArc selected aircraft={}",
-            if next.is_quad() {
-                "Quad"
-            } else if next.is_arc49() {
-                "Arc49"
-            } else {
-                "Arc07"
-            }
-        );
+        eprintln!("SkyArc selected aircraft={}", if next.is_quad() { "Quad" } else if next.is_arc49() { "Arc49" } else { "Arc07" });
         self.release_controls();
         self.ui.flyout = 0;
         self.ui.finished = false;
@@ -895,10 +875,7 @@ impl Client {
                 self.take_control();
                 // Released lever holds its setting. A crashed flight takes
                 // none, so the handle neither moves nor clicks.
-                let held = self
-                    .session
-                    .as_mut()
-                    .is_some_and(|s| set_throttle(s, v.into()));
+                let held = self.session.as_mut().is_some_and(|s| set_throttle(s, v.into()));
                 #[cfg(target_os = "ios")]
                 if held && enters_detent(self.ui.lever, v) {
                     host::throttle_click();
@@ -1127,9 +1104,7 @@ impl Client {
         #[cfg(target_os = "macos")]
         let out = if self.trial.is_some() && std::env::var_os("SKYARC_CHECK218_EXACT").is_some() {
             [2853, 2007]
-        } else {
-            out
-        };
+        } else { out };
         let elapsed = self.start.elapsed().as_secs_f32();
         let mut v = View {
             pose: crate::session::Sample::map(self.cam.eye, elapsed),
@@ -1331,11 +1306,7 @@ fn scene_aircraft(n: usize, drone: bool, replay: bool, arc49: bool) -> Session {
     if drone {
         return Session::quadcopter(n);
     }
-    let profile = if !replay || n == 2 {
-        sky_sim::Profile::Arcade
-    } else {
-        sky_sim::Profile::Legacy
-    };
+    let profile = if !replay || n == 2 { sky_sim::Profile::Arcade } else { sky_sim::Profile::Legacy };
     Session::for_jet(n, !replay, profile, arc49)
 }
 
@@ -1356,11 +1327,7 @@ fn route_view(n: usize, drone: bool, view: u8) -> (u8, Vec2) {
         _ => view,
     };
     // 幕墙飞越 frames the west glass wall; the player can still orbit.
-    let orbit = if n == 19 {
-        Vec2::new(-1.11, -0.065)
-    } else {
-        Vec2::ZERO
-    };
+    let orbit = if n == 19 { Vec2::new(-1.11, -0.065) } else { Vec2::ZERO };
     (view, orbit)
 }
 
@@ -1381,15 +1348,8 @@ fn key_takes_over(s: &mut Session, key: &str) -> bool {
     s.paused
         && matches!(
             key,
-            "ArrowUp"
-                | "ArrowDown"
-                | "ArrowLeft"
-                | "ArrowRight"
-                | "KeyW"
-                | "KeyS"
-                | "KeyQ"
-                | "KeyE"
-                | "KeyB"
+            "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight"
+                | "KeyW" | "KeyS" | "KeyQ" | "KeyE" | "KeyB"
         )
         && take_over(s)
 }
@@ -1448,14 +1408,7 @@ fn route_menu_replays_and_fly_stays_live() {
     for n in 0..DEMOS.len() {
         let s = scene_session(n, false, true);
         assert!(!s.live && s.demo == n, "{n}");
-        assert_eq!(
-            s.profile(),
-            if n == 2 {
-                Profile::Arcade
-            } else {
-                Profile::Legacy
-            }
-        );
+        assert_eq!(s.profile(), if n == 2 { Profile::Arcade } else { Profile::Legacy });
     }
     // The 158 drone routes fly live.
     for id in ui::route_ids(true) {
@@ -1501,9 +1454,7 @@ fn route_cameras_and_stations() {
         assert_eq!(station_view(&s, 31), Some(1));
         assert_eq!(station_view(&s, 7), None);
         take_over(&mut s);
-        assert!(ui::stations(route)
-            .iter()
-            .all(|&(id, _)| station_view(&s, id).is_none()));
+        assert!(ui::stations(route).iter().all(|&(id, _)| station_view(&s, id).is_none()));
     }
     assert_eq!(named, 4 + 28 + 1 + 9 * 3 + 16);
 }
@@ -1516,30 +1467,15 @@ fn cockpit_screens_respond_to_taps() {
     let mut s = scene_session(0, false, true);
     let at = |p: Vec3| camera::cockpit_uv(orbit, p, aspect);
     let before = s.panel;
-    assert!(cockpit_tap(
-        &mut s,
-        orbit,
-        at(Vec3::new(0., -0.297, -0.6125)),
-        aspect
-    ));
+    assert!(cockpit_tap(&mut s, orbit, at(Vec3::new(0., -0.297, -0.6125)), aspect));
     assert_eq!(s.panel.data, !before.data);
-    assert!(cockpit_tap(
-        &mut s,
-        orbit,
-        at(Vec3::new(0., -0.093, -0.6125)),
-        aspect
-    ));
+    assert!(cockpit_tap(&mut s, orbit, at(Vec3::new(0., -0.093, -0.6125)), aspect));
     assert_eq!(s.panel.dim, !before.dim);
     // Screen pages never take over the replay; open sky does nothing.
     assert!(!s.live);
     assert!(!cockpit_tap(&mut s, orbit, Vec2::new(0.5, 0.02), aspect));
     // The gear knob does, like the 158 lever.
-    assert!(cockpit_tap(
-        &mut s,
-        orbit,
-        at(Vec3::new(0., -0.409, -0.521)),
-        aspect
-    ));
+    assert!(cockpit_tap(&mut s, orbit, at(Vec3::new(0., -0.409, -0.521)), aspect));
     assert!(s.live);
     // A reload keeps the cockpit pages (Session::reload contract).
     let panel = s.panel;
@@ -1549,12 +1485,7 @@ fn cockpit_screens_respond_to_taps() {
     assert_eq!((s.panel.data, s.panel.dim), (panel.data, panel.dim));
     // Drones have no cockpit.
     let mut q = scene_session(0, true, true);
-    assert!(!cockpit_tap(
-        &mut q,
-        orbit,
-        at(Vec3::new(0., -0.297, -0.6125)),
-        aspect
-    ));
+    assert!(!cockpit_tap(&mut q, orbit, at(Vec3::new(0., -0.297, -0.6125)), aspect));
 }
 
 /// Every Apple path into the flight at the three ways a recording can end.
@@ -1610,15 +1541,7 @@ fn ended_recordings_resume_but_a_crash_refuses_every_control() {
 fn flight_keys_take_over_a_paused_replay_but_not_a_crash() {
     use sky_sim::{End, Profile};
     const FLIGHT: [&str; 9] = [
-        "ArrowUp",
-        "ArrowDown",
-        "ArrowLeft",
-        "ArrowRight",
-        "KeyW",
-        "KeyS",
-        "KeyQ",
-        "KeyE",
-        "KeyB",
+        "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "KeyW", "KeyS", "KeyQ", "KeyE", "KeyB",
     ];
     let paused = |demo: usize, tick: u32, end: End| {
         let mut s = scene_session(demo, false, true);
@@ -1638,15 +1561,9 @@ fn flight_keys_take_over_a_paused_replay_but_not_a_crash() {
         for &key in keys {
             let mut s = paused(demo, tick, end);
             assert!(key_takes_over(&mut s, key), "{key} {end:?}");
-            assert!(
-                s.live && !s.finished() && s.profile() == Profile::Arcade,
-                "{key}"
-            );
+            assert!(s.live && !s.finished() && s.profile() == Profile::Arcade, "{key}");
             // Still paused, on the same frame, with no command queued.
-            assert!(
-                s.paused && s.events.is_empty() && s.throttle_target.is_none(),
-                "{key}"
-            );
+            assert!(s.paused && s.events.is_empty() && s.throttle_target.is_none(), "{key}");
             s.update(Duration::from_millis(100), PilotInput::default());
             assert!(s.cur().tick == at && s.cur().state == state, "{key}");
             // The pilot's own paused flight is left alone.
@@ -1656,16 +1573,7 @@ fn flight_keys_take_over_a_paused_replay_but_not_a_crash() {
         }
         // Other bindings do not fly.
         let mut s = paused(demo, tick, end);
-        for key in [
-            "Space",
-            "KeyR",
-            "KeyV",
-            "KeyT",
-            "KeyM",
-            "KeyA",
-            "Escape",
-            "ShiftLeft",
-        ] {
+        for key in ["Space", "KeyR", "KeyV", "KeyT", "KeyM", "KeyA", "Escape", "ShiftLeft"] {
             assert!(!key_takes_over(&mut s, key) && !s.live && s.paused, "{key}");
         }
         // A running replay is left to the frame loop.
@@ -1698,19 +1606,9 @@ fn a_resize_drops_touches_and_old_buttons_at_once() {
         c.action(Action::Start);
         let layout = |c: &mut Client| {
             c.size = Vec2::new(800., 400.);
-            c.hits = [
-                (0., Action::Pause),
-                (100., Action::Gear),
-                (200., Action::Brake),
-            ]
-            .map(|(x, action)| Hit {
-                x,
-                y: 0.,
-                w: 80.,
-                h: 80.,
-                action,
-            })
-            .into();
+            c.hits = [(0., Action::Pause), (100., Action::Gear), (200., Action::Brake)]
+                .map(|(x, action)| Hit { x, y: 0., w: 80., h: 80., action })
+                .into();
         };
         layout(&mut c);
         assert!(set_throttle(c.session.as_mut().unwrap(), 0.7));
@@ -1752,11 +1650,7 @@ fn a_landed_recording_parks_and_rolls_on_the_lever() {
     assert!(take_over(&mut s));
     let run = |s: &mut Session, ticks: u32, brake: bool, done: fn(&Session) -> bool| {
         for _ in 0..ticks {
-            s.tick(PilotInput {
-                wheel_brake: brake,
-                air_brake: brake,
-                ..Default::default()
-            });
+            s.tick(PilotInput { wheel_brake: brake, air_brake: brake, ..Default::default() });
             assert!(!s.finished(), "{:?}", s.cur().end);
             if done(s) {
                 return true;
@@ -1769,16 +1663,10 @@ fn a_landed_recording_parks_and_rolls_on_the_lever() {
         let stopped = |s: &Session| s.parked() && s.cur().extra[0] < 0.01;
         assert!(run(&mut s, 120 * 30, true, stopped), "never stopped");
         let at = (s.cur().state[0], s.cur().state[2]);
-        assert!(
-            !run(&mut s, 120 * 10, false, |s| !s.parked()),
-            "let go by itself"
-        );
+        assert!(!run(&mut s, 120 * 10, false, |s| !s.parked()), "let go by itself");
         assert_eq!((s.cur().state[0], s.cur().state[2]), at);
         assert!(set_throttle(&mut s, 0.6));
-        assert!(
-            run(&mut s, 120 * 20, false, |s| s.cur().extra[6] > 12.),
-            "did not roll"
-        );
+        assert!(run(&mut s, 120 * 20, false, |s| s.cur().extra[6] > 12.), "did not roll");
         assert!(!s.parked());
     }
 }

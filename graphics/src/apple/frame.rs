@@ -373,18 +373,8 @@ mod tests {
     #[test]
     fn panel_pages_survive_replay_and_reset_with_a_new_flight() {
         let mut session = Session::new(0, true);
-        let build = |s: &Session| {
-            make(
-                view(),
-                Vec3::ZERO,
-                &s.sample(),
-                Some(s),
-                [800, 600],
-                TimeOfDay::Dusk,
-                1,
-                CABIN,
-            )
-        };
+        let build = |s: &Session| make(view(), Vec3::ZERO, &s.sample(), Some(s), [800, 600],
+                                       TimeOfDay::Dusk, 1, CABIN);
         let first = build(&session);
         assert_eq!(first.page, [7.3, 0., 0., 1.]);
         for id in 0..4 {

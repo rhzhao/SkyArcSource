@@ -246,7 +246,9 @@ mod tests {
                 s.advance(&d, &tiles, Vec3::X * x, Vec3::ZERO, true);
                 assert!(!s.pending() && !s.active.is_empty());
                 let (charged, accounted, limit, _) = s.accounting();
-                let resident: u64 = (s.active.values()).map(Page::bytes).sum();
+                let resident: u64 = (s.active.values())
+                    .map(Page::bytes)
+                    .sum();
                 assert!(charged == accounted && charged <= limit && resident <= charged);
                 eprintln!("{} tiles, {resident} of {charged} B", s.active.len());
             }

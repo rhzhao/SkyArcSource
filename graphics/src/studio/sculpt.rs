@@ -158,16 +158,10 @@ fn stroke() {
     let prev = l.bed(p);
     let a = [100., 12., prev - 2., 0., p.x, p.y];
     assert!(l.sculpt(2, &a) && l.bed(p) > prev);
-    let before = l.bed(p);
-    let average = (-1..=1)
-        .flat_map(|i| (-1..=1).map(move |j| p + Vec2::new(i as f32, j as f32) * 16.))
-        .map(|q| l.bed(q))
-        .sum::<f32>()
-        / 9.;
-    assert!(
-        l.sculpt(6, &a) && (l.bed(p) - average).abs() < 0.01 && (before - average).abs() > 0.001
-    );
-    let before = l.bed(p);
+    let before=l.bed(p);
+    let average=(-1..=1).flat_map(|i|(-1..=1).map(move |j|p+Vec2::new(i as f32,j as f32)*16.)).map(|q|l.bed(q)).sum::<f32>()/9.;
+    assert!(l.sculpt(6, &a) && (l.bed(p)-average).abs()<0.01 && (before-average).abs()>0.001);
+    let before=l.bed(p);
     assert!(l.sculpt(3, &a) && l.bed(p) < before);
     assert!(l.sculpt(7, &a) && (l.bed(p) - a[2]).abs() < 0.01);
     assert!(l.sculpt(8, &a) && l.level(p) == a[2] && l.bed(p) < l.level(p));

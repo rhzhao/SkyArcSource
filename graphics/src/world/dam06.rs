@@ -161,12 +161,7 @@ impl Spline1D {
     }
 }
 
-pub(super) fn sample_spline_xz(
-    pts: &[[f32; 2]],
-    t0: Vec2,
-    t1: Vec2,
-    step: f32,
-) -> Vec<(Vec2, Vec2, f32)> {
+pub(super) fn sample_spline_xz(pts: &[[f32; 2]], t0: Vec2, t1: Vec2, step: f32) -> Vec<(Vec2, Vec2, f32)> {
     let t0 = t0.normalize();
     let t1 = t1.normalize();
     let mut u = Vec::with_capacity(pts.len());

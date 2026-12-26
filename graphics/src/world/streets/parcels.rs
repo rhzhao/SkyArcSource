@@ -486,10 +486,7 @@ pub(super) fn connect(m: &mut Mesh, edges: &[Edge], lots: &mut Lots) -> HashSet<
     #[cfg(test)]
     if !rows.is_empty() {
         // Build 127 frontage less the flooded estuary plots.
-        assert_eq!(
-            rows.len(),
-            2578 - crate::world::district::studio06::KIT.len()
-        );
+        assert_eq!(rows.len(), 2578 - crate::world::district::studio06::KIT.len());
         // The two houses alongside the corner store face different arms
         // of the junction. Their front steps must reach their own kerbs.
         for (p, lane) in [

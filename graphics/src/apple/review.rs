@@ -32,9 +32,7 @@ fn capture(d: &DeviceRef, q: &CommandQueueRef, s: &mut Scene, dir: &Path) {
     let flight = Session::new(0, true);
     let tw = std::env::var_os("SKYARC_TWILIGHT_REVIEW").is_some();
     for n in (1..=40u8).chain(45..=48) {
-        if tw && n > 7 {
-            continue;
-        }
+        if tw && n>7 { continue; }
         if !take.is_empty() && !take.contains(&n) {
             continue;
         }
@@ -56,7 +54,7 @@ fn capture(d: &DeviceRef, q: &CommandQueueRef, s: &mut Scene, dir: &Path) {
                 let (p, yaw, pitch) = crate::period::twilight_camera(n);
                 v.period = 2;
                 v.pose.p = p;
-                let rot = Quat::from_rotation_y(-yaw) * Quat::from_rotation_x(pitch);
+                let rot = Quat::from_rotation_y(-yaw)*Quat::from_rotation_x(pitch);
                 v.vp = Mat4::perspective_infinite_reverse_rh(43f32.to_radians(), 1.6, 0.15)
                     * Mat4::from_quat(rot.conjugate());
             } else if v.map {
@@ -172,10 +170,7 @@ fn capture(d: &DeviceRef, q: &CommandQueueRef, s: &mut Scene, dir: &Path) {
                 (end - start) * 1000.
             };
             let mut png = png::Encoder::new(
-                std::fs::File::create(
-                    dir.join(format!("{}{n:02}.png", if tw { "TW" } else { "" })),
-                )
-                .unwrap(),
+                std::fs::File::create(dir.join(format!("{}{n:02}.png", if tw {"TW"} else {""}))).unwrap(),
                 1024,
                 640,
             );
@@ -601,13 +596,8 @@ fn shader_cycle() {
         let base = fs::read_to_string(root.join("D.metal")).unwrap();
         let candidate = fs::read_to_string(root.join("B.metal")).unwrap();
         assert!(base == compiled || candidate == compiled);
-        assert_eq!(
-            candidate,
-            base.replace(
-                "    float _e3 = g.sun.w;\n    return _e3 <= 0.0;",
-                "    return false;"
-            )
-        );
+        assert_eq!(candidate, base.replace("    float _e3 = g.sun.w;\n    return _e3 <= 0.0;",
+                                           "    return false;"));
     }
     let reps = if mode == "time" { 4 } else { 1 };
     let frames = if mode == "time" {

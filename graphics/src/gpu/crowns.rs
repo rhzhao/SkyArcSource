@@ -37,10 +37,7 @@ pub(super) struct Stems {
 impl From<Vec<Stem>> for Stems {
     fn from(list: Vec<Stem>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self {
-            list,
-            stamp: NEXT.fetch_add(1, Ordering::Relaxed),
-        }
+        Self { list, stamp: NEXT.fetch_add(1, Ordering::Relaxed) }
     }
 }
 impl std::ops::Deref for Stems {
@@ -222,14 +219,7 @@ impl State {
         time: super::TimeOfDay,
         put: &mut impl FnMut(usize, &[Stem]),
     ) -> Vec2 {
-        let State {
-            live,
-            next,
-            tries,
-            build,
-            eye: last,
-            sources,
-        } = self;
+        let State { live, next, tries, build, eye: last, sources } = self;
         let sun = time.sun();
         // Collect small steps, so that slow flight has a heading too and the
         // offset between two eyes does not pass for one.
@@ -283,11 +273,7 @@ impl State {
                         } else {
                             HEADERS
                         };
-                        let key = Key {
-                            center,
-                            time,
-                            sources: sources.clone(),
-                        };
+                        let key = Key { center, time, sources: sources.clone() };
                         let mut job = Job::new(key, from, HALF, build);
                         job.dead = used.end > HEADERS + HALF && used.start == HEADERS;
                         job.runway = left;
@@ -324,11 +310,7 @@ impl State {
         let mut job = ready.unwrap_or_else(|| {
             let center = inside.unwrap_or_else(|| held.map_or(eye, |c| recentre(c, eye)));
             feeding(tiles, center, sun, sources);
-            let key = Key {
-                center,
-                time,
-                sources: sources.clone(),
-            };
+            let key = Key { center, time, sources: sources.clone() };
             Job::new(key, HEADERS, HEADERS * SHARE, build)
         });
         job.advance(build, tiles, 1., put);
@@ -472,13 +454,7 @@ impl View {
         let axis = sun.cross(Vec3::Y).normalize();
         let up = axis.cross(sun);
         let origin = Vec2::new(center.dot(axis), center.dot(up));
-        Self {
-            center,
-            sun,
-            axis,
-            up,
-            origin,
-        }
+        Self { center, sun, axis, up, origin }
     }
     // The cells a stem's silhouette may touch, both ends included. None if it
     // reaches no receiver of this index.
@@ -723,10 +699,7 @@ mod bounds {
         fn new(time: TimeOfDay) -> Self {
             let mut build = Build::default();
             build.reset();
-            Self {
-                build,
-                view: View::new(CENTER, time.sun()),
-            }
+            Self { build, view: View::new(CENTER, time.sun()) }
         }
         fn add(&mut self, stem: Stem) {
             self.build.add(&[stem], &self.view);
@@ -942,12 +915,7 @@ mod flight {
             }
         }
         fn frame(&mut self, tiles: &Tiles<Stems>, eye: Vec3, time: TimeOfDay) {
-            let Self {
-                state,
-                buffer,
-                sent,
-                flips,
-            } = self;
+            let Self { state, buffer, sent, flips } = self;
             *sent = 0;
             let origin = state.update(tiles, eye, time, &mut |at, data| {
                 buffer[at..at + data.len()].copy_from_slice(data);
@@ -1092,11 +1060,7 @@ mod flight {
         let mut rig = Rig::new();
         let mut dry = 0;
         for k in 0..900 {
-            rig.frame(
-                &tiles,
-                START - Vec3::X * 1000. + Vec3::X * 8. * k as f32,
-                Day,
-            );
+            rig.frame(&tiles, START - Vec3::X * 1000. + Vec3::X * 8. * k as f32, Day);
             if rig.state.live.as_ref().unwrap().1.is_empty() {
                 dry += 1;
                 assert_eq!(rig.flips, 1, "{k}");

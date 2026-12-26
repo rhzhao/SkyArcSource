@@ -22,7 +22,7 @@ fn permit(p: Vec2) -> bool {
     let (x, z) = (p.x, p.y);
     p.abs().max_element() < EDGE - 6.
         && !plan::on_plot(x, z)
-        && !sky_world::airfield_reserve(x, z)
+        && !sky_world::airfield_reserve(x,z)
         && !((x + 8172.).abs() < 475. && (z - 5650.).abs() < 820.)
 }
 pub(super) fn radius(id: usize) -> f32 {

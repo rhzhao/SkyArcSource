@@ -88,9 +88,7 @@ pub enum BuildError {
     MaterialCount,
     Empty,
     /// Bounded path could not meet the requested error; keep Full.
-    OverBudget {
-        certified_m: f32,
-    },
+    OverBudget { certified_m: f32 },
 }
 
 pub fn grid_indices(nx: usize, nz: usize) -> Vec<u32> {
@@ -178,11 +176,7 @@ struct Work {
 
 impl Work {
     fn normal(&self, t: [u32; 3]) -> V3 {
-        let (a, b, c) = (
-            self.p[t[0] as usize],
-            self.p[t[1] as usize],
-            self.p[t[2] as usize],
-        );
+        let (a, b, c) = (self.p[t[0] as usize], self.p[t[1] as usize], self.p[t[2] as usize]);
         cross(sub(b, a), sub(c, a))
     }
     fn ring(&self, v: u32) -> Vec<u32> {
@@ -207,11 +201,7 @@ impl Work {
         }
         let ru = self.ring(u);
         // Link condition: common neighbours == apexes of triangles on edge uv.
-        let shared: Vec<u32> = rv
-            .iter()
-            .copied()
-            .filter(|x| ru.binary_search(x).is_ok())
-            .collect();
+        let shared: Vec<u32> = rv.iter().copied().filter(|x| ru.binary_search(x).is_ok()).collect();
         let mut apex = vec![];
         for &t in &self.star[v as usize] {
             let tri = self.tris[t as usize];
@@ -412,16 +402,10 @@ fn exact_pass(w: &mut Work, eps: f64) {
                 .collect();
             let Some(planes) = planes else { continue };
             let ring = w.ring(v);
-            let base = ring
-                .iter()
-                .map(|&x| w.acc[x as usize])
-                .fold(w.acc[v as usize], f64::max);
+            let base = ring.iter().map(|&x| w.acc[x as usize]).fold(w.acc[v as usize], f64::max);
             let pick = ring.iter().copied().find_map(|u| {
                 let pu = w.p[u as usize];
-                let r = planes
-                    .iter()
-                    .map(|(n, o)| dot(sub(pu, *o), *n).abs())
-                    .fold(0., f64::max);
+                let r = planes.iter().map(|(n, o)| dot(sub(pu, *o), *n).abs()).fold(0., f64::max);
                 (base + r <= eps && w.collapse_ok(v, u, 1. - 1e-9)).then_some((u, r))
             });
             if let Some((u, r)) = pick {
@@ -443,21 +427,7 @@ struct Quadric([f64; 10]);
 impl Quadric {
     fn plane(n: V3, d: f64, wgt: f64) -> Self {
         let [a, b, c] = n;
-        Quadric(
-            [
-                a * a,
-                a * b,
-                a * c,
-                a * d,
-                b * b,
-                b * c,
-                b * d,
-                c * c,
-                c * d,
-                d * d,
-            ]
-            .map(|x| x * wgt),
-        )
+        Quadric([a * a, a * b, a * c, a * d, b * b, b * c, b * d, c * c, c * d, d * d].map(|x| x * wgt))
     }
     fn add(&mut self, o: &Quadric) {
         for i in 0..10 {
@@ -467,16 +437,9 @@ impl Quadric {
     fn eval(&self, p: V3) -> f64 {
         let q = &self.0;
         let [x, y, z] = p;
-        q[0] * x * x
-            + 2. * q[1] * x * y
-            + 2. * q[2] * x * z
-            + 2. * q[3] * x
-            + q[4] * y * y
-            + 2. * q[5] * y * z
-            + 2. * q[6] * y
-            + q[7] * z * z
-            + 2. * q[8] * z
-            + q[9]
+        q[0] * x * x + 2. * q[1] * x * y + 2. * q[2] * x * z + 2. * q[3] * x
+            + q[4] * y * y + 2. * q[5] * y * z + 2. * q[6] * y
+            + q[7] * z * z + 2. * q[8] * z + q[9]
     }
 }
 
@@ -490,9 +453,7 @@ impl PartialOrd for Cand {
 }
 impl Ord for Cand {
     fn cmp(&self, o: &Self) -> std::cmp::Ordering {
-        o.0.total_cmp(&self.0)
-            .then(o.1.cmp(&self.1))
-            .then(o.2.cmp(&self.2))
+        o.0.total_cmp(&self.0).then(o.1.cmp(&self.1)).then(o.2.cmp(&self.2))
     }
 }
 
@@ -531,9 +492,7 @@ fn bounded_pass(w: &mut Work, qem_limit: f64, target: usize) {
     }
     let mut live = w.alive.iter().filter(|a| **a).count();
     while live > target {
-        let Some(Cand(c, v, u, ver)) = heap.pop() else {
-            break;
-        };
+        let Some(Cand(c, v, u, ver)) = heap.pop() else { break };
         if c > qem_limit {
             break;
         }
@@ -544,10 +503,7 @@ fn bounded_pass(w: &mut Work, qem_limit: f64, target: usize) {
             continue;
         }
         let ring = w.ring(v);
-        let before = w.star[v as usize]
-            .iter()
-            .filter(|&&t| w.tris[t as usize].contains(&u))
-            .count();
+        let before = w.star[v as usize].iter().filter(|&&t| w.tris[t as usize].contains(&u)).count();
         w.collapse(v, u);
         live -= before;
         let qv = q[v as usize];
@@ -577,12 +533,7 @@ struct Bvh {
 }
 impl Bvh {
     fn new(tris: Vec<[V3; 3]>) -> Self {
-        let mut b = Bvh {
-            order: (0..tris.len() as u32).collect(),
-            pair: vec![vec![]; tris.len()],
-            tris,
-            nodes: vec![],
-        };
+        let mut b = Bvh { order: (0..tris.len() as u32).collect(), pair: vec![vec![]; tris.len()], tris, nodes: vec![] };
         let n = b.order.len();
         if n > 0 {
             b.split(0, n);
@@ -593,43 +544,28 @@ impl Bvh {
             for k in 0..3 {
                 let (p, q, r) = (tri[k], tri[(k + 1) % 3], tri[(k + 2) % 3]);
                 let (kp, kq) = (key(p), key(q));
-                edges
-                    .entry(if kp < kq { (kp, kq) } else { (kq, kp) })
-                    .or_default()
-                    .push((t as u32, r));
+                edges.entry(if kp < kq { (kp, kq) } else { (kq, kp) }).or_default().push((t as u32, r));
             }
         }
         for (_, list) in edges {
-            let [(t1, r), (t2, s)] = list[..] else {
-                continue;
-            };
+            let [(t1, r), (t2, s)] = list[..] else { continue };
             let tri = b.tris[t1 as usize];
             let n = cross(sub(tri[1], tri[0]), sub(tri[2], tri[0]));
-            let n2 = {
-                let u = b.tris[t2 as usize];
-                cross(sub(u[1], u[0]), sub(u[2], u[0]))
-            };
+            let n2 = { let u = b.tris[t2 as usize]; cross(sub(u[1], u[0]), sub(u[2], u[0])) };
             let (l, l2) = (len(n), len(n2));
             if !(l > 0. && l2 > 0.) {
                 continue;
             }
             // Exactly coplanar (to rounding) and same facing.
-            if dot(n, n2) < (1. - 1e-12) * l * l2
-                || dot(sub(s, tri[0]), n).abs() > 1e-12 * l * (1. + len(tri[0]))
-            {
+            if dot(n, n2) < (1. - 1e-12) * l * l2 || dot(sub(s, tri[0]), n).abs() > 1e-12 * l * (1. + len(tri[0])) {
                 continue;
             }
             // Shared edge p–q must cross segment r–s: convex quad.
-            let (p, q) = tri.iter().copied().filter(|x| key(*x) != key(r)).fold(
-                (None, None),
-                |(a, b), x| {
-                    if a.is_none() {
-                        (Some(x), b)
-                    } else {
-                        (a, Some(x))
-                    }
-                },
-            );
+            let (p, q) = tri
+                .iter()
+                .copied()
+                .filter(|x| key(*x) != key(r))
+                .fold((None, None), |(a, b), x| if a.is_none() { (Some(x), b) } else { (a, Some(x)) });
             let (Some(p), Some(q)) = (p, q) else { continue };
             let side = |a: V3, b: V3, c: V3| dot(cross(sub(b, a), sub(c, a)), n);
             if side(r, s, p) * side(r, s, q) <= 0. && side(p, q, r) * side(p, q, s) < 0. {
@@ -651,17 +587,9 @@ impl Bvh {
             }
         }
         let id = self.nodes.len() as u32;
-        self.nodes.push(Node {
-            lo,
-            hi,
-            kids: None,
-            start: s as u32,
-            count: (e - s) as u32,
-        });
+        self.nodes.push(Node { lo, hi, kids: None, start: s as u32, count: (e - s) as u32 });
         if e - s > 4 {
-            let ax = (0..3)
-                .max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b])))
-                .unwrap();
+            let ax = (0..3).max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b]))).unwrap();
             let tris = &self.tris;
             let c = |t: &u32| tris[*t as usize].iter().map(|p| p[ax]).sum::<f64>();
             self.order[s..e].sort_by(|a, b| c(a).total_cmp(&c(b)));
@@ -754,15 +682,7 @@ fn closest(p: V3, a: V3, b: V3, c: V3) -> V3 {
 /// exceeds tau or depth runs out. Returns (bound, max observed distance).
 fn one_sided(from: &[[V3; 3]], to: &Bvh, tau: f64, budget: &mut u64) -> Option<(f64, f64)> {
     type D = (f64, u32);
-    fn rec(
-        to: &Bvh,
-        t: [V3; 3],
-        d: [D; 3],
-        tau: f64,
-        depth: u32,
-        seen: &mut f64,
-        budget: &mut u64,
-    ) -> Option<f64> {
+    fn rec(to: &Bvh, t: [V3; 3], d: [D; 3], tau: f64, depth: u32, seen: &mut f64, budget: &mut u64) -> Option<f64> {
         *budget = budget.checked_sub(1)?;
         let [a, b, c] = t;
         let m = d[0].0.max(d[1].0).max(d[2].0);
@@ -777,10 +697,7 @@ fn one_sided(from: &[[V3; 3]], to: &Bvh, tau: f64, budget: &mut u64) -> Option<(
                 bound = bound.min(t.iter().map(|&p| to.dist(p, w)).fold(0., f64::max));
                 // Convex planar quad (w ∪ neighbour): distance still convex.
                 for &o in &to.pair[w as usize] {
-                    let q = t
-                        .iter()
-                        .map(|&p| to.dist(p, w).min(to.dist(p, o)))
-                        .fold(0., f64::max);
+                    let q = t.iter().map(|&p| to.dist(p, w).min(to.dist(p, o))).fold(0., f64::max);
                     bound = bound.min(q);
                 }
             }
@@ -791,48 +708,12 @@ fn one_sided(from: &[[V3; 3]], to: &Bvh, tau: f64, budget: &mut u64) -> Option<(
         if depth == 0 {
             return None;
         }
-        let (ab, bc, ca) = (
-            mul(add(a, b), 0.5),
-            mul(add(b, c), 0.5),
-            mul(add(c, a), 0.5),
-        );
+        let (ab, bc, ca) = (mul(add(a, b), 0.5), mul(add(b, c), 0.5), mul(add(c, a), 0.5));
         let (dab, dbc, dca) = (to.nearest(ab), to.nearest(bc), to.nearest(ca));
-        let x = rec(
-            to,
-            [a, ab, ca],
-            [d[0], dab, dca],
-            tau,
-            depth - 1,
-            seen,
-            budget,
-        )?;
-        let y = rec(
-            to,
-            [ab, b, bc],
-            [dab, d[1], dbc],
-            tau,
-            depth - 1,
-            seen,
-            budget,
-        )?;
-        let z = rec(
-            to,
-            [ca, bc, c],
-            [dca, dbc, d[2]],
-            tau,
-            depth - 1,
-            seen,
-            budget,
-        )?;
-        let w = rec(
-            to,
-            [ab, bc, ca],
-            [dab, dbc, dca],
-            tau,
-            depth - 1,
-            seen,
-            budget,
-        )?;
+        let x = rec(to, [a, ab, ca], [d[0], dab, dca], tau, depth - 1, seen, budget)?;
+        let y = rec(to, [ab, b, bc], [dab, d[1], dbc], tau, depth - 1, seen, budget)?;
+        let z = rec(to, [ca, bc, c], [dca, dbc, d[2]], tau, depth - 1, seen, budget)?;
+        let w = rec(to, [ab, bc, ca], [dab, dbc, dca], tau, depth - 1, seen, budget)?;
         Some(x.max(y).max(z).max(w))
     }
     let (mut bound, mut seen) = (0f64, 0f64);
@@ -851,11 +732,7 @@ fn tri_list(w: &Work) -> Vec<[V3; 3]> {
 }
 fn up(x: f64) -> f32 {
     let f = x as f32;
-    if (f as f64) < x {
-        f32::from_bits(f.to_bits() + 1)
-    } else {
-        f
-    }
+    if (f as f64) < x { f32::from_bits(f.to_bits() + 1) } else { f }
 }
 fn tri_list_from(k: &HashSet<[u32; 3]>, p: &[V3]) -> Vec<[V3; 3]> {
     k.iter().map(|t| t.map(|x| p[x as usize])).collect()
@@ -872,10 +749,7 @@ fn tri_keys(w: &Work) -> HashSet<[u32; 3]> {
 }
 /// Triangles of `a` not present (same corners, same winding) in `b`.
 fn only_in(w_a: &HashSet<[u32; 3]>, b: &HashSet<[u32; 3]>, p: &[V3]) -> Vec<[V3; 3]> {
-    w_a.iter()
-        .filter(|k| !b.contains(*k))
-        .map(|k| k.map(|x| p[x as usize]))
-        .collect()
+    w_a.iter().filter(|k| !b.contains(*k)).map(|k| k.map(|x| p[x as usize])).collect()
 }
 
 /// Build a proxy. Pure function of `source` and `mode`; safe on any thread.
@@ -901,14 +775,9 @@ pub fn build(source: &Source, mode: Mode) -> Result<Proxy, BuildError> {
             error = w.acc.iter().copied().fold(0., f64::max);
             sampled = 0.;
         }
-        Mode::Bounded {
-            max_error_m,
-            target_ratio,
-        } => {
+        Mode::Bounded { max_error_m, target_ratio } => {
             if !(max_error_m.is_finite() && max_error_m > 0.) {
-                return Err(BuildError::OverBudget {
-                    certified_m: f32::INFINITY,
-                });
+                return Err(BuildError::OverBudget { certified_m: f32::INFINITY });
             }
             exact_pass(&mut w, eps);
             // The post-exact mesh equals the source within `e0` (structural
@@ -918,13 +787,7 @@ pub fn build(source: &Source, mode: Mode) -> Result<Proxy, BuildError> {
             let target = ((original.len() as f32 * target_ratio.clamp(0., 1.)) as usize).max(1);
             let max = max_error_m as f64;
             let tau = max - e0;
-            let snapshot = (
-                w.tris.clone(),
-                w.corner_src.clone(),
-                w.alive.clone(),
-                w.star.clone(),
-                w.dead.clone(),
-            );
+            let snapshot = (w.tris.clone(), w.corner_src.clone(), w.alive.clone(), w.star.clone(), w.dead.clone());
             let mut limit = max * max * 0.0625;
             let mut result = None;
             for _ in 0..5 {
@@ -951,9 +814,7 @@ pub fn build(source: &Source, mode: Mode) -> Result<Proxy, BuildError> {
                 limit *= 0.25;
             }
             let Some((b, s)) = result else {
-                return Err(BuildError::OverBudget {
-                    certified_m: f32::INFINITY,
-                });
+                return Err(BuildError::OverBudget { certified_m: f32::INFINITY });
             };
             kind = Kind::Bounded;
             error = b;
@@ -1005,21 +866,10 @@ pub fn verify(source: &Source, proxy: &Proxy, tau: f32, budget: u64) -> Option<f
     let a: Vec<[V3; 3]> = source
         .indices
         .chunks_exact(3)
-        .map(|t| {
-            [0, 1, 2].map(|k| {
-                v3(*source
-                    .positions
-                    .get(t[k] as usize)
-                    .unwrap_or(&[f32::NAN; 3]))
-            })
-        })
+        .map(|t| [0, 1, 2].map(|k| v3(*source.positions.get(t[k] as usize).unwrap_or(&[f32::NAN; 3]))))
         .filter(|t| len(cross(sub(t[1], t[0]), sub(t[2], t[0]))) > 0.)
         .collect();
-    let b: Vec<[V3; 3]> = proxy
-        .indices
-        .chunks_exact(3)
-        .map(|t| [0, 1, 2].map(|k| v3(proxy.positions[t[k] as usize])))
-        .collect();
+    let b: Vec<[V3; 3]> = proxy.indices.chunks_exact(3).map(|t| [0, 1, 2].map(|k| v3(proxy.positions[t[k] as usize]))).collect();
     let mut left = budget;
     let (x, _) = one_sided(&a, &Bvh::new(b.clone()), tau as f64, &mut left)?;
     let (y, _) = one_sided(&b, &Bvh::new(a), tau as f64, &mut left)?;
@@ -1045,13 +895,8 @@ pub enum Effect {
     Indirect,
 }
 impl Effect {
-    pub const SELECTABLE: [Effect; 5] = [
-        Effect::Visual,
-        Effect::Texture,
-        Effect::Ray,
-        Effect::Reflection,
-        Effect::Shadow,
-    ];
+    pub const SELECTABLE: [Effect; 5] =
+        [Effect::Visual, Effect::Texture, Effect::Ray, Effect::Reflection, Effect::Shadow];
     pub fn traced(self) -> bool {
         matches!(self, Effect::Ray | Effect::Reflection | Effect::Shadow)
     }
@@ -1131,12 +976,7 @@ pub struct Decision {
     pub score: f32,
     pub eligible: bool,
 }
-const FULL: Decision = Decision {
-    tier: Tier::Full,
-    error_px: f32::INFINITY,
-    score: f32::INFINITY,
-    eligible: false,
-};
+const FULL: Decision = Decision { tier: Tier::Full, error_px: f32::INFINITY, score: f32::INFINITY, eligible: false };
 
 #[derive(Default, Clone)]
 struct Hyst {
@@ -1148,13 +988,7 @@ struct Hyst {
 
 /// Per-effect state for one object. `revision` is the object revision of the
 /// published snapshot; `proxy` is what the snapshot would draw.
-fn decide(
-    h: &mut Hyst,
-    e: &Evidence,
-    revision: u64,
-    proxy: Option<(&Proxy, u64)>,
-    seam_locked: bool,
-) -> Decision {
+fn decide(h: &mut Hyst, e: &Evidence, revision: u64, proxy: Option<(&Proxy, u64)>, seam_locked: bool) -> Decision {
     if let Some((_, last)) = h.stamp {
         if e.key.frame <= last {
             return FULL;
@@ -1163,10 +997,7 @@ fn decide(
     let continuous = h.stamp == e.key.frame.checked_sub(1).map(|f| (revision, f));
     h.stamp = Some((revision, e.key.frame));
     if !continuous {
-        *h = Hyst {
-            stamp: h.stamp,
-            ..Hyst::default()
-        };
+        *h = Hyst { stamp: h.stamp, ..Hyst::default() };
     }
     let reset = |h: &mut Hyst| {
         h.safe = 0;
@@ -1174,11 +1005,7 @@ fn decide(
         h.lowered = false;
         FULL
     };
-    if e.view != View::UpscaledFlight
-        || e.protected
-        || seam_locked
-        || e.key.effect == Effect::Indirect
-    {
+    if e.view != View::UpscaledFlight || e.protected || seam_locked || e.key.effect == Effect::Indirect {
         return reset(h);
     }
     if !(0.0..=1.0).contains(&e.uncovered)
@@ -1187,22 +1014,14 @@ fn decide(
     {
         return reset(h);
     }
-    if !e.key.effect.traced()
-        && e.hidden_proof == Some(e.key.frame)
-        && (e.transmittance == 0. || e.uncovered == 0.)
-    {
+    if !e.key.effect.traced() && e.hidden_proof == Some(e.key.frame) && (e.transmittance == 0. || e.uncovered == 0.) {
         h.lowered = false;
         h.safe = 0;
         h.covered = h.covered.saturating_add(1);
         return if h.covered < 8 {
             FULL
         } else {
-            Decision {
-                tier: Tier::Hidden,
-                error_px: 0.,
-                score: 0.,
-                eligible: false,
-            }
+            Decision { tier: Tier::Hidden, error_px: 0., score: 0., eligible: false }
         };
     }
     h.covered = 0;
@@ -1210,11 +1029,7 @@ fn decide(
     let Some((proxy, _)) = proxy.filter(|(_, r)| *r == revision) else {
         return reset(h);
     };
-    let near = match (
-        e.key.effect.traced(),
-        e.receivers.in_frustum_m,
-        e.receivers.out_frustum_m,
-    ) {
+    let near = match (e.key.effect.traced(), e.receivers.in_frustum_m, e.receivers.out_frustum_m) {
         (false, Some(a), _) => a,
         (true, Some(a), Some(b)) if a.is_finite() && b.is_finite() => a.min(b),
         _ => return reset(h),
@@ -1232,9 +1047,7 @@ fn decide(
     }
     let err = proxy.error_m + attr;
     let p = e.projection;
-    if ![p.focal_in_px, p.focal_out_px, near, e.footprint_px]
-        .iter()
-        .all(|x| x.is_finite() && *x > 0.)
+    if ![p.focal_in_px, p.focal_out_px, near, e.footprint_px].iter().all(|x| x.is_finite() && *x > 0.)
         || !(p.off_axis.is_finite() && p.off_axis >= 0.)
         || !err.is_finite()
     {
@@ -1268,21 +1081,12 @@ fn decide(
     if score >= 1. {
         h.lowered = false
     }
-    h.safe = if score < 0.5 {
-        h.safe.saturating_add(1)
-    } else {
-        0
-    };
+    h.safe = if score < 0.5 { h.safe.saturating_add(1) } else { 0 };
     let eligible = h.safe >= 8;
     if eligible {
         h.lowered = true
     }
-    Decision {
-        tier: if h.lowered { Tier::Proxy } else { Tier::Full },
-        error_px: px,
-        score,
-        eligible,
-    }
+    Decision { tier: if h.lowered { Tier::Proxy } else { Tier::Full }, error_px: px, score, eligible }
 }
 
 // ───────────────────────── registry / snapshots ─────────────────────────
@@ -1301,10 +1105,7 @@ fn valid_sun(sun: [f32; 3]) -> bool {
 
 impl Aabb {
     pub fn of(points: &[[f32; 3]]) -> Self {
-        let mut b = Aabb {
-            min: [f32::INFINITY; 3],
-            max: [f32::NEG_INFINITY; 3],
-        };
+        let mut b = Aabb { min: [f32::INFINITY; 3], max: [f32::NEG_INFINITY; 3] };
         for p in points {
             for k in 0..3 {
                 b.min[k] = b.min[k].min(p[k]);
@@ -1322,10 +1123,7 @@ impl Aabb {
         b
     }
     pub fn grow(self, r: f32) -> Aabb {
-        Aabb {
-            min: self.min.map(|x| x - r),
-            max: self.max.map(|x| x + r),
-        }
+        Aabb { min: self.min.map(|x| x - r), max: self.max.map(|x| x + r) }
     }
     pub fn hits(&self, o: &Aabb) -> bool {
         (0..3).all(|k| self.min[k] <= o.max[k] && o.min[k] <= self.max[k])
@@ -1335,17 +1133,11 @@ impl Aabb {
     pub fn shadow(self, sun: [f32; 3], floor_y: f32, margin: f32) -> Aabb {
         let sy = sun[1];
         if !valid_sun(sun) {
-            return Aabb {
-                min: [f32::NEG_INFINITY; 3],
-                max: [f32::INFINITY; 3],
-            };
+            return Aabb { min: [f32::NEG_INFINITY; 3], max: [f32::INFINITY; 3] };
         }
         if sy <= 1e-3 {
             // Near the horizon the footprint can be arbitrarily long.
-            return Aabb {
-                min: [f32::NEG_INFINITY, floor_y, f32::NEG_INFINITY],
-                max: [f32::INFINITY, self.max[1], f32::INFINITY],
-            };
+            return Aabb { min: [f32::NEG_INFINITY, floor_y, f32::NEG_INFINITY], max: [f32::INFINITY, self.max[1], f32::INFINITY] };
         }
         let drop = (self.max[1] - floor_y).max(0.);
         let t = drop / sy;
@@ -1383,22 +1175,13 @@ pub enum Change {
     Add(Object),
     Remove(u64),
     /// Rigid transform; new world bounds.
-    Move {
-        id: u64,
-        bounds: Aabb,
-    },
+    Move { id: u64, bounds: Aabb },
     /// Geometry edited; new world bounds.
-    Deform {
-        id: u64,
-        bounds: Aabb,
-    },
+    Deform { id: u64, bounds: Aabb },
     /// Opaque albedo only. Coverage and per-face boundaries are unchanged.
     Tint(u64),
     /// General material edits can change opacity, cutouts and surface groups.
-    Material {
-        id: u64,
-        reflective: bool,
-    },
+    Material { id: u64, reflective: bool },
     Sun([f32; 3]),
 }
 
@@ -1458,12 +1241,7 @@ pub struct Reach {
 }
 impl Default for Reach {
     fn default() -> Self {
-        Reach {
-            floor_y: -60.,
-            shadow_margin_m: 8.,
-            reflection_m: 4000.,
-            indirect_m: 120.,
-        }
+        Reach { floor_y: -60., shadow_margin_m: 8., reflection_m: 4000., indirect_m: 120. }
     }
 }
 
@@ -1497,24 +1275,13 @@ pub struct Item {
 }
 impl Item {
     pub fn tier(&self, e: Effect) -> Tier {
-        self.tiers
-            .iter()
-            .find(|(x, _)| *x == e)
-            .map_or(Tier::Full, |x| x.1)
+        self.tiers.iter().find(|(x, _)| *x == e).map_or(Tier::Full, |x| x.1)
     }
 }
 
 impl Registry {
     pub fn new(sun: [f32; 3], reach: Reach) -> Self {
-        Registry {
-            objects: HashMap::new(),
-            removed: HashSet::new(),
-            sun,
-            sun_revision: 0,
-            reach,
-            change: 0,
-            snapshot: 0,
-        }
+        Registry { objects: HashMap::new(), removed: HashSet::new(), sun, sun_revision: 0, reach, change: 0, snapshot: 0 }
     }
     pub fn revision(&self, id: u64) -> Option<u64> {
         self.objects.get(&id).map(|e| e.revision)
@@ -1527,17 +1294,13 @@ impl Registry {
     /// camera: impact is world-space only.
     pub fn apply(&mut self, c: Change) -> Impact {
         self.change += 1;
-        let mut imp = Impact {
-            change: self.change,
-            ..Impact::default()
-        };
+        let mut imp = Impact { change: self.change, ..Impact::default() };
         let r = self.reach;
         let sun = self.sun;
         // A removal or a replacement must still invalidate its old seam.
         let prev_group = match c {
-            Change::Remove(id) | Change::Add(Object { id, .. }) => {
-                self.objects.get(&id).and_then(|e| e.obj.seam_group)
-            }
+            Change::Remove(id) | Change::Add(Object { id, .. }) =>
+                self.objects.get(&id).and_then(|e| e.obj.seam_group),
             _ => None,
         };
         let (id, old, new): (Option<u64>, Option<Aabb>, Option<Aabb>) = match c {
@@ -1549,15 +1312,7 @@ impl Registry {
                     imp.old_revision.insert(o.id, prev.revision);
                     prev.obj.bounds
                 });
-                self.objects.insert(
-                    o.id,
-                    Entry {
-                        obj: o,
-                        revision: rev,
-                        proxy: None,
-                        states: HashMap::new(),
-                    },
-                );
+                self.objects.insert(o.id, Entry { obj: o, revision: rev, proxy: None, states: HashMap::new() });
                 (Some(o.id), old, Some(o.bounds))
             }
             Change::Remove(id) => {
@@ -1566,15 +1321,12 @@ impl Registry {
                     e.obj.bounds
                 });
                 self.removed.insert(id);
-                imp.affected
-                    .extend(Effect::SELECTABLE.iter().map(|&e| (id, e, Reason::Removed)));
+                imp.affected.extend(Effect::SELECTABLE.iter().map(|&e| (id, e, Reason::Removed)));
                 imp.invalidated.push(id);
                 (None, old, None)
             }
             Change::Move { id, bounds } | Change::Deform { id, bounds } => {
-                let Some(e) = self.objects.get_mut(&id) else {
-                    return imp;
-                };
+                let Some(e) = self.objects.get_mut(&id) else { return imp };
                 let old = e.obj.bounds;
                 imp.old_revision.insert(id, e.revision);
                 e.revision += 1;
@@ -1596,9 +1348,7 @@ impl Registry {
             Change::Material { id, reflective } => {
                 // A changed cutout can alter silhouettes and the underlying
                 // acceleration geometry, even when bounds themselves are fixed.
-                let Some(e) = self.objects.get_mut(&id) else {
-                    return imp;
-                };
+                let Some(e) = self.objects.get_mut(&id) else { return imp };
                 imp.old_revision.insert(id, e.revision);
                 e.revision += 1;
                 e.obj.reflective = reflective;
@@ -1608,9 +1358,7 @@ impl Registry {
                 (Some(id), Some(e.obj.bounds), Some(e.obj.bounds))
             }
             Change::Tint(id) => {
-                let Some(e) = self.objects.get_mut(&id) else {
-                    return imp;
-                };
+                let Some(e) = self.objects.get_mut(&id) else { return imp };
                 imp.old_revision.insert(id, e.revision);
                 e.revision += 1;
                 let rev = e.revision;
@@ -1620,13 +1368,7 @@ impl Registry {
                 }
                 e.states.clear();
                 imp.new_revision.insert(id, rev);
-                for eff in [
-                    Effect::Texture,
-                    Effect::Visual,
-                    Effect::Reflection,
-                    Effect::Ray,
-                    Effect::Indirect,
-                ] {
+                for eff in [Effect::Texture, Effect::Visual, Effect::Reflection, Effect::Ray, Effect::Indirect] {
                     imp.affected.push((id, eff, Reason::Changed));
                 }
                 let b = e.obj.bounds;
@@ -1643,8 +1385,7 @@ impl Registry {
                     // for a ray that still hits the very same triangle.
                     e.states.retain(|(_, eff), _| !eff.traced());
                     if e.obj.reflective {
-                        imp.affected
-                            .push((id, Effect::Reflection, Reason::SunMoved));
+                        imp.affected.push((id, Effect::Reflection, Reason::SunMoved));
                     }
                     imp.affected.push((id, Effect::Shadow, Reason::SunMoved));
                     imp.affected.push((id, Effect::Indirect, Reason::SunMoved));
@@ -1716,14 +1457,7 @@ impl Registry {
         }
     }
 
-    fn neighbours(
-        &mut self,
-        imp: &mut Impact,
-        src: u64,
-        region: Aabb,
-        material_only: bool,
-        prev_group: Option<u64>,
-    ) {
+    fn neighbours(&mut self, imp: &mut Impact, src: u64, region: Aabb, material_only: bool, prev_group: Option<u64>) {
         let r = self.reach;
         let seam_of = self.objects.get(&src).and_then(|e| e.obj.seam_group);
         let ind = region.grow(r.indirect_m);
@@ -1733,23 +1467,18 @@ impl Registry {
                 continue;
             }
             if e.obj.reflective && refl.hits(&e.obj.bounds) {
-                imp.affected
-                    .push((oid, Effect::Reflection, Reason::Reflects(src)));
+                imp.affected.push((oid, Effect::Reflection, Reason::Reflects(src)));
                 e.states.retain(|(_, eff), _| *eff != Effect::Reflection);
             }
             if ind.hits(&e.obj.bounds) {
-                imp.affected
-                    .push((oid, Effect::Indirect, Reason::IndirectNear(src)));
+                imp.affected.push((oid, Effect::Indirect, Reason::IndirectNear(src)));
             }
             let seam = e.obj.seam_group;
-            if !material_only
-                && seam.is_some()
-                && (seam == seam_of || seam == prev_group)
+            if !material_only && seam.is_some() && (seam == seam_of || seam == prev_group)
                 && region.grow(1.).hits(&e.obj.bounds)
             {
                 e.states.clear();
-                imp.affected
-                    .push((oid, Effect::Visual, Reason::SeamNeighbour(src)));
+                imp.affected.push((oid, Effect::Visual, Reason::SeamNeighbour(src)));
             }
         }
     }
@@ -1760,11 +1489,7 @@ impl Registry {
         if e.proxy.as_ref().is_some_and(|p| p.1 == e.revision) {
             return None;
         }
-        Some(Ticket {
-            object: id,
-            revision: e.revision,
-            change: self.change,
-        })
+        Some(Ticket { object: id, revision: e.revision, change: self.change })
     }
 
     /// Land a finished build. Refused unless the object still exists at the
@@ -1777,9 +1502,7 @@ impl Registry {
             return Landing::Stale { current: None };
         };
         if e.revision != t.revision || e.proxy.is_some() {
-            return Landing::Stale {
-                current: Some(e.revision),
-            };
+            return Landing::Stale { current: Some(e.revision) };
         }
         match result {
             Ok(p) => {
@@ -1797,9 +1520,7 @@ impl Registry {
     /// RT acceleration structure never disagree. Seam groups whose members
     /// are not all on proxies of their current revision stay Full.
     pub fn publish(
-        &mut self,
-        frame: u64,
-        view_id: u64,
+        &mut self, frame: u64, view_id: u64,
         mut evidence: impl FnMut(Observation) -> Option<Evidence>,
     ) -> Snapshot {
         self.snapshot += 1;
@@ -1829,56 +1550,31 @@ impl Registry {
                 }
                 let h = e.states.entry((view_id, *eff)).or_default();
                 let key = Observation {
-                    object: id,
-                    revision: rev,
-                    change: self.change,
-                    view_id,
-                    effect: *eff,
-                    frame,
+                    object: id, revision: rev, change: self.change, view_id, effect: *eff, frame,
                 };
-                let Some(ev) = evidence(key)
-                    .filter(|v| v.key == key && (*eff != Effect::Shadow || v.sun_y == self.sun[1]))
-                else {
+                let Some(ev) = evidence(key).filter(|v| {
+                    v.key == key && (*eff != Effect::Shadow || v.sun_y == self.sun[1])
+                }) else {
                     *h = Hyst::default();
                     continue;
                 };
-                *tier = decide(
-                    h,
-                    &ev,
-                    rev,
-                    proxy.as_ref().map(|(p, r)| (p.as_ref(), *r)),
-                    locked,
-                )
-                .tier;
+                *tier = decide(h, &ev, rev, proxy.as_ref().map(|(p, r)| (p.as_ref(), *r)), locked).tier;
             }
             // A below-horizon sun does not launch shadow rays. An inactive
             // channel must not force the two remaining consumers back to Full.
-            let traced_full = !direction_ok
-                || tiers.iter().any(|(eff, t)| {
-                    eff.traced()
-                        && (*eff != Effect::Shadow || self.sun[1] > 0.)
-                        && *t != Tier::Proxy
-                });
+            let traced_full = !direction_ok || tiers.iter().any(|(eff, t)| {
+                eff.traced() && (*eff != Effect::Shadow || self.sun[1] > 0.) && *t != Tier::Proxy
+            });
             for (eff, t) in tiers.iter_mut() {
                 if eff.traced() {
                     *t = if traced_full { Tier::Full } else { Tier::Proxy };
                 }
             }
             let any = tiers.iter().any(|x| x.1 == Tier::Proxy);
-            items.push(Item {
-                object: id,
-                revision: rev,
-                tiers,
-                proxy: if any { proxy.map(|p| p.0) } else { None },
-            });
+            items.push(Item { object: id, revision: rev, tiers, proxy: if any { proxy.map(|p| p.0) } else { None } });
         }
-        Snapshot {
-            id: self.snapshot,
-            change: self.change,
-            sun: self.sun,
-            sun_revision: self.sun_revision,
-            items,
-        }
+        Snapshot { id: self.snapshot, change: self.change,
+            sun: self.sun, sun_revision: self.sun_revision, items }
     }
 }
 
@@ -1900,25 +1596,13 @@ mod tests {
     #[test]
     fn exact_flat_tile_keeps_border() {
         let (p, i) = plane(17, |_, _| 10.);
-        let s = Source {
-            positions: &p,
-            indices: &i,
-            materials: None,
-            locked: &[],
-        };
+        let s = Source { positions: &p, indices: &i, materials: None, locked: &[] };
         let r = build(&s, Mode::Exact).unwrap();
         assert_eq!(r.kind, Kind::Exact);
-        assert!(
-            r.indices.len() / 3 < i.len() / 3 / 4,
-            "{}",
-            r.indices.len() / 3
-        );
+        assert!(r.indices.len() / 3 < i.len() / 3 / 4, "{}", r.indices.len() / 3);
         assert!(r.error_m <= 1e-4);
         // all 64 border vertices survive exactly
-        let border: Vec<_> = p
-            .iter()
-            .filter(|q| q[0] == 0. || q[2] == 0. || q[0] == 64. || q[2] == 64.)
-            .collect();
+        let border: Vec<_> = p.iter().filter(|q| q[0] == 0. || q[2] == 0. || q[0] == 64. || q[2] == 64.).collect();
         for b in border {
             assert!(r.positions.contains(b));
         }
@@ -1927,56 +1611,24 @@ mod tests {
     #[test]
     fn exact_never_touches_curved_or_locked() {
         let (p, i) = plane(9, |x, z| (x * 0.3).sin() * 3. + z * 0.01 * x);
-        let s = Source {
-            positions: &p,
-            indices: &i,
-            materials: None,
-            locked: &[],
-        };
+        let s = Source { positions: &p, indices: &i, materials: None, locked: &[] };
         let r = build(&s, Mode::Exact).unwrap();
         assert_eq!(r.indices.len(), i.len());
         let (p, i) = plane(9, |_, _| 0.);
         let locked: Vec<u32> = (0..81).collect();
-        let r = build(
-            &Source {
-                positions: &p,
-                indices: &i,
-                materials: None,
-                locked: &locked,
-            },
-            Mode::Exact,
-        )
-        .unwrap();
+        let r = build(&Source { positions: &p, indices: &i, materials: None, locked: &locked }, Mode::Exact).unwrap();
         assert_eq!(r.indices.len(), i.len());
     }
 
     #[test]
     fn bounded_respects_certified_error() {
         let (p, i) = plane(33, |x, z| ((x * 0.05).sin() + (z * 0.07).cos()) * 2.);
-        let s = Source {
-            positions: &p,
-            indices: &i,
-            materials: None,
-            locked: &[],
-        };
-        let r = build(
-            &s,
-            Mode::Bounded {
-                max_error_m: 0.5,
-                target_ratio: 0.1,
-            },
-        )
-        .unwrap();
+        let s = Source { positions: &p, indices: &i, materials: None, locked: &[] };
+        let r = build(&s, Mode::Bounded { max_error_m: 0.5, target_ratio: 0.1 }).unwrap();
         assert!(r.error_m <= 0.5 + 1e-4 && r.sampled_m <= r.error_m);
         assert!(r.indices.len() < i.len());
         assert!(matches!(
-            build(
-                &s,
-                Mode::Bounded {
-                    max_error_m: f32::NAN,
-                    target_ratio: 0.1
-                }
-            ),
+            build(&s, Mode::Bounded { max_error_m: f32::NAN, target_ratio: 0.1 }),
             Err(BuildError::OverBudget { .. })
         ));
     }
@@ -1985,12 +1637,7 @@ mod tests {
     fn exact_crease_is_lossless_and_verified() {
         // Two planes meeting on the straight crease x = 32 (a roof ridge).
         let (p, i) = plane(17, |x, _| 10. + (32. - (x - 32.).abs()) * 0.5);
-        let s = Source {
-            positions: &p,
-            indices: &i,
-            materials: None,
-            locked: &[],
-        };
+        let s = Source { positions: &p, indices: &i, materials: None, locked: &[] };
         let r = build(&s, Mode::Exact).unwrap();
         assert!(r.indices.len() / 3 <= 64, "{}", r.indices.len() / 3);
         assert!(r.error_m <= EXACT_TOL as f32);
@@ -1998,43 +1645,14 @@ mod tests {
         assert!(v <= 0.01);
         // A genuinely curved patch is not "exact".
         let (p, i) = plane(9, |x, z| (x * z) * 0.01);
-        let s = Source {
-            positions: &p,
-            indices: &i,
-            materials: None,
-            locked: &[],
-        };
+        let s = Source { positions: &p, indices: &i, materials: None, locked: &[] };
         assert_eq!(build(&s, Mode::Exact).unwrap().indices.len(), i.len());
     }
 
     #[test]
     fn bad_input() {
         let p = [[0.; 3]; 3];
-        assert_eq!(
-            build(
-                &Source {
-                    positions: &p,
-                    indices: &[0, 1, 3],
-                    materials: None,
-                    locked: &[]
-                },
-                Mode::Exact
-            )
-            .unwrap_err(),
-            BuildError::IndexOutOfRange(3)
-        );
-        assert_eq!(
-            build(
-                &Source {
-                    positions: &p,
-                    indices: &[0, 1],
-                    materials: None,
-                    locked: &[]
-                },
-                Mode::Exact
-            )
-            .unwrap_err(),
-            BuildError::NotTriangles
-        );
+        assert_eq!(build(&Source { positions: &p, indices: &[0, 1, 3], materials: None, locked: &[] }, Mode::Exact).unwrap_err(), BuildError::IndexOutOfRange(3));
+        assert_eq!(build(&Source { positions: &p, indices: &[0, 1], materials: None, locked: &[] }, Mode::Exact).unwrap_err(), BuildError::NotTriangles);
     }
 }

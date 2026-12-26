@@ -118,9 +118,7 @@ fn dev_render_review() {
     let mut renderer = None;
     let tw = std::env::var_os("SKYARC_TWILIGHT_REVIEW").is_some();
     for id in (1..=40u8).chain(45..=50) {
-        if tw && id > 7 {
-            continue;
-        }
+        if tw && id>7 { continue; }
         if selected.as_ref().is_some_and(|s| !s.contains(&id)) {
             continue;
         }
@@ -157,9 +155,7 @@ fn dev_render_review() {
         let mut flight = Session::new(0, true);
         flight.rays = profile != "raster";
         let camera = if !map && id % 2 == 0 { 7 } else { 0 };
-        let (p, orbit, look) = if tw {
-            crate::period::twilight_camera(id)
-        } else if map {
+        let (p, orbit, look) = if tw {crate::period::twilight_camera(id)} else if map {
             pose(id)
         } else {
             (flight.sample().p, 0., 0.)
@@ -169,7 +165,7 @@ fn dev_render_review() {
             orbit,
             look,
             time_of_day: period,
-            map_fov: if tw { 43f32 } else { 60f32 }.to_radians(),
+            map_fov: if tw {43f32} else {60f32}.to_radians(),
             economy: profile == "eco",
             fx: profile != "preview",
             ..Default::default()
@@ -239,7 +235,7 @@ fn dev_render_review() {
                 let name = if moving {
                     format!("{id:02}-{n:04}.png")
                 } else {
-                    format!("{}{id:02}.png", if tw { "TW" } else { "" })
+                    format!("{}{id:02}.png", if tw {"TW"} else {""})
                 };
                 save(&gpu, &target, &dir.join(name));
             }

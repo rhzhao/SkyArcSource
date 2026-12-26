@@ -203,21 +203,14 @@ mod tests {
     }
     #[test]
     fn cold_start_is_stationary_on_the_runway_until_lift() {
-        let mut s = Session::quadcopter(15);
-        let p = point(s.cur());
-        assert_eq!((p.x, p.z), (1160., 7610.));
-        assert!((s.cur().extra[7] - GEAR_HEIGHT as f64).abs() < 0.001);
-        for _ in 0..60 {
-            s.tick(Default::default());
-        }
-        assert_eq!(point(s.cur()), p);
-        for _ in 0..60 {
-            s.tick(PilotInput {
-                throttle_rate: 1.,
-                ..Default::default()
-            });
-        }
-        assert!(point(s.cur()).y > p.y + 1.);
+        let mut s=Session::quadcopter(15);
+        let p=point(s.cur());
+        assert_eq!((p.x,p.z),(1160.,7610.));
+        assert!((s.cur().extra[7]-GEAR_HEIGHT as f64).abs()<0.001);
+        for _ in 0..60 { s.tick(Default::default()); }
+        assert_eq!(point(s.cur()),p);
+        for _ in 0..60 { s.tick(PilotInput { throttle_rate: 1., ..Default::default() }); }
+        assert!(point(s.cur()).y>p.y+1.);
     }
     #[test]
     fn all_sites_hover_and_pause() {

@@ -5,18 +5,13 @@ use super::NODES;
 #[cfg(test)]
 use super::SPAN;
 use glam::Vec3;
-pub(crate) mod horizon;
 /// Build157 per-period look table (sun vectors, late-light switches, mirror fades).
 pub(crate) mod period;
+pub(crate) mod horizon;
 const RADIUS: f32 = (NODES / 2) as f32;
 
 pub fn light(day: bool) -> Vec3 {
-    Vec3::from_array(if day {
-        period::DAY_SUN
-    } else {
-        period::LOW_SUN
-    })
-    .normalize()
+    Vec3::from_array(if day { period::DAY_SUN } else { period::LOW_SUN }).normalize()
 }
 
 pub fn heights() -> &'static [f32] {
@@ -57,9 +52,7 @@ fn cover(ground: f32, y: f32, width: f32) -> f32 {
 pub fn eclipse(p: Vec3, sun: Vec3) -> f32 {
     // Also applies to coastal spray. A below-horizon direction describes
     // the sky only and must never be marched into the ground.
-    if sun.y <= 0. {
-        return 0.;
-    }
+    if sun.y <= 0. { return 0.; }
     let h = heights();
     let mut occ = 0f32;
     for (t, width) in steps() {
@@ -98,13 +91,7 @@ impl Bake {
         }
     }
     pub fn mask(self, p: Vec3) -> [f32; 4] {
-        let channel = |day| {
-            if self.needs(day) {
-                eclipse(p, self.direction(day))
-            } else {
-                0.
-            }
-        };
+        let channel = |day| if self.needs(day) { eclipse(p, self.direction(day)) } else { 0. };
         [channel(true), channel(false), 0., 0.]
     }
 }
@@ -135,11 +122,7 @@ struct Line {
 }
 impl Line {
     fn new(at: f32, stride: usize, way: &[Vec<f32>; 2]) -> Self {
-        let mut line = Self {
-            at,
-            end: [0; 2],
-            cells: [[(0, 0.); STEPS]; 2],
-        };
+        let mut line = Self { at, end: [0; 2], cells: [[(0, 0.); STEPS]; 2] };
         for (s, way) in way.iter().enumerate() {
             for (k, d) in way.iter().enumerate() {
                 let v = at + d;
@@ -156,12 +139,7 @@ impl Line {
 }
 impl Axis {
     fn new(stride: usize, way: [Vec<f32>; 2]) -> Self {
-        Self {
-            stride,
-            way,
-            slots: [0; 1024],
-            lines: vec![],
-        }
+        Self { stride, way, slots: [0; 1024], lines: vec![] }
     }
     fn line(&mut self, at: f32) -> &Line {
         let slot = &mut self.slots[(at * 0.5) as i32 as usize % 1024];
@@ -196,12 +174,7 @@ impl Shade {
                 z[s].push(d.z);
             }
         }
-        Self {
-            heights: heights(),
-            rise,
-            x: Axis::new(1, x),
-            z: Axis::new(NODES, z),
-        }
+        Self { heights: heights(), rise, x: Axis::new(1, x), z: Axis::new(NODES, z) }
     }
     pub fn mask(&mut self, p: Vec3) -> [f32; 4] {
         if self.rise.iter().all(Vec::is_empty) {
@@ -212,17 +185,12 @@ impl Shade {
             let mut occ = 0f32;
             let columns = x.cells[s][..x.end[s]].iter();
             let rows = z.cells[s][..z.end[s]].iter();
-            for ((&(rise, width), &(i, dx)), &(j, dz)) in self.rise[s].iter().zip(columns).zip(rows)
-            {
+            for ((&(rise, width), &(i, dx)), &(j, dz)) in self.rise[s].iter().zip(columns).zip(rows) {
                 let y = p.y + rise;
                 if y > CEILING {
                     break;
                 }
-                occ = occ.max(cover(
-                    blend(self.heights, (i + j) as usize, dx, dz),
-                    y,
-                    width,
-                ));
+                occ = occ.max(cover(blend(self.heights, (i + j) as usize, dx, dz), y, width));
                 if occ >= 1. {
                     return 1.;
                 }
@@ -235,9 +203,9 @@ impl Shade {
 #[test]
 fn single_period_has_no_other_horizon() {
     let p = Vec3::new(200., -500., 100.);
-    assert_eq!(Bake::Night.mask(p), [0.; 4]);
-    assert_eq!(Bake::Sun(true).mask(p), [1., 0., 0., 0.]);
-    assert_eq!(Bake::Sun(false).mask(p), [0., 1., 0., 0.]);
+    assert_eq!(Bake::Night.mask(p), [0.;4]);
+    assert_eq!(Bake::Sun(true).mask(p), [1.,0.,0.,0.]);
+    assert_eq!(Bake::Sun(false).mask(p), [0.,1.,0.,0.]);
 }
 #[cfg(test)]
 mod tests {
@@ -275,9 +243,7 @@ mod tests {
         }
     }
     fn eclipse254(p: Vec3, sun: Vec3) -> f32 {
-        if sun.y <= 0. {
-            return 0.;
-        }
+        if sun.y <= 0. { return 0.; }
         let h = heights();
         let mut t = 5.;
         let mut occ = 0f32;
@@ -295,21 +261,11 @@ mod tests {
         }
         occ * occ * (3. - 2. * occ)
     }
-    const BAKES: [Bake; 5] = [
-        Bake::Survey,
-        Bake::Sun(true),
-        Bake::Sun(false),
-        Bake::Sunset,
-        Bake::Night,
-    ];
+    const BAKES: [Bake; 5] =
+        [Bake::Survey, Bake::Sun(true), Bake::Sun(false), Bake::Sunset, Bake::Night];
     fn same(shade: &mut Shade, bake: Bake, p: Vec3) {
-        let old = [true, false].map(|day| {
-            if bake.needs(day) {
-                eclipse254(p, bake.direction(day))
-            } else {
-                0.
-            }
-        });
+        let old = [true, false]
+            .map(|day| if bake.needs(day) { eclipse254(p, bake.direction(day)) } else { 0. });
         let old = [old[0], old[1], 0., 0.].map(f32::to_bits);
         assert_eq!(shade.mask(p).map(f32::to_bits), old, "{bake:?} {p}");
         assert_eq!(bake.mask(p).map(f32::to_bits), old, "{bake:?} {p}");
@@ -327,13 +283,7 @@ mod tests {
                 }
             }
             // 2 m lattice over whole tiles: corners, centre, and far edges.
-            for (x0, z0) in [
-                (-24576., -24576.),
-                (23552., 23552.),
-                (0., 0.),
-                (3072., -6144.),
-                (-7168., 4096.),
-            ] {
+            for (x0, z0) in [(-24576., -24576.), (23552., 23552.), (0., 0.), (3072., -6144.), (-7168., 4096.)] {
                 for j in (0..=512).step_by(5) {
                     for i in 0..=512 {
                         let (x, z) = (x0 + i as f32 * 2., z0 + j as f32 * 2.);
@@ -342,17 +292,7 @@ mod tests {
                 }
             }
             // Slot collisions, signed zero, off-lattice, outside, above the cut-off.
-            for x in [
-                0.,
-                -0.,
-                2048.,
-                0.37,
-                -1.9,
-                SPAN,
-                -SPAN,
-                SPAN + 2.,
-                24575.998,
-            ] {
+            for x in [0., -0., 2048., 0.37, -1.9, SPAN, -SPAN, SPAN + 2., 24575.998] {
                 for z in [-0., 0., 1., -2048., 777.77, SPAN, -SPAN, -SPAN - 1.] {
                     for y in [-500., 0., 60., 1264., 4149.99, 4150., 5000.] {
                         same(&mut shade, bake, Vec3::new(x, y, z));
@@ -370,9 +310,7 @@ mod tests {
             assert_eq!(night.mask(p), [0.; 4]);
             survey.mask(p);
         }
-        for axis in [&night.x, &night.z] {
-            assert_eq!(axis.lines.capacity(), 0);
-        }
+        for axis in [&night.x, &night.z] { assert_eq!(axis.lines.capacity(), 0); }
         for axis in [&survey.x, &survey.z] {
             assert_eq!(axis.lines.len(), 513);
             assert!(axis.lines.capacity() < 1024);
@@ -382,18 +320,9 @@ mod tests {
     #[test]
     fn terrain_meshes_carry_the_254_masks() {
         let check = |v: &super::super::Vertex, bake: Bake, p: Vec3| {
-            let old = [true, false].map(|day| {
-                if bake.needs(day) {
-                    eclipse254(p, bake.direction(day))
-                } else {
-                    0.
-                }
-            });
-            assert_eq!(
-                [v.paint[0], v.paint[1]].map(f32::to_bits),
-                old.map(f32::to_bits),
-                "{bake:?} {p}"
-            );
+            let old = [true, false]
+                .map(|day| if bake.needs(day) { eclipse254(p, bake.direction(day)) } else { 0. });
+            assert_eq!([v.paint[0], v.paint[1]].map(f32::to_bits), old.map(f32::to_bits), "{bake:?} {p}");
         };
         for bake in BAKES {
             for id in (0..super::super::TILE_COUNT).step_by(97) {
@@ -408,9 +337,7 @@ mod tests {
         let mut post = Vec3::ZERO;
         for v in &m.vertices {
             // Backdrop vertices keep the mask of their post on the west edge.
-            if v.p[0] >= -SPAN {
-                post = v.p.into();
-            }
+            if v.p[0] >= -SPAN { post = v.p.into(); }
             check(v, Bake::Survey, post);
         }
     }
@@ -429,20 +356,12 @@ mod tests {
             .collect();
         for round in 0..6 {
             let start = std::time::Instant::now();
-            for &p in &points {
-                std::hint::black_box(Bake::Survey.mask(p));
-            }
+            for &p in &points { std::hint::black_box(Bake::Survey.mask(p)); }
             let old = start.elapsed();
             let start = std::time::Instant::now();
             let mut shade = Shade::new(Bake::Survey);
-            for &p in &points {
-                std::hint::black_box(shade.mask(p));
-            }
-            eprintln!(
-                "{round}: mask {old:?}, shade {:?}, {} points",
-                start.elapsed(),
-                points.len()
-            );
+            for &p in &points { std::hint::black_box(shade.mask(p)); }
+            eprintln!("{round}: mask {old:?}, shade {:?}, {} points", start.elapsed(), points.len());
         }
     }
 }
@@ -462,17 +381,12 @@ fn sky_catalog_and_shader_agree() {
         let high = cell[3] == "1";
         assert_eq!(cell[2], "2");
         assert!(seen.insert(cell[4]));
-        assert_eq!(cell[6], if high { "8500" } else { "3000" });
-        counts[usize::from(!high)] += 1;
+        assert_eq!(cell[6], if high {"8500"} else {"3000"});
+        counts[usize::from(!high)]+=1;
     }
     assert!(counts.iter().all(|&n| n > 200));
     for channel in 0..2 {
-        let n = CLOUDS
-            .iter()
-            .skip(channel)
-            .step_by(2)
-            .filter(|v| **v > 0)
-            .count();
+        let n = CLOUDS.iter().skip(channel).step_by(2).filter(|v| **v>0).count();
         assert!((10000..3000000).contains(&n));
     }
     assert!(include_str!("../../shaders/common.wgsl").contains("w/245760."));

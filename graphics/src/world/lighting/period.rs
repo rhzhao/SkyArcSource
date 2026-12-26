@@ -245,62 +245,12 @@ mod tests {
     // value must update this test and the exported CSV deliberately.
     #[test]
     fn four_periods_are_locked() {
-        type Row = (
-            TimeOfDay,
-            [f32; 3],
-            f32,
-            Bake,
-            f32,
-            [bool; 3],
-            (f32, f32),
-            (f32, f32),
-            u32,
-        );
+        type Row = (TimeOfDay, [f32; 3], f32, Bake, f32, [bool; 3], (f32, f32), (f32, f32), u32);
         let rows: [Row; 4] = [
-            (
-                TimeOfDay::Day,
-                DAY_SUN,
-                1.,
-                Bake::Sun(true),
-                0.,
-                [false; 3],
-                (540., 1050.),
-                (1180., 1900.),
-                0,
-            ),
-            (
-                TimeOfDay::Dusk,
-                LOW_SUN,
-                0.24,
-                Bake::Sun(false),
-                0.,
-                [false; 3],
-                (540., 1050.),
-                (1180., 1900.),
-                0,
-            ),
-            (
-                TimeOfDay::Sunset,
-                TWILIGHT_SUN,
-                0.,
-                Bake::Night,
-                1.,
-                [true; 3],
-                (540., 1050.),
-                (1180., 1900.),
-                23,
-            ),
-            (
-                TimeOfDay::Night,
-                LOW_SUN,
-                0.,
-                Bake::Night,
-                0.,
-                [false; 3],
-                (540., 1050.),
-                (540., 1050.),
-                0,
-            ),
+            (TimeOfDay::Day, DAY_SUN, 1., Bake::Sun(true), 0., [false; 3], (540., 1050.), (1180., 1900.), 0),
+            (TimeOfDay::Dusk, LOW_SUN, 0.24, Bake::Sun(false), 0., [false; 3], (540., 1050.), (1180., 1900.), 0),
+            (TimeOfDay::Sunset, TWILIGHT_SUN, 0., Bake::Night, 1., [true; 3], (540., 1050.), (1180., 1900.), 23),
+            (TimeOfDay::Night, LOW_SUN, 0., Bake::Night, 0., [false; 3], (540., 1050.), (540., 1050.), 0),
         ];
         assert_eq!(DAY_SUN, [0.63, 0.92, 0.42]);
         assert_eq!(LOW_SUN, [-0.46, 0.162, -1.]);
@@ -311,21 +261,9 @@ mod tests {
             assert_eq!(l.intensity, intensity, "{t:?}");
             assert_eq!(l.ridges, ridges, "{t:?}");
             assert_eq!(l.purple_sky, purple, "{t:?}");
-            assert_eq!(
-                [l.lit_water, l.strong_waves, l.coast_spray],
-                [lit, waves, spray],
-                "{t:?}"
-            );
-            assert_eq!(
-                (l.mirror_with_rays.start, l.mirror_with_rays.end),
-                rays,
-                "{t:?}"
-            );
-            assert_eq!(
-                (l.mirror_fallback.start, l.mirror_fallback.end),
-                fallback,
-                "{t:?}"
-            );
+            assert_eq!([l.lit_water, l.strong_waves, l.coast_spray], [lit, waves, spray], "{t:?}");
+            assert_eq!((l.mirror_with_rays.start, l.mirror_with_rays.end), rays, "{t:?}");
+            assert_eq!((l.mirror_fallback.start, l.mirror_fallback.end), fallback, "{t:?}");
             assert_eq!(l.bits(), bits, "{t:?}");
             assert!(valid(&l), "{t:?}");
         }
@@ -337,16 +275,10 @@ mod tests {
         let wgsl = include_str!("../../../shaders/common.wgsl");
         let constant = |name: &str| -> u32 {
             let key = format!("const {name}=");
-            let line = wgsl
-                .lines()
-                .find(|l| l.trim_start().starts_with(&key))
+            let line = wgsl.lines().find(|l| l.trim_start().starts_with(&key))
                 .unwrap_or_else(|| panic!("{name} missing in common.wgsl"));
-            line.trim_start()[key.len()..]
-                .trim_end_matches(';')
-                .trim()
-                .trim_end_matches('u')
-                .parse()
-                .unwrap_or_else(|_| panic!("{name}: {line}"))
+            line.trim_start()[key.len()..].trim_end_matches(';').trim().trim_end_matches('u')
+                .parse().unwrap_or_else(|_| panic!("{name}: {line}"))
         };
         let expected = [
             ("PERIOD_PURPLE_SKY", bits::PURPLE_SKY),
@@ -363,14 +295,10 @@ mod tests {
             all |= bit;
         }
         // No shader-side period bit without a Rust counterpart.
-        let declared = wgsl
-            .lines()
-            .filter(|l| l.trim_start().starts_with("const PERIOD_"))
-            .count();
+        let declared = wgsl.lines().filter(|l| l.trim_start().starts_with("const PERIOD_")).count();
         assert_eq!(declared, expected.len());
         let compact: String = wgsl.chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(compact
-            .contains("fnperiod_has(bit:u32)->bool{return(u32(g.canopy_origin.w)&bit)!=0u;}"));
+        assert!(compact.contains("fnperiod_has(bit:u32)->bool{return(u32(g.canopy_origin.w)&bit)!=0u;}"));
         assert!(compact.contains("fnsunset()->bool{returnperiod_has(PERIOD_PURPLE_SKY);}"));
         // Every table entry fits exactly in the f32 the uniform carries.
         for t in ALL {
@@ -384,22 +312,10 @@ mod tests {
             assert_eq!(MIRROR_WITH_RAYS.weight(h), 0.);
         }
         for fade in [
-            Fade {
-                start: 1050.,
-                end: 540.,
-            },
-            Fade {
-                start: 540.,
-                end: 540.,
-            },
-            Fade {
-                start: f32::NAN,
-                end: 1050.,
-            },
-            Fade {
-                start: 540.,
-                end: f32::INFINITY,
-            },
+            Fade { start: 1050., end: 540. },
+            Fade { start: 540., end: 540. },
+            Fade { start: f32::NAN, end: 1050. },
+            Fade { start: 540., end: f32::INFINITY },
         ] {
             assert!(!fade.is_valid());
             for h in [0., 540., 800., 2000.] {
@@ -432,8 +348,8 @@ mod tests {
     #[test]
     #[ignore]
     fn export_looks() {
-        let path =
-            std::env::var_os("SKYARC_LOOK_CSV").expect("set SKYARC_LOOK_CSV to the output file");
+        let path = std::env::var_os("SKYARC_LOOK_CSV")
+            .expect("set SKYARC_LOOK_CSV to the output file");
         let mut csv = String::from(
             "time,sun_x,sun_y,sun_z,intensity,elevation_deg,azimuth_deg,ridges,purple_sky,\
              lit_water,strong_waves,coast_spray,sunset_ridges,bits,\

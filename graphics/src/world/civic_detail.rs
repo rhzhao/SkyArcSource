@@ -496,9 +496,7 @@ fn offices(m: &mut Mesh) {
         if super::district::infill::FRAMES
             .binary_search(&(index as u32))
             .is_ok()
-            || super::district::studio06::FRAMES
-                .binary_search(&(index as u32))
-                .is_ok()
+            || super::district::studio06::FRAMES.binary_search(&(index as u32)).is_ok()
         {
             continue;
         }

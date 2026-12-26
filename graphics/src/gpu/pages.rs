@@ -25,11 +25,7 @@ const PAGES: &str = "
 ";
 
 pub(super) fn source(scene: &str) -> String {
-    assert_eq!(
-        scene.matches(HEAD).count(),
-        1,
-        "city pages: the start of landscape() changed"
-    );
+    assert_eq!(scene.matches(HEAD).count(), 1, "city pages: the start of landscape() changed");
     scene.replacen(HEAD, TAGGED, 1) + PAGES
 }
 
@@ -37,11 +33,6 @@ pub(super) fn source(scene: &str) -> String {
 fn city_pages_only_add_entries() {
     let scene = super::scene_source();
     let pages = source(&scene);
-    assert_eq!(
-        pages.strip_suffix(PAGES).unwrap().replacen(TAGGED, HEAD, 1),
-        *scene
-    );
-    assert!(ENTRIES
-        .iter()
-        .all(|e| pages.contains(&format!("@fragment fn {e}("))));
+    assert_eq!(pages.strip_suffix(PAGES).unwrap().replacen(TAGGED, HEAD, 1), *scene);
+    assert!(ENTRIES.iter().all(|e| pages.contains(&format!("@fragment fn {e}("))));
 }

@@ -161,14 +161,7 @@ impl Prepared {
         } else {
             scene
         };
-        (
-            Self {
-                records,
-                #[cfg(test)]
-                active,
-            },
-            scene,
-        )
+        (Self { records, #[cfg(test)] active }, scene)
     }
 }
 
@@ -259,11 +252,7 @@ fn entry(own: &[[f32; 2]; AREAS * AREAS], i: usize, mode: Mode, listed: bool) ->
 /// Records of the boxes of one cell, three each. The cell has passed `check`.
 fn boxes(city: &[[f32; 4]], i: usize) -> std::slice::ChunksExact<'_, [f32; 4]> {
     let (first, count) = (city[i][0] as usize, city[i][1] as usize);
-    let list = if count == 0 {
-        &[][..]
-    } else {
-        &city[first..first + 3 * count]
-    };
+    let list = if count == 0 { &[][..] } else { &city[first..first + 3 * count] };
     list.chunks_exact(3)
 }
 
@@ -287,10 +276,7 @@ fn gap(city: &[[f32; 4]], i: usize) -> bool {
         };
         // Listed outside of the rectangle, as the wider padding does. The way
         // in must be one step, or this cell would hang on a distant one.
-        let (nx, nz) = (
-            x.clamp(*cols.start(), *cols.end()),
-            z.clamp(*rows.start(), *rows.end()),
-        );
+        let (nx, nz) = (x.clamp(*cols.start(), *cols.end()), z.clamp(*rows.start(), *rows.end()));
         if (nx, nz) != (x, z) {
             return (nx - x).abs() > 1 || (nz - z).abs() > 1 || !listed(nx, nz);
         }

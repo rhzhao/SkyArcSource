@@ -25,9 +25,7 @@ fn process_serial(arg: &str) -> bool {
     let Some((high, low)) = arg.strip_prefix("-psn_").and_then(|s| s.split_once('_')) else {
         return false;
     };
-    [high, low]
-        .into_iter()
-        .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    [high, low].into_iter().all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Keep positional CLI arguments, including paths which resemble an option.
@@ -95,16 +93,12 @@ impl Flight {
                         Err(payload) => {
                             // A panic payload may itself panic on drop.
                             std::mem::forget(payload);
-                            let _ =
-                                writeln!(std::io::stderr(), "SkyArc Dev: flight worker panicked");
+                            let _ = writeln!(std::io::stderr(), "SkyArc Dev: flight worker panicked");
                             false
                         }
                     },
                     Err(error) => {
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "SkyArc Dev: flight start failed: {error}"
-                        );
+                        let _ = writeln!(std::io::stderr(), "SkyArc Dev: flight start failed: {error}");
                         false
                     }
                 };
@@ -133,10 +127,7 @@ impl Flight {
         match self.done.recv_timeout(limit) {
             Ok(true) => true,
             Ok(false) => {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "SkyArc Dev: flight failed or GPU did not drain"
-                );
+                let _ = writeln!(std::io::stderr(), "SkyArc Dev: flight failed or GPU did not drain");
                 false
             }
             Err(error) => {
@@ -146,10 +137,7 @@ impl Flight {
                     RecvTimeoutError::Timeout => "SkyArc Dev: flight cleanup timed out",
                     RecvTimeoutError::Disconnected => "SkyArc Dev: flight supervisor disconnected",
                 };
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "{reason}, keeping display alive until process termination"
-                );
+                let _ = writeln!(std::io::stderr(), "{reason}, keeping display alive until process termination");
                 false
             }
         }
@@ -162,11 +150,7 @@ mod tests {
 
     const APP: &str = "/tmp/SkyArc Dev259.app/Contents/MacOS/sky-arc";
 
-    #[cfg(all(
-        target_os = "macos",
-        feature = "dev",
-        not(any(feature = "apple-native", feature = "survey143"))
-    ))]
+    #[cfg(all(target_os = "macos", feature = "dev", not(any(feature = "apple-native", feature = "survey143"))))]
     #[test]
     fn direct_start_from_the_finder_is_a_free_flight() {
         for input in [vec![], vec!["-psn_0_12".into()]] {
@@ -190,10 +174,7 @@ mod tests {
             "/tmp/test.app/Contents/Helpers/sky-arc",
             "/tmp/test.app/Contents/MacOS/another",
         ] {
-            assert_eq!(
-                args(Some(Path::new(path)), vec![]),
-                (Vec::<String>::new(), false)
-            );
+            assert_eq!(args(Some(Path::new(path)), vec![]), (Vec::<String>::new(), false));
         }
         assert_eq!(args(None, vec![]), (Vec::<String>::new(), false));
         for options in [
@@ -204,10 +185,7 @@ mod tests {
             vec!["-psn_bad"],
         ] {
             let original: Vec<String> = options.into_iter().map(String::from).collect();
-            assert_eq!(
-                args(Some(Path::new(APP)), original.clone()),
-                (original, false)
-            );
+            assert_eq!(args(Some(Path::new(APP)), original.clone()), (original, false));
         }
     }
 
@@ -231,13 +209,7 @@ mod tests {
         assert!(seen.try_recv().is_ok());
         assert!(flight.wait(Duration::ZERO, || panic!("already joined")));
         for panics in [false, true] {
-            let failed = Flight::start(
-                move |_| {
-                    assert!(!panics, "fixture");
-                    false
-                },
-                || {},
-            );
+            let failed = Flight::start(move |_| { assert!(!panics, "fixture"); false }, || {});
             assert!(!failed.wait(Duration::from_secs(3), || panic!("must report failure")));
         }
     }
@@ -261,10 +233,7 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_secs(3)).unwrap());
         let (tx, done) = channel();
         drop(tx);
-        let disconnected = Flight {
-            stop: Stop::default(),
-            done,
-        };
+        let disconnected = Flight { stop: Stop::default(), done };
         pinned = false;
         assert!(!disconnected.wait(Duration::ZERO, || pinned = true));
         assert!(pinned);

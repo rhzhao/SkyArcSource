@@ -147,11 +147,7 @@ impl Vehicle {
             }
             let shift = Vec3::X * (group as f32 * 64.);
             let rgb = if part == 2 {
-                if arc49 {
-                    Vec3::new(0.096, 0.065, 0.032)
-                } else {
-                    Vec3::new(0.034, 0.096, 0.155)
-                }
+                Vec3::new(0.034, 0.096, 0.155)
             } else {
                 (v.iter().map(|v| Vec3::from_slice(&v.paint)).sum::<Vec3>() / 3.)
                     .max(Vec3::ZERO)
@@ -268,11 +264,7 @@ impl TraceBuilder {
             let Some(v) = corners(m, tri) else { continue };
             let tier = trace_tier(class, self.cap, &v[0]);
             #[cfg(all(test, target_os = "macos"))]
-            let tier = if extra {
-                fine_tier(class, tier, &v[0])
-            } else {
-                tier
-            };
+            let tier = if extra { fine_tier(class, tier, &v[0]) } else { tier };
             let class = tier;
             if class >= self.open {
                 continue;

@@ -118,14 +118,9 @@ fn make(d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool) -> Res
 // Apple release builds contain Metal IR for the selected SDK only.
 macro_rules! library {
     ($device:expr, $name:literal) => {
-        $device
-            .new_library_with_data(include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/",
-                $name,
-                ".metallib"
-            )))
-            .map_err(|e| format!("{} Metal library: {e}", $name))
+        $device.new_library_with_data(include_bytes!(concat!(
+            env!("OUT_DIR"), "/", $name, ".metallib"
+        ))).map_err(|e| format!("{} Metal library: {e}", $name))
     };
 }
 pub(super) fn compose(d: &DeviceRef) -> Result<Pipe, String> {
@@ -216,10 +211,7 @@ impl Programs {
         let pure35 = Pure35::new(d, &shader)
             .map_err(|e| eprintln!("SkyArc {name}: mixed city runs use the town pipelines: {e}"))
             .ok();
-        Ok(Self {
-            pure35,
-            ..Self::from_library(d, true, shader)?
-        })
+        Ok(Self { pure35, ..Self::from_library(d, true, shader)? })
     }
 
     #[cfg(any(target_os = "ios", test))]
@@ -283,11 +275,7 @@ impl Programs {
 fn apple_pipelines() {
     objc::rc::autoreleasepool(|| {
         let d = Device::system_default().unwrap();
-        eprintln!(
-            "Apple Metal device {} | hardware RT {:?}",
-            d.name(),
-            super::ray::support(&d)
-        );
+        eprintln!("Apple Metal device {} | hardware RT {:?}", d.name(), super::ray::support(&d));
         compose(&d).unwrap();
         Programs::new(&d, false).unwrap();
         if super::ray::supported(&d) {
@@ -311,13 +299,8 @@ fn native_programs_never_trace_in_software() {
     assert_ne!(daylight, nocturnal);
     assert_ne!(hardware, daylight);
     let clear = include_str!(concat!(env!("OUT_DIR"), "/clear_dusk.metal"));
-    assert_eq!(
-        clear,
-        daylight
-            .replace("g.sun.w", "0.24f")
-            .replace("g.climate.x", "0.0f")
-            .replace("g.atmosphere.x", "0.0f")
-    );
+    assert_eq!(clear, daylight.replace("g.sun.w", "0.24f")
+        .replace("g.climate.x", "0.0f").replace("g.atmosphere.x", "0.0f"));
     assert_ne!(hardware, night);
     for source in [daylight, clear] {
         // The mixed page reads the original flat part when reconstructing
@@ -329,82 +312,30 @@ fn native_programs_never_trace_in_software() {
             ("facade_clip_fs", "landscape(_e13, _e13.part,"),
         ] {
             let signature = format!(" {entry}(");
-            let body = source
-                .split_once(&signature)
-                .unwrap()
-                .1
-                .split_once("\n}")
-                .unwrap()
-                .0;
+            let body = source.split_once(&signature).unwrap().1.split_once("\n}").unwrap().0;
             assert!(body.contains(call), "{entry} needs {call}");
         }
     }
     for name in ["at_night", "period_has"] {
-        let n = nocturnal
-            .split_once(&format!("\nbool {name}(\n"))
-            .unwrap()
-            .1;
-        let code = n
-            .split_once(") {\n")
-            .unwrap()
-            .1
-            .split_once("\n}")
-            .unwrap()
-            .0
-            .trim();
-        assert_eq!(
-            code,
-            if name == "at_night" {
-                "return true;"
-            } else {
-                "return false;"
-            }
-        );
+        let n = nocturnal.split_once(&format!("\nbool {name}(\n")).unwrap().1;
+        let code = n.split_once(") {\n").unwrap().1.split_once("\n}").unwrap().0.trim();
+        assert_eq!(code, if name == "at_night" { "return true;" } else { "return false;" });
         let function = daylight.split_once(&format!("\nbool {name}(\n")).unwrap().1;
-        assert_eq!(
-            function
-                .split_once(") {\n")
-                .unwrap()
-                .1
-                .split_once("\n}")
-                .unwrap()
-                .0
-                .trim(),
-            "return false;"
-        );
+        assert_eq!(function.split_once(") {\n").unwrap().1.split_once("\n}").unwrap().0.trim(), "return false;");
     }
     for source in [hardware, daylight, clear, nocturnal, night] {
         let direct = source.split_once("\nbool no_direct_sun(\n").unwrap().1;
-        let body = direct
-            .split_once(") {\n")
-            .unwrap()
-            .1
-            .split_once("\n}")
-            .unwrap()
-            .0;
-        assert_eq!(
-            body.trim() == "return false;",
-            source == daylight || source == clear
-        );
-        let city = source
-            .split_once("\nCityHit city_query(\n")
-            .unwrap()
-            .1
-            .split_once("\n}")
-            .unwrap()
-            .0;
+        let body = direct.split_once(") {\n").unwrap().1.split_once("\n}").unwrap().0;
+        assert_eq!(body.trim() == "return false;", source == daylight || source == clear);
+        let city = source.split_once("\nCityHit city_query(\n").unwrap().1
+            .split_once("\n}").unwrap().0;
         for call in ["nativeAny(", "nativeHit(", "reflectedHit("] {
-            assert!(city
-                .lines()
-                .any(|line| line.contains(call) && line.contains("nativeScene)")));
+            assert!(city.lines().any(|line| line.contains(call) && line.contains("nativeScene)")));
         }
         assert_eq!(source.matches("tracer.intersect(").count(), 4);
         // The extra opaque lookup and its narrow query are reflection-only.
         assert_eq!(source.matches("opaque.intersect(").count(), 1);
-        assert_eq!(
-            source.matches("intersection_query<triangle_data>").count(),
-            1
-        );
+        assert_eq!(source.matches("intersection_query<triangle_data>").count(), 1);
         assert!(source.contains("forced_opacity::non_opaque"));
         assert!(source.contains("distance == closest && candidate < index"));
         assert!(!source.contains("commit_triangle_intersection("));
@@ -419,13 +350,8 @@ fn native_programs_never_trace_in_software() {
     for source in [hardware, daylight, clear, nocturnal, night, raster] {
         assert!(!source.contains("flight_hit(") && !source.contains("relief_hit("));
         assert!(!source.contains("reliefAny("));
-        let signature = source
-            .split_once("vertex vessel_vsOutput vessel_vs(")
-            .unwrap()
-            .1
-            .split_once(") {")
-            .unwrap()
-            .0;
+        let signature = source.split_once("vertex vessel_vsOutput vessel_vs(").unwrap().1
+            .split_once(") {").unwrap().0;
         assert!(signature.contains("slot [[instance_id]]"));
         assert!(signature.contains("device const metal::float4* blocks [[buffer(4)]]"));
         assert!(signature.contains("_buffer_sizes [[buffer(20)]]"));

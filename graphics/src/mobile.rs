@@ -76,9 +76,9 @@ fn simulator_fence() -> bool {
     })
 }
 #[cfg(target_os = "ios")]
-mod fx;
-#[cfg(target_os = "ios")]
 mod timing;
+#[cfg(target_os = "ios")]
+mod fx;
 struct Game {
     first: bool,
     #[cfg(target_os = "ios")]
@@ -170,29 +170,17 @@ impl Game {
         frame.present();
         self.info()
     }
-    fn controls(
-        i: ArcInput,
-        s: &mut Session,
-        o: &mut Settings,
-        immersive: bool,
-        first: bool,
-    ) -> bool {
+    fn controls(i: ArcInput, s: &mut Session, o: &mut Settings, immersive: bool, first: bool) -> bool {
         let key = |k: u32| i.flags & k != 0;
         let previous_camera = o.camera;
         o.economy = !immersive && i.economy != 0;
         if i.preset > 0 && i.preset as usize <= DEMOS.len() {
             let n = i.preset as usize - 1;
             if n != s.demo || !first {
-                s.reload(if s.is_quad() {
-                    Session::quadcopter(n)
-                } else {
-                    start_scene(n)
-                });
+                s.reload(if s.is_quad() { Session::quadcopter(n) } else { start_scene(n) });
             }
             o.center();
-            if s.is_quad() {
-                o.camera = 1;
-            } else if !key(1) {
+            if s.is_quad() { o.camera=1; } else if !key(1) {
                 o.camera = match n {
                     15 => 0,
                     11..=14 | 16..=19 => 1,
@@ -221,15 +209,9 @@ impl Game {
             }
         }
         if s.is_quad() {
-            if key(2) {
-                s.paused = !s.paused;
-            }
-            if key(1) {
-                o.toggle_exterior();
-            }
-            if key(32) {
-                o.center();
-            }
+            if key(2) { s.paused = !s.paused; }
+            if key(1) { o.toggle_exterior(); }
+            if key(32) { o.center(); }
             o.pan_vehicle(true, i.pan, i.tilt);
             return first || i.preset > 0;
         }
@@ -301,24 +283,18 @@ impl Game {
         if immersive {
             o.camera = 7;
         }
-        !immersive
-            && (first
-                || i.preset > 0
-                || i.seek > 0
-                || (o.camera != previous_camera && (o.camera >= 8 || previous_camera >= 8)))
+        !immersive && (first || i.preset > 0 || i.seek > 0 ||
+            (o.camera != previous_camera && (o.camera >= 8 || previous_camera >= 8)))
     }
 
     fn advance(&mut self, i: ArcInput, immersive: bool) {
         let jump = Self::controls(i, &mut self.session, &mut self.opt, immersive, self.first);
         self.first = false;
         if jump {
-            self.renderer
-                .prime_view(&self.gpu, &self.session, self.opt.camera);
+            self.renderer.prime_view(&self.gpu, &self.session, self.opt.camera);
             return;
         }
-        if i.dt <= 0. {
-            return;
-        }
+        if i.dt <= 0. { return; }
         let key = |k: u32| i.flags & k != 0;
         let s = &mut self.session;
         s.update(
@@ -396,12 +372,8 @@ fn period(input: ArcInput, fallback: TimeOfDay) -> TimeOfDay {
     }
 }
 
-fn prepare(
-    gpu: &Gpu,
-    size: [u32; 2],
-    time: TimeOfDay,
-    drone: bool,
-) -> std::io::Result<Job<Renderer>> {
+fn prepare(gpu: &Gpu, size: [u32; 2], time: TimeOfDay, drone: bool)
+    -> std::io::Result<Job<Renderer>> {
     let offline = Gpu {
         device: gpu.device.clone(),
         queue: gpu.queue.clone(),
@@ -413,9 +385,7 @@ fn prepare(
     Job::spawn(
         offline,
         // Let the previous period's frames retire before allocating again.
-        |gpu| {
-            let _ = gpu.device.poll(wgpu::Maintain::Wait);
-        },
+        |gpu| { let _ = gpu.device.poll(wgpu::Maintain::Wait); },
         move |gpu| {
             let renderer = Renderer::for_single_period_flight(gpu, size, 1, time, drone);
             let _ = gpu.device.poll(wgpu::Maintain::Wait);
@@ -442,25 +412,12 @@ impl Opening {
     // Leave the last drawable on screen. Release the old period's renderer
     // before creating the next one. Retain the flight, not a second world.
     fn select(&mut self, time: TimeOfDay) -> u32 {
-        if time == self.time {
-            return 1;
-        }
-        let Some(Game {
-            renderer,
-            session,
-            mut opt,
-            gpu,
-            size,
-            ..
-        }) = self.game.take()
-        else {
-            return 0;
-        };
+        if time == self.time { return 1; }
+        let Some(Game { renderer, session, mut opt, gpu, size, .. }) = self.game.take()
+            else { return 0; };
         drop(renderer);
         opt.time_of_day = time;
-        let Ok(pending) = prepare(&gpu, size, time, self.drone) else {
-            return 0;
-        };
+        let Ok(pending) = prepare(&gpu, size, time, self.drone) else { return 0; };
         self.resume = Some((session, opt));
         self.gpu = Some(gpu);
         self.size = size;
@@ -474,29 +431,17 @@ impl Opening {
         }
         match self.pending.poll() {
             Ok(renderer) => {
-                let (session, opt) = self.resume.take().unwrap_or_else(|| {
-                    (
-                        if self.drone {
-                            Session::quadcopter(self.demo)
-                        } else {
-                            start_scene(self.demo)
-                        },
-                        Settings {
-                            camera: if self.drone { 1 } else { 7 },
-                            time_of_day: self.time,
-                            ..Default::default()
-                        },
-                    )
-                });
+                let (session, opt) = self.resume.take().unwrap_or_else(|| (
+                    if self.drone { Session::quadcopter(self.demo) } else { start_scene(self.demo) },
+                    Settings { camera: if self.drone {1} else {7}, time_of_day: self.time, ..Default::default() }
+                ));
                 self.game = Some(Game {
                     first: true,
                     #[cfg(target_os = "ios")]
                     timer: timing::Timing::default(),
                     #[cfg(target_os = "ios")]
                     fx: None,
-                    renderer,
-                    session,
-                    opt,
+                    renderer, session, opt,
                     gpu: self.gpu.take().unwrap(),
                     size: self.size,
                 });
@@ -533,10 +478,8 @@ pub unsafe extern "C" fn arcgame_open(
         // SAFETY: The view keeps its CAMetalLayer alive until arcgame_close.
         let gpu = unsafe { Gpu::apple(layer, size) };
         let time = period(initial, TimeOfDay::Day);
-        let demo = (initial.preset.saturating_sub(1) as usize).min(DEMOS.len() - 1);
-        let Ok(pending) = prepare(&gpu, size, time, initial.drone != 0) else {
-            return std::ptr::null_mut();
-        };
+        let demo = (initial.preset.saturating_sub(1) as usize).min(DEMOS.len()-1);
+        let Ok(pending) = prepare(&gpu, size, time, initial.drone != 0) else { return std::ptr::null_mut(); };
         Box::into_raw(Box::new(Opening {
             drone: initial.drone != 0,
             time,
@@ -559,11 +502,7 @@ pub unsafe extern "C" fn arcgame_draw(p: *mut c_void, i: ArcInput) -> ArcInfo {
 
 #[cfg(target_os = "ios")]
 #[no_mangle]
-pub unsafe extern "C" fn arcgame_draw_fx(
-    p: *mut c_void,
-    i: ArcInput,
-    frame: *mut c_void,
-) -> ArcInfo {
+pub unsafe extern "C" fn arcgame_draw_fx(p: *mut c_void, i: ArcInput, frame: *mut c_void) -> ArcInfo {
     unsafe { draw_impl(p, i, frame) }
 }
 
