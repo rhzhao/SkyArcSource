@@ -71,9 +71,25 @@ fn result(elapsed: Duration, empty: bool) -> Option<Drain> {
 /// A subsequent empty submission orders the fence behind it. Only call at
 /// transaction boundaries. The regular render loop never adds a submission.
 pub(super) fn finish(gpu: &Gpu, phase: &str, trace: bool) -> Drain {
+    finish_observing(gpu, phase, trace, || None)
+}
+
+pub(super) fn finish_observing(
+    gpu: &Gpu,
+    phase: &str,
+    trace: bool,
+    observation: impl FnOnce() -> Option<(wgpu::CommandBuffer, super::gpu::B261Observation)>,
+) -> Drain {
     let start = Instant::now();
     if phase != "warmup" {
-        gpu.queue.submit(std::iter::empty::<wgpu::CommandBuffer>());
+        // The same FIFO fence orders the copy behind presentation. The
+        // ordinary empty fence is retained on failure or with no new data.
+        if let Some((command, ticket)) = observation() {
+            gpu.queue.submit(Some(command));
+            ticket.submitted();
+        } else {
+            gpu.queue.submit(std::iter::empty::<wgpu::CommandBuffer>());
+        }
     }
     let signal = start.elapsed();
     let state = loop {
