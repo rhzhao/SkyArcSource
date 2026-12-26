@@ -684,6 +684,7 @@ impl Scene {
                 lens,
                 eye: eye.to_array(),
                 origin: origin.to_array(),
+                eye_local: Some(eye_local.to_array()),
                 side_planes: planes.map(|p| p.to_array()),
                 baseline_tau_px: self.config.tau,
                 pages: &self.b5_profiles,
