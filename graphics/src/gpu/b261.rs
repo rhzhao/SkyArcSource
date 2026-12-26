@@ -221,6 +221,7 @@ fn buffer(d: &w::Device, label: &str, size: u64, usage: U) -> w::Buffer {
 }
 
 struct Compute {
+    slim:bool,
     packed:bool,
     copy_width:u32,
     layout: w::BindGroupLayout,
@@ -303,6 +304,7 @@ impl Compute {
             steps,
             copy_width,
             packed,
+            slim:packed && std::env::var("SKY261_B_SLIM").as_deref() == Ok("1"),
         })
     }
 
@@ -479,7 +481,19 @@ impl Page {
         let batch = if let Some(compute) = compute {
             let vertex_limit=u32::try_from(data.vertices.len() as u64 / stride)
                 .map_err(|_|"B261 vertex bound overflow")?;
-            let (batch,actual,other)=compute.upload_inner(d,&data,&output,vertex_limit);
+            let (batch,actual,other) = if compute.slim {
+                // create_buffer_init has finished synchronously copying the
+                // packed vertices. The immutable index ordering is already
+                // bound above. Only the compute source remains on the CPU.
+                data.vertices = Vec::new();
+                pack::repack(&mut data)?;
+                let plan=rescue::Plan::build(&data.clusters,data.indices.len(),true,vertex_limit);
+                if !plan.certified { return Err("uncertified compact source".into()) }
+                let (batch,other)=compute.upload_plan(d,&plan,&data.indices,&output);
+                (batch,data.indices.len() as u64 * 4,other)
+            } else {
+                compute.upload_inner(d,&data,&output,vertex_limit)
+            };
             if actual==0 || actual>source_bytes {return Err("invalid packed stream".into())}
             auxiliary=actual+other;
             source_bytes=actual;

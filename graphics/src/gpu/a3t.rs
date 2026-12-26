@@ -39,6 +39,9 @@ impl Mode {
 
 // Generate only the prefix that computes lighting for a retained glass pane.
 // The original scene and its day-page HEAD are left verbatim.
+fn composed(src:&str,mode:Mode) -> Option<String> {
+    Some(src.to_owned()+&extra(src,mode)?)
+}
 fn extra(src: &str, mode: Mode) -> Option<String> {
     const VS: &str = "@vertex fn facade_vs(a:Facade)->Surface{";
     const LS: &str = "fn landscape(s:Surface)->vec4f{";
@@ -93,6 +96,22 @@ fn extra(src: &str, mode: Mode) -> Option<String> {
         );
         return Some(common);
     }
+    // Equal replay is confined to the non-pooled main view. Do not change
+    // Surface, facade_vs, shadow or mirror entry points. Clone the validated
+    // output layout and require invariant clip coordinates on both producers.
+    const SURFACE:&str="struct Surface{\n @builtin(position) clip:vec4f,@location(0) p:vec3f,@location(1) n:vec3f,\n @location(2) paint:vec4f,@location(3) local:vec3f,@location(4) @interpolate(flat) part:f32, @location(5) occlusion:vec2f\n}";
+    if src.matches(SURFACE).count()!=1 || src.contains("A3tStable") || src.contains("a3t_stable") {return None;}
+    common.push_str(&SURFACE.replace("struct Surface","struct A3tStable").replace("@builtin(position)","@invariant @builtin(position)"));
+    common.push_str(&format!(r#"
+fn a3t_stable(s:Surface)->A3tStable{{
+    return A3tStable(s.clip,s.p,s.n,s.paint,s.local,s.part,s.occlusion);
+}}
+@vertex fn a3t_stable_vs(a:Facade)->A3tStable{{
+{pack}
+    var s=place(unpack_survey(packed));
+    return a3t_stable(s);
+}}
+"#));
     let glass = src.split_once(GLASS)?.1.split_once(RET)?.0;
 
     let glass = glass.split_once("if framed {")?.0;
@@ -104,15 +123,22 @@ fn extra(src: &str, mode: Mode) -> Option<String> {
     } else {
         "0."
     };
+    let energy=if mode==Mode::Depth {
+        // A low, continuous early contribution avoids completely black rows
+        // on a tangential pass. The delayed component still spreads the onset.
+        "mix(smoothstep(0.,96.,s.occlusion.x),smoothstep(delay,delay+96.,s.occlusion.x),.65)"
+    } else {
+        "smoothstep(delay,delay+96.,s.occlusion.x)"
+    };
     let shader = format!(
         r#"
-@vertex fn a3t_gain_vs(a:Facade,@location(4) parent:vec4f)->Surface{{
+@vertex fn a3t_gain_vs(a:Facade,@location(4) parent:vec4f)->A3tStable{{
 {pack}
     var s=place(unpack_survey(packed));
     let radius=parent.w;
     let nearest=length(parent.xyz-g.origin.xyz-g.eye.xyz)-radius;
     s.occlusion=vec2f(2500.-nearest,nearest);
-    return s;
+    return a3t_stable(s);
 }}
 fn a3t_gain_glass(p:vec3f,n:vec3f,tint:vec3f,light:f32,fp:f32,gain:f32)->vec3f{{
 {glass}
@@ -123,7 +149,7 @@ fn a3t_gain_glass(p:vec3f,n:vec3f,tint:vec3f,light:f32,fp:f32,gain:f32)->vec3f{{
 {lighting}
     {END}
     let delay={phase};
-    let gain=smoothstep(delay,delay+96.,s.occlusion.x);
+    let gain={energy};
     let direct=a3t_gain_glass(p,n,c,light*vis,footprint,gain);
     return vec4f(tonemap(fog(direct,s.p)).rgb,1.);
 }}
@@ -150,6 +176,10 @@ fn compatible(get: impl Fn(&str) -> Option<String>) -> bool {
         "SKY261_A5",
         "SKY261_A6",
         "SKY261_A6R2",
+        "SKY261_F",
+        "SKY261_A6R3",
+        "SKY261_C1_IO",
+        "SKY261_C2",
         "SKY261_D2",
         "SKY261_C",
         "SKY261_C_SURVEY",
@@ -207,6 +237,9 @@ impl Plan {
         }
     }
     fn add(&mut self, m: &Mesh) -> Option<()> {
+        if !FacadeVertex::supports(m) {
+            return None;
+        }
         self.pages += 1;
         let mut end = 0;
         for t in &m.scenery {
@@ -300,10 +333,10 @@ impl Plan {
                 })
                 .unwrap_or_default();
         }
-        let Some(shader) = extra(&scene, p.mode) else {
+        let Some(shader) = composed(&scene, p.mode) else {
             return (None, scene);
         };
-        (Some(p), Cow::Owned(scene.into_owned() + &shader))
+        (Some(p), Cow::Owned(shader))
     }
     pub(super) fn space(
         &self,
@@ -409,6 +442,7 @@ impl Plan {
             spans: self.spans,
             groups,
             district,
+            stable: (self.mode!=Mode::Extend).then(||pipe("a3t_stable_vs",plain,facade,false)),
             outer,
             inner,
             parents,
@@ -425,6 +459,7 @@ pub(super) struct Overlay {
     spans: Vec<Tile>,
     groups: Vec<(usize, w::BindGroup)>,
     district: Option<w::RenderPipeline>,
+    stable: Option<w::RenderPipeline>,
     outer: w::RenderPipeline,
     inner: Option<w::RenderPipeline>,
     parents: Option<w::Buffer>,
@@ -461,7 +496,11 @@ impl Overlay {
     pub(super) fn supported(&self, pooled: bool) -> bool {
         !pooled || self.district.is_some()
     }
-    pub(super) fn district(&self, page: usize, p: &mut w::RenderPass) {
+    pub(super) fn district(&self, page: usize, pooled: bool, p: &mut w::RenderPass) {
+        if !pooled {
+            if let Some(stable)=&self.stable {p.set_pipeline(stable);}
+            return;
+        }
         if let (Some(pipe), Some((_, g))) = (
             &self.district,
             self.groups.iter().find(|(id, _)| *id == page),

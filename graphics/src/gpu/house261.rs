@@ -31,6 +31,8 @@ fn selected() -> Option<Kind> {
         "SKY261_A5",
         "SKY261_A6",
         "SKY261_A6R2",
+        "SKY261_A6R3",
+        "SKY261_B_WINDOW",
         "SKY261_D2",
         "SKY261_C_SURVEY",
         "SKY261_C",
@@ -390,7 +392,11 @@ mod review {
                 if !attached && d.iter().any(|v| !v.cmple(PAD).all()) {
                     continue;
                 }
-                let candidate = (u8::from(!attached), gaps.iter().sum::<f32>(), closest, i);
+                // Overlapping podiums may be closer than the outer surface of a
+                // recessed window's owner. Prefer full strict containment.
+                let inside = d.iter().all(|v| v.max_element() < -0.0001);
+                let tier = if inside {0} else if attached {1} else {2};
+                let candidate = (tier, gaps.iter().sum::<f32>(), closest, i);
                 if candidate < rank {
                     best = Some(i);
                     rank = candidate;
@@ -591,7 +597,7 @@ impl Schedule {
             }
         }
         let mut batches = vec![None; m.scenery.len()];
-        for ((i, n), bounds) in dominant.iter().copied().zip(extents) {
+        for ((i, n), bounds) in dominant.iter().copied().zip(extents.iter().copied()) {
             if n > 0 {
                 include(&mut batches[i], bounds?);
             }
@@ -614,19 +620,7 @@ impl Schedule {
                 )
             })
             .collect::<Vec<_>>();
-        for (ti, r) in offsets.windows(2).enumerate() {
-            let t = &m.scenery[ti];
-            for piece in &mut pieces[r[0]..r[1]] {
-                piece.id = dominant[piece.id].0;
-                let g = &mut gates[piece.id];
-                if SHORT + t.radius + t.center.distance(g.c) + 0.1 >= g.r2.sqrt() {
-                    if !revised {
-                        return None;
-                    }
-                    g.r2 = 0.;
-                }
-            }
-        }
+        separate_invalid(&m.scenery,&mut pieces,&offsets,&mut gates,&dominant,&extents,revised)?;
         Some(Self {
             pieces,
             offsets,
@@ -862,4 +856,63 @@ impl Plan {
         }
         Some(n)
     }
+}
+
+// AN56 reviewed
+// Split only an unsafe shared gate back into its constituent owners.
+// The original mixed page is always authoritative for each near range.
+fn separate_invalid(
+    tiles: &[Tile],
+    pieces: &mut [Piece],
+    offsets: &[usize],
+    gates: &mut Vec<Gate>,
+    dominant: &[(usize, usize)],
+    extents: &[Option<Bounds>],
+    revised: bool,
+) -> Option<()> {
+    let bad = |t: &Tile, g: &Gate| SHORT + t.radius + t.center.distance(g.c) + 0.1 >= g.r2.sqrt();
+    let mut failed = vec![false; gates.len()];
+    for (ti, r) in offsets.windows(2).enumerate() {
+        for p in &pieces[r[0]..r[1]] {
+            let i = dominant[p.id].0;
+            if bad(&tiles[ti], &gates[i]) {
+                if !revised {
+                    return None;
+                }
+                failed[i] = true;
+                gates[i].r2 = 0.;
+            }
+        }
+    }
+    let mut single = if failed.iter().any(|&q| q) {
+        vec![None; extents.len()]
+    } else {
+        Vec::new()
+    };
+    for (ti, r) in offsets.windows(2).enumerate() {
+        for p in &mut pieces[r[0]..r[1]] {
+            let owner = p.id;
+            let i = dominant[owner].0;
+            p.id = i;
+            if !failed[i] {
+                continue;
+            }
+            if single[owner].is_none() && gates.len() < MAX {
+                let b = extents[owner]?;
+                let d = (5000. - b.size().length() * 0.5 - 0.25).max(0.);
+                single[owner] = Some(gates.len());
+                gates.push(Gate {
+                    c: b.center(),
+                    r2: d * d,
+                });
+            }
+            if let Some(k) = single[owner] {
+                p.id = k;
+                if bad(&tiles[ti], &gates[k]) {
+                    gates[k].r2 = 0.;
+                }
+            }
+        }
+    }
+    Some(())
 }

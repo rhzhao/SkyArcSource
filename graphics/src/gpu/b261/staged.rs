@@ -37,6 +37,7 @@ pub(in super::super) enum District {
     Ready(Geometry),
     Pending {
         above_water: MirrorFlags,
+        e2_bounds: super::super::e2_mirror::Bounds,
         stems: crowns::Stems,
         len: u32,
         cut: u32,
@@ -58,9 +59,11 @@ impl District {
         // records. Use the same prepack classifiers as Geometry::prepared.
         let ordinary_bytes = bytes(1, &m);
         let above_water = MirrorFlags::new(&m, true);
+        let e2_bounds = super::super::e2_mirror::Bounds::held(&m);
         let stems = crowns::stems(&m);
         Self::Pending {
             above_water,
+            e2_bounds,
             stems,
             len: m.indices.len() as u32,
             cut: m.cut,
@@ -78,6 +81,7 @@ impl District {
             Self::Aborted => None,
             Self::Pending {
                 above_water,
+                e2_bounds,
                 stems,
                 len,
                 cut,
@@ -95,6 +99,7 @@ impl District {
                     facade: true,
                     pure35: Box::new([]),
                     above_water,
+                    e2_bounds,
                     stems,
                     v,
                     i,
