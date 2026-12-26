@@ -78,6 +78,7 @@ fn flight() {
     .unwrap();
     let settled = num("S259_SETTLE", 1) > 0;
     let mut keys = Vec::with_capacity(256);
+    let mut lens = BufWriter::new(fs::File::create(out.join("camera.tsv")).unwrap());
     let mut log_state = |r: &FlightRenderer, per: usize, id: usize, i: usize, prep: f64| {
         use std::hash::{Hash, Hasher};
         keys.clear();
@@ -163,11 +164,17 @@ fn flight() {
         // runs before using for timing; never reuse between periods.
         for &id in if fixed { &ids[..] } else { &[0usize][..] } {
             let started = Instant::now();
-            let render = FlightRenderer::new(&gpu, size, 1, period, false);
+            let samples = num("S259_SAMPLES",1) as u32;
+            assert!(matches!(samples,1|4));
+            let vis = num("S259_VIS",0);
+            assert!(vis<=3);
+            eprintln!("diagnostic samples={samples} visibility={vis}");
+            let render = FlightRenderer::new(&gpu, size, samples, period, false);
             eprintln!("Arc07 Dev {} period={} build_s={:.4} size={:?} RT=Dev balanced", crate::dev_build_label(),period_id,started.elapsed().as_secs_f64(),size);
             let settings = FlightRenderer::pin_settings(render.period, settings);
             let mut s = Session::new(10, true);
             s.rays = true;
+            s.visibility = vis as u8;
             assert!(s.live && !s.is_quad() && !s.is_arc49());
             let fix = if fixed && id >= 10000 {
                 tour258::fly(&mut s, (id - 10000) as f32 / 10.);
@@ -211,11 +218,15 @@ fn flight() {
                     (p, tour258::camera(&p, aspect), tour258::marker(t))
                 };
                 assert!(s.live && s.rays && !sample.arc49);
+                assert_eq!(s.visibility as usize, vis);
                 CAMERA.with(|slot| slot.set(if fixed || nora_mode { Some(cam) } else { None }));
                 let live_cam = CAMERA.with(|slot| slot.get()).unwrap_or_else(||Renderer::camera_frame(&sample,settings,aspect));
                 let delta = live_cam.1.to_cols_array().into_iter().zip(cam.1.to_cols_array()).map(|(a,b)|(a-b).abs()).fold(0f32,f32::max);
                 assert!((cam.0-live_cam.0).length() < 0.001 && delta < 0.001,"camera mismatch frame={i} diff={delta}");
                 let eye = sample.p + live_cam.0;
+                writeln!(lens,"{period_id}\t{id}\t{i}\t{leg}\t{:?}\t{:?}\t{:?}\t{:?}\t{:?}",
+                    live_cam.0.to_array().map(f32::to_bits), live_cam.1.to_cols_array().map(f32::to_bits),
+                    sample.p.to_array().map(f32::to_bits),s.visibility, size).unwrap();
                 let prep_start = Instant::now();
                 if !primed || settled {
                     let (focus, vel) = sample.streaming_focus(0, cam.0);
