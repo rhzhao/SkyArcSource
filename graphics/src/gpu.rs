@@ -9,10 +9,6 @@ mod b261;
 mod upload261;
 mod a3t;
 mod city_bounds;
-#[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-mod f1_project;
-#[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-mod f37_counts;
 #[cfg(all(feature = "dev", target_os = "macos", not(feature = "apple-native")))]
 mod d7_wake;
 mod crowns;
@@ -632,8 +628,6 @@ struct Vehicle {
 // Terrain, lighting and the reflection grid are shared. Binding 7 contains
 // the same static scene prefix plus the selected vehicle's local trees.
 struct SceneBindings {
-    #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-    f37_words: w::Buffer,
     base: w::BindGroupLayout,
     map: w::TextureView,
     sampler: w::Sampler,
@@ -668,15 +662,11 @@ impl SceneBindings {
                 crowns.as_entire_binding(),
                 TextureView(&self.ridge_mask),
                 TextureView(&self.twilight),
-                #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-                self.f37_words.as_entire_binding(),
             ],
         )
     }
 }
 pub struct Renderer {
-    #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-    f37_counts: f37_counts::Probe,
     pub(crate) post: crate::post::Post,
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     pub(crate) world_triangles: std::cell::Cell<u64>,
@@ -829,23 +819,6 @@ pub fn group_layout(d: &w::Device, types: &[w::BindingType]) -> w::BindGroupLayo
         .map(|(i, ty)| w::BindGroupLayoutEntry {
             binding: i as u32,
             visibility: w::ShaderStages::VERTEX_FRAGMENT,
-            ty: *ty,
-            count: None,
-        })
-        .collect();
-    d.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
-        label: None,
-        entries: &entries,
-    })
-}
-#[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-fn f37_base_layout(d: &w::Device, types: &[w::BindingType]) -> w::BindGroupLayout {
-    let entries: Vec<_> = types
-        .iter()
-        .enumerate()
-        .map(|(i, ty)| w::BindGroupLayoutEntry {
-            binding: i as u32,
-            visibility: if i+1==types.len() { w::ShaderStages::FRAGMENT } else { w::ShaderStages::VERTEX_FRAGMENT },
             ty: *ty,
             count: None,
         })
@@ -1227,17 +1200,6 @@ impl Renderer {
         // shares twilight's renderer and needs no page variant.
         a3t::Plan::settle(&mut a3t,b261.as_ref().is_some_and(b261::Scene::a3t_owns_districts));
         let (a3t,scene)=a3t::Plan::shader(a3t,scene,&d.limits(),b261.as_ref().and_then(|b|b.a3t.as_ref()));
-        #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-        let scene = if atlas.is_none() && !_drone && matches!(samples, 1 | 4)
-            && matches!(twilight_policy, TwilightPolicy::DevFlight(TimeOfDay::Dusk | TimeOfDay::Sunset))
-            && !sky_world::plan::studio_attached()
-        {
-            f1_project::source(scene, matches!(twilight_policy, TwilightPolicy::DevFlight(TimeOfDay::Sunset)))
-        } else { scene };
-        #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-        let f37_counts=f37_counts::Probe::new(d,&gpu.queue,format!("{twilight_policy:?}"),&scene);
-        #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-        let scene=f37_counts::source(scene,f37_counts.active);
         let mut e2_pages_ok = true;
         let city_pages = (!night_only).then(|| {
             d.create_shader_module(w::ShaderModuleDescriptor {
@@ -1315,11 +1277,7 @@ impl Renderer {
             usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-        let f37_layout = f37_base_layout;
-        #[cfg(not(all(test, feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143")))))]
-        let f37_layout = group_layout;
-        let base = f37_layout(
+        let base = group_layout(
             d,
             &[
                 w::BindingType::Buffer {
@@ -1349,12 +1307,6 @@ impl Renderer {
                 },
                 tex(w::TextureSampleType::Float { filterable: true }),
                 tex(w::TextureSampleType::Float { filterable: true }),
-                #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-                w::BindingType::Buffer {
-                    ty: w::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
             ],
         );
         let omit_twilight = twilight_policy.omit_twilight();
@@ -1369,8 +1321,6 @@ impl Renderer {
             )
         };
         let shared = SceneBindings {
-            #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-            f37_words: f37_counts.words.clone(),
             base,
             map,
             sampler,
@@ -1679,8 +1629,6 @@ impl Renderer {
         let house261 = house261.and_then(|plan| plan.publish(&places,d,b261.as_ref().is_some_and(b261::Scene::owns_mixed_page)));
         Self {
             post: crate::post::Post::new(gpu, size),
-            #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-            f37_counts,
                     #[cfg(all(target_os = "ios", target_abi = "sim"))]
             world_triangles: std::cell::Cell::new(0),
             mirror,
@@ -1922,8 +1870,6 @@ impl Renderer {
     fn draw_scene(&self,gpu:&Gpu,encoder:&mut w::CommandEncoder,
         targets:(&w::TextureView,Option<&w::TextureView>,bool),session:Option<&Session>,s:Sample,
         settings:Settings,overlay:Option<(&crate::hud::Hud,u32)>) {
-        #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-        self.f37_counts.before();
         let (output, spatial_depth, advance_terrain) = targets;
         let target = &self.post.target;
 
