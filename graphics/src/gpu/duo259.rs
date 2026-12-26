@@ -110,8 +110,6 @@ fn flight() {
         .split(',')
         .map(|v| v.parse().unwrap())
         .collect();
-    #[cfg(all(test, feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
-    let _upload261_flight = super::upload261::flight();
     let gpu = pollster::block_on(Gpu::open(None, size));
     assert_eq!(gpu.format, OUTPUT);
     let target = attachment(&gpu.device, size, gpu.format, 1, w::TextureUsages::COPY_SRC);
@@ -171,11 +169,7 @@ fn flight() {
             let vis = num("S259_VIS",0);
             assert!(vis<=3);
             eprintln!("diagnostic samples={samples} visibility={vis}");
-            #[cfg(all(test, feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
-            let upload261_build = super::upload261::begin(&gpu.device);
             let render = FlightRenderer::new(&gpu, size, samples, period, false);
-            #[cfg(all(test, feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
-            super::upload261::finish(upload261_build,render.renderer.b261.is_some());
             eprintln!("Arc07 Dev {} period={} build_s={:.4} size={:?} RT=Dev balanced", crate::dev_build_label(),period_id,started.elapsed().as_secs_f64(),size);
             let settings = FlightRenderer::pin_settings(render.period, settings);
             let mut s = Session::new(10, true);
