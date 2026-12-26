@@ -660,8 +660,6 @@ impl Scene {
     ) -> Option<Frame<'_>> {
         let vp=lens::normalize(vp,Some([width,height]))?;
         let cut = self.config.cut(vp, height, planes, origin, eye, cutoff)?;
-        #[cfg(all(test, target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
-        let cut = Cut { eye: [cut.eye[0], cut.eye[1], cut.eye[2], SENTINEL], ..cut };
         let mut draws = Vec::with_capacity(self.pages.len());
         for page in &self.pages {
             let Some(page) = page else {
@@ -690,11 +688,15 @@ impl Scene {
             #[cfg(all(test, target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
             {
                 static FIRST: std::sync::Once = std::sync::Once::new();
-                FIRST.call_once(|| {
+                if !FIRST.is_completed() {
                     let active = draws.iter().filter(|d| matches!(d, Draw::Page(_, _))).count();
-                    eprintln!("[B31] encoded mode=leaf slots={} draws={active} leaf={}",
-                              draws.len(), cut.eye[3] > 1e29);
-                });
+                    if active > 0 {
+                        FIRST.call_once(|| eprintln!(
+                            "[B31] encoded mode=shape slots={} draws={active} leaf={}",
+                            draws.len(), cut.eye[3] > 1e29
+                        ));
+                    }
+                }
             }
             self.observation.set(self.observation.get().recorded());
         }
