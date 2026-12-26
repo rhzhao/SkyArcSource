@@ -104,13 +104,7 @@ impl Build {
         };
         eprintln!("[UPLOAD261 mirror] requested={} active={} private_v={} private_i={}",
                   c.mirror.is_some(), c.mirror.unwrap_or(false), c.kept[0], c.kept[1]);
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::sizes("upload.direct",c.bytes[0],c.bytes[1],c.bytes[2]);
-
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::sizes("upload.b261",c.b_bytes[0],c.b_bytes[1],c.b_bytes[2]);
-
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::sizes("upload.settled",c.count as u64,u64::from(published),u64::from(valid));
-eprintln!("[UPLOAD261] mode=Shared admitted={valid} published={published} count={} v={} i={} s={} bv={} bi={} bs={}",
+        eprintln!("[UPLOAD261] mode=Shared admitted={valid} published={published} count={} v={} i={} s={} bv={} bi={} bs={}",
                   c.count,c.bytes[0],c.bytes[1],c.bytes[2],c.b_bytes[0],c.b_bytes[1],c.b_bytes[2]);
     }
 }
