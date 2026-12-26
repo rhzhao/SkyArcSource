@@ -225,6 +225,13 @@ impl Scene {
             }
             d2r10_split(id, &mut data, remap.as_deref().ok_or("D2/r10 missing original")?)?;
         }
+        #[cfg(all(test, target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
+        if matches!(id, 6 | 7 | 8 | 9 | 22) {
+            if !packed_leaf || self.k14.is_none() {
+                return Err("A1/r18 requires packed shared K17".into());
+            }
+            a1r18_split(id, &mut data, remap.as_deref().ok_or("A1/r18 missing original")?)?;
+        }
         let bounds=data.checked_upload(&l,true,packed_leaf,FACADE_STRIDE)?;
         loader::strict_spheres(&data.clusters)?;
         capacity::capacity(&data.clusters)?;
@@ -579,5 +586,138 @@ fn weld16(d: &mut Data, original: &[u32]) -> Result<(), String> {
     }
     d.clusters = clusters;
     eprintln!("[A3/R16] after=K19 page=18 rigid=9146 retained={next} clusters={NC} verified=true");
+    Ok(())
+}
+
+// A1/r18. Reuses D2/r10 ordered private-stream split with separate source proof.
+// Keep just the validated connected islands at their last sound
+// replacement. Reuse the existing unmodified K17 vertex and original streams.
+// This private, unpublished candidate is discarded in full on any failure.
+#[cfg(all(test, target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
+fn a1r18_split(id: usize, data: &mut Data, original: &[u32]) -> Result<(), String> {
+    const BANK: &[u8; 149782] = include_bytes!("a1r18.bin");
+    fn crc(bytes: &[u8]) -> u32 {
+        let mut c = flate2::Crc::new();
+        c.update(bytes);
+        c.sum()
+    }
+    static VALID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*VALID.get_or_init(|| &BANK[..8] == b"A1ROOT18" && crc(BANK) == 0x7ec04214) {
+        return Err("A1/r18 unknown ownership table".into());
+    }
+    let word = |at: usize| u32::from_le_bytes(BANK[at..at + 4].try_into().unwrap()) as usize;
+    if word(8) != 5 || !matches!(id, 6 | 7 | 8 | 9 | 22) {
+        return Err("A1/r18 invalid ownership pages".into());
+    }
+    let mut start = 12usize;
+    let mut found = None;
+    for _ in 0..word(8) {
+        if start + 64 > BANK.len() {
+            return Err("A1/r18 truncated ownership header".into());
+        }
+        let row: [usize; 16] = std::array::from_fn(|i| word(start + 4 * i));
+        let next = start + 64 + row[15];
+        if next > BANK.len() || row[15] % 2 != 0 {
+            return Err("A1/r18 invalid ownership range".into());
+        }
+        if id == row[0] {
+            if found.is_some() {
+                return Err("A1/r18 duplicate ownership".into());
+            }
+            found = Some((row, &BANK[start + 64..next]));
+        }
+        start = next;
+    }
+    let (r, program) = found.ok_or("A1/r18 unbound page")?;
+    if start != BANK.len() || r[1] != data.clusters.len()
+        || 3 * r[2] != data.indices.len() || 24 * r[3] != data.vertices.len()
+        || 3 * r[4] != original.len() || !(1..=262140).contains(&r[5])
+        || r[6] > r[2] || r[6] < r[4] || r[7] == 0
+        || crc(bytemuck::cast_slice(&data.clusters)) as usize != r[8]
+        || crc(bytemuck::cast_slice(&data.indices)) as usize != r[10]
+        || crc(bytemuck::cast_slice(original)) as usize != r[12]
+    {
+        return Err(format!("A1/r18 stale K17 input page {id:02}"));
+    }
+    let mut runs = program.chunks_exact(2);
+    let mut result: Vec<super::Cluster> = Vec::new();
+    result.try_reserve_exact(r[5]).map_err(|_| "A1/r18 cluster allocation")?;
+    let (mut src, mut dst, mut pinned) = (0usize, 0usize, 0usize);
+    for &c in &data.clusters {
+        if c.first as usize != src || !(1..=128).contains(&c.count) {
+            return Err("A1/r18 untrusted source cluster".into());
+        }
+        let end = src + c.count as usize;
+        if end > r[2] {
+            return Err("A1/r18 source cluster overrun".into());
+        }
+        let mut previous = u8::MAX;
+        while src < end {
+            let run = runs.next().ok_or("A1/r18 missing run")?;
+            let (n, action) = (run[0] as usize, run[1]);
+            if n == 0 || src + n > end || action > 2
+                || (action == 2 && c.error == 0.0)
+                || (action == 1 && c.parent_error >= 1.0e29)
+            {
+                return Err("A1/r18 invalid run or leaf removal".into());
+            }
+            // K17 preserves the first corner of each flat triangle.
+            // A different lighting owner must cause an ordinary rollback.
+            if action != 0 {
+                for tri in data.indices[3 * src..3 * (src+n)].chunks_exact(3) {
+                    let pos=24 * tri[0] as usize;
+                    let v=data.vertices.get(pos..pos+24).ok_or("A1/r18 missing head")?;
+                    let u=f32::from_le_bytes(v[16..20].try_into().unwrap());
+                    if !matches!(v[15], 0 | 32 | 33 | 37 | 48) || !u.is_finite()
+                        || (v[15]==37 && u>0.103)
+                    {
+                        return Err("A1/r18 changed material or warm pane".into());
+                    }
+                }
+            }
+            if action != 2 {
+                if src != dst {
+                    data.indices.copy_within(3 * src..3 * (src + n), 3 * dst);
+                }
+                if action != previous {
+                    if result.len() >= r[5] {
+                        return Err("A1/r18 unexpected cluster count".into());
+                    }
+                    let mut new = c;
+                    new.first = dst as u32;
+                    new.count = 0;
+                    if action == 1 {
+                        new.parent_error = 1.0e30;
+                    }
+                    result.push(new);
+                    previous = action;
+                }
+                result.last_mut().ok_or("A1/r18 missing cluster")?.count += n as u32;
+                if action == 1 {
+                    pinned += n;
+                }
+                dst += n;
+            }
+            src += n;
+        }
+    }
+    data.indices.truncate(3 * dst);
+    if runs.next().is_some() || src != r[2] || dst != r[6]
+        || pinned != r[7] || result.len() != r[5]
+        || crc(bytemuck::cast_slice(&result)) as usize != r[9]
+        || crc(bytemuck::cast_slice(&data.indices)) as usize != r[11]
+        || capacity::capacity(&result)? as usize != original.len()
+    {
+        return Err(format!("A1/r18 uncertified geometry page {id:02}"));
+    }
+    data.clusters = result;
+    loader::strict_spheres(&data.clusters)?;
+    // Separate one-time receipts. Publication and draw still require the
+    // host's complete batch, owner, scene and active-frame checks.
+    static REPORTED: [std::sync::Once; 23] = [const { std::sync::Once::new() }; 23];
+    REPORTED[id].call_once(|| eprintln!(
+        "[A1R18] page={id} src={src} kept={dst} roots={pinned} clusters={} leaves={} verified=true",
+        r[5], r[4]
+    ));
     Ok(())
 }
