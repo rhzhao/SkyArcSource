@@ -580,7 +580,7 @@ impl Schedule {
         #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
         if kind == Kind::Clipped && _limit > 0 {
             match paired_liners(m, &town, &gates, &mut pieces, &mut offsets, _limit) {
-                Some(n) if cfg!(test) => eprintln!("[WINDOW] edge liners core, additional triangles={n}"),
+                Some(n) if cfg!(test) => eprintln!("[WINDOW] edge liners rim, additional triangles={n}"),
                 None if cfg!(test) => eprintln!("[WINDOW] rejected edge supplement, keeping original schedule"),
                 _ => {}
             }
@@ -1085,9 +1085,9 @@ fn paired_liners(
 ) -> Option<usize> {
     // Maximum added source triangles for a page. A rejection drops the
     // supplement as one unit, never preferentially shortening later tiles.
-    const MAX_EXTRA: usize = 49_152;
-    const MIN_BODY: f32 = 8.0;
-    const MIN_METAL: f32 = 6.0;
+    const MAX_EXTRA: usize = 98_304;
+    const MIN_BODY: f32 = 6.0;
+    const MIN_METAL: f32 = 4.0;
 
     // Both authored triangles must share their source diagonal by index.
     // No recomposition, winding change or test against the flight direction.
