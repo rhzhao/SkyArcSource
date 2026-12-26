@@ -481,8 +481,6 @@ impl Pipe {
                 gpu.queue.submit(Some(cmd));
             });
             let submitted = now();
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::point("frame.submitted");
-
             // A failed submission would leave this armed for the next one.
             sample_next(None);
             Live {

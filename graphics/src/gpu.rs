@@ -2,8 +2,6 @@
 mod benchmark;
 #[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
 mod duo259;
-#[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))]
-pub(crate) mod mem261;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
 mod b261;
@@ -18,6 +16,7 @@ mod d1_trees;
 mod flight_rays;
 mod mixsets;
 mod e2_mirror;
+mod house261;
 mod pages;
 mod stream;
 mod surf;
@@ -323,12 +322,15 @@ fn view(t: &w::Texture) -> w::TextureView {
 }
 fn array<T: Pod>(d: &w::Device, label: &str, data: &[T], usage: w::BufferUsages) -> w::Buffer {
     #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
-    let usage = upload261::usage(d, label, std::mem::size_of_val(data) as u64, usage);
+    { upload261::initial_array(d, label, data, usage) }
+    #[cfg(not(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native")))))]
+    {
     d.create_buffer_init(&w::util::BufferInitDescriptor {
         label: Some(label),
         contents: bytemuck::cast_slice(data),
         usage,
     })
+    }
 }
 // Most visible survey tiles share a contiguous interval of the same
 // index buffer. Emit a single command for each run, respecting every gap.
@@ -361,10 +363,12 @@ fn packed_buffer<S, T: Pod>(
     src: &[S],
     encode: impl Fn(&S) -> T,
 ) -> w::Buffer {
+    #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+    { upload261::initial_packed(d, label, usage, src, encode) }
+    #[cfg(not(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native")))))]
+    {
     let bytes = (src.len() * std::mem::size_of::<T>()) as u64;
     let size = bytes.next_multiple_of(w::COPY_BUFFER_ALIGNMENT);
-    #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
-    let usage = upload261::usage(d, label, size, usage);
     let buffer = d.create_buffer(&w::BufferDescriptor {
         size,
         label: Some(label),
@@ -382,6 +386,7 @@ fn packed_buffer<S, T: Pod>(
         buffer.unmap();
     }
     buffer
+    }
 }
 
 struct MirrorPipelines {
@@ -502,9 +507,7 @@ impl Geometry {
         Self::prepared(d,m,facade,None)
     }
     fn prepared(d:&w::Device,m:Mesh,facade:bool,stream:Option<(w::Buffer,w::Buffer)>)->Self {
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] if !m.tiles.is_empty() || !m.scenery.is_empty() { crate::gpu::mem261::vecs("geometry.input",crate::gpu::mem261::v(&m.vertices),crate::gpu::mem261::v(&m.indices),crate::gpu::mem261::v(&m.street_trees)); }
-let above_water = MirrorFlags::new(&m, facade);
+        let above_water = MirrorFlags::new(&m, facade);
         let pure35 = if !facade && !m.scenery.is_empty() {
             mixsets::classify_scenery(&m)
         } else {
@@ -518,13 +521,9 @@ let above_water = MirrorFlags::new(&m, facade);
         } else {
             array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
         };
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] if !m.tiles.is_empty() || !m.scenery.is_empty() { crate::gpu::mem261::sizes("geometry.vertex",v.size(),0,0); }
-let stems = crowns::stems(&m);
+        let stems = crowns::stems(&m);
         let small = world::stream::small_indices(&m);
         drop(m.vertices);
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] if !m.tiles.is_empty() || !m.scenery.is_empty() { crate::gpu::mem261::mark("geometry.host_v.dropped"); }
-
         let (i, index_format) = if let Some((_,i))=stream {(i,w::IndexFormat::Uint32)} else if small {
             (
                 packed_buffer(d, "local indices", w::BufferUsages::INDEX, &m.indices, |&i| i as u16),
@@ -536,9 +535,7 @@ let stems = crowns::stems(&m);
                 w::IndexFormat::Uint32,
             )
         };
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] if !m.tiles.is_empty() || !m.scenery.is_empty() { crate::gpu::mem261::sizes("geometry.buffers",v.size(),i.size(),0); }
-Self {
+        Self {
             v,
             i,
             index_format,
@@ -704,6 +701,7 @@ pub struct Renderer {
     mist_pipe: w::RenderPipeline,
     land: Geometry,
     places: Vec<Geometry>,
+    house261: Option<house261::Plan>,
     b261: Option<b261::Scene>,
     a3t: Option<a3t::Overlay>,
     terrain: std::cell::RefCell<stream::Stream>,
@@ -1086,33 +1084,15 @@ impl Renderer {
         let districts = atlas;
         #[cfg(not(feature = "survey143"))]
         let districts = Some(127);
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::page(0);
-
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("city.map.begin");
-let mut city = world::map_settlements(true,bake,districts);
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("city.map.ready",crate::gpu::mem261::v(&city.vertices),crate::gpu::mem261::v(&city.indices),crate::gpu::mem261::v(&city.street_trees));
-
+        let mut city = world::map_settlements(true,bake,districts);
         let e2_build = e2_mirror::Build::enter(atlas.is_some() || !matches!(twilight_policy, TwilightPolicy::DevFlight(_)), samples);
-        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
-        upload261::begin_mirror(d, e2_build.enabled());
         let mut places = Vec::new();
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("archive.open");
-let mut b261 = b261::Scene::new(d, atlas.is_none() &&
+        let mut b261 = b261::Scene::new(d, atlas.is_none() &&
             matches!(twilight_policy,TwilightPolicy::DevFlight(_)));
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("archive.opened");
-let mut a3t = a3t::Plan::start(atlas.is_none() && matches!(twilight_policy,TwilightPolicy::DevFlight(TimeOfDay::Dusk | TimeOfDay::Sunset)));
+        let mut a3t = a3t::Plan::start(atlas.is_none() && matches!(twilight_policy,TwilightPolicy::DevFlight(TimeOfDay::Dusk | TimeOfDay::Sunset)));
         if a3t.is_some() { a3t::Plan::request(&mut a3t,b261.as_mut().and_then(b261::Scene::a3t_track)); }
         let prepare_ground = |check:Option<&b261::Scene>| {
-            
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::page(99);
-
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("terrain.begin");
-let (terrain,heights)=world::terrain_for(bake);
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("terrain.decoded",crate::gpu::mem261::v(&terrain.vertices),crate::gpu::mem261::v(&terrain.indices),crate::gpu::mem261::v(&terrain.street_trees));
-
+            let (terrain,heights)=world::terrain_for(bake);
             let valid=check.is_none_or(|s|s.preflight(&terrain));
             // Freeze both visibility data and height texture from these same posts.
             let ridge_mask = {
@@ -1120,13 +1100,7 @@ let (terrain,heights)=world::terrain_for(bake);
                 let side = if data.len() == 1 {1} else {world::NODES as u32};
                 bytes_map(gpu, side, w::TextureFormat::Rgba8Unorm, bytemuck::cast_slice(&data))
             };
-            
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("terrain.upload");
-let land = Geometry::upload(d, terrain);
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("terrain.ready");
-
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::clear();
-
+            let land = Geometry::upload(d, terrain);
             (land,ridge_mask,valid,heights)
         };
         let prepared_ground=b261.as_ref().map(|scene|prepare_ground(Some(scene)));
@@ -1137,28 +1111,14 @@ let land = Geometry::upload(d, terrain);
         let delayed=b261.as_ref().is_some_and(b261::staged::requested);
         #[cfg(not(feature = "survey143"))]
         if districts.is_some() {
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::page(0);
-
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("districts.begin");
-
             timed(Phase::Districts,||world::kovik::districts(&mut city, |page| {
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::page(places.len()+1);
-
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("district.clustered",crate::gpu::mem261::v(&page.vertices),crate::gpu::mem261::v(&page.indices),crate::gpu::mem261::v(&page.street_trees));
-
                 a3t::Plan::take(&mut a3t,&page);
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("district.input");
-
                 if b261.as_mut().is_some_and(|scene| !scene.add(d, places.len() + 1, &page)) {
                     b261=None;
                 }
-                
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("district.added");
-if delayed && (b261.is_some() || district_direct) {
+                if delayed && (b261.is_some() || district_direct) {
                     district_direct=true;
                     places.push(b261::staged::District::hold(page,b261.is_some()));
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("district.ready");
-
                     return;
                 }
                 let stream=b261.as_ref().and_then(|s|s.stream(places.len()+1,&page));
@@ -1167,38 +1127,17 @@ if delayed && (b261.is_some() || district_direct) {
                     Geometry::prepared(d,page,true,stream)
                 }else{Geometry::district(d,page)});
                 places.push(b261::staged::District::Ready(geometry));
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("district.ready");
-
             }));
         }
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::page(0);
-
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("districts.end",crate::gpu::mem261::v(&city.vertices),crate::gpu::mem261::v(&city.indices),crate::gpu::mem261::v(&city.street_trees));
-let lights = std::mem::take(&mut city.lights);
+        let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("trees.ready");
-
         let (land,ridge_mask,_,heights)=prepared_ground.unwrap_or_else(||prepare_ground(None));
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::page(0);
-
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("base.finish.begin");
-let b261 = b261.and_then(|scene| scene.finish(d, &city));
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("base.finish.end");
-
+        let b261 = b261.and_then(|scene| scene.finish(d, &city));
         #[cfg(not(feature = "survey143"))]
         let (b261,mut places)=b261::staged::resolve(b261,places);
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("district.bindings");
-
         let vessels = city.vessels.clone();
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::page(0);
-
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("bounds.begin");
-let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::sizes("bounds.ready",(grid.records().len()*16) as u64,0,0);
-
+        let house261 = house261::Plan::new(d, &city, atlas.is_none() && matches!(twilight_policy,TwilightPolicy::DevFlight(_)));
+        let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
         #[cfg(all(feature = "dev", target_os = "macos", not(feature = "apple-native")))]
         let scene = d7_fixed::derived(scene);
         let stream=b261.as_ref().and_then(|s|s.stream(0,&city));
@@ -1213,38 +1152,26 @@ let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source())
             Self::upload_prepared_city(d,city,grid,stream)
         }else{Self::upload_city(d,city,grid)});
         places.insert(0, base);
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("base.original.ready");
-
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("publication.begin");
-let b261=b261.and_then(|scene|timed(Phase::Publication,||scene.publish(&mut places)));
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("publication.end");
-
+        let mut house261=house261;
+        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+        let e2_owners = if e2_build.enabled() { b261.as_ref().and_then(|s|s.e2_owner(&land, &places)) } else { None };
+        let b261=b261.and_then(|scene|timed(Phase::Publication,||scene.publish(&mut places)));
         #[cfg(not(feature = "survey143"))]
         b261::startup::settle(&mut places,district_direct,base_direct,b261.is_some(),|base,places|{
             // Embedded district draw streams are generated independently of
             // the destination mesh. Do not append metadata twice to the city.
-            
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("fallback.replay");
-
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::page(0);
-let mut source=if base.is_some(){Mesh::default()}else{
+            let mut source=if base.is_some(){Mesh::default()}else{
                 world::map_settlements(true,bake,districts)
             };
             if districts.is_some(){
                 world::kovik::districts(&mut source,|page|places.push(Geometry::district(d,page)));
             }
+            if base.is_none() {
+                house261=house261.take().and_then(|plan|plan.replay(d,&source));
+            }
             places.insert(0,base.unwrap_or_else(||Geometry::upload(d,source)));
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::page(0);
-
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("fallback.rebuilt");
-
         });
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::clear();
-
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark(if b261.is_some() {"city.published"}else{"city.fallback"});
-// Both variants use the same scene text and validated grid. Night
+        // Both variants use the same scene text and validated grid. Night
         // shares twilight's renderer and needs no page variant.
         a3t::Plan::settle(&mut a3t,b261.as_ref().is_some_and(b261::Scene::a3t_owns_districts));
         let (a3t,scene)=a3t::Plan::shader(a3t,scene,&d.limits(),b261.as_ref().and_then(|b|b.a3t.as_ref()));
@@ -1270,21 +1197,18 @@ let mut source=if base.is_some(){Mesh::default()}else{
                     || sky_world::plan::studio_attached() || !e2_pages_ok {
                     None
                 } else {
-                    e2_mirror::Filter::new(&scene, heights, samples, &land, &places)
+                    #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+                    { e2_mirror::Filter::new(&scene, heights, samples, &land, &places, (d, b261.is_some(), e2_owners.as_ref())) }
+                    #[cfg(not(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native")))))]
+                    { e2_mirror::Filter::new(&scene, heights, samples, &land, &places) }
                 };
                 #[cfg(all(test, target_os = "macos"))]
                 e2_build.report(b261.is_some(), e2_filter.is_some());
-                #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
-                upload261::end_mirror(d, e2_filter.is_some());
-                
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::sizes("mirror.build",u64::from(e2_build.enabled()),u64::from(b261.is_some()),u64::from(e2_filter.is_some()));
-drop(e2_build);
+                drop(e2_build);
                 scene
             }),
         });
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("water.begin");
-let (indices, patches) = world::water::grid();
+        let (indices, patches) = world::water::grid();
         let grid = array(d, "water rings", &indices, w::BufferUsages::INDEX);
         let height = bytes_map(
             gpu,
@@ -1388,9 +1312,7 @@ let (indices, patches) = world::water::grid();
             &[Uniforms::zeroed()],
             w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
         );
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("models.begin");
-let vehicles = Model::available(atlas.is_some())
+        let vehicles = Model::available(atlas.is_some())
             .iter()
             .map(|&model| {
                 let (jet, proxy) = match model {
@@ -1426,8 +1348,6 @@ let vehicles = Model::available(atlas.is_some())
             })
             .collect();
         drop(scene_trees);
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("trees.released");
-
         let mirror_layout =
             group_layout(d, &[tex(w::TextureSampleType::Float { filterable: true })]);
         let (mirror, mirror_depth, mirror_group) = mirrored(gpu, size, &mirror_layout);
@@ -1603,9 +1523,7 @@ let vehicles = Model::available(atlas.is_some())
                 clipped: make(vs, clipped, layout, false, 1),
             }
         };
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("pipelines.city");
-let city_pipes = |vs: &str, depth_vs: &str, layout: &[w::VertexBufferLayout]| {
+        let city_pipes = |vs: &str, depth_vs: &str, layout: &[w::VertexBufferLayout]| {
             let [plain, clipped] = if vs == "facade_vs" && !night_only {
                 pages::ENTRIES
             } else {
@@ -1683,6 +1601,7 @@ let city_pipes = |vs: &str, depth_vs: &str, layout: &[w::VertexBufferLayout]| {
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
         let plume_pipe = pipe("plume_vs", "plume_fs", &[], true);
+        let house261 = house261.and_then(|plan| plan.publish(&places,d,b261.as_ref().is_some_and(b261::Scene::owns_mixed_page)));
         Self {
             post: crate::post::Post::new(gpu, size),
                     #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -1721,6 +1640,7 @@ let city_pipes = |vs: &str, depth_vs: &str, layout: &[w::VertexBufferLayout]| {
             mist_pipe: pipe("sky_vs", "mist_fs", &[], true),
             land,
             places,
+            house261,
             b261,
             a3t,
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
@@ -2012,7 +1932,7 @@ let city_pipes = |vs: &str, depth_vs: &str, layout: &[w::VertexBufferLayout]| {
         let main_planes = planes(vp);
         let b261_frame = self.b261.as_ref()
             .filter(|_| !map && matches!(model, Model::Jet { arc49: false }) && quality != SceneQuality::Economy && settings.tracked.is_none())
-            .and_then(|scene| scene.prepare(gpu, encoder, vp, self.dim[0], self.dim[1], main_planes, s.p, s.p + eye, cutoff, eye));
+            .and_then(|scene| scene.prepare(gpu, encoder, vp, self.dim[0], self.dim[1], main_planes, s.p, s.p + eye, cutoff));
         // The normal non-RT fallback draws a second scene out to 1.9 km.
         // Economy uses the analytic water shading without a mirror pass.
         let mirror_mix = quality.mirror(settings.time_of_day, s.p.y + eye.y);
@@ -2339,9 +2259,7 @@ let city_pipes = |vs: &str, depth_vs: &str, layout: &[w::VertexBufferLayout]| {
                     strong: look.strong_waves, night,
                 }, &self.land, &self.places)
             });
-            
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mirror(self.e2_filter.is_some(),e2_pass.is_some());
-if let (Some(f), Some(pipe)) = (e2_pass.as_ref(), self.e2_depth.as_ref()) {
+            if let (Some(f), Some(pipe)) = (e2_pass.as_ref(), self.e2_depth.as_ref()) {
                 if f.prefill(&mut r, pipe) {
                     r.set_pipeline(&self.reflected[0]);
                 }
@@ -2469,6 +2387,20 @@ if let (Some(f), Some(pipe)) = (e2_pass.as_ref(), self.e2_depth.as_ref()) {
                 continue;
             }
             page.bind(&mut p);
+            if let Some(houses) = self.house261.as_ref().filter(|_| {
+                !map && matches!(model, Model::Jet { arc49: false })
+                    && quality != SceneQuality::Economy && settings.tracked.is_none()
+            }) {
+                if let Some(n) = houses.draw(
+                    self, page, &mut p, vp, s.p, eye,
+                    |t| in_view(&main_planes, t),
+                    |t| near_enough(t, detail_range),
+                    s.time,
+                ) {
+                    submitted += n;
+                    continue;
+                }
+            }
             if let Some(pure) = if !page.facade {
                 self.city_pure35.as_ref()
             } else {

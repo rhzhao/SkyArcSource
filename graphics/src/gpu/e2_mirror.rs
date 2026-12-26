@@ -429,6 +429,8 @@ pub(super) struct Filter {
     mode: Mode,
     banks: Option<Banks>,
     uploads: Uploads<wgpu::Buffer>,
+    #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+    e2_generation: Option<super::upload261::Seal>,
 }
 impl Filter {
     pub(super) fn new(
@@ -437,6 +439,8 @@ impl Filter {
         samples: u32,
         land: &super::Geometry,
         places: &[super::Geometry],
+        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+        upload: (&wgpu::Device, bool, Option<&super::upload261::Owners>),
     ) -> Option<Self> {
         let mode = mode()?;
         if sky_world::plan::studio_attached() {
@@ -444,9 +448,16 @@ impl Filter {
         }
         #[cfg(all(test, target_os = "macos"))]
         let start = std::time::Instant::now();
+        let accepted = buffers(land, places).all(|(v, i)| immutable(v.usage(), i.usage()));
+        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+        let e2_generation = if !accepted && samples == 1 {
+            super::upload261::certify(upload.0, upload.1, upload.2, land, places)
+        } else { None };
+        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+        let accepted = accepted || e2_generation.is_some();
         let reason = if samples != 1 || cfg!(feature = "survey143") {
             Some("unsupported sample count or survey")
-        } else if !buffers(land, places).all(|(v, i)| immutable(v.usage(), i.usage())) {
+        } else if !accepted {
             Some("writable or unknown geometry")
         } else if !supports(scene) {
             Some("unsupported shader")
@@ -481,6 +492,8 @@ impl Filter {
             mode,
             banks,
             uploads,
+            #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+            e2_generation,
         })
     }
     pub(super) fn begin(
@@ -489,6 +502,8 @@ impl Filter {
         land: &super::Geometry,
         places: &[super::Geometry],
     ) -> Option<Pass> {
+        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+        if self.e2_generation.as_ref().is_some_and(|key| !key.live()) { return None; }
         if sky_world::plan::studio_attached() || !self.uploads.current(buffers(land, places)) {
             return None;
         }

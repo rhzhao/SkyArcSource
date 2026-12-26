@@ -118,9 +118,7 @@ impl Scene {
             source_indices += page.source_bytes;
         }
         let loaded = self.pages.iter().skip(1).flatten().count();
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::sizes("publication.geometry",vertices as u64,source_indices as u64,output as u64);
-eprintln!("[B261] R4 {:?}, {loaded}/22 districts, base {:?}, memory {:?}, vertices {vertices} B, source {source_indices} B, output {output} B, net B1 GPU {delta} B ({:.2} MiB)",self.config,self.base_mode,self.memory,delta as f64/1048576.);
+        eprintln!("[B261] R4 {:?}, {loaded}/22 districts, base {:?}, memory {:?}, vertices {vertices} B, source {source_indices} B, output {output} B, net B1 GPU {delta} B ({:.2} MiB)",self.config,self.base_mode,self.memory,delta as f64/1048576.);
         Some(self)
     }
 }
