@@ -2,9 +2,6 @@
 //! for view-dependent glass rays. One 64 m cell header per map square.
 //! A building spanning several cells is indexed in all of them.
 use glam::{Vec2, Vec3};
-#[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-#[path = "e1_sun.rs"]
-mod e1_sun;
 
 const STEP: f32 = 64.;
 const SIDE: usize = 768;
@@ -139,15 +136,6 @@ impl super::Mesh {
                 continue;
             }
             let sun = self.bake.direction(day);
-            #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-            if e1_sun::enabled() {
-                let boxes = self.shells.iter().chain(&self.screens).map(|s| [
-                    s.center.x, s.center.y, s.center.z, s.extent.x, s.extent.y, s.extent.z,
-                    s.axis.x, s.axis.y,
-                ]);
-                if e1_sun::sweep(&mut data[..CELLS], boxes, sun.to_array()) { continue; }
-                eprintln!("SKY261_E unrecognized solar data, restoring Dev sweep");
-            }
             for i in 0..CELLS {
                 let top = data[i][2];
                 if top <= 0. {

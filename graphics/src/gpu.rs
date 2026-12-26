@@ -4,18 +4,18 @@ mod benchmark;
 mod duo259;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
-mod b261;
 mod city_bounds;
-mod cache261;
-mod city261;
+#[cfg(all(test, target_os = "macos"))]
+mod f261_counts;
+mod f261_shadow;
+#[cfg(target_os = "macos")]
+mod f1_261;
 #[cfg(all(target_os = "macos", not(feature = "survey143")))]
 mod a3_261;
 mod crowns;
 mod flight_rays;
 mod a2_exterior;
 mod mixsets;
-#[cfg(all(test, target_os = "macos"))]
-mod sky261_a;
 mod pages;
 mod stream;
 mod surf;
@@ -447,8 +447,6 @@ fn mist_crop(clip: Mat4, dim: [u32; 2], wing_only: bool) -> Option<[u32; 4]> {
 }
 
 struct Geometry {
-    #[cfg(all(test, target_os = "macos"))]
-    a1_detail: Option<Box<sky261_a::Page>>,
     facade: bool,
     pure35: Box<[bool]>,
     above_water: MirrorFlags,
@@ -480,38 +478,30 @@ impl Geometry {
         } else {
             Box::new([])
         };
-        let mut c1_draw = None;
         let v = if facade {
-            city261::facade(d, &m, &mut c1_draw).unwrap_or_else(||
-                packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode))
+            packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode)
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
-            city261::survey(d, &m, &mut c1_draw).unwrap_or_else(||
-                packed_buffer(d, "World survey", w::BufferUsages::VERTEX, &m.vertices, SurveyVertex::quantize))
+            packed_buffer(d, "World survey", w::BufferUsages::VERTEX, &m.vertices, SurveyVertex::quantize)
         } else {
             array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
         };
         let stems = crowns::stems(&m);
         let small = world::stream::small_indices(&m);
-        #[cfg(all(test, target_os = "macos"))]
-        let a1_detail = sky261_a::Page::new(d, &m);
         drop(m.vertices);
-        let c1_ix = c1_draw.as_deref().unwrap_or(&m.indices);
         let (i, index_format) = if small {
             (
-                packed_buffer(d, "local indices", w::BufferUsages::INDEX, c1_ix, |&i| i as u16),
+                packed_buffer(d, "local indices", w::BufferUsages::INDEX, &m.indices, |&i| i as u16),
                 w::IndexFormat::Uint16,
             )
         } else {
             (
-                array(d, "indices", c1_ix, w::BufferUsages::INDEX),
+                array(d, "indices", &m.indices, w::BufferUsages::INDEX),
                 w::IndexFormat::Uint32,
             )
         };
         Self {
             v,
             i,
-            #[cfg(all(test, target_os = "macos"))]
-            a1_detail,
             index_format,
             above_water,
             facade,
@@ -601,6 +591,8 @@ struct Vehicle {
 // Terrain, lighting and the reflection grid are shared. Binding 7 contains
 // the same static scene prefix plus the selected vehicle's local trees.
 struct SceneBindings {
+    #[cfg(all(test, target_os = "macos"))]
+    f261_words:w::Buffer,
     base: w::BindGroupLayout,
     map: w::TextureView,
     sampler: w::Sampler,
@@ -635,11 +627,15 @@ impl SceneBindings {
                 crowns.as_entire_binding(),
                 TextureView(&self.ridge_mask),
                 TextureView(&self.twilight),
+                #[cfg(all(test, target_os = "macos"))]
+                self.f261_words.as_entire_binding(),
             ],
         )
     }
 }
 pub struct Renderer {
+    #[cfg(all(test, target_os = "macos"))]
+    f261_counts:f261_counts::Probe,
     pub(crate) post: crate::post::Post,
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     pub(crate) world_triangles: std::cell::Cell<u64>,
@@ -674,7 +670,6 @@ pub struct Renderer {
     mist_pipe: w::RenderPipeline,
     land: Geometry,
     places: Vec<Geometry>,
-    b261: Option<b261::Scene>,
     terrain: std::cell::RefCell<stream::Stream>,
     vehicles: Vec<Vehicle>,
     canopy: w::RenderPipeline,
@@ -786,7 +781,11 @@ pub fn group_layout(d: &w::Device, types: &[w::BindingType]) -> w::BindGroupLayo
         .enumerate()
         .map(|(i, ty)| w::BindGroupLayoutEntry {
             binding: i as u32,
-            visibility: w::ShaderStages::VERTEX_FRAGMENT,
+            visibility: if matches!(ty,w::BindingType::Buffer{ty:w::BufferBindingType::Storage{read_only:false},..}) {
+                w::ShaderStages::FRAGMENT
+            }else{
+                w::ShaderStages::VERTEX_FRAGMENT
+            },
             ty: *ty,
             count: None,
         })
@@ -997,20 +996,13 @@ impl Renderer {
         let districts = Some(127);
         let mut city = world::map_settlements(true,bake,districts);
         let mut places = Vec::new();
-        let mut b261 = b261::Scene::new(d, atlas.is_none());
         #[cfg(not(feature = "survey143"))]
         if districts.is_some() {
-            world::kovik::districts(&mut city, |page| {
-                if let Some(scene) = &mut b261 {
-                    scene.add(d, places.len() + 1, &page);
-                }
-                places.push(Geometry::district(d, page));
-            });
+            world::kovik::districts(&mut city, |page| places.push(Geometry::district(d, page)));
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
         let (terrain, heights) = world::terrain_for(bake);
-        let b261 = b261.and_then(|scene| scene.finish(&terrain));
         // Freeze both visibility data and height texture from these same posts.
         let ridge_mask = {
             let data = world::lighting::horizon::build(heights, bake);
@@ -1020,10 +1012,17 @@ impl Renderer {
         let land = Geometry::upload(d, terrain);
         let vessels = city.vessels.clone();
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
+        let scene = f261_shadow::apply(scene, twilight_policy.omit_twilight() && !night_only);
         #[cfg(all(target_os = "macos", not(feature = "survey143")))]
         let scene = a3_261::for_scene(scene, atlas.is_some());
         let (a2_profiles, scene) = a2_exterior::prepare(&mut city, scene);
+        #[cfg(target_os = "macos")]
+        let scene = f1_261::source(scene);
         let (blocks,street,avenues,base)=Self::upload_city(d,city,grid);
+        #[cfg(all(test, target_os = "macos"))]
+        let f261_counts=f261_counts::Probe::new(d,&gpu.queue,format!("{twilight_policy:?}"));
+        #[cfg(all(test, target_os = "macos"))]
+        let scene=f261_counts::source(scene,f261_counts.active);
         places.insert(0, base);
         // Both variants use the same scene text and validated grid. Night
         // shares twilight's renderer and needs no page variant.
@@ -1111,6 +1110,12 @@ impl Renderer {
                 },
                 tex(w::TextureSampleType::Float { filterable: true }),
                 tex(w::TextureSampleType::Float { filterable: true }),
+                #[cfg(all(test, target_os = "macos"))]
+                w::BindingType::Buffer {
+                    ty:w::BufferBindingType::Storage{ read_only:false },
+                    has_dynamic_offset:false,
+                    min_binding_size:None,
+                },
             ],
         );
         let omit_twilight = twilight_policy.omit_twilight();
@@ -1125,6 +1130,8 @@ impl Renderer {
             )
         };
         let shared = SceneBindings {
+            #[cfg(all(test, target_os = "macos"))]
+            f261_words:f261_counts.words.clone(),
             base,
             map,
             sampler,
@@ -1420,6 +1427,8 @@ impl Renderer {
         let plume_pipe = pipe("plume_vs", "plume_fs", &[], true);
         Self {
             post: crate::post::Post::new(gpu, size),
+            #[cfg(all(test, target_os = "macos"))]
+            f261_counts,
                     #[cfg(all(target_os = "ios", target_abi = "sim"))]
             world_triangles: std::cell::Cell::new(0),
             mirror,
@@ -1456,7 +1465,6 @@ impl Renderer {
             mist_pipe: pipe("sky_vs", "mist_fs", &[], true),
             land,
             places,
-            b261,
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
             vehicles,
             canopy,
@@ -1653,6 +1661,8 @@ impl Renderer {
     fn draw_scene(&self,gpu:&Gpu,encoder:&mut w::CommandEncoder,
         targets:(&w::TextureView,Option<&w::TextureView>,bool),session:Option<&Session>,s:Sample,
         settings:Settings,overlay:Option<(&crate::hud::Hud,u32)>) {
+        #[cfg(all(test, target_os = "macos"))]
+        self.f261_counts.before();
         let (output, spatial_depth, advance_terrain) = targets;
         let target = &self.post.target;
 
@@ -1738,9 +1748,6 @@ impl Renderer {
             (t.center - s.p - eye).length_squared() <= (t.reach * ratio + t.radius).powi(2)
         };
         let main_planes = planes(vp);
-        let mut b261_frame = self.b261.as_ref()
-            .filter(|_| !map && matches!(model, Model::Jet { arc49: false }) && quality != SceneQuality::Economy && settings.tracked.is_none())
-            .and_then(|scene| scene.prepare(gpu, encoder, vp, self.dim[1], main_planes, s.p, s.p + eye, cutoff));
         // The normal non-RT fallback draws a second scene out to 1.9 km.
         // Economy uses the analytic water shading without a mirror pass.
         let mirror_mix = quality.mirror(settings.time_of_day, s.p.y + eye.y);
@@ -2145,28 +2152,7 @@ impl Renderer {
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
         for page in &self.places {
             p.set_pipeline(&self.city[page.facade as usize].main);
-            if b261_frame.as_mut().is_some_and(|frame| frame.draw_next(&mut p)) {
-                continue;
-            }
             page.bind(&mut p);
-            #[cfg(all(test, target_os = "macos"))]
-            let near_enough = {
-                let a1 = page.a1_detail.as_deref().filter(|_| {
-                    matches!(model, Model::Jet { arc49: false }) && quality != SceneQuality::Economy
-                });
-                if let Some(detail) = a1 {
-                    if let Some(n) = detail.selective_draw(
-                        self, page, &mut p, s.time,
-                        |t| in_view(&main_planes, t),
-                        |t| near_enough(t, detail_range),
-                    ) {
-                        submitted += n;
-                        continue;
-                    }
-                }
-                let full = a1.is_some_and(sky261_a::Page::full);
-                move |tile: &Tile, ratio: f32| full || near_enough(tile, ratio)
-            };
             if let Some(pure) = if !page.facade {
                 self.city_pure35.as_ref()
             } else {
