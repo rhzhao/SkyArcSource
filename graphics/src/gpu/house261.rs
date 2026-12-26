@@ -1,4 +1,4 @@
-//! Restore source geometry belonging to a visible building across page-00
+//! Restore whole source window sets, optionally backed by R2 groups, across page-00
 //! distance boundaries. Original index *slots* are reused in original order.
 //! Optional compact index-only stream, no repeated triangles and no new vertices.
 use super::{w, Geometry, Mesh, Renderer, Tile};
@@ -6,6 +6,37 @@ use glam::{Mat4, Vec3};
 use std::{collections::HashMap, ops::Range};
 
 const MAX: usize = 8192;
+// Outside all valid indices. Statically held pieces never enter the projected mask.
+const HELD: usize = MAX;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Windows {
+    Off,
+    Glass,
+    Coat,
+    Frame,
+}
+impl Windows {
+    fn parse(v: &str) -> Option<Self> {
+        match v {
+            "" | "0" | "off" => Some(Self::Off),
+            "glass" => Some(Self::Glass),
+            "coat" => Some(Self::Coat),
+            "frame" => Some(Self::Frame),
+            _ => None,
+        }
+    }
+    fn glass(self, k: f32) -> bool {
+        self != Self::Off && matches!(k, 32. | 32.25 | 37. | 37.25 | 49. | 59. | 63.)
+    }
+    fn coated(self) -> bool {
+        matches!(self, Self::Coat | Self::Frame)
+    }
+    fn backing(self, k: f32) -> bool {
+        self == Self::Frame && matches!(k, 33. | 34. | 35.)
+            || self.coated()
+                && (Mode::Blocks.shell(k) || matches!(k, 0. | 38. | 39. | 40. | 41. | 42. | 64.))
+    }
+}
 const SHORT: f32 = 2500.;
 const PAD: Vec3 = Vec3::new(2.4, 2.5, 2.4);
 const CELL: f32 = 32.;
@@ -34,20 +65,118 @@ impl Mode {
             || (self == Self::Town && matches!(k, 43. | 44.))
     }
 }
-fn conflicts(mut option: impl FnMut(&str) -> Option<String>) -> bool {
-    let set =
-        |s: Option<String>| s.is_some_and(|s| !matches!(s.as_str(), "" | "0" | "off" | "base"));
-    matches!(option("SKY261_B_BASE").as_deref(), Some("1" | "only"))
-        || [
-            "SKY261_A",
-            "SKY261_A2",
-            "SKY261_A5",
-            "SKY261_A6",
-            "SKY261_C4",
-            "SKY261_C5",
-        ]
-        .iter()
-        .any(|k| set(option(k)))
+// A window-only draw split into raw slots can generate tens of thousands
+// of extra submissions. In a non-packed R2 experiment preserve R2 as-is.
+fn supported(mode: Option<Mode>, windows: Windows, packed: bool) -> Option<Windows> {
+    let use_windows = if packed { windows } else { Windows::Off };
+    (mode.is_some() || use_windows != Windows::Off).then_some(use_windows)
+}
+// Decide against the scopes used by the actual upload and main loop. The
+// mixed survey uses original vertex IDs and base_vertex=0. District-only
+// renumbering and district-only B/C6 cuts do not touch its buffers.
+#[derive(Default, Debug)]
+struct Routing {
+    blocked: Vec<String>,
+    districts: Vec<String>,
+    slots: Option<String>,
+}
+fn route(mut option: impl FnMut(&str) -> Option<String>) -> Routing {
+    let mut out = Routing::default();
+    let b = option("SKY261_B").unwrap_or_default();
+    let b_on = b == "1"
+        || b.strip_prefix('g')
+            .or_else(|| b.strip_prefix('c'))
+            .and_then(|x| x.parse::<f32>().ok())
+            .is_some_and(|t| t == 0. || (0.001..=10000.).contains(&t));
+    let base = b_on && matches!(option("SKY261_B_BASE").as_deref(), Some("1" | "only"));
+    for key in [
+        "SKY261_A",
+        "SKY261_A1",
+        "SKY261_A2",
+        "SKY261_A5",
+        "SKY261_A6",
+        "SKY261_A6R2",
+        "SKY261_D2",
+        "SKY261_B_BASE",
+        "SKY261_B_MEMORY",
+        "SKY261_C",
+        "SKY261_C_SURVEY",
+        "SKY261_C4",
+        "SKY261_C4_IO",
+        "SKY261_C5",
+        "SKY261_C6",
+        "SKY261_C6_B6",
+        "SKY261_C6_PAGE",
+        "SKY261_C6_KEY",
+    ] {
+        let Some(raw) = option(key) else {
+            continue;
+        };
+        let lower = raw.trim().to_ascii_lowercase();
+        let v = lower.as_str();
+        if matches!(v, "" | "off" | "0" | "false" | "base") {
+            continue;
+        }
+        let head = v.split(':').next().unwrap_or("");
+        let label = format!("{key}={raw}");
+        let changes_base = head.ends_with("_all")
+            || head.ends_with("-all")
+            || head.contains("survey")
+            || head == "all";
+        let block = match key {
+            "SKY261_A" | "SKY261_A1" => matches!(v, "glass" | "frame" | "skin" | "full"),
+            "SKY261_A2" => matches!(v, "1" | "finish" | "lit" | "smooth" | "warm" | "ordinary"),
+            "SKY261_A5" => matches!(
+                v,
+                "1" | "chunk"
+                    | "chunk_tight"
+                    | "facade"
+                    | "facade_framed"
+                    | "null"
+                    | "fault_invert"
+            ),
+            "SKY261_A6" | "SKY261_A6R2" => matches!(
+                v.split('+').next(),
+                Some("glass" | "skin" | "pane" | "group" | "wide")
+            ),
+            "SKY261_D2" => matches!(v, "1" | "roof" | "small"),
+            "SKY261_B_BASE" => base,
+            "SKY261_C_SURVEY" if matches!(v, "d04" | "plane" | "plane_strict" | "near") => {
+                out.slots = Some(label);
+                continue;
+            }
+            "SKY261_C_SURVEY" => true,
+            // C6 on cluster data and B1 shared vertices are incompatible
+            // only if the B base span itself is used.
+            "SKY261_B_MEMORY" | "SKY261_C6" | "SKY261_C6_B6" => {
+                if !b_on {
+                    continue;
+                }
+                if base || changes_base {
+                    true
+                } else {
+                    out.districts.push(label);
+                    continue;
+                }
+            }
+            // C1 compact, C4(IO), C5 without _all and C6 page/key
+            // explicitly guard on facade=true. 00 is always facade=false.
+            "SKY261_C" | "SKY261_C4" | "SKY261_C4_IO" | "SKY261_C5" | "SKY261_C6_PAGE"
+            | "SKY261_C6_KEY" => {
+                if changes_base {
+                    true
+                } else {
+                    out.districts.push(label);
+                    continue;
+                }
+            }
+            _ => false,
+        };
+        if block {
+            out.blocked.push(label);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -155,7 +284,7 @@ fn buildings(m: &Mesh, mode: Mode) -> Option<Vec<Bounds>> {
                 .then_some(b)
         })
         .collect();
-    if shells.is_empty() || shells.len() > MAX {
+    if shells.len() > MAX {
         return None;
     }
     let mut links: Vec<_> = (0..shells.len()).collect();
@@ -234,29 +363,102 @@ impl Footprints {
 struct Piece {
     id: usize,
     ix: Range<u32>,
-    packed_start: u32,
+    coat: bool,
     zero: u32,
+}
+// A held strip is recorded once per tile in compact mode even if many
+// disjoint source slots were needed. Preserve the slot path for C1.
+fn append(pieces: &mut Vec<Piece>, base: usize, p: Piece) {
+    if pieces.len() > base {
+        if let Some(prev) = pieces.last_mut() {
+            if prev.id == p.id && prev.coat == p.coat && prev.ix.end == p.ix.start {
+                prev.ix.end = p.ix.end;
+                prev.zero += p.zero;
+                return;
+            }
+        }
+    }
+    pieces.push(p);
 }
 struct Volume {
     c: Vec3,
     r2: f32,
 }
+#[derive(Clone, Debug)]
+struct Layout {
+    vbytes: u64,
+    n: u32,
+    casters: Range<u32>,
+}
+impl Layout {
+    fn agrees(
+        &self,
+        vbytes: u64,
+        ibytes: u64,
+        n: u32,
+        u32_indices: bool,
+        casters: &Range<u32>,
+    ) -> bool {
+        self.vbytes == vbytes
+            && u32_indices
+            && self.n == n
+            && ibytes == n as u64 * 4
+            && &self.casters == casters
+    }
+}
 pub(super) struct Plan {
+    layout: Layout,
     volumes: Vec<Volume>,
     compact: Option<w::Buffer>,
     offsets: Vec<usize>,
     pieces: Vec<Piece>,
+    packed_offsets: Vec<usize>,
+    packed_pieces: Vec<Piece>,
+    // A held glass plane can itself be the only near piece of a distant
+    // R2 owner. Keep its ownership separately from the compacted stream.
+    force: Vec<(usize, usize)>,
     min: f32,
     #[cfg(all(test, target_os = "macos"))]
     log: bool,
 }
 impl Plan {
+    // Last ownership check after upload and B1 publication, before exposing
+    // any draw. Reads only immutable buffer descriptors, never GPU contents.
+    pub(super) fn publish(self, places: &[Geometry]) -> Option<Self> {
+        let ok = places.first().is_some_and(|p| {
+            !p.facade
+                && self.layout.agrees(
+                    p.v.size(),
+                    p.i.size(),
+                    p.len,
+                    p.index_format == w::IndexFormat::Uint32,
+                    &p.casters,
+                )
+        });
+        if ok {
+            Some(self)
+        } else {
+            eprintln!(
+                "[HOUSE] SKY261_HOUSE / SKY261_WINDOW off, page-00 vertex/index layout changed"
+            );
+            None
+        }
+    }
     pub(super) fn new(d: &w::Device, m: &Mesh, flight: bool) -> Option<Self> {
         if !flight || cfg!(feature = "survey143") || !cfg!(target_os = "macos") {
             return None;
         }
-        let mode = Mode::parse(&std::env::var("SKY261_HOUSE").ok()?)?;
-        if conflicts(|k| std::env::var(k).ok()) {
+        let mode = match std::env::var("SKY261_HOUSE").as_deref() {
+            Err(_) | Ok("" | "0" | "off") => None,
+            Ok(s) => Some(Mode::parse(s)?),
+        };
+        let windows = Windows::parse(&std::env::var("SKY261_WINDOW").unwrap_or_default())?;
+        if mode.is_none() && windows == Windows::Off {
+            return None;
+        }
+        let routing = route(|k| std::env::var(k).ok());
+        if !routing.blocked.is_empty() {
+            eprintln!("[HOUSE] SKY261_HOUSE / SKY261_WINDOW off, conflicting main-view or page-00 options {}",routing.blocked.join(", "));
             return None;
         }
         let min = match std::env::var("SKY261_HOUSE_MIN") {
@@ -268,11 +470,24 @@ impl Plan {
             Ok("1") | Err(_) => true,
             _ => return None,
         };
-        let remapped = matches!(
-            std::env::var("SKY261_C_SURVEY").as_deref(),
-            Ok("d04" | "near" | "plane" | "plane_strict")
-        );
-        let mut plan = Self::build(m, mode, min)?;
+        let remapped = routing.slots.is_some();
+        if windows != Windows::Off && (!pack || remapped) {
+            let mut why = routing.slots.into_iter().collect::<Vec<_>>();
+            if !pack {
+                why.push("SKY261_HOUSE_PACK=0".into());
+            }
+            eprintln!("[HOUSE] SKY261_WINDOW off, compact indices required, conflicting options {}, SKY261_HOUSE={mode:?}", why.join(", "));
+        }
+        #[cfg(all(test, target_os = "macos"))]
+        if !routing.districts.is_empty() && std::env::var("SKY261_HOUSE_LOG").as_deref() == Ok("1")
+        {
+            eprintln!(
+                "[HOUSE] page-00 independent of district options {}",
+                routing.districts.join(", ")
+            );
+        }
+        let windows = supported(mode, windows, pack && !remapped)?;
+        let mut plan = Self::compose(m, mode, windows, min)?;
         if pack && !remapped {
             if let Some(ix) = plan.packed_indices(m, d.limits().max_buffer_size) {
                 #[cfg(all(test, target_os = "macos"))]
@@ -285,6 +500,12 @@ impl Plan {
                     &ix,
                     w::BufferUsages::INDEX,
                 ));
+                // Packed path never needs the source-slot schedule again.
+                plan.pieces = Vec::new();
+                plan.offsets = Vec::new();
+            } else if windows != Windows::Off {
+                eprintln!("[HOUSE] SKY261_HOUSE / SKY261_WINDOW off, compact buffer unavailable");
+                return None;
             }
         }
         Some(plan)
@@ -293,7 +514,7 @@ impl Plan {
         let n = self
             .pieces
             .iter()
-            .filter(|p| self.volumes[p.id].r2 > 0.)
+            .filter(|p| p.id == HELD || self.volumes[p.id].r2 > 0.)
             .map(|p| p.ix.len())
             .sum::<usize>();
         if n == 0 || n > u32::MAX as usize || n as u64 * 4 > limit {
@@ -301,15 +522,41 @@ impl Plan {
         }
         let mut ix = Vec::new();
         ix.try_reserve_exact(n).ok()?;
-        for p in &mut self.pieces {
-            if self.volumes[p.id].r2 > 0. {
-                p.packed_start = ix.len() as u32;
-                ix.extend_from_slice(m.indices.get(p.ix.start as usize..p.ix.end as usize)?);
+        let mut offsets = Vec::with_capacity(self.offsets.len());
+        let mut compact = Vec::new();
+        for tile in self.offsets.windows(2) {
+            let base = compact.len();
+            offsets.push(base);
+            for p in &self.pieces[tile[0]..tile[1]] {
+                if p.id == HELD || self.volumes[p.id].r2 > 0. {
+                    let start = ix.len() as u32;
+                    ix.extend_from_slice(m.indices.get(p.ix.start as usize..p.ix.end as usize)?);
+                    append(
+                        &mut compact,
+                        base,
+                        Piece {
+                            id: p.id,
+                            ix: start..ix.len() as u32,
+                            zero: p.zero,
+                            coat: false,
+                        },
+                    );
+                }
             }
         }
+        offsets.push(compact.len());
+        self.packed_pieces = compact;
+        self.packed_offsets = offsets;
         Some(ix)
     }
+    #[cfg(test)]
     fn build(m: &Mesh, mode: Mode, min: f32) -> Option<Self> {
+        Self::compose(m, Some(mode), Windows::Off, min)
+    }
+    fn compose(m: &Mesh, mode: Option<Mode>, windows: Windows, min: f32) -> Option<Self> {
+        if mode.is_none() && windows == Windows::Off {
+            return None;
+        }
         if !(1.0..=120.).contains(&min)
             || !m.tiles.is_empty()
             || m.atlas.is_none()
@@ -335,12 +582,19 @@ impl Plan {
             }
             end = t.far.end;
         }
-        let shells = buildings(m, mode)?;
+        let shells = match mode {
+            Some(modes) => buildings(m, modes)?,
+            None if windows.coated() => buildings(m, Mode::Marked)?,
+            None => Vec::new(),
+        };
         let space = Footprints::make(&shells)?;
         let mut pieces = Vec::<Piece>::new();
         let mut offsets = Vec::with_capacity(m.scenery.len() + 1);
         let mut evidence = vec![0f32; shells.len()];
-        let mut count_zero = 0u32;
+        let mut panes = vec![false; shells.len()];
+        let mut force = Vec::new();
+        let mut last = vec![usize::MAX; shells.len()];
+
         for t in &m.scenery {
             let base = pieces.len();
             offsets.push(base);
@@ -364,7 +618,10 @@ impl Plan {
                     continue;
                 }
                 let p0 = Vec3::from(a.p);
-                if !space.bins.contains_key(&cell(p0)) {
+                let pane = windows.glass(k);
+                let backing = windows.backing(k);
+                // Glass-only mode needs neither a spatial index nor a group pass.
+                if !pane && ((mode.is_none() && !backing) || !space.bins.contains_key(&cell(p0))) {
                     continue;
                 }
                 let b = m.vertices.get(tri[1] as usize)?;
@@ -373,9 +630,35 @@ impl Plan {
                     continue;
                 }
                 let p = [p0, Vec3::from(b.p), Vec3::from(c.p)];
-                let Some(id) = space.owner(p) else {
+                if !p.iter().copied().all(finite) {
+                    return None;
+                }
+                let owner = if shells.is_empty() {
+                    None
+                } else {
+                    space.owner(p)
+                };
+                let at = t.far.start + j as u32 * 3;
+                if pane {
+                    append(
+                        &mut pieces,
+                        base,
+                        Piece {
+                            id: HELD,
+                            ix: at..at + 3,
+                            coat: false,
+                            zero: 0,
+                        },
+                    );
+                }
+                let Some(id) = owner else {
                     continue;
                 };
+                panes[id] |= pane;
+                if mode.is_some() && t.reach == SHORT && last[id] != offsets.len() - 1 {
+                    last[id] = offsets.len() - 1;
+                    force.push((last[id], id));
+                }
                 // Require actual short-range vertical facade surface on the
                 // building, including untagged k=0 wall planes. No winding test.
                 if t.reach == SHORT
@@ -387,24 +670,18 @@ impl Plan {
                         evidence[id] += n.length() * 0.5;
                     }
                 }
-                if k == 0. {
-                    count_zero += 1;
+                if !pane {
+                    append(
+                        &mut pieces,
+                        base,
+                        Piece {
+                            id,
+                            ix: at..at + 3,
+                            coat: backing,
+                            zero: u32::from(k == 0.),
+                        },
+                    );
                 }
-                let at = t.far.start + j as u32 * 3;
-                if pieces.len() > base {
-                    let prev = pieces.last_mut()?;
-                    if prev.id == id && prev.ix.end == at {
-                        prev.ix.end += 3;
-                        prev.zero += u32::from(k == 0.);
-                        continue;
-                    }
-                }
-                pieces.push(Piece {
-                    id,
-                    ix: at..at + 3,
-                    packed_start: 0,
-                    zero: u32::from(k == 0.),
-                });
             }
         }
         offsets.push(pieces.len());
@@ -421,21 +698,55 @@ impl Plan {
                 },
             })
             .collect();
-        if volumes.iter().all(|b| b.r2 <= 0.) {
+        // Freeze backing as one group only where the source actually has a
+        // window. No new clock, distance, heading or exposure transition.
+        let mut held = 0;
+        for p in &mut pieces {
+            if p.coat && panes[p.id] && volumes[p.id].r2 > 0. {
+                p.id = HELD;
+            }
+            if p.id == HELD {
+                held += p.ix.len() / 3;
+            }
+        }
+        if held == 0 && (mode.is_none() || volumes.iter().all(|b| b.r2 <= 0.)) {
             return None;
         }
+        let volumes = if mode.is_none() {
+            // Orphan coating beside a non-window shell never becomes active.
+            if windows.coated() {
+                let mut src = 0;
+                let mut dst = 0;
+                for at in &mut offsets {
+                    dst += pieces[src..*at].iter().filter(|p| p.id == HELD).count();
+                    src = *at;
+                    *at = dst;
+                }
+                pieces.retain(|p| p.id == HELD);
+            }
+            vec![]
+        } else {
+            volumes
+        };
         #[cfg(all(test, target_os = "macos"))]
         let log = std::env::var("SKY261_HOUSE_LOG").as_deref() == Ok("1");
         #[cfg(all(test, target_os = "macos"))]
         if log {
-            eprintln!("HOUSE build mode={mode:?} min={min} boxes={} qualified={} pieces={} geo_k0={} extra_vertices=0",
-            volumes.len(),volumes.iter().filter(|g|g.r2>0.).count(),pieces.len(),count_zero);
+            eprintln!("HOUSE build mode={mode:?} windows={windows:?} held={held} min={min} boxes={} qualified={} pieces={} geo_k0={} extra_vertices=0",
+            volumes.len(),volumes.iter().filter(|g|g.r2>0.).count(),pieces.len(),pieces.iter().map(|p|p.zero).sum::<u32>());
         }
-        let _ = count_zero;
         Some(Self {
+            layout: Layout {
+                vbytes: m.vertices.len() as u64 * super::SURVEY_STRIDE,
+                n: m.indices.len() as u32,
+                casters: m.casters.clone(),
+            },
             volumes,
             offsets,
             pieces,
+            packed_pieces: Vec::new(),
+            packed_offsets: Vec::new(),
+            force,
             min,
             compact: None,
             #[cfg(all(test, target_os = "macos"))]
@@ -454,20 +765,24 @@ impl Plan {
         near: impl Fn(&Tile) -> bool,
     ) -> [u64; MAX / 64] {
         let mut active = [0; MAX / 64];
+        if self.volumes.is_empty() {
+            return active;
+        }
         let scale = 1. + (2. * focal / self.min).powi(2);
         for (id, b) in self.volumes.iter().enumerate() {
             if b.r2 > 0. && eye.distance_squared(b.c) <= scale * b.r2 {
                 active[id / 64] |= 1u64 << (id % 64);
             }
         }
-        for (i, t) in tiles.iter().enumerate() {
-            if t.reach == SHORT && near(t) {
-                for item in &self.pieces[self.offsets[i]..self.offsets[i + 1]] {
-                    let id = item.id;
-                    if self.volumes[id].r2 > 0. {
-                        active[id / 64] |= 1u64 << (id % 64);
-                    }
-                }
+        let mut tile = usize::MAX;
+        let mut close = false;
+        for &(i, id) in &self.force {
+            if i != tile {
+                tile = i;
+                close = near(&tiles[i]);
+            }
+            if close && self.volumes[id].r2 > 0. {
+                active[id / 64] |= 1u64 << (id % 64);
             }
         }
         active
@@ -483,6 +798,11 @@ impl Plan {
         near: impl Fn(&Tile) -> bool,
         mut submit: impl FnMut(bool, bool, Range<u32>),
     ) -> Metrics {
+        let (pieces, offsets) = if packed {
+            (&self.packed_pieces, &self.packed_offsets)
+        } else {
+            (&self.pieces, &self.offsets)
+        };
         let mut current: Option<(bool, bool, Range<u32>)> = None;
         let mut metrics = Metrics::default();
         let mut accept = |pure: bool, range: Range<u32>, extra: bool, zero: u32| {
@@ -512,14 +832,9 @@ impl Plan {
             if near(t) {
                 accept(pure, t.far.clone(), false, 0);
             } else {
-                for piece in &self.pieces[self.offsets[i]..self.offsets[i + 1]] {
-                    if active[piece.id / 64] & (1u64 << (piece.id % 64)) != 0 {
-                        let r = if packed {
-                            piece.packed_start..piece.packed_start + piece.ix.len() as u32
-                        } else {
-                            piece.ix.clone()
-                        };
-                        accept(pure, r, true, piece.zero);
+                for piece in &pieces[offsets[i]..offsets[i + 1]] {
+                    if piece.id == HELD || active[piece.id / 64] & (1u64 << (piece.id % 64)) != 0 {
+                        accept(pure, piece.ix.clone(), true, piece.zero);
                     }
                 }
             }
@@ -545,7 +860,11 @@ impl Plan {
         if page.facade
             || !std::ptr::eq(page, renderer.places.first()?)
             || page.pure35.len() != page.scenery.len()
-            || self.offsets.len() != page.scenery.len() + 1
+            || (if self.compact.is_some() {
+                self.packed_offsets.len()
+            } else {
+                self.offsets.len()
+            }) != page.scenery.len() + 1
             || !eye.is_finite()
             || !vp.is_finite()
             || renderer.dim.contains(&0)

@@ -533,16 +533,18 @@ fn shader(scene: &str, mode: Mode) -> Option<String> {
     change(
         " let payload=v.c;",
         r#" var payload=v.c;
- var a2key=0.;
  if v.part==3.5 && v.c.w< -8192. {
     let code= -8192.-v.c.w;
-    a2key=floor(code/64.);
+    let a2key=floor(code/64.);
     payload.w=code-64.*a2key;
+    // Only FACET vertices have a profile. The GPU survey represents them
+    // by (.6,-.8,0); real normal components are confined to [-128/127,1].
+    normal.z= -1.-a2key;
  }"#,
     )?;
     change(
-        "local,v.part,vec2f(ridge,0.)",
-        "local,v.part,vec2f(ridge+a2key,0.)",
+        "if all(abs(raw-vec3f(.6,-.8,0.))<vec3f(.0001)){",
+        "if all(abs(raw-vec3f(.6,-.8,0.))<vec3f(.0001)) || (relative && raw.z< -1.5){",
     )?;
     change(
         "fn district_paving(a:vec4f,p:vec3f,fp:f32,n:vec3f,light:f32)->vec3f{",
@@ -550,7 +552,7 @@ fn shader(scene: &str, mode: Mode) -> Option<String> {
     )?;
     change(
         "district_paving(s.paint,p,footprint,n,light*vis)",
-        "district_paving(s.paint,p,footprint,n,light*vis,s.occlusion.x)",
+        "district_paving(s.paint,p,footprint,n,light*vis,(-1.-s.n.z))",
     )?;
     change(
         "   c=mix(c,masonry,select(.59,.31,k==5.));",
@@ -596,8 +598,8 @@ fn shader(scene: &str, mode: Mode) -> Option<String> {
     change(
         "       return tonemap(fog(stone*(1.-.18*s.occlusion.y),s.p));",
         r#"       let untouched=stone*(1.-.18*s.occlusion.y);
-       if (material==43. || material==44.) && s.occlusion.x>.5 && abs(n.y)<.58 {
-          let wood=a2_material(s.occlusion.x,p,n);
+       if (material==43. || material==44.) && s.n.z< -1.5 && abs(n.y)<.58 {
+          let wood=a2_material((-1.-s.n.z),p,n);
           if wood.weight>0. {
              var layer=land_radiance(wood.wall.rgb,p,n,dist,light*vis,3.5,vec3f(0.));
              if wood.pane.w>0. {
