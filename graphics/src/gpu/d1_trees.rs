@@ -11,13 +11,6 @@ const CORNERS: [u16; 24] = [
 const STRIDE: u64 = std::mem::size_of::<Vertex>() as u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
-    Audit,
-    Index,
-    Light,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lighting {
     General,
     Direct,
@@ -26,9 +19,9 @@ enum Lighting {
 }
 
 impl Lighting {
-    fn select(mode: Mode, policy: TwilightPolicy) -> Self {
-        match (mode, policy) {
-            (Mode::Light, TwilightPolicy::DevFlight(period)) => {
+    fn select(policy: TwilightPolicy) -> Self {
+        match policy {
+            TwilightPolicy::DevFlight(period) => {
                 let look = period.look();
                 if look.intensity > 0. {
                     Self::Direct
@@ -122,11 +115,6 @@ fn parts(source: &str) -> Option<(&str, &str)> {
 
 // Require every use of vertex_index, not a byte-for-byte match of
 // unrelated shading or wind code. Refuse any unrecognised use of i.
-#[cfg(test)]
-fn compatible(source: &str) -> bool {
-    checked(source).is_some()
-}
-
 fn checked(source: &str) -> Option<String> {
     let active = active_wgsl(source)?;
     let (vs, _) = parts(&active)?;
@@ -138,14 +126,6 @@ fn checked(source: &str) -> Option<String> {
      "letcorner=array<vec2f,6>(vec2f(-1.,0.),vec2f(1.,0.),vec2f(1.,1.),vec2f(-1.,0.),vec2f(1.,1.),vec2f(-1.,1.));"]
          .iter().all(|phrase|compact.matches(phrase).count()==1);
     valid.then_some(active)
-}
-
-// Append only the current ambient return path to the same WGSL module.
-// The original VS, coverage test, material, fog and colour expressions remain
-// authoritative. Never search/replace an alpha block elsewhere in the scene.
-#[cfg(test)]
-fn fragment(scene: &str, light: Lighting) -> Option<String> {
-    specialise(&checked(scene)?, light)
 }
 
 fn specialise(scene: &str, light: Lighting) -> Option<String> {
@@ -210,101 +190,39 @@ fn specialise(scene: &str, light: Lighting) -> Option<String> {
     Some(code)
 }
 
-pub(super) struct Prepared {
-    mode: Mode,
-    audit: bool,
-    light: Lighting,
-}
-
 pub(super) fn prepare(
     scene: &mut Cow<'_, str>,
     samples: u32,
     flight: bool,
     policy: TwilightPolicy,
 ) -> Option<Prepared> {
-    if !flight
-        || !cfg!(all(
-            target_os = "macos",
-            feature = "dev",
-            not(any(feature = "survey143", feature = "apple-native"))
-        ))
+    if !cfg!(all(target_os = "macos", feature = "dev", not(any(feature = "apple-native", feature = "survey143"))))
+        || !flight || STRIDE != 44 || !matches!(samples, 1 | 4)
     {
         return None;
     }
-    let key = std::env::var_os("SKY261_D");
-    let name = key
-        .as_ref()
-        .map(|x| x.to_str().unwrap_or("<invalid>").trim())
-        .filter(|x| !x.is_empty());
-    #[cfg(all(test, target_os = "macos"))]
-    let audit = {
-        if std::env::var_os("SKY261_D_FAULT_CONTROL")
-            .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
-            || std::env::var_os("SKY261_D_ALLOW_BROKEN").is_some_and(|v| {
-                let text = v.to_string_lossy();
-                let flag = text.trim();
-                !matches!(flag, "" | "0") && !flag.eq_ignore_ascii_case("off")
-            })
-        {
-            eprintln!("D1 R5 fault controls unavailable, using regular draw");
-            return None;
-        }
-        std::env::var("SKY261_D_AUDIT").is_ok_and(|value| value.trim() == "1")
-    };
-    #[cfg(not(all(test, target_os = "macos")))]
-    let audit = false;
-    let mode = match name {
-        Some("tree-index") => Mode::Index,
-        Some("tree-light") => Mode::Light,
-        None if audit => Mode::Audit,
-        None | Some("0") => return None,
-        Some(v) if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("base") => return None,
-        Some("tree-safe" | "tree-bias" | "tree-mask" | "tree-noclip") => {
-            eprintln!(
-                "D1 R5 disabled two-pass {name:?} (unverified depth stability), using regular draw"
-            );
-            return None;
-        }
-        Some(_) => {
-            eprintln!("D1 unknown mode {name:?}, using regular draw");
-            return None;
-        }
-    };
-    let Some(active) = checked(scene).filter(|_| matches!(samples, 1 | 4) && STRIDE == 44) else {
-        eprintln!("D1 incompatible tree shader, stride or samples={samples}, using regular draw");
-        return None;
-    };
-    let light = Lighting::select(mode, policy);
+    let active = checked(scene)?;
+    let light = Lighting::select(policy);
     if light.specialised() {
-        let Some(code) = specialise(&active, light) else {
-            eprintln!("D1 {light:?} contract changed, using regular draw");
-            return None;
-        };
+        let code = specialise(&active, light)?;
         scene.to_mut().push_str(&code);
     }
-    if audit {
-        eprintln!("D1 R5 prepared {mode:?} {light:?} samples={samples}");
-    }
-    Some(Prepared { mode, audit, light })
+    Some(Prepared(light))
 }
 
-pub(super) struct Experiment {
-    plan: Prepared,
-    index: Option<w::Buffer>,
+pub(super) struct Prepared(Lighting);
+pub(super) struct Cards {
+    light: Lighting,
+    index: w::Buffer,
     ambient: Option<w::RenderPipeline>,
 }
 
 impl Prepared {
-    pub(super) fn build(
-        self,
-        d: &w::Device,
-        make: impl FnOnce() -> w::RenderPipeline,
-    ) -> Experiment {
-        Experiment {
-            index: (self.mode != Mode::Audit)
-                .then(|| array(d, "D1 card corners", &CORNERS, w::BufferUsages::INDEX)),
-            ambient: self.light.specialised().then(make),
-            plan: self,
+    pub(super) fn build(self, d: &w::Device, make: impl FnOnce() -> w::RenderPipeline) -> Cards {
+        Cards {
+            light: self.0,
+            index: array(d, "grove corners", &CORNERS, w::BufferUsages::INDEX),
+            ambient: self.0.specialised().then(make),
         }
     }
 }
@@ -329,14 +247,7 @@ struct Batch<'a> {
     instances: u32,
 }
 
-impl Experiment {
-    pub(super) fn observe_only(&self) -> bool {
-        self.plan.mode == Mode::Audit
-    }
-    pub(super) fn audit(&self) -> bool {
-        self.plan.audit
-    }
-
+impl Cards {
     // Validate all street and terrain submissions before recording the first command.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
@@ -348,11 +259,10 @@ impl Experiment {
         near: &[Option<(&Tile, &Geometry)>],
         origin: Vec3,
         eye: Vec3,
-        _time: f32,
         sun: f32,
         bits: f32,
     ) -> bool {
-        if !self.plan.light.accepts(sun, bits) {
+        if !self.light.accepts(sun, bits) {
             return false;
         }
         if near.len() > stream::SLOTS || !origin.is_finite() || !eye.is_finite() {
@@ -407,22 +317,7 @@ impl Experiment {
             });
             n += 1;
         }
-        #[cfg(all(test, target_os = "macos"))]
-        if self.plan.audit {
-            let mut instances = [0u64; 2];
-            for batch in batches[..n].iter().flatten() {
-                instances[usize::from(batch.vertices == 24)] += u64::from(batch.instances);
-            }
-            eprintln!("D1 path={:?} t={_time:.6} tiles={} batches={n} street={street} instances12={} instances24={} prepass=false indexed={} ambient={} lighting={:?}",
-                self.plan.mode, near.len(), instances[0], instances[1], self.index.is_some(), self.ambient.is_some(), self.plan.light);
-        }
-        if self.observe_only() {
-            return false;
-        }
-        let Some(index) = &self.index else {
-            return false;
-        };
-        p.set_index_buffer(index.slice(..), w::IndexFormat::Uint16);
+        p.set_index_buffer(self.index.slice(..), w::IndexFormat::Uint16);
         p.set_pipeline(self.ambient.as_ref().unwrap_or(original));
         for b in batches[..n].iter().flatten() {
             p.set_vertex_buffer(0, b.buffer.slice(b.offset..));

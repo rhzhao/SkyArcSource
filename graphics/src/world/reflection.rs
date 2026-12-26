@@ -2,12 +2,6 @@
 //! for view-dependent glass rays. One 64 m cell header per map square.
 //! A building spanning several cells is indexed in all of them.
 use glam::{Vec2, Vec3};
-#[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-#[path = "e1_sun.rs"]
-mod e1_sun;
-#[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-#[path = "e1_shell.rs"]
-mod e1_shell;
 
 const STEP: f32 = 64.;
 const SIDE: usize = 768;
@@ -72,14 +66,11 @@ impl super::Mesh {
     pub(crate) const RAY_GRID_PADDING: f32 = 7.;
 
     pub fn reflection_grid(&self) -> Vec<[f32; 4]> {
-        self.e1_grid_for(&self.shells, &self.screens, false).expect("Dev city grid capacity")
-    }
-    fn e1_grid_for(&self, shells: &[Shell], screens: &[Shell], e1_solar: bool) -> Option<Vec<[f32; 4]>> {
         assert_eq!(super::SPAN * 2., STEP * SIDE as f32);
         let mut data = vec![[0f32; 4]; CELLS];
         let bin = |v: f32| (((v + super::SPAN) / STEP).floor() as usize).min(SIDE - 1);
         let visit = |f: &mut dyn FnMut(usize, Shell)| {
-            for &shell in shells.iter().chain(screens) {
+            for &shell in self.shells.iter().chain(&self.screens) {
                 let a = shell.axis.abs();
                 // Include the contact falloff strip in adjacent cells. The ray
                 // traversal still intersects the original, unexpanded box.
@@ -117,7 +108,7 @@ impl super::Mesh {
             h[0] = end as f32;
             end += 3 * h[1] as usize + (h[1].fract() * 256.) as usize;
         }
-        if end >= 1 << 24 { return None; }
+        assert!(end < 1 << 24);
         data.resize(end, [0.; 4]);
         visit(&mut |i, b| {
             let at = (data[i][0] + 3. * data[i][3]) as usize;
@@ -141,7 +132,7 @@ impl super::Mesh {
         // Conservative height bounds for real-time ray queries. The survey
         // shares a grid across both sun directions, flights only need one.
         for day in [true, false] {
-            if e1_solar || !self.bake.needs(day) {
+            if !self.bake.needs(day) {
                 continue;
             }
             let sun = self.bake.direction(day);
@@ -190,7 +181,7 @@ impl super::Mesh {
         if let Some(mask) = self.atlas {
             super::kovik::replace_paving(&mut data[grid_start..], mask);
         }
-        Some(data)
+        data
     }
 }
 
