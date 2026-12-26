@@ -33,7 +33,7 @@ struct Draw {
     base_vertex: i32,
     first_instance: u32,
 }
-struct Commands { args: Draw, status: u32, recovered: u32, rejected: u32, flags: u32, first: u32 }
+struct Commands { args: Draw, status: u32 }
 
 @group(0) @binding(0) var<storage, read> clusters: array<Cluster>;
 @group(0) @binding(1) var<uniform> cut: Cut;
@@ -56,14 +56,6 @@ const UNSAFE: u32 = 4u;
 const INVERTED: u32 = 8u;
 const HIDDEN_INVERSION: u32 = 16u;
 
-// A short binding invalidates the entire cut. This predicate is constant
-// across the dispatch. All lanes return together before the first barrier.
-fn scratch_ready() -> bool {
-    let n = arrayLength(&clusters);
-    return arrayLength(&offsets) >= n + 1u + arrayLength(&rules)
-        && arrayLength(&blocks) > (n + 127u) / 128u;
-}
-
 fn sound(s: vec4<f32>) -> bool {
     let b = bitcast<vec4<u32>>(s) & vec4<u32>(0x7fffffffu);
     return all(b <= vec4<u32>(bitcast<u32>(1e8f))) && s.w >= 0.0;
@@ -73,7 +65,6 @@ fn sound(s: vec4<f32>) -> bool {
 // Its consumers read this integer only in a subsequent dispatch.
 @compute @workgroup_size(128)
 fn lod_groups(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (!scratch_ready()) { return; }
     let id = gid.x;
     if (id >= arrayLength(&rules)) { return; }
     let dst_id = arrayLength(&clusters) + 1u + id;
@@ -153,7 +144,6 @@ fn inclusive(lane: u32, value: u32) -> u32 {
 @compute @workgroup_size(128)
 fn lod_pick(@builtin(global_invocation_id) gid: vec3<u32>,
             @builtin(local_invocation_index) lane: u32) {
-    if (!scratch_ready()) { return; }
     let i = gid.x;
     let n = arrayLength(&clusters);
     if (lane == 0u) { atomicStore(&faults, 0u); }
@@ -198,27 +188,6 @@ fn lod_pick(@builtin(global_invocation_id) gid: vec3<u32>,
 
 @compute @workgroup_size(128)
 fn lod_scan(@builtin(local_invocation_index) lane: u32) {
-    if (!scratch_ready()) {
-        if (lane == 127u) {
-            let total = 0u;
-            let valid = false;
-            let status = UNSAFE;
-            command.args = Draw(total, select(0u, 1u, valid), 0u, 0, 0u);
-            command.status = status;
-            // Only lane 127 of the single scan workgroup mutates these fields.
-            // Counters survive later valid frames and saturate per owner.
-            if (status != 0u) {
-                if (command.first == 0u) { command.first = status; }
-                command.flags |= status;
-                if (valid) {
-                    if (command.recovered != 0xffffffffu) { command.recovered += 1u; }
-                } else {
-                    if (command.rejected != 0xffffffffu) { command.rejected += 1u; }
-                }
-            }
-        }
-        return;
-    }
     let n = arrayLength(&clusters);
     let count = (n + 127u) / 128u;
     let width = (count + 127u) / 128u;
@@ -272,19 +241,7 @@ fn lod_scan(@builtin(local_invocation_index) lane: u32) {
         offsets[n] = total;
         // Zero visible triangles on a valid page keeps one instance. Faults
         // with an intact certified route also draw one instance, all leaves.
-        command.args = Draw(total, select(0u, 1u, valid), 0u, 0, 0u);
-        command.status = status;
-        // Only lane 127 of the single scan workgroup mutates these fields.
-        // Counters survive later valid frames and saturate per owner.
-        if (status != 0u) {
-            if (command.first == 0u) { command.first = status; }
-            command.flags |= status;
-            if (valid) {
-                if (command.recovered != 0xffffffffu) { command.recovered += 1u; }
-            } else {
-                if (command.rejected != 0xffffffffu) { command.rejected += 1u; }
-            }
-        }
+        command = Commands(Draw(total, select(0u, 1u, valid), 0u, 0, 0u), status);
     }
 }
 

@@ -208,6 +208,7 @@ impl Scene {
         let bounds=data.checked_upload(&l,true,packed_leaf,FACADE_STRIDE)?;
         loader::strict_spheres(&data.clusters)?;
         capacity::capacity(&data.clusters)?;
+        let bounds = super::c6::page(id, &mut data, remap.as_mut(), false, |c| -> Result<Bounds, String> { let b = c.checked_upload(&l, true, packed_leaf, FACADE_STRIDE)?; loader::strict_spheres(&c.clusters)?; capacity::capacity(&c.clusters)?; Ok(b) }).unwrap_or(bounds); // C6
         // Original indices are separate, still starting at zero for each
         // district. Only the vertex addresses become relative to the group.
         let b=self.batches.as_mut().unwrap();
@@ -219,11 +220,6 @@ impl Scene {
             }
         }
         let b=self.batches.as_mut().unwrap();
-        if self.a3t.is_some() {
-            super::super::a3t::Tracker::capture_dag(&mut self.a3t,id,id-b.originals.len(),
-                b.data.vertices.len()/FACADE_STRIDE as usize,mesh,&data.vertices,&data.indices,
-                remap.as_deref(),data.clusters.iter().map(|q|(q.first,q.count,q.own,q.error,q.parent,q.parent_error)));
-        }
         b.pending.push(bounds);
         let offset = append(&mut b.data, data)?;
         debug_assert!(offset.first < b.data.indices.len() as u32 / 3);
