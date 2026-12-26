@@ -211,6 +211,13 @@ impl Scene {
             super::key14::transform(mode, id, &mut data, remap.as_deref_mut(), k14_shared_rows)?;
             super::key14::verify_shared_indices(mesh, remap.as_deref(), &data.vertices, FACADE_STRIDE)?;
         }
+        #[cfg(all(test, target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
+        if matches!(id, 1 | 11) {
+            if !packed_leaf || self.k14.is_none() {
+                return Err("D2/r10 requires packed shared K17".into());
+            }
+            d2r10_split(id, &mut data, remap.as_deref().ok_or("D2/r10 missing original")?)?;
+        }
         let bounds=data.checked_upload(&l,true,packed_leaf,FACADE_STRIDE)?;
         loader::strict_spheres(&data.clusters)?;
         capacity::capacity(&data.clusters)?;
@@ -374,4 +381,121 @@ mod budget_tests {
         data.clusters[0].first = 1;
         assert!(pack::bytes(&data, 0).is_none());
     }
+}
+
+// D2/r10. Keep just the validated connected islands at their last sound
+// replacement. Reuse the existing unmodified K17 vertex and original streams.
+// This private, unpublished candidate is discarded in full on any failure.
+#[cfg(all(test, target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
+fn d2r10_split(id: usize, data: &mut Data, original: &[u32]) -> Result<(), String> {
+    const BANK: &[u8; 28858] = include_bytes!("d2r10.bin");
+    fn crc(bytes: &[u8]) -> u32 {
+        let mut c = flate2::Crc::new();
+        c.update(bytes);
+        c.sum()
+    }
+    static VALID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*VALID.get_or_init(|| &BANK[..8] == b"D2ARY010" && crc(BANK) == 0x10c8f2cd) {
+        return Err("D2/r10 unknown ownership table".into());
+    }
+    let word = |at: usize| u32::from_le_bytes(BANK[at..at + 4].try_into().unwrap()) as usize;
+    let mut start = 12usize;
+    let mut found = None;
+    for _ in 0..word(8) {
+        if start + 64 > BANK.len() {
+            return Err("D2/r10 truncated ownership header".into());
+        }
+        let row: [usize; 16] = std::array::from_fn(|i| word(start + 4 * i));
+        let next = start + 64 + row[15];
+        if next > BANK.len() || row[15] % 2 != 0 {
+            return Err("D2/r10 invalid ownership range".into());
+        }
+        if id == row[0] {
+            if found.is_some() {
+                return Err("D2/r10 duplicate ownership".into());
+            }
+            found = Some((row, &BANK[start + 64..next]));
+        }
+        start = next;
+    }
+    let (r, program) = found.ok_or("D2/r10 unbound page")?;
+    if start != BANK.len() || r[1] != data.clusters.len()
+        || 3 * r[2] != data.indices.len() || 24 * r[3] != data.vertices.len()
+        || 3 * r[4] != original.len() || !(1..=262140).contains(&r[5])
+        || r[6] > r[2] || r[6] < r[4] || r[7] == 0
+        || crc(bytemuck::cast_slice(&data.clusters)) as usize != r[8]
+        || crc(bytemuck::cast_slice(&data.indices)) as usize != r[10]
+        || crc(bytemuck::cast_slice(original)) as usize != r[12]
+    {
+        return Err(format!("D2/r10 stale K17 input page {id:02}"));
+    }
+    let mut runs = program.chunks_exact(2);
+    let mut result: Vec<super::Cluster> = Vec::new();
+    result.try_reserve_exact(r[5]).map_err(|_| "D2/r10 cluster allocation")?;
+    let (mut src, mut dst, mut pinned) = (0usize, 0usize, 0usize);
+    for &c in &data.clusters {
+        if c.first as usize != src || !(1..=128).contains(&c.count) {
+            return Err("D2/r10 untrusted source cluster".into());
+        }
+        let end = src + c.count as usize;
+        if end > r[2] {
+            return Err("D2/r10 source cluster overrun".into());
+        }
+        let mut previous = u8::MAX;
+        while src < end {
+            let run = runs.next().ok_or("D2/r10 missing run")?;
+            let (n, action) = (run[0] as usize, run[1]);
+            if n == 0 || src + n > end || action > 2
+                || (action == 2 && c.error == 0.0)
+                || (action == 1 && c.parent_error >= 1.0e29)
+            {
+                return Err("D2/r10 invalid run or leaf removal".into());
+            }
+            if action != 2 {
+                if src != dst {
+                    data.indices.copy_within(3 * src..3 * (src + n), 3 * dst);
+                }
+                if action != previous {
+                    if result.len() >= r[5] {
+                        return Err("D2/r10 unexpected cluster count".into());
+                    }
+                    let mut new = c;
+                    new.first = dst as u32;
+                    new.count = 0;
+                    if action == 1 {
+                        new.parent_error = 1.0e30;
+                    }
+                    result.push(new);
+                    previous = action;
+                }
+                result.last_mut().ok_or("D2/r10 missing cluster")?.count += n as u32;
+                if action == 1 {
+                    pinned += n;
+                }
+                dst += n;
+            }
+            src += n;
+        }
+    }
+    data.indices.truncate(3 * dst);
+    if runs.next().is_some() || src != r[2] || dst != r[6]
+        || pinned != r[7] || result.len() != r[5]
+        || crc(bytemuck::cast_slice(&result)) as usize != r[9]
+        || crc(bytemuck::cast_slice(&data.indices)) as usize != r[11]
+        || capacity::capacity(&result)? as usize != original.len()
+    {
+        return Err(format!("D2/r10 uncertified geometry page {id:02}"));
+    }
+    data.clusters = result;
+    loader::strict_spheres(&data.clusters)?;
+    // Separate one-time receipts. Publication and draw still require the
+    // host's complete batch, owner, scene and active-frame checks.
+    static PORT: std::sync::Once = std::sync::Once::new();
+    static PARK: std::sync::Once = std::sync::Once::new();
+    let once = if id == 1 { &PORT } else { &PARK };
+    once.call_once(|| eprintln!(
+        "[D2R10] mode=both page={id} src={src} kept={dst} roots={pinned} clusters={} leaves={} verified=true",
+        r[5], r[4]
+    ));
+    Ok(())
 }
