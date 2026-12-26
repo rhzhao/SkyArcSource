@@ -51,7 +51,7 @@ struct Eddy {
           let mean=mix(sine,length(cross(g.direction.xyz,ray)),.55);
           let facing=(1.-smoothstep(.23,.75,mean))*(1.-smoothstep(.62,.92,sine));
           let aspect=span*sine/(2.*radius);
-          let weight=local*thin*clear*fade*attach*facing*(1.-smoothstep(.10,1.,aspect));
+          let weight=local*thin*clear*fade*attach*facing*(1.-smoothstep(.10,1.06,aspect));
           if weight>0. {
              let ref_axis=select(vec3f(0.,1.,0.),vec3f(1.,0.,0.),abs(ray.y)>.9);
              let normal=normalize(select(cross(ref_axis,ray),raw,dot(raw,raw)>1e-10));
@@ -63,8 +63,7 @@ struct Eddy {
        }
     }
  }
- let gain=mix(t.flow.x,t.flow.y,mix(u,.5,support.z));
- return Eddy(g.vp*vec4f(p,1.),uv,vec2f(gain,mix(t.flow.z,t.flow.w,u)),support);
+ return Eddy(g.vp*vec4f(p,1.),uv,vec2f(mix(t.flow.x,t.flow.y,u),mix(t.flow.z,t.flow.w,u)),support);
 }
 @fragment fn eddy_fs(s:Eddy)->@location(0) vec4f{
  // The strip keeps its original noise and roll coordinates at every weight.
