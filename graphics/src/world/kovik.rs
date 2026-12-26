@@ -106,7 +106,38 @@ fn flush(batch: &mut Mesh, emit: &mut dyn FnMut(Mesh)) {
     emit(page);
 }
 
+#[cfg(all(target_os = "macos", feature = "dev", not(feature = "apple-native")))]
+#[path = "c4options.rs"]
+pub(crate) mod c4options;
+#[cfg(all(target_os = "macos", feature = "dev", not(feature = "apple-native")))]
+#[path = "c4window.rs"]
+pub(crate) mod c4window;
+#[cfg(all(target_os = "macos", feature = "dev", not(feature = "apple-native")))]
+pub(crate) fn c4_late() -> bool { true && c4options::base_only() }
+
 fn append_city(
+    scene: &mut Mesh,
+    instance: bool,
+    bytes: &[u8],
+    emit: Option<&mut dyn FnMut(Mesh)>,
+) {
+    #[cfg(all(target_os = "macos", feature = "dev", not(feature = "apple-native")))]
+    if emit.is_some() {
+        let mode = c4window::mode();
+        let mode = if mode != 0 && c4_late() { 0 } else { mode };
+        match mode {
+            1 => return decode_city_c4::<1>(scene, instance, bytes, emit),
+            2 => return decode_city_c4::<2>(scene, instance, bytes, emit),
+            3 => return decode_city_c4::<3>(scene, instance, bytes, emit),
+            4 => return decode_city_c4::<4>(scene, instance, bytes, emit),
+            5 => return decode_city_c4::<5>(scene, instance, bytes, emit),
+            _ => (),
+        }
+    }
+    decode_city_c4::<0>(scene, instance, bytes, emit)
+}
+
+fn decode_city_c4<const LEVEL: u8>(
     scene: &mut Mesh,
     instance: bool,
     bytes: &[u8],
@@ -116,12 +147,19 @@ fn append_city(
     assert_eq!(&city.next::<[u8; 8]>(), b"KOVIK005");
     let [faces, nv, ni] = city.next::<[u32; 3]>();
     let mut batch = Mesh::default();
+    #[cfg(all(target_os = "macos", feature = "dev", not(feature = "apple-native")))]
+    let mut c4 = c4window::Window::new();
     let mut counts = (0, 0);
     #[cfg(test)]
     let clay = std::env::var_os("ATLAS_CLAY").is_some();
     for _ in 0..faces {
         let m = if let Some(push) = emit.as_deref_mut() {
-            if batch.vertices.len() >= 1_000_000 {
+            let count = batch.vertices.len();
+            #[cfg(all(target_os = "macos", feature = "dev", not(feature = "apple-native")))]
+            let count = if LEVEL != 0 { c4.source() } else { count };
+            if count >= 1_000_000 {
+                #[cfg(all(target_os = "macos", feature = "dev", not(feature = "apple-native")))]
+                if LEVEL != 0 { c4.finish(&mut batch); }
                 flush(&mut batch, push);
             }
             &mut batch
@@ -174,6 +212,11 @@ fn append_city(
                 part,
             });
         }
+        #[cfg(all(target_os = "macos", feature = "dev", not(feature = "apple-native")))]
+        if LEVEL != 0 {
+            c4.commit::<LEVEL>(m, n as usize, k);
+            continue;
+        }
         m.indices.extend([i, i + 1, i + 2]);
         if n == 4 {
             m.indices.extend([i, i + 2, i + 3]);
@@ -181,6 +224,8 @@ fn append_city(
     }
     assert_eq!(counts, (nv, ni));
     if let Some(push) = emit {
+        #[cfg(all(target_os = "macos", feature = "dev", not(feature = "apple-native")))]
+        if LEVEL != 0 { c4.finish(&mut batch); }
         flush(&mut batch, push);
     }
     let m = scene;

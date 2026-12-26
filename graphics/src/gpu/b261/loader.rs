@@ -129,14 +129,9 @@ fn read(file:&Path,bytes:usize,expected:&Digest)->Checked<Vec<u8>>{
     Ok(data)
 }
 pub(super) struct Archive{
-    facade:Option<super::facade_guard::Profile>,
     dir:PathBuf, rows:[Row;24],mend:Option<bool>,
 }
 impl Archive{
- pub(super) fn with_facade(mut self,tau:f32)->Checked<Self>{
-    self.facade=super::facade_guard::Profile::read(tau,self.mend)?;
-    Ok(self)
- }
  pub(super) fn open()->Checked<Self>{
     let mend=match env::var("SKY261_B_MEND").as_deref(){
         Ok("1")=>Some(false), Ok("light")=>Some(true),
@@ -175,7 +170,7 @@ impl Archive{
         let m=f.metadata().map_err(|e|format!("{} {e}",f.display()))?;
         if !m.is_file() || m.len()!=r.bytes as u64{return Err(format!("incomplete cluster page {i}"))}
     }
-    Ok(Self{dir,rows,mend,facade:None})
+    Ok(Self{dir,rows,mend})
  }
  pub(super) fn verify(&self,id:usize,m:&Mesh)->Checked<()>{
     let r=self.rows.get(if id==99{NPAGES}else{id}).filter(|v|v.id as usize==id).ok_or("invalid page")?;
@@ -204,10 +199,6 @@ impl Archive{
             amend(id,&mut d.clusters,light)?;
             strict_spheres(&d.clusters)?;
         }
-    }
-    if let Some(profile)=&self.facade{
-        profile.adjust(id,&mut d.clusters)?;
-        strict_spheres(&d.clusters)?;
     }
     Ok((d,original))
  }

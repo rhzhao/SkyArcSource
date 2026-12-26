@@ -8,14 +8,12 @@ use std::cell::RefCell;
 use wgpu::{self as w, BufferUsages as U};
 
 mod base;
-mod window_guard;
 mod base_loader;
 mod cpu;
 mod lens;
 mod lifecycle;
 mod gate;
 pub(super) mod startup;
-pub(super) mod staged;
 use startup::{timed,Phase};
 mod pack;
 const PACKED:&str=include_str!("b261/packed.wgsl");
@@ -26,7 +24,6 @@ mod rescue;
 #[cfg(all(test, target_os="macos"))]
 mod rescue_tests;
 mod loader;
-mod facade_guard;
 
 const COMPUTE: &str = include_str!("b261/compute.wgsl");
 const CLASSIC: &str = include_str!("b261/classic.wgsl");
@@ -222,8 +219,6 @@ fn buffer(d: &w::Device, label: &str, size: u64, usage: U) -> w::Buffer {
 }
 
 struct Compute {
-    window: Option<window_guard::Source>,
-    slim:bool,
     packed:bool,
     copy_width:u32,
     layout: w::BindGroupLayout,
@@ -301,13 +296,11 @@ impl Compute {
             U::UNIFORM | U::COPY_DST,
         );
         Some(Self {
-            window: None,
             layout,
             params,
             steps,
             copy_width,
             packed,
-            slim:packed && std::env::var("SKY261_B_SLIM").as_deref() == Ok("1"),
         })
     }
 
@@ -339,17 +332,7 @@ impl Compute {
         let receipts = array(d, "B261 leaf recovery", &plan.receipts, U::STORAGE);
         let groups = array(d, "B261 cut groups", &plan.rules, U::STORAGE);
         let source = array(d, "B261 cluster indices", indices, U::STORAGE);
-        let offsets = if let Some(window)=&self.window {
-            // The tail is read-only during GPU work. Only the last upload
-            // (the mixed base page) owns a nonempty tail.
-            let start=4*u64::from(n+1+rules);
-            let bytes=start+4*u64::from(rules.div_ceil(32));
-            let buffer=buffer(d,"B261 offsets, cut and protected groups",bytes,U::STORAGE | U::COPY_DST);
-            if let Err(why)=window.publish(plan,&buffer,start){
-                eprintln!("[B windows] rejecting mixed page: {why}");
-            }
-            buffer
-        } else {buffer(d, "B261 offsets and cut",4*u64::from(n+1+rules),U::STORAGE)};
+        let offsets = buffer(d, "B261 offsets and cut", 4 * u64::from(n + 1 + rules), U::STORAGE);
         let totals = buffer(
             d,
             "B261 block offsets",
@@ -494,19 +477,7 @@ impl Page {
         let batch = if let Some(compute) = compute {
             let vertex_limit=u32::try_from(data.vertices.len() as u64 / stride)
                 .map_err(|_|"B261 vertex bound overflow")?;
-            let (batch,actual,other) = if compute.slim {
-                // create_buffer_init has finished synchronously copying the
-                // packed vertices. The immutable index ordering is already
-                // bound above. Only the compute source remains on the CPU.
-                data.vertices = Vec::new();
-                pack::repack(&mut data)?;
-                let plan=rescue::Plan::build(&data.clusters,data.indices.len(),true,vertex_limit);
-                if !plan.certified { return Err("uncertified compact source".into()) }
-                let (batch,other)=compute.upload_plan(d,&plan,&data.indices,&output);
-                (batch,data.indices.len() as u64 * 4,other)
-            } else {
-                compute.upload_inner(d,&data,&output,vertex_limit)
-            };
+            let (batch,actual,other)=compute.upload_inner(d,&data,&output,vertex_limit);
             if actual==0 || actual>source_bytes {return Err("invalid packed stream".into())}
             auxiliary=actual+other;
             source_bytes=actual;
@@ -532,7 +503,6 @@ impl Page {
 }
 
 pub(super) struct Scene {
-    window_choice: Option<window_guard::Choice>,
     archive: loader::Archive,
     direct: bool,
     batches:Option<batches::Builder>,
@@ -552,16 +522,14 @@ impl Scene {
         if !cfg!(all(target_os = "macos", not(feature = "survey143"))) || !flight {
             return None;
         }
-        let window_choice=window_guard::choice().map_err(|e|eprintln!("[B windows] {e}")).ok()?;
         let gate::Request{config,memory,batch,direct}=gate::read(|v|matches!(v.trim(),""|"0"|"off"|"OFF").then_some(false))?;
-        let archive=loader::Archive::open().and_then(|a|a.with_facade(config.tau)).map_err(|e|eprintln!("[B261] original city, {e}")).ok()?;
+        let archive=loader::Archive::open().map_err(|e|eprintln!("[B261] original city, {e}")).ok()?;
         let compute = if config.gpu {
             Some(timed(Phase::Compute,||Compute::new(d))?)
         } else {
             None
         };
         Some(Self {
-            window_choice,
             archive,
             config,
             direct,
@@ -594,7 +562,6 @@ impl Scene {
         origin: Vec3,
         eye: Vec3,
         cutoff: f32,
-        raw_eye: Vec3,
     ) -> Option<Frame<'_>> {
         let vp=lens::normalize(vp,Some([width,height]))?;
         let cut = self.config.cut(vp, height, planes, origin, eye, cutoff)?;
@@ -654,11 +621,6 @@ impl Scene {
         let tracing = self.traces.get() > 0;
         #[cfg(not(all(test, target_os = "macos")))]
         let tracing = false;
-        if matches!(draws.first(),Some(Draw::Page(..))) {
-            if let Some(window)=self.compute.as_ref().and_then(|v|v.window.as_ref()) {
-                window.update(&gpu.queue,planes,origin,raw_eye,cutoff);
-            }
-        }
         if tracing {
             #[cfg(all(test, target_os = "macos"))]
             {

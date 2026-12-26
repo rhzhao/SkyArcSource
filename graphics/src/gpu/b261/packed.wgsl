@@ -78,19 +78,6 @@ fn lod_groups(@builtin(global_invocation_id) gid: vec3<u32>) {
         offsets[dst_id] = 2u;
         return;
     }
-    // Packed mixed-page guard. Tail bits are never part of the scan region.
-    let count = arrayLength(&rules);
-    let tail = arrayLength(&clusters) + 1u + count;
-    if (arrayLength(&offsets) > tail) {
-        if (arrayLength(&offsets) != tail + (count + 31u) / 32u) {
-            offsets[dst_id] = 2u;
-            return;
-        }
-        if ((offsets[tail + id / 32u] & (1u << (id % 32u))) != 0u) {
-            offsets[dst_id] = 0u;
-            return;
-        }
-    }
     if (cut.eye.w > 1e29) {
         offsets[dst_id] = 0u;
         return;

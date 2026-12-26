@@ -8,6 +8,8 @@ mod b261;
 mod city_bounds;
 mod crowns;
 mod flight_rays;
+#[cfg(all(target_os = "macos", feature = "dev", not(any(feature = "apple-native", feature = "survey143"))))]
+mod c4261;
 mod mixsets;
 mod pages;
 mod stream;
@@ -474,6 +476,8 @@ impl Geometry {
         } else {
             Box::new([])
         };
+        #[cfg(all(target_os = "macos", feature = "dev", not(any(feature = "apple-native", feature = "survey143"))))]
+        let m = if facade && stream.is_none() { c4261::page(m) } else { m };
         let v = if let Some((v,_))=&stream {v.clone()} else if facade {
             packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode)
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
@@ -1003,40 +1007,26 @@ impl Renderer {
         #[cfg(not(feature = "survey143"))]
         let mut district_direct=false;
         #[cfg(not(feature = "survey143"))]
-        let delayed=b261.as_ref().is_some_and(b261::staged::requested);
-        #[cfg(not(feature = "survey143"))]
         if districts.is_some() {
             timed(Phase::Districts,||world::kovik::districts(&mut city, |page| {
                 if b261.as_mut().is_some_and(|scene| !scene.add(d, places.len() + 1, &page)) {
                     b261=None;
-                }
-                if delayed && (b261.is_some() || district_direct) {
-                    district_direct=true;
-                    places.push(b261::staged::District::hold(page,b261.is_some()));
-                    return;
                 }
                 let stream=b261.as_ref().and_then(|s|s.stream(places.len()+1,&page));
                 district_direct|=stream.is_some();
                 let geometry=timed(Phase::Original,||if stream.is_some() {
                     Geometry::prepared(d,page,true,stream)
                 }else{Geometry::district(d,page)});
-                places.push(b261::staged::District::Ready(geometry));
+                places.push(geometry);
             }));
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
         let (land,ridge_mask,_,heights)=prepared_ground.unwrap_or_else(||prepare_ground(None));
         let b261 = b261.and_then(|scene| scene.finish(d, &city));
-        #[cfg(not(feature = "survey143"))]
-        let (b261,mut places)=b261::staged::resolve(b261,places);
         let vessels = city.vessels.clone();
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
         let stream=b261.as_ref().and_then(|s|s.stream(0,&city));
-        #[cfg(not(feature = "survey143"))]
-        let stream=stream.or_else(|| {
-            if !delayed {return None}
-            b261::staged::base(b261.as_ref()?,&city)
-        });
         #[cfg(not(feature = "survey143"))]
         let base_direct=stream.is_some();
         let (blocks,street,avenues,base)=timed(Phase::Original,||if stream.is_some(){
@@ -1774,7 +1764,7 @@ impl Renderer {
         let main_planes = planes(vp);
         let b261_frame = self.b261.as_ref()
             .filter(|_| !map && matches!(model, Model::Jet { arc49: false }) && quality != SceneQuality::Economy && settings.tracked.is_none())
-            .and_then(|scene| scene.prepare(gpu, encoder, vp, self.dim[0], self.dim[1], main_planes, s.p, s.p + eye, cutoff, eye));
+            .and_then(|scene| scene.prepare(gpu, encoder, vp, self.dim[0], self.dim[1], main_planes, s.p, s.p + eye, cutoff));
         // The normal non-RT fallback draws a second scene out to 1.9 km.
         // Economy uses the analytic water shading without a mirror pass.
         let mirror_mix = quality.mirror(settings.time_of_day, s.p.y + eye.y);
