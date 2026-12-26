@@ -111,9 +111,7 @@ pub(super) fn local_indices(packed: &[[u32; 6]], ix: &[u32], mode: &str) -> Opti
 }
 
 fn indices(m: &Mesh, packed: &[[u32; 6]], mode: &str) -> Option<Vec<u32>> {
-    super::cache261::get(m, packed, mode,
-        || local_indices(packed, &m.indices, mode),
-        |ix| validate(packed, &m.indices, ix))
+    local_indices(packed, &m.indices, mode)
 }
 
 fn validate<const N: usize>(v: &[[u32; N]], old: &[u32], new: &[u32]) -> bool {
@@ -193,7 +191,7 @@ pub(super) fn facade(d: &w::Device, m: &Mesh, out: &mut Option<Draw>) -> Option<
             .iter()
             .map(|v| bytemuck::cast::<FacadeVertex, [u32; 6]>(FacadeVertex::encode(v))),
     );
-    let result = indices(m, &packed, &mode);
+    let result = indices(m, &packed, &mode).filter(|ix| validate(&packed, &m.indices, ix));
     #[cfg(all(test, target_os = "macos"))]
     trace(&mode, "facade", m, result.as_deref(), start);
     *out = Some(Draw::Source(result?));

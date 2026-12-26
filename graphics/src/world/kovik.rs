@@ -116,7 +116,7 @@ pub(crate) mod c4window;
 #[path = "c1full.rs"]
 mod c1full;
 #[cfg(all(target_os = "macos", feature = "dev", not(feature = "apple-native")))]
-pub(crate) fn c4_late() -> bool { false && c4options::base_only() }
+pub(crate) fn c4_late() -> bool { true && c4options::base_only() }
 
 fn append_city(
     scene: &mut Mesh,
@@ -143,11 +143,12 @@ fn append_city(
     decode_city_c4::<0>(scene, instance, bytes, emit)
 }
 
-fn c2_faces<'a, const LEVEL: u8>(
+fn decode_city_c4<const LEVEL: u8>(
     scene: &mut Mesh,
-    bytes: &'a [u8],
+    instance: bool,
+    bytes: &[u8],
     mut emit: Option<&mut dyn FnMut(Mesh)>,
-) -> Pack<'a> {
+) {
     let mut city = Pack::open(bytes);
     assert_eq!(&city.next::<[u8; 8]>(), b"KOVIK005");
     let [faces, nv, ni] = city.next::<[u32; 3]>();
@@ -239,21 +240,12 @@ fn c2_faces<'a, const LEVEL: u8>(
         if LEVEL == 8 { c1.finish(&mut batch); } else if LEVEL != 0 { c4.finish(&mut batch); }
         flush(&mut batch, push);
     }
-    city
-}
-
-fn c2_shells(m: &mut Mesh, rows: Vec<[f32; 12]>) {
+    let m = scene;
     m.shells
-        .extend(rows.into_iter().map(reflection::import));
-}
-
-fn c2_lamps(m: &mut Mesh, rows: Vec<[f32; 4]>) {
+        .extend(city.slab().into_iter().map(reflection::import));
     m.lamps
-        .extend(rows.into_iter().map(glam::Vec4::from_array));
-}
-
-fn c2_trees(m: &mut Mesh, rows: Vec<[f32; 9]>, instance: bool) {
-    for [x, y, z, h, r, tone, kind, angle, variant] in rows {
+        .extend(city.slab().into_iter().map(glam::Vec4::from_array));
+    for [x, y, z, h, r, tone, kind, angle, variant] in city.slab::<[f32; 9]>() {
         tree(
             m,
             Vertex {
@@ -265,18 +257,6 @@ fn c2_trees(m: &mut Mesh, rows: Vec<[f32; 9]>, instance: bool) {
             instance,
         )
     }
-}
-
-fn decode_city_c4<const LEVEL: u8>(
-    scene: &mut Mesh,
-    instance: bool,
-    bytes: &[u8],
-    emit: Option<&mut dyn FnMut(Mesh)>,
-) {
-    let mut city = c2_faces::<LEVEL>(scene, bytes, emit);
-    c2_shells(scene, city.slab());
-    c2_lamps(scene, city.slab());
-    c2_trees(scene, city.slab(), instance);
     assert!(city.done());
 }
 
@@ -584,7 +564,24 @@ pub(crate) fn districts(m: &mut Mesh, mut emit: impl FnMut(Mesh)) {
         }
         return;
     }
-    let layers = c2_layers();
+    macro_rules! district {
+        ($dir:literal, $n:literal) => {
+            (
+                include_bytes!(concat!("../../assets/", $dir, "/", $n, ".z")),
+                include_bytes!(concat!("../../assets/", $dir, "/", $n, ".lights")),
+            )
+        };
+    }
+    let layers: [(&[u8], &[u8]); 8] = [
+        district!("atlas150", "01"),
+        district!("atlas150", "02"),
+        district!("atlas152", "03"),
+        district!("atlas152", "04"),
+        district!("atlas150", "05"),
+        district!("atlas152", "06"),
+        district!("atlas150", "07"),
+        district!("atlas154", "08"),
+    ];
     for (bytes, lights) in layers {
         append_city(m, true, bytes, Some(&mut emit));
         for light in lights.chunks_exact(16) {
@@ -640,53 +637,4 @@ fn atlas_zones_and_lake_are_independent() {
     replace_paving(&mut grid, 8);
     assert!(grid.iter().zip(base).any(|(a, b)| *a != b));
     assert!(grid.iter().all(|a| a[..2] == [2., 3.]));
-}
-
-pub(crate) fn c2_layers() -> [(&'static [u8], &'static [u8]); 8] {
-    macro_rules! district {
-        ($dir:literal, $n:literal) => {
-            (
-                include_bytes!(concat!("../../assets/", $dir, "/", $n, ".z")),
-                include_bytes!(concat!("../../assets/", $dir, "/", $n, ".lights")),
-            )
-        };
-    }
-    let layers: [(&[u8], &[u8]); 8] = [
-        district!("atlas150", "01"),
-        district!("atlas150", "02"),
-        district!("atlas152", "03"),
-        district!("atlas152", "04"),
-        district!("atlas150", "05"),
-        district!("atlas152", "06"),
-        district!("atlas150", "07"),
-        district!("atlas154", "08"),
-    ];
-    layers
-}
-
-#[cfg(all(target_os="macos",feature="dev"))]
-pub(crate) struct C2Tail {
-    pub(crate) shells: Vec<[f32; 12]>,
-    pub(crate) lamps: Vec<[f32; 4]>,
-    pub(crate) trees: Vec<[f32; 9]>,
-}
-
-#[cfg(all(target_os="macos",feature="dev"))]
-pub(crate) fn c2_unpack(bytes: &[u8], emit: &mut dyn FnMut(Mesh)) -> C2Tail {
-    let mut city = c2_faces::<0>(&mut Mesh::default(), bytes, Some(emit));
-    let raw = C2Tail { shells: city.slab(), lamps: city.slab(), trees: city.slab() };
-    assert!(city.done());
-    raw
-}
-
-#[cfg(all(target_os="macos",feature="dev"))]
-pub(crate) fn c2_restore(scene: &mut Mesh, tail: C2Tail) {
-    c2_shells(scene, tail.shells);
-    c2_lamps(scene, tail.lamps);
-    c2_trees(scene, tail.trees, true);
-}
-
-#[cfg(all(target_os="macos",feature="dev"))]
-pub(crate) fn c2_original(scene: &mut Mesh, bytes: &[u8], emit: &mut dyn FnMut(Mesh)) {
-    append_city(scene, true, bytes, Some(emit));
 }
