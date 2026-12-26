@@ -4,31 +4,11 @@ mod benchmark;
 mod duo259;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
+mod b261;
 mod city_bounds;
-mod cache261;
-mod city261;
-// C1 checks the installed C5 version even when C5 is applied later.
-#[allow(dead_code)]
-mod c1_optional {
-    pub mod c5_local_index { pub const FORMAT_VERSION: u32 = 0; }
-}
-#[allow(unused_imports)]
-use c1_optional::*;
-const _: () = assert!(
-    matches!(c5_local_index::FORMAT_VERSION, 0 | 4 | 5 | 6),
-    "C1 needs C5/r4 or C5/r5 or C5/r6 with DrawDomain"
-);
 mod crowns;
-mod c6_page;
 mod flight_rays;
-#[cfg(all(target_os = "macos", feature = "dev", not(any(feature = "apple-native", feature = "survey143"))))]
-mod c4261;
 mod mixsets;
-mod c6_key;
-mod c5_local_index;
-mod c4span;
-mod c4io;
-mod c1pack;
 mod pages;
 mod stream;
 mod surf;
@@ -380,18 +360,16 @@ impl MirrorPipelines {
     fn draw(
         &self,
         pass: &mut w::RenderPass,
-        partitions: &[c5_local_index::IndexPartition],
         tiles: &[Tile],
         flags: &[bool],
         visible: impl FnMut(&Tile) -> bool,
     ) {
-        self.draw_with(None, pass, partitions, tiles, flags, &[], visible);
+        self.draw_with(None, pass, tiles, flags, &[], visible);
     }
     fn draw_with(
         &self,
         pure35_pipe: Option<&Self>,
         pass: &mut w::RenderPass,
-        partitions: &[c5_local_index::IndexPartition],
         tiles: &[Tile],
         flags: &[bool],
         pure35: &[bool],
@@ -405,9 +383,7 @@ impl MirrorPipelines {
                 pass.set_pipeline(if dry { &pipes.opaque } else { &pipes.clipped });
                 mode = Some(key);
             }
-            c5_local_index::emit_draws(partitions, ix, |sub, base_vertex| {
-                pass.draw_indexed(sub, base_vertex, 0..1);
-            });
+            pass.draw_indexed(ix, 0, 0..1);
         });
     }
 }
@@ -463,19 +439,14 @@ fn mist_crop(clip: Mat4, dim: [u32; 2], wing_only: bool) -> Option<[u32; 4]> {
     Some([start.x, start.y, end.x - start.x, end.y - start.y])
 }
 
-include!("gpu/cache261_geometry.rs");
-c2_geometry! {
 struct Geometry {
     facade: bool,
-    /// Drawn with c6_key::VS, else with facade_vs.
-    c6_key: bool,
     pure35: Box<[bool]>,
     above_water: MirrorFlags,
     stems: crowns::Stems,
     v: w::Buffer,
     i: w::Buffer,
     index_format: w::IndexFormat,
-    partitions: Box<[c5_local_index::IndexPartition]>,
     len: u32,
     cut: u32,
     glass_start: u32,
@@ -483,7 +454,6 @@ struct Geometry {
 
     tiles: Vec<Tile>,
     scenery: Vec<Tile>,
-}
 }
 impl Geometry {
     fn upload(d: &w::Device, m: Mesh) -> Self {
@@ -501,97 +471,53 @@ impl Geometry {
         } else {
             Box::new([])
         };
-        use city261::DrawDomain as _;
-        let mut c1_draw = None;
-        #[cfg(all(target_os = "macos", feature = "dev", not(any(feature = "apple-native", feature = "survey143"))))]
-        let m = if facade { c4261::page(m) } else { m };
-        let m = if facade { c6_page::page(m) } else { m };
-        let (m, c6_key) = if facade { c6_key::page(m) } else { (m, false) };
-        let c4_io = c4io::prepare(&m, facade);
-        let c4_io = c4_io.or_else(|| c1pack::prepare(&m, facade));
         let v = if facade {
-            if let Some(source) = c4_io.as_ref().and_then(c4io::Plan::source) {
-                packed_buffer(d, "Facade (C4)", w::BufferUsages::VERTEX, source, |&id|
-                    FacadeVertex::encode(&m.vertices[id as usize]))
-            } else {
-            city261::facade(d, &m, &mut c1_draw).unwrap_or_else(||
-                packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode))
-            }
+            packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode)
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
-            city261::survey(d, &m, &mut c1_draw).unwrap_or_else(||
-                packed_buffer(d, "World survey", w::BufferUsages::VERTEX, &m.vertices, SurveyVertex::quantize))
+            packed_buffer(d, "World survey", w::BufferUsages::VERTEX, &m.vertices, SurveyVertex::quantize)
         } else {
             array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
         };
         let stems = crowns::stems(&m);
-        let c5_upload = if c4_io.is_some() {
-            None
-        } else {
-        let c5_upload = c5_local_index::try_upload(d, &m, facade, c1_draw.as_deref(), c5_local_index::WiringFlags { c1_wired: true, c1_dense: c1_draw.is_dense(), c4_gpu_wired: true, c4_lean_wired: true, c4_r2_wired: true, c4_r3_wired: true, d2_wired: false, d2_r2_wired: false, a6_wired: false, a5_wired: false });
-            c5_upload
-        };
         let small = world::stream::small_indices(&m);
-        let small = small || c1_draw.is_dense() && city261::narrow(facade, c1_draw.as_deref());
-        let c1_draw = c1_draw.map(city261::Draw::into_indices);
-        let c1_draw = if facade { c6_page::after(&m, c1_draw.as_deref()).or(c1_draw) } else { c1_draw };
         drop(m.vertices);
-        let c1_ix = c1_draw.as_deref().unwrap_or(&m.indices);
-        let (i, index_format) = if let Some(plan) = c4_io.as_ref() {
-            (plan.indices(d, &m.indices), w::IndexFormat::Uint16)
-        } else {
         let (i, index_format) = if small {
             (
-                packed_buffer(d, "local indices", w::BufferUsages::INDEX, c1_ix, |&i| i as u16),
+                packed_buffer(d, "local indices", w::BufferUsages::INDEX, &m.indices, |&i| i as u16),
                 w::IndexFormat::Uint16,
             )
         } else {
             (
-                array(d, "indices", c1_ix, w::BufferUsages::INDEX),
+                array(d, "indices", &m.indices, w::BufferUsages::INDEX),
                 w::IndexFormat::Uint32,
             )
         };
-            (i, index_format)
-        };
-        let (v, i, index_format, partitions, glass_start) = c5_local_index::select(c5_upload, v, i, index_format, m.glass_start);
-        let partitions = c4_io.map_or(partitions, c4io::Plan::into_parts);
         Self {
             v,
             i,
             index_format,
-            partitions,
             above_water,
             facade,
-            c6_key,
             pure35,
             stems,
             len: m.indices.len() as u32,
             cut: m.cut,
-            glass_start,
+            glass_start: m.glass_start,
             casters: m.casters,
 
             tiles: m.tiles,
             scenery: m.scenery,
         }
     }
-    /// Entry of Renderer::city.
-    fn pipes(&self) -> usize {
-        self.facade as usize + self.c6_key as usize
-    }
     fn bind(&self, p: &mut w::RenderPass) {
         p.set_vertex_buffer(0, self.v.slice(..));
         p.set_index_buffer(self.i.slice(..), self.index_format);
     }
-    fn draw_indexed(&self, p: &mut w::RenderPass, ix: Range<u32>, instances: Range<u32>) {
-        if ix.is_empty() || instances.is_empty() {
-            return;
-        }
-        c5_local_index::emit_draws(&self.partitions, ix, |sub, base_vertex| {
-            p.draw_indexed(sub, base_vertex, instances.clone());
-        });
-    }
     fn draw(&self, p: &mut w::RenderPass, ix: Range<u32>) {
         self.bind(p);
-        self.draw_indexed(p, ix, 0..1);
+        if !ix.is_empty() {
+            p.draw_indexed(ix, 0, 0..1);
+        }
     }
 }
 // A world build publishes every supported vehicle together. A switch only
@@ -731,6 +657,7 @@ pub struct Renderer {
     mist_pipe: w::RenderPipeline,
     land: Geometry,
     places: Vec<Geometry>,
+    b261: Option<b261::Scene>,
     terrain: std::cell::RefCell<stream::Stream>,
     vehicles: Vec<Vehicle>,
     canopy: w::RenderPipeline,
@@ -750,7 +677,7 @@ pub struct Renderer {
     sky_pipe: w::RenderPipeline,
     air_pipe: w::RenderPipeline,
     land_pipe: w::RenderPipeline,
-    city: Vec<CityPipelines>,
+    city: [CityPipelines; 2],
     city_pure35: Option<MixedPure35Pipelines>,
     ridge_pipe: w::RenderPipeline,
     mirror_ridge: MirrorPipelines,
@@ -1053,15 +980,24 @@ impl Renderer {
         let districts = Some(127);
         let mut city = world::map_settlements(true,bake,districts);
         let mut places = Vec::new();
+        let mut b261 = b261::Scene::new(d, atlas.is_none() && !_drone);
+        let b261_terrain=b261.as_ref().map(|_|world::terrain_for(bake));
+        if let (Some(scene),Some((terrain,_)))=(&b261,&b261_terrain) {
+            if !scene.preflight(terrain) {b261=None}
+        }
         #[cfg(not(feature = "survey143"))]
-        if districts.is_some() && !cache261::load(d, &mut city, &mut places) {
+        if districts.is_some() {
             world::kovik::districts(&mut city, |page| {
+                if b261.as_mut().is_some_and(|scene| !scene.add(d, places.len() + 1, &page)) {
+                    b261=None;
+                }
                 places.push(Geometry::district(d, page));
             });
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
-        let (terrain, heights) = world::terrain_for(bake);
+        let (terrain, heights) = b261_terrain.unwrap_or_else(||world::terrain_for(bake));
+        let b261 = b261.and_then(|scene| scene.finish(d, &city));
         // Freeze both visibility data and height texture from these same posts.
         let ridge_mask = {
             let data = world::lighting::horizon::build(heights, bake);
@@ -1071,20 +1007,17 @@ impl Renderer {
         let land = Geometry::upload(d, terrain);
         let vessels = city.vessels.clone();
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
+        let fades = b261.as_ref().is_some_and(b261::Scene::fades);
+        let scene = if fades { std::borrow::Cow::Owned(scene.into_owned() + b261::fade::SHADER) } else { scene };
         let (blocks,street,avenues,base)=Self::upload_city(d,city,grid);
         places.insert(0, base);
+        let b261=b261.and_then(|scene|scene.publish(&mut places));
         // Both variants use the same scene text and validated grid. Night
         // shares twilight's renderer and needs no page variant.
         let city_pages = (!night_only).then(|| {
             d.create_shader_module(w::ShaderModuleDescriptor {
                 label: Some("City pages"),
                 source: w::ShaderSource::Wgsl(pages::source(&scene).into()),
-            })
-        });
-        let key_pages = places.iter().any(|p| p.c6_key).then(|| {
-            d.create_shader_module(w::ShaderModuleDescriptor {
-                label: Some("City pages, first corner"),
-                source: w::ShaderSource::Wgsl(c6_key::source(&scene, night_only).into()),
             })
         });
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
@@ -1274,6 +1207,13 @@ impl Renderer {
             bind_group_layouts: &[base, &sh, &mirror_layout],
             push_constant_ranges: &[],
         });
+        // One layout for the pipelines and for every page.
+        let fade_group = fades.then(|| b261::fade::layout(d));
+        let fade_layout = fade_group.as_ref().map(|group| d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+            label: Some("B6 city pages"),
+            bind_group_layouts: &[base, &sh, group],
+            push_constant_ranges: &[],
+        }));
         let packed = [w::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: w::VertexStepMode::Vertex,
@@ -1338,20 +1278,21 @@ impl Renderer {
                     label: Some(vs),
                     layout: Some(if shade || sky_volume {
                         &light
+                    } else if vs.ends_with("_morph_vs") {
+                        fade_layout.as_ref().unwrap()
                     } else if vs == "sea_vs" {
                         &water
                     } else {
                         &general
                     }),
                     vertex: w::VertexState {
-                        module: key_pages.as_ref().filter(|_| vs == c6_key::VS).unwrap_or(&shader),
+                        module: &shader,
                         entry_point: Some(vs),
                         buffers,
                         compilation_options: Default::default(),
                     },
                     fragment: (!fs.is_empty()).then_some(w::FragmentState {
                         module: match &city_pages {
-                            _ if c6_key::ENTRIES.contains(&fs) => key_pages.as_ref().unwrap(),
                             Some(module) if pages::ENTRIES.contains(&fs) => module,
                             _ => &shader,
                         },
@@ -1398,9 +1339,7 @@ impl Renderer {
             }
         };
         let city_pipes = |vs: &str, depth_vs: &str, layout: &[w::VertexBufferLayout]| {
-            let [plain, clipped] = if vs == c6_key::VS {
-                c6_key::ENTRIES
-            } else if vs == "facade_vs" && !night_only {
+            let [plain, clipped] = if vs == "facade_vs" && !night_only {
                 pages::ENTRIES
             } else {
                 ["land_fs", "mirror_land_fs"]
@@ -1423,7 +1362,6 @@ impl Renderer {
                 let land = scope.spawn(|| pipe("land_vs", "land_fs", &packed, false));
                 let town = scope.spawn(|| city_pipes("settlement_vs", "district_vs", &survey));
                 let facades = scope.spawn(|| city_pipes("facade_vs", "facade_depth_vs", &facade));
-                let keyed = scope.spawn(|| key_pages.is_some().then(|| city_pipes(c6_key::VS, "facade_depth_vs", &facade)));
                 let mixed_pure35 = scope.spawn(|| {
                     has_mixed_pure35.then(|| {
                         let [plain, clipped] = pages::ENTRIES;
@@ -1450,12 +1388,24 @@ impl Renderer {
                     clouds,
                     reflected,
                     land.join().unwrap(),
-                    [town.join().unwrap(), facades.join().unwrap()].into_iter().chain(keyed.join().unwrap()).collect::<Vec<_>>(),
+                    [town.join().unwrap(), facades.join().unwrap()],
                     mixed_pure35.join().unwrap(),
                     deck,
                     sea,
                 )
             });
+        if let Some(scene) = b261.as_ref().filter(|_| fades) {
+            let change = w::VertexBufferLayout {
+                array_stride: b261::fade::STRIDE,
+                step_mode: w::VertexStepMode::Vertex,
+                attributes: &b261::fade::ATTRIBUTES,
+            };
+            let shade = if night_only { "land_fs" } else { pages::ENTRIES[0] };
+            let districts = pipe("facade_morph_vs", shade, &[facade[0].clone(), change.clone()], false);
+            // As city_pure35, or as city[0] where that does not exist.
+            let shade = if has_mixed_pure35 { pages::ENTRIES[0] } else { "land_fs" };
+            scene.set_fade(d, fade_group.as_ref().unwrap(), [&districts, &pipe("settlement_morph_vs", shade, &[survey[0].clone(), change], false)]);
+        }
         let canopy = pipe("air_vs", "canopy_fs", &packed, true);
         let rotor = atlas.is_none().then(|| pipe("air_vs", "rotor_fs", &packed, true));
         let glass_pipe = pipe("glass_vs", "glass_fs", &[], true);
@@ -1514,6 +1464,7 @@ impl Renderer {
             mist_pipe: pipe("sky_vs", "mist_fs", &[], true),
             land,
             places,
+            b261,
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
             vehicles,
             canopy,
@@ -1795,6 +1746,9 @@ impl Renderer {
             (t.center - s.p - eye).length_squared() <= (t.reach * ratio + t.radius).powi(2)
         };
         let main_planes = planes(vp);
+        let b261_frame = self.b261.as_ref()
+            .filter(|_| !map && matches!(model, Model::Jet { arc49: false }) && quality != SceneQuality::Economy && settings.tracked.is_none())
+            .and_then(|scene| scene.prepare(gpu, encoder, vp, self.dim[0], self.dim[1], main_planes, s.p, s.p + eye, cutoff));
         // The normal non-RT fallback draws a second scene out to 1.9 km.
         // Economy uses the analytic water shading without a mirror pass.
         let mirror_mix = quality.mirror(settings.time_of_day, s.p.y + eye.y);
@@ -2031,7 +1985,7 @@ impl Renderer {
                 let [x, y, w] = world::vessels::tile(i, self.vessels.len());
                 pass.set_scissor_rect(x, y, w, w);
                 let slot = i as u32;
-                self.places[0].draw_indexed(&mut pass, boat.indices.clone(), slot..slot+1);
+                pass.draw_indexed(boat.indices.clone(), 0, slot..slot+1);
             }
         }
         for (is_scene, target, pipe) in [
@@ -2063,13 +2017,13 @@ impl Renderer {
             if is_scene {
                 let light_planes = planes(district);
                 for page in &self.places {
-                    p.set_pipeline(&self.city[page.pipes()].depth);
+                    p.set_pipeline(&self.city[page.facade as usize].depth);
                     page.bind(&mut p);
                     runs(
                         &page.scenery,
                         |t| page.casters.contains(&t.far.start) && light_planes.iter().all(|plane|
                             plane.dot((t.center - s.p).extend(1.)) >= -t.radius),
-                        |ix| page.draw_indexed(&mut p, ix, 0..1),
+                        |ix| p.draw_indexed(ix, 0, 0..1),
                     );
                 }
             } else {
@@ -2121,10 +2075,9 @@ impl Renderer {
                 } else {
                     None
                 };
-                self.city[page.pipes()].mirror.draw_with(
+                self.city[page.facade as usize].mirror.draw_with(
                     pure,
                     &mut r,
-                    &page.partitions,
                     &page.scenery,
                     &page.above_water.scenery,
                     &page.pure35,
@@ -2136,7 +2089,7 @@ impl Renderer {
                 (&self.land.scenery, &self.land.above_water.scenery),
                 (&self.land.tiles, &self.land.above_water.tiles),
             ] {
-                self.mirror_ridge.draw(&mut r, &self.land.partitions, tiles, flags, |t| in_view(&reflection_planes, t));
+                self.mirror_ridge.draw(&mut r, tiles, flags, |t| in_view(&reflection_planes, t));
             }
             r.set_pipeline(&self.reflected[1]);
             r.draw(0..3, 0..1);
@@ -2186,7 +2139,7 @@ impl Renderer {
         } else if air_visible {
             plane.draw(&mut p, 0..plane.glass_start);
             if end > plane.cut {
-                plane.draw_indexed(&mut p, plane.cut..end, 0..1);
+                p.draw_indexed(plane.cut..end, 0, 0..1);
             }
             if let Some(jet) = &vehicle.jet {
                 jet.outfit.draw(&mut p, 0..jet.outfit.len);
@@ -2198,8 +2151,16 @@ impl Renderer {
         // Retain every shell, road and nearby detail during navigation. Restore
         // distant glazing and trim on the first settled frame (also for picking).
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
-        for page in &self.places {
-            p.set_pipeline(&self.city[page.pipes()].main);
+        for (b261_id,page) in self.places.iter().enumerate() {
+            p.set_pipeline(&self.city[page.facade as usize].main);
+            if b261_id == 0 && b261_frame.as_ref().is_some_and(|frame| frame.draw_base(
+                &mut p, page, self, |t| in_view(&main_planes, t) && near_enough(t, detail_range), &mut submitted,
+            )) {
+                continue;
+            }
+            if b261_frame.as_ref().is_some_and(|frame| frame.draw_page(b261_id,&mut p,&mut submitted)) {
+                continue;
+            }
             page.bind(&mut p);
             if let Some(pure) = if !page.facade {
                 self.city_pure35.as_ref()
@@ -2221,7 +2182,7 @@ impl Renderer {
                             bound_pure = is_pure;
                         }
                         submitted += ix.len() as u64;
-                        page.draw_indexed(&mut p, ix, 0..1)
+                        p.draw_indexed(ix, 0, 0..1)
                     },
                 );
             } else {
@@ -2230,7 +2191,7 @@ impl Renderer {
                     |t| in_view(&main_planes, t) && near_enough(t, detail_range),
                     |ix| {
                         submitted += ix.len() as u64;
-                        page.draw_indexed(&mut p, ix, 0..1)
+                        p.draw_indexed(ix, 0, 0..1)
                     },
                 );
             }
@@ -2251,7 +2212,7 @@ impl Renderer {
         runs(
             &self.land.scenery,
             |t| in_view(&main_planes, t),
-            |ix| { submitted += ix.len() as u64; self.land.draw_indexed(&mut p, ix, 0..1) },
+            |ix| { submitted += ix.len() as u64; p.draw_indexed(ix, 0, 0..1) },
         );
         runs(
             &self.land.tiles,
@@ -2271,7 +2232,7 @@ impl Renderer {
             },
             |ix| {
                 submitted += ix.len() as u64;
-                self.land.draw_indexed(&mut p, ix, 0..1)
+                p.draw_indexed(ix, 0, 0..1)
             },
         );
         p.set_pipeline(&self.land_pipe);
