@@ -8,8 +8,9 @@ use std::{collections::HashMap, ops::Range};
 enum Kind {
     Bounded,
     Anchored,
+    Clipped,
 }
-fn selected()->Option<Kind>{Some(Kind::Bounded)}
+fn selected()->Option<Kind>{Some(Kind::Clipped)}
 fn logging()->bool{false}
 const MAX: usize = 8192;
 const SHORT: f32 = 2500.;
@@ -679,6 +680,7 @@ impl Schedule {
 // Keep the compact CPU stream private until B has published or replayed.
 // A rejected mixed-page candidate must not invalidate the fallback windows.
 pub(super) struct Pending {
+    clip: Option<ClipList>,
     kind: Kind,
     schedule: Schedule,
     indices: Vec<u32>,
@@ -696,6 +698,7 @@ fn stamp(t: &Tile) -> Stamp {
     )
 }
 pub(super) struct Plan {
+    clip: Option<ClipList>,
     schedule: Schedule,
     packed: w::Buffer,
     log: bool,
@@ -710,6 +713,7 @@ impl Pending {
             eprintln!("[WINDOW] rejected {kind:?} index extent");
             return None;
         };
+        let clip = if kind == Kind::Clipped { ClipList::build(m, &indices) } else { None };
         let n = u32::try_from(m.indices.len()).ok()?;
         let layout = (
             u64::try_from(m.vertices.len())
@@ -726,6 +730,7 @@ impl Pending {
             );
         }
         Some(Self {
+            clip,
             kind,
             schedule,
             indices,
@@ -795,6 +800,7 @@ impl Pending {
             eprintln!("[WINDOW] mixed page published");
         }
         Some(Plan {
+            clip: self.clip,
             schedule: self.schedule,
             packed,
             log: self.log,
@@ -841,29 +847,40 @@ impl Plan {
         let mask = self.schedule.mask(origin, offset);
         let mut packed = false;
         let mut fast = false;
-        let (n, add) = self.schedule.runs(
+        let (mut n, mut add) = (0u64, 0u64);
+        let view = self.clip.as_ref().and_then(|_| ClipView::new(vp, origin));
+        self.schedule.runs(
             &page.scenery,
             &page.pure35,
             &mask,
             visible,
             near,
             |extra, pure, ix| {
-                if extra != packed {
-                    let buffer = if extra { &self.packed } else { &page.i };
-                    p.set_index_buffer(buffer.slice(..), w::IndexFormat::Uint32);
-                    packed = extra;
-                }
-                if let Some(special) = &renderer.city_pure35 {
-                    if pure != fast {
-                        p.set_pipeline(if pure {
-                            &special.main
-                        } else {
-                            &renderer.city[0].main
-                        });
-                        fast = pure;
+                let mut emit = |ix: Range<u32>| {
+                    n += ix.len() as u64;
+                    if extra { add += ix.len() as u64; }
+                    if extra != packed {
+                        let buffer = if extra { &self.packed } else { &page.i };
+                        p.set_index_buffer(buffer.slice(..), w::IndexFormat::Uint32);
+                        packed = extra;
                     }
+                    if let Some(special) = &renderer.city_pure35 {
+                        if pure != fast {
+                            p.set_pipeline(if pure {
+                                &special.main
+                            } else {
+                                &renderer.city[0].main
+                            });
+                            fast = pure;
+                        }
+                    }
+                    p.draw_indexed(ix, 0, 0..1);
+                };
+                if let (Some(list), Some(view)) = (&self.clip, &view) {
+                    list.submit(extra, ix, view, &mut emit);
+                } else {
+                    emit(ix);
                 }
-                p.draw_indexed(ix, 0, 0..1);
             },
         );
         if self.log {
@@ -934,4 +951,119 @@ fn separate_invalid(
         }
     }
     Some(())
+}
+
+// A main-view refinement of the original ordered draw list. No occlusion,
+// temporal state, mesh substitution, vertex remapping or added GPU buffers.
+const CLIP_INDICES: usize = 384 * 3;
+const CLIP_MIN_SPLIT: usize = 6144 * 3;
+
+struct ClipBlock {
+    ix: Range<u32>,
+    center: Vec3,
+    half: Vec3,
+}
+struct ClipView {
+    origin: Vec3,
+    sides: [(Vec3, Vec3, f32); 4],
+}
+impl ClipView {
+    fn new(vp: Mat4, origin: Vec3) -> Option<Self> {
+        if !vp.is_finite() || !finite(origin) {
+            return None;
+        }
+        let r = vp.transpose();
+        let mut sides = [(Vec3::ZERO, Vec3::ZERO, 0.); 4];
+        for (side, axis) in sides.iter_mut().zip([r.x_axis, -r.x_axis, r.y_axis, -r.y_axis]) {
+            // The shader evaluates w and x/y separately. Allow for their
+            // individual rounding, even for a highly asymmetric projection.
+            let plane = r.w_axis + axis;
+            let normal = plane.truncate();
+            let len = normal.length();
+            if !plane.is_finite() || !len.is_finite() || len < 1e-5 {
+                return None;
+            }
+            let bound = (r.w_axis.abs() + axis.abs()).dot(Vec3::splat(131072.).extend(1.));
+            let guard = len + 64. * f32::EPSILON * bound;
+            if !guard.is_finite() || !(plane.w + guard).is_finite() {
+                return None;
+            }
+            *side = (normal, normal.abs(), plane.w + guard);
+        }
+        Some(Self { origin, sides })
+    }
+    #[inline]
+    fn outside(&self, b: &ClipBlock) -> bool {
+        let delta = b.center - self.origin;
+        self.sides.iter().any(|&(n, an, w)| n.dot(delta) + an.dot(b.half) + w < 0.)
+    }
+}
+struct ClipList {
+    ordinary: Vec<ClipBlock>,
+    extra: Vec<ClipBlock>,
+}
+impl ClipList {
+    fn build(m: &Mesh, packed: &[u32]) -> Option<Self> {
+        // Schedule::build already checked lengths, alignment and disjoint
+        // ranges. A missing/animated corner leaves the entire chunk intact.
+        let mut ordinary = Vec::new();
+        let mut extra = Vec::new();
+        let eligible = || m.scenery.iter().filter(|t| t.reach == SHORT && bounded(t, m));
+        ordinary.try_reserve_exact(eligible().map(|t| t.far.len().div_ceil(CLIP_INDICES)).sum()).ok()?;
+        extra.try_reserve_exact(packed.len().div_ceil(CLIP_INDICES)).ok()?;
+        let collect = |dst: &mut Vec<ClipBlock>, ix: &[u32], start: u32| {
+            'block: for (i, chunk) in ix.chunks(CLIP_INDICES).enumerate() {
+                let mut lo = Vec3::splat(f32::INFINITY);
+                let mut hi = Vec3::splat(f32::NEG_INFINITY);
+                for &id in chunk {
+                    let Some(v) = m.vertices.get(id as usize) else { continue 'block };
+                    let p = Vec3::from(v.p);
+                    if v.part != 3.5 || !finite(p) { continue 'block; }
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                }
+                let first = start + (i * CLIP_INDICES) as u32;
+                dst.push(ClipBlock {
+                    ix: first..first + chunk.len() as u32,
+                    center: (lo + hi) * 0.5,
+                    half: (hi - lo) * 0.5,
+                });
+            }
+        };
+        for t in eligible() {
+            collect(&mut ordinary, &m.indices[t.far.start as usize..t.far.end as usize], t.far.start);
+        }
+        collect(&mut extra, packed, 0);
+        Some(Self { ordinary, extra })
+    }
+    #[inline]
+    fn submit(&self, extra: bool, mut ix: Range<u32>, view: &ClipView, mut emit: impl FnMut(Range<u32>)) {
+        let blocks = if extra { &self.extra } else { &self.ordinary };
+        let start = blocks.partition_point(|v| v.ix.end <= ix.start);
+        let mut best = 0..0;
+        let mut gap = 0..0;
+        for b in &blocks[start..] {
+            if b.ix.start >= ix.end { break; }
+            if !view.outside(b) { continue; }
+            let first = b.ix.start.max(ix.start);
+            let end = b.ix.end.min(ix.end);
+            if first == ix.start {
+                ix.start = end;
+            } else if first == gap.end {
+                gap.end = end;
+            } else {
+                if gap.len() > best.len() { best = gap; }
+                gap = first..end;
+            }
+        }
+        // Prefix and suffix cost no additional submission. Pay for a single
+        // interior split only when a sufficiently large contiguous span goes.
+        if gap.end == ix.end { ix.end = gap.start; }
+        else if gap.len() > best.len() { best = gap; }
+        if best.len() >= CLIP_MIN_SPLIT {
+            emit(ix.start..best.start);
+            ix.start = best.end;
+        }
+        if !ix.is_empty() { emit(ix); }
+    }
 }
