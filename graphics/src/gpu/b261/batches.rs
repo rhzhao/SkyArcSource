@@ -212,13 +212,6 @@ impl Scene {
             super::key14::verify_shared_indices(mesh, remap.as_deref(), &data.vertices, FACADE_STRIDE)?;
         }
         #[cfg(all(test, target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
-        if id == 18 {
-            if !packed_leaf || self.k14.is_none() {
-                return Err("weld16 requires shared K19 Pack".into());
-            }
-            weld16(&mut data, remap.as_deref().ok_or("weld16 missing original")?)?;
-        }
-        #[cfg(all(test, target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
         if matches!(id, 1 | 11) {
             if !packed_leaf || self.k14.is_none() {
                 return Err("D2/r10 requires packed shared K17".into());
@@ -511,81 +504,6 @@ fn d2r10_split(id: usize, data: &mut Data, original: &[u32]) -> Result<(), Strin
         "[D2R10] mode=both page={id} src={src} kept={dst} roots={pinned} clusters={} leaves={} verified=true",
         r[5], r[4]
     ));
-    Ok(())
-}
-
-// A3/R16: static welded subtree extraction. Mac diagnostic only.
-// The existing archive has verified the original vertices, indices, cluster
-// records and world source before this point. The independent original
-// remap remains unchanged for mirror, light and fallback views.
-#[cfg(all(test, target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
-fn weld16(d: &mut Data, original: &[u32]) -> Result<(), String> {
-    fn revision(bytes: &[u8]) -> u32 {
-        let mut c = flate2::Crc::new();
-        c.update(bytes);
-        c.sum()
-    }
-    if d.vertices.len() != 12754440 || original.len() != 476179 * 3
-        || revision(bytemuck::cast_slice(original)) != 0xbb145b7c
-    {
-        return Err("weld16 requires the R51 Pack shared stream".into());
-    }
-    const BANK: &[u8; 36716] = include_bytes!("weld16.bin");
-    const NC: usize = 7929;
-    if revision(BANK) != 0xd1ce271d || d.indices.len() != 904711 * 3
-        || revision(bytemuck::cast_slice(&d.indices)) != 0xebc0ae2e
-        || revision(bytemuck::cast_slice(&d.clusters)) != 0x5d0ccb56
-    {
-        return Err("weld16 unverified geometry or input rules".into());
-    }
-    let word = |i: usize| u32::from_le_bytes(BANK[4*i..4*i+4].try_into().unwrap());
-    let mut clusters = Vec::with_capacity(NC);
-    let mut next = 0u32;
-    for i in 0..NC {
-        let instruction = word(i);
-        let source = (instruction & 0xffff) as usize;
-        let count = (instruction >> 16) & 255;
-        let mut c = *d.clusters.get(source).ok_or("weld16 unknown source cluster")?;
-        if count == 0 || count > c.count || instruction & 0x7f000000 != 0 {
-            return Err("weld16 bad segment".into());
-        }
-        if instruction & 0x80000000 != 0 {
-            if c.error != 0. { return Err("weld16 fixed non-leaf".into()); }
-            c.parent = [0.; 4];
-            c.parent_error = super::SENTINEL;
-        }
-        c.first = next;
-        c.count = count;
-        next = next.checked_add(count).ok_or("weld16 output extent")?;
-        clusters.push(c);
-    }
-    if revision(bytemuck::cast_slice(&clusters)) != 0xf0079464 || next != 894350 {
-        return Err("weld16 reconstructed cluster mismatch".into());
-    }
-    loader::strict_spheres(&clusters)?;
-    if super::capacity::capacity(&clusters)? != super::capacity::capacity(&d.clusters)? {
-        return Err("weld16 changed all-leaf capacity".into());
-    }
-    // This is a stable compaction of the validated main-view stream. In
-    // particular, fully refined cameras see the original source order.
-    let mut filled = 0;
-    let mut previous = 0;
-    for j in 0..625 {
-        let start = word(NC+2*j) as usize * 3;
-        let end = word(NC+2*j+1) as usize * 3;
-        if !(filled <= previous && previous <= start && start < end && end <= d.indices.len()) {
-            return Err("weld16 invalid retained interval".into());
-        }
-        if start > filled { d.indices.copy_within(start..end, filled); }
-        filled += end-start;
-        previous = end;
-    }
-    d.indices.truncate(filled);
-    if filled != next as usize * 3 || revision(bytemuck::cast_slice(&d.indices)) != 0x1854f599 {
-        return Err("weld16 reordered triangle".into());
-    }
-    d.clusters = clusters;
-    eprintln!("[A3/R16] after=K19 page=18 rigid=9146 retained={next} clusters={NC} verified=true");
     Ok(())
 }
 
