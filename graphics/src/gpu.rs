@@ -887,6 +887,25 @@ pub struct FlightRenderer {
     renderer: Renderer,
     period: TimeOfDay,
 }
+/// Register the asynchronous observation only after submitting its encoder.
+#[doc(hidden)]
+pub struct B261Observation(Option<b261::watch::Ticket>);
+impl B261Observation {
+    pub fn submitted(self) {
+        if let Some(sample) = self.0 { sample.submitted(); }
+    }
+}
+impl FlightRenderer {
+    #[doc(hidden)]
+    pub fn b261_observe(&self, d: &w::Device, e: &mut w::CommandEncoder, last: bool) -> B261Observation {
+        B261Observation(self.renderer.b261.as_ref().and_then(|s|s.sample(d,e,last)))
+    }
+    /// Cumulative all-leaf batches, rejected batches, status bits and missed samples.
+    #[doc(hidden)]
+    pub fn b261_health(&self) -> (u64,u64,u32,u64) {
+        self.renderer.b261.as_ref().map_or((0,0,0,0),b261::Scene::health)
+    }
+}
 impl FlightRenderer {
     pub fn new(gpu: &Gpu, size: [u32; 2], samples: u32, period: TimeOfDay, drone: bool) -> Self {
         Self {
@@ -905,7 +924,13 @@ impl FlightRenderer {
         self.renderer.prime_view(gpu, session, camera);
     }
     pub fn stats(&self) -> String {
-        self.renderer.stats()
+        let mut text = self.renderer.stats();
+        let (all_leaf, rejected, flags, missed) = self.b261_health();
+        if all_leaf != 0 || rejected != 0 || missed != 0 {
+            use std::fmt::Write;
+            let _ = write!(&mut text, " b261_leaf={all_leaf} b261_rejected={rejected} b261_flags={flags} b261_samples_missed={missed}");
+        }
+        text
     }
     pub fn draw(
         &self,
@@ -1003,26 +1028,40 @@ impl Renderer {
         #[cfg(not(feature = "survey143"))]
         let mut district_direct=false;
         #[cfg(not(feature = "survey143"))]
+        let delayed=b261.as_ref().is_some_and(b261::staged::requested);
+        #[cfg(not(feature = "survey143"))]
         if districts.is_some() {
             timed(Phase::Districts,||world::kovik::districts(&mut city, |page| {
                 if b261.as_mut().is_some_and(|scene| !scene.add(d, places.len() + 1, &page)) {
                     b261=None;
+                }
+                if delayed && (b261.is_some() || district_direct) {
+                    district_direct=true;
+                    places.push(b261::staged::District::hold(page,b261.is_some()));
+                    return;
                 }
                 let stream=b261.as_ref().and_then(|s|s.stream(places.len()+1,&page));
                 district_direct|=stream.is_some();
                 let geometry=timed(Phase::Original,||if stream.is_some() {
                     Geometry::prepared(d,page,true,stream)
                 }else{Geometry::district(d,page)});
-                places.push(geometry);
+                places.push(b261::staged::District::Ready(geometry));
             }));
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
         let (land,ridge_mask,_,heights)=prepared_ground.unwrap_or_else(||prepare_ground(None));
         let b261 = b261.and_then(|scene| scene.finish(d, &city));
+        #[cfg(not(feature = "survey143"))]
+        let (b261,mut places)=b261::staged::resolve(b261,places);
         let vessels = city.vessels.clone();
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
         let stream=b261.as_ref().and_then(|s|s.stream(0,&city));
+        #[cfg(not(feature = "survey143"))]
+        let stream=stream.or_else(|| {
+            if !delayed {return None}
+            b261::staged::base(b261.as_ref()?,&city)
+        });
         #[cfg(not(feature = "survey143"))]
         let base_direct=stream.is_some();
         let (blocks,street,avenues,base)=timed(Phase::Original,||if stream.is_some(){

@@ -197,3 +197,132 @@ mod tests {
         assert!(encode(&data).is_err());
     }
 }
+
+// Destructive one-way encoding after the full upload boundary validation.
+// A packet reads its entire input before writing it. At each packet boundary
+// the destination cursor never overtakes the source. The caller discards the
+// unpublished page on any failure, including a malformed final range.
+pub(super) fn repack(data: &mut Data) -> Result<(), &'static str> {
+    let words = &mut data.indices;
+    let mut out = 0usize;
+    let mut pos = 0usize;
+    for c in &mut data.clusters {
+        if !(1..=128).contains(&c.count) || c.first as usize * 3 != pos {
+            return Err("destructive pack cluster range");
+        }
+        let end = pos + c.count as usize * 3;
+        let (tag, base) = layout(words.get(pos..end).ok_or("destructive pack source")?, 0)?;
+        c.first = u32::try_from(out).map_err(|_| "destructive pack offset")?;
+        c.count |= (base | tag) << 8;
+        debug_assert!(out <= pos);
+        match tag {
+            SHORT => {
+                while end - pos >= 2 {
+                    let a = words[pos] - base;
+                    let b = words[pos + 1] - base;
+                    words[out] = a | (b << 16);
+                    pos += 2;
+                    out += 1;
+                }
+                if pos < end {
+                    words[out] = words[pos] - base;
+                    pos += 1;
+                    out += 1;
+                }
+            }
+            TRI => {
+                while pos < end {
+                    let a = words[pos] - base;
+                    let b = words[pos + 1] - base;
+                    let z = words[pos + 2] - base;
+                    words[out] = a | (b << 21);
+                    words[out + 1] = (b >> 11) | (z << 10);
+                    pos += 3;
+                    out += 2;
+                }
+            }
+            _ => {
+                words.copy_within(pos..end, out);
+                out += end - pos;
+                pos = end;
+            }
+        }
+    }
+    if pos != words.len() || out == 0 {
+        return Err("destructive pack extent");
+    }
+    words.truncate(out);
+    Ok(())
+}
+
+#[cfg(test)]
+mod repack_tests {
+    use super::*;
+
+    fn row(v: &[u32], len: u32, data: &mut Data) {
+        let first = u32::try_from(data.indices.len() / 3).unwrap();
+        data.clusters.push(Cluster {
+            first,
+            count: len,
+            bounds: [first as f32; 4],
+            own: [0.; 4],
+            parent: [2.; 4],
+            error: 0.,
+            parent_error: 1e30,
+        });
+        for _ in 0..len {
+            data.indices.extend_from_slice(v)
+        }
+    }
+
+    #[test]
+    fn b261_repack_mixed_alignment_widths_and_gaps() {
+        for seed in 0..32 {
+            let mut d = Data {
+                vertices: vec![],
+                indices: vec![],
+                clusters: vec![],
+            };
+            for i in 1..=128 {
+                let v = match (seed + i) % 6 {
+                    0 => [0, 1, 2],
+                    1 => [7, 65539, 7],
+                    2 => [4, 65540, 65540],
+                    3 => [(1 << 24) - 1, (1 << 24) + 5, (1 << 24) + 2],
+                    4 => [42, (1 << 21) + 42, 45],
+                    _ => [1 << 24, (1 << 24) + 1, (1 << 24) + 2],
+                };
+                row(&v, i, &mut d)
+            }
+            let source = encode(&d).unwrap();
+            let before = d.indices.as_ptr();
+            repack(&mut d).unwrap();
+            assert_eq!(source.words, d.indices);
+            assert_eq!(before, d.indices.as_ptr());
+            assert_eq!(
+                bytemuck::cast_slice::<_, u8>(&source.clusters),
+                bytemuck::cast_slice::<_, u8>(&d.clusters)
+            );
+        }
+        for fault in 0..5 {
+            let mut d = Data {
+                vertices: vec![],
+                indices: vec![],
+                clusters: vec![],
+            };
+            row(&[1, 2, 3], 17, &mut d);
+            row(&[2, 3, 4], 2, &mut d);
+            match fault {
+                0 => d.clusters[1].first += 1,
+                1 => d.clusters[1].count = 0,
+                2 => d.clusters[1].count = 129,
+                3 => {
+                    d.indices.pop();
+                }
+                _ => d.indices.push(1),
+            }
+            assert!(encode(&d).is_err());
+            assert!(repack(&mut d).is_err());
+        }
+    }
+}

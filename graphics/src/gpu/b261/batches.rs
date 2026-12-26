@@ -186,7 +186,7 @@ impl Page {
                 center: self.bounds.center,
                 half: self.bounds.half,
             },
-            profile:super::build_profile(&[]),
+            // OPTIONAL_PROFILE
             // OPTIONAL_MOTION
         }
     }

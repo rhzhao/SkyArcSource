@@ -2,42 +2,27 @@
 //! pipeline compilation. Only read the remaining flags when B is enabled.
 use super::{share::Memory, Config};
 
-pub(super) struct Request<G = bool> {
+pub(super) struct Request {
     pub(super) config: Config,
     pub(super) memory: Memory,
     pub(super) batch: usize,
     pub(super) direct: bool,
-    pub(super) gain: G,
 }
-pub(super) fn read(gain: impl Fn(&str) -> Option<bool>) -> Option<Request<bool>> {
-    read_mode(gain, |&on| on)
-}
-pub(super) fn read_mode<G>(
-    gain: impl Fn(&str) -> Option<G>,
-    enabled: impl Fn(&G) -> bool,
-) -> Option<Request<G>> {
+pub(super) fn read(gain: impl Fn(&str) -> Option<bool>) -> Option<Request> {
     let read = |key| match std::env::var(key) {
         Ok(v) => Ok(v),
         Err(std::env::VarError::NotPresent) => Ok(String::new()),
         Err(_) => Err(format!("invalid text for {key}")),
     };
-    parse_mode(read, gain, enabled)
+    parse(read, gain)
         .map_err(|e| eprintln!("[B261] original city, {e}"))
         .ok()
         .flatten()
 }
-#[cfg(test)]
 fn parse(
     get: impl Fn(&'static str) -> Result<String, String>,
     gain: impl Fn(&str) -> Option<bool>,
-) -> Result<Option<Request<bool>>, String> {
-    parse_mode(get, gain, |&on| on)
-}
-fn parse_mode<G>(
-    get: impl Fn(&'static str) -> Result<String, String>,
-    gain: impl Fn(&str) -> Option<G>,
-    enabled: impl Fn(&G) -> bool,
-) -> Result<Option<Request<G>>, String> {
+) -> Result<Option<Request>, String> {
     let bad = |key: &str, value: &str| format!("unknown {key}={value:?}");
     let main = get("SKY261_B")?;
     if matches!(main.as_str(), "" | "0") {
@@ -70,8 +55,7 @@ fn parse_mode<G>(
         return Err("B6 is a separate transition experiment, disabled for this R4 path".into());
     }
     let value = get("SKY261_B5")?;
-    let gain_value = gain(&value).ok_or_else(|| format!("unsupported SKY261_B5={value:?}"))?;
-    let gain_on = enabled(&gain_value);
+    let gain = gain(&value).ok_or_else(|| format!("unsupported SKY261_B5={value:?}"))?;
     let value = get("SKY261_B_BATCH")?;
     let batch = match value.as_str() {
         "" | "0" | "1" => 1,
@@ -81,7 +65,7 @@ fn parse_mode<G>(
             .filter(|n| (2..=22).contains(n))
             .ok_or_else(|| bad("SKY261_B_BATCH", &value))?,
     };
-    if batch > 1 && (!config.gpu || gain_on || base == "only") {
+    if batch > 1 && (!config.gpu || gain || base == "only") {
         return Err("B_BATCH requires GPU district pages with B5 off".into());
     }
     if guard && !matches!(base.as_str(), "1" | "only") {
@@ -115,7 +99,6 @@ fn parse_mode<G>(
         memory,
         direct,
         batch,
-        gain: gain_value,
     }))
 }
 

@@ -76,7 +76,7 @@ impl Scene {
             .map(|c| u64::from(c.count))
             .sum();
         let span = checked_span(mesh, &mask, leaves)?;
-        let page = Page::upload_profiled(d, self.compute.as_ref(), data, true, original, self.memory, 0, self.b5_enabled(), &mesh.scenery[span.clone()])?;
+        let page = Page::upload(d, self.compute.as_ref(), data, true, original, self.memory,0)?;
         eprintln!("[B261] base {:?} tiles {span:?}, leaf triangles {leaves}, packed vertices {} B, index capacity {} B", self.base_mode, page.vertices.size(),page.output.size());
         self.base_span = Some(span);
         self.pages[0] = Some(page);
