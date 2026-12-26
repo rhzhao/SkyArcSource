@@ -126,6 +126,8 @@ pub(super) fn run() {
         assert!(!out.join(file).exists(), "existing P2 output: {file}");
     }
     let gpu = pollster::block_on(Gpu::open(None, size));
+    let p2_route = "open";
+    eprintln!("P2_DEVICE route={p2_route} mappable={}", gpu.device.features().contains(w::Features::MAPPABLE_PRIMARY_BUFFERS));
     assert_eq!(gpu.format, OUTPUT);
     assert!(gpu.surface.is_none() && gpu.config.is_none() && gpu.name.ends_with(" / Metal"));
     let error = Arc::new(AtomicBool::new(false));

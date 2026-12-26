@@ -661,7 +661,7 @@ mod tests {
     }
 }
 
-// P2 paced261 Mac Dev diagnostic r4
+// P2 paced261 Mac Dev diagnostic r5
 pub(super) fn p2_now() -> u64 {
     now()
 }
