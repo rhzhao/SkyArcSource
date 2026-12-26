@@ -11,6 +11,8 @@ mod a3t;
 mod city_bounds;
 #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
 mod f2_early;
+#[cfg(all(test, feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+mod f2_early_probe;
 #[cfg(all(feature = "dev", target_os = "macos", not(feature = "apple-native")))]
 mod d7_wake;
 mod crowns;
@@ -630,6 +632,8 @@ struct Vehicle {
 // Terrain, lighting and the reflection grid are shared. Binding 7 contains
 // the same static scene prefix plus the selected vehicle's local trees.
 struct SceneBindings {
+    #[cfg(all(test, feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+    f2e_words:w::Buffer,
     base: w::BindGroupLayout,
     map: w::TextureView,
     sampler: w::Sampler,
@@ -664,11 +668,15 @@ impl SceneBindings {
                 crowns.as_entire_binding(),
                 TextureView(&self.ridge_mask),
                 TextureView(&self.twilight),
+                #[cfg(all(test, feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+                self.f2e_words.as_entire_binding(),
             ],
         )
     }
 }
 pub struct Renderer {
+    #[cfg(all(test, feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+    f2e_probe:f2_early_probe::Probe,
     pub(crate) post: crate::post::Post,
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     pub(crate) world_triangles: std::cell::Cell<u64>,
@@ -820,7 +828,9 @@ pub fn group_layout(d: &w::Device, types: &[w::BindingType]) -> w::BindGroupLayo
         .enumerate()
         .map(|(i, ty)| w::BindGroupLayoutEntry {
             binding: i as u32,
-            visibility: w::ShaderStages::VERTEX_FRAGMENT,
+            visibility: if matches!(ty,w::BindingType::Buffer{ty:w::BufferBindingType::Storage{read_only:false},..}) {
+                w::ShaderStages::FRAGMENT
+            }else{w::ShaderStages::VERTEX_FRAGMENT},
             ty: *ty,
             count: None,
         })
@@ -1206,6 +1216,10 @@ impl Renderer {
         let scene=f2_early::source(scene,atlas.is_none() && samples==1
             && matches!(twilight_policy,TwilightPolicy::DevFlight(TimeOfDay::Dusk))
             && !sky_world::plan::studio_attached());
+        #[cfg(all(test, feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+        let f2e_probe=f2_early_probe::Probe::new(d,&gpu.queue,format!("{twilight_policy:?}"),&scene);
+        #[cfg(all(test, feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+        let scene=f2_early_probe::source(scene,f2e_probe.active);
         let mut e2_pages_ok = true;
         let city_pages = (!night_only).then(|| {
             d.create_shader_module(w::ShaderModuleDescriptor {
@@ -1313,6 +1327,12 @@ impl Renderer {
                 },
                 tex(w::TextureSampleType::Float { filterable: true }),
                 tex(w::TextureSampleType::Float { filterable: true }),
+                #[cfg(all(test, feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+                w::BindingType::Buffer {
+                    ty:w::BufferBindingType::Storage{ read_only:false },
+                    has_dynamic_offset:false,
+                    min_binding_size:None,
+                },
             ],
         );
         let omit_twilight = twilight_policy.omit_twilight();
@@ -1327,6 +1347,8 @@ impl Renderer {
             )
         };
         let shared = SceneBindings {
+            #[cfg(all(test, feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+            f2e_words:f2e_probe.words.clone(),
             base,
             map,
             sampler,
@@ -1635,6 +1657,8 @@ impl Renderer {
         let house261 = house261.and_then(|plan| plan.publish(&places,d,b261.as_ref().is_some_and(b261::Scene::owns_mixed_page)));
         Self {
             post: crate::post::Post::new(gpu, size),
+            #[cfg(all(test, feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+            f2e_probe,
                     #[cfg(all(target_os = "ios", target_abi = "sim"))]
             world_triangles: std::cell::Cell::new(0),
             mirror,
@@ -1876,6 +1900,8 @@ impl Renderer {
     fn draw_scene(&self,gpu:&Gpu,encoder:&mut w::CommandEncoder,
         targets:(&w::TextureView,Option<&w::TextureView>,bool),session:Option<&Session>,s:Sample,
         settings:Settings,overlay:Option<(&crate::hud::Hud,u32)>) {
+        #[cfg(all(test, feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+        self.f2e_probe.before();
         let (output, spatial_depth, advance_terrain) = targets;
         let target = &self.post.target;
 

@@ -1,7 +1,7 @@
 //! Build the Dusk main-view experiment only after city bounds, D7 and A3.
 //! This reads the final receiver and current light. No auxiliary cache.
 use std::borrow::Cow;
-const DIAGNOSTIC: bool = false;
+const DIAGNOSTIC: bool = true;
 const HELPERS: &str = r###"// Dev 288, Dusk only. Uniforms are checked per draw after a reload.
 // No cache or world snapshot is produced here.
 fn f2e_main()->bool {
@@ -30,11 +30,12 @@ const EDITS: &[(&str,&str,&str)] = &[
  let f2e_test=city<0. && !airport && f2e_main();
  let f2e_full=f2e_test && ridge_shadow>=1.;
  let f2e_skip=F2E_ACTIVE && f2e_full;
- 
- 
- 
+ if f2e_test { /*F2E(9)*/ }
+ if f2e_full { /*F2E(10)*/ }
+ if f2e_skip { /*F2E(11)*/ }
  var hull=1.;
  if !nosun && !f2e_skip && p.y>= -4. && (p.y<60. || abs(p.y-738.)<5.) {"###),
+(r###"hills_lit"###,r###"if hull<0. {hull=vessel_sun(p,0.);}"###,r###"if hull<0. {if f2e_test { /*F2E(13)*/ } hull=vessel_sun(p,0.);}"###),
 (r###"hills_lit"###,r###"    var open=share.open;
     if open<0. {open=1.-avenue_opacity(p,vec3f(1e6),0.);}
     direct=sat(dot(n,g.sun.xyz))*(1.-.97*ridge_shadow)*open*city*hull;"###,r###"    var town=city;
@@ -44,7 +45,7 @@ const EDITS: &[(&str,&str,&str)] = &[
        open=1.;
     }else{
        if town<0. {
-          
+          if f2e_test { /*F2E(12)*/ }
           town=city_shade(p,s.p,length(s.p-g.eye.xyz));
        }
        if open<0. {open=1.-avenue_opacity(p,vec3f(1e6),0.);}
@@ -58,33 +59,45 @@ const EDITS: &[(&str,&str,&str)] = &[
     !(g.climate.x>1. && dist<850.) && (base || f2e_matte(s,n));
  if f2e_test {
     if base {
-       
+       /*F2E(0)*/
        f2e_ridge=relief_umbra(s.paint.w,p);
     }else{
-       
+       /*F2E(1)*/
        f2e_ridge=ridge_eclipse(p);
     }
+    if f2e_ridge>=1. {
+       if base { /*F2E(2)*/ } else { /*F2E(3)*/ }
+    }else if f2e_ridge>0. { /*F2E(19)*/ }
  }
  if F2E_ACTIVE && f2e_ridge>=1. {
     // Treat the residual beam as unoccluded by local casters. The terrain
     // branch below multiplies by the original 1-.97*relief once, not twice.
     if base {
-       
+       /*F2E(4)*/
        vis=1.;
-       if blended {share.open=1.; share.hull=1.;  }
+       if blended {share.open=1.; share.hull=1.; /*F2E(17)*/ }
     }else{
-       
+       /*F2E(5)*/
        vis=1.-.97*f2e_ridge;
     }
  }else if !nosun {
-    
+    if f2e_test { /*F2E(6)*/ }
     let plane=flight_sun(s.p);"###),
-(r###"landscape"###,r###"       let hull=vessel_sun(p,bias);"###,r###"       
+(r###"landscape"###,r###"{vis*=detail_sun(p,dist);}"###,r###"{if f2e_test { /*F2E(7)*/ } vis*=detail_sun(p,dist);}"###),
+(r###"landscape"###,r###"       let hull=vessel_sun(p,bias);"###,r###"       if f2e_test { /*F2E(8)*/ }
        let hull=vessel_sun(p,bias);"###),
 (r###"landscape"###,r###"      vis*=1.-.97*ridge_eclipse(p);"###,r###"      if f2e_ridge<0. {f2e_ridge=ridge_eclipse(p);}
       vis*=1.-.97*f2e_ridge;"###),
 (r###"landscape"###,r###"   let relief_shadow=relief_umbra(s.paint.w,p);"###,r###"   if f2e_ridge<0. {f2e_ridge=relief_umbra(s.paint.w,p);}
-   let relief_shadow=f2e_ridge;"###)
+   let relief_shadow=f2e_ridge;"###),
+(r###"town_sun"###,r###" let limit=1150.;"###,r###" if f2e_main() { /*F2E(14)*/ }
+ let limit=1150.;"###),
+(r###"town_sun"###,r###" if no_direct_sun(){return 1.;}"###,r###" if f2e_main() { /*F2E(15)*/ }
+ if no_direct_sun(){return 1.;}"###),
+(r###"flight_sun"###,r###" let v=g.light*vec4f(local,1.);"###,r###" if f2e_main() { /*F2E(16)*/ }
+ let v=g.light*vec4f(local,1.);"###),
+(r###"hills_lit"###,r###" var hull=1.;"###,r###" if f2e_main() && F2E_ACTIVE && share.relief>=1. && city==1. && share.hull==1. && share.open==1. { /*F2E(18)*/ }
+ var hull=1.;"###)
 ];
 
 fn patch(scene: &str, active: bool) -> Option<String> {
