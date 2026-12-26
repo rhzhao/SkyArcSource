@@ -3,13 +3,18 @@ mod benchmark;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
 mod b261;
+#[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+mod upload261;
 mod a3t;
 mod city_bounds;
+#[cfg(all(feature = "dev", target_os = "macos", not(feature = "apple-native")))]
+mod d7_fixed;
 mod crowns;
 mod d1_trees;
 mod flight_rays;
 mod mixsets;
 mod e2_mirror;
+mod house261;
 mod pages;
 mod stream;
 mod surf;
@@ -206,6 +211,16 @@ impl Gpu {
         let surface = window.map(|win| instance.create_surface(win).unwrap());
         Self::connect(instance, surface, size).await
     }
+    #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+    pub async fn open_flight(window: Option<Arc<Window>>, size: [u32; 2]) -> Self {
+        let instance = Self::instance();
+        let surface = window.map(|win| instance.create_surface(win).unwrap());
+        let (adapter, device, queue) = upload261::request(&instance, surface.as_ref()).await;
+        let info = adapter.get_info();
+        let name = format!("{} / {:?}", info.name, info.backend);
+        eprintln!("SkyArc {}    {name}", env!("CARGO_PKG_VERSION"));
+        Self::configured(surface, size, adapter, device, queue, name)
+    }
     #[cfg(target_vendor="apple")]
     pub(crate) unsafe fn apple(layer: *mut std::ffi::c_void, size: [u32; 2]) -> Self {
         let instance = Self::instance();
@@ -236,6 +251,16 @@ impl Gpu {
             .request_device(&w::DeviceDescriptor::default(), None)
             .await
             .unwrap();
+        Self::configured(surface, size, adapter, device, queue, name)
+    }
+    fn configured(
+        surface: Option<w::Surface<'static>>,
+        size: [u32; 2],
+        adapter: w::Adapter,
+        device: w::Device,
+        queue: w::Queue,
+        name: String,
+    ) -> Self {
         let config = surface.as_ref().map(|surface| {
             let mut c = surface
                 .get_default_config(&adapter, size[0], size[1])
@@ -294,6 +319,8 @@ fn view(t: &w::Texture) -> w::TextureView {
     t.create_view(&Default::default())
 }
 fn array<T: Pod>(d: &w::Device, label: &str, data: &[T], usage: w::BufferUsages) -> w::Buffer {
+    #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+    let usage = upload261::usage(d, label, std::mem::size_of_val(data) as u64, usage);
     d.create_buffer_init(&w::util::BufferInitDescriptor {
         label: Some(label),
         contents: bytemuck::cast_slice(data),
@@ -333,6 +360,8 @@ fn packed_buffer<S, T: Pod>(
 ) -> w::Buffer {
     let bytes = (src.len() * std::mem::size_of::<T>()) as u64;
     let size = bytes.next_multiple_of(w::COPY_BUFFER_ALIGNMENT);
+    #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+    let usage = upload261::usage(d, label, size, usage);
     let buffer = d.create_buffer(&w::BufferDescriptor {
         size,
         label: Some(label),
@@ -664,6 +693,7 @@ pub struct Renderer {
     mist_pipe: w::RenderPipeline,
     land: Geometry,
     places: Vec<Geometry>,
+    house261: Option<house261::Plan>,
     b261: Option<b261::Scene>,
     a3t: Option<a3t::Overlay>,
     terrain: std::cell::RefCell<stream::Stream>,
@@ -937,10 +967,12 @@ impl FlightRenderer {
 }
 impl FlightRenderer {
     pub fn new(gpu: &Gpu, size: [u32; 2], samples: u32, period: TimeOfDay, drone: bool) -> Self {
-        Self {
-            renderer: Renderer::for_single_period_flight(gpu, size, samples, period, drone),
-            period,
-        }
+        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+        let upload = upload261::Build::begin(&gpu.device);
+        let renderer = Renderer::for_single_period_flight(gpu, size, samples, period, drone);
+        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+        upload.finish(renderer.b261.is_some());
+        Self { renderer, period }
     }
     fn pin_settings(period: TimeOfDay, mut settings: Settings) -> Settings {
         settings.time_of_day = period;
@@ -1046,6 +1078,8 @@ impl Renderer {
         let districts = Some(127);
         let mut city = world::map_settlements(true,bake,districts);
         let e2_build = e2_mirror::Build::enter(atlas.is_some() || !matches!(twilight_policy, TwilightPolicy::DevFlight(_)), samples);
+        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+        upload261::begin_mirror(d, e2_build.enabled());
         let mut places = Vec::new();
         let mut b261 = b261::Scene::new(d, atlas.is_none() &&
             matches!(twilight_policy,TwilightPolicy::DevFlight(_)));
@@ -1093,11 +1127,13 @@ impl Renderer {
         let scene_trees = flight_rays::SceneTrees::new(&city);
         let (land,ridge_mask,_,heights)=prepared_ground.unwrap_or_else(||prepare_ground(None));
         let b261 = b261.and_then(|scene| scene.finish(d, &city));
-        let b261=b261.and_then(|scene|scene.order_base(d));
         #[cfg(not(feature = "survey143"))]
         let (b261,mut places)=b261::staged::resolve(b261,places);
         let vessels = city.vessels.clone();
+        let house261 = house261::Plan::new(d, &city, atlas.is_none() && matches!(twilight_policy,TwilightPolicy::DevFlight(_)));
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
+        #[cfg(all(feature = "dev", target_os = "macos", not(feature = "apple-native")))]
+        let scene = d7_fixed::derived(scene);
         let stream=b261.as_ref().and_then(|s|s.stream(0,&city));
         #[cfg(not(feature = "survey143"))]
         let stream=stream.or_else(|| {
@@ -1110,8 +1146,8 @@ impl Renderer {
             Self::upload_prepared_city(d,city,grid,stream)
         }else{Self::upload_city(d,city,grid)});
         places.insert(0, base);
+        let mut house261=house261;
         let b261=b261.and_then(|scene|timed(Phase::Publication,||scene.publish(&mut places)));
-        let b261=b261.map(b261::Scene::retire_base_cut);
         #[cfg(not(feature = "survey143"))]
         b261::startup::settle(&mut places,district_direct,base_direct,b261.is_some(),|base,places|{
             // Embedded district draw streams are generated independently of
@@ -1121,6 +1157,9 @@ impl Renderer {
             };
             if districts.is_some(){
                 world::kovik::districts(&mut source,|page|places.push(Geometry::district(d,page)));
+            }
+            if base.is_none() {
+                house261=house261.take().and_then(|plan|plan.replay(d,&source));
             }
             places.insert(0,base.unwrap_or_else(||Geometry::upload(d,source)));
         });
@@ -1154,6 +1193,8 @@ impl Renderer {
                 };
                 #[cfg(all(test, target_os = "macos"))]
                 e2_build.report(b261.is_some(), e2_filter.is_some());
+                #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+                upload261::end_mirror(d, e2_filter.is_some());
                 drop(e2_build);
                 scene
             }),
@@ -1551,6 +1592,7 @@ impl Renderer {
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
         let plume_pipe = pipe("plume_vs", "plume_fs", &[], true);
+        let house261 = house261.and_then(|plan| plan.publish(&places,d,b261.as_ref().is_some_and(b261::Scene::owns_mixed_page)));
         Self {
             post: crate::post::Post::new(gpu, size),
                     #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -1589,6 +1631,7 @@ impl Renderer {
             mist_pipe: pipe("sky_vs", "mist_fs", &[], true),
             land,
             places,
+            house261,
             b261,
             a3t,
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
@@ -1878,7 +1921,7 @@ impl Renderer {
         let main_planes = planes(vp);
         let b261_frame = self.b261.as_ref()
             .filter(|_| !map && matches!(model, Model::Jet { arc49: false }) && quality != SceneQuality::Economy && settings.tracked.is_none())
-            .and_then(|scene| scene.prepare(gpu, encoder, vp, self.dim[0], self.dim[1], main_planes, s.p, s.p + eye, cutoff, eye));
+            .and_then(|scene| scene.prepare(gpu, encoder, vp, self.dim[0], self.dim[1], main_planes, s.p, s.p + eye, cutoff));
         // The normal non-RT fallback draws a second scene out to 1.9 km.
         // Economy uses the analytic water shading without a mirror pass.
         let mirror_mix = quality.mirror(settings.time_of_day, s.p.y + eye.y);
@@ -2321,14 +2364,6 @@ impl Renderer {
         for (b261_id,page) in self.places.iter().enumerate() {
             if self.b261.as_ref().is_some_and(b261::Scene::batched) && b261_frame.as_ref().is_some_and(|frame|frame.skip(b261_id)){continue}
             p.set_pipeline(&self.city[page.facade as usize].main);
-            if b261_id==0 && b261_frame.is_some() {
-                if let Some(count)=self.b261.as_ref().and_then(|b|b.ordered_base_draw(
-                    self,page,&mut p,vp,s.p,eye,|t|in_view(&main_planes,t),
-                    |t|near_enough(t,detail_range))) {
-                    submitted+=count;
-                    continue;
-                }
-            }
             if b261_id == 0 && b261_frame.as_ref().is_some_and(|frame| frame.draw_base(
                 &mut p, page, self, |t| in_view(&main_planes, t) && near_enough(t, detail_range), &mut submitted,
             )) {
@@ -2341,6 +2376,20 @@ impl Renderer {
                 continue;
             }
             page.bind(&mut p);
+            if let Some(houses) = self.house261.as_ref().filter(|_| {
+                !map && matches!(model, Model::Jet { arc49: false })
+                    && quality != SceneQuality::Economy && settings.tracked.is_none()
+            }) {
+                if let Some(n) = houses.draw(
+                    self, page, &mut p, vp, s.p, eye,
+                    |t| in_view(&main_planes, t),
+                    |t| near_enough(t, detail_range),
+                    s.time,
+                ) {
+                    submitted += n;
+                    continue;
+                }
+            }
             if let Some(pure) = if !page.facade {
                 self.city_pure35.as_ref()
             } else {

@@ -809,6 +809,9 @@ impl ApplicationHandler<Notice> for Host {
         let window = Arc::new(el.create_window(attrs).unwrap());
         let sz = window.inner_size();
         let dim = [sz.width.max(1), sz.height.max(1)];
+        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+        let gpu = pollster::block_on(Gpu::open_flight(Some(window.clone()), dim));
+        #[cfg(not(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native")))))]
         let gpu = pollster::block_on(Gpu::open(Some(window.clone()), dim));
 
         self.window = Some(window.clone());
