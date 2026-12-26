@@ -1,0 +1,812 @@
+//! Arc07 Dev experiment. Only main-view facade geometry changes. The captured
+//! mesh, its independent shadow/mirror representations and the ray grid stay in
+//! the same Renderer. A rejected page always uses the original draw sequence.
+use super::{array, bind, Gpu, Mesh};
+use crate::world::survey::{FacadeVertex, FACADE_STRIDE};
+use glam::{Mat4, Vec3, Vec4};
+use std::cell::RefCell;
+use wgpu::{self as w, BufferUsages as U};
+
+mod cpu;
+mod loader;
+
+const COMPUTE: &str = include_str!("b261/compute.wgsl");
+const SENTINEL: f32 = 1.0e30;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct Cluster {
+    bounds: [f32; 4],
+    own: [f32; 4],
+    parent: [f32; 4],
+    error: f32,
+    parent_error: f32,
+    first: u32,
+    count: u32,
+}
+struct Data {
+    vertices: Vec<u8>,
+    indices: Vec<u32>,
+    clusters: Vec<Cluster>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct Cut {
+    side: [[f32; 4]; 4],
+    eye: [f32; 4],
+    origin: [f32; 4],
+    extra: [f32; 4],
+}
+const _: () = assert!(size_of::<Cluster>() == 64 && size_of::<Cut>() == 112);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Config {
+    gpu: bool,
+    tau: f32,
+}
+impl Config {
+    fn parse(value: &str) -> Option<Self> {
+        let (gpu, number) = match value.as_bytes().first()? {
+            b'g' => (true, &value[1..]),
+            b'c' => (false, &value[1..]),
+            b'1' if value == "1" => (true, value),
+            _ => return None,
+        };
+        let tau: f32 = number.parse().ok()?;
+        (tau == 0. || (0.001..=10_000.).contains(&tau)).then_some(Self { gpu, tau })
+    }
+
+    fn cut(
+        self,
+        vp: Mat4,
+        height: u32,
+        planes: [Vec4; 4],
+        origin: Vec3,
+        eye: Vec3,
+        cutoff: f32,
+    ) -> Option<Cut> {
+        // Both external and cockpit lenses are infinite reversed-Z. The
+        // transformed depth numerator is a constant equal to the near plane.
+        let depth = vp.row(2);
+        if !depth.is_finite() || depth.w <= 0. || depth.truncate().length_squared() > 1e-12 {
+            return None;
+        }
+        let scale = 0.5 * vp.row(1).truncate().length() * height as f32;
+        let gain = if self.tau == 0. {
+            SENTINEL
+        } else {
+            scale / self.tau
+        };
+        if !scale.is_finite()
+            || scale <= 0.
+            || !gain.is_finite()
+            || !origin.is_finite()
+            || !eye.is_finite()
+            || !planes.iter().all(|v| v.is_finite())
+            || !(cutoff > 0.)
+        {
+            return None;
+        }
+        Some(Cut {
+            side: planes.map(|p| p.to_array()),
+            eye: eye.extend(gain).to_array(),
+            origin: origin.extend(depth.w).to_array(),
+            extra: [cutoff.min(SENTINEL), 0., 0., 0.],
+        })
+    }
+}
+
+// Broad phase only. Include every level and expand by a metre so a borderline
+// page is always resolved by the per-cluster, per-view tests.
+struct Bounds {
+    center: Vec3,
+    half: Vec3,
+}
+
+impl Bounds {
+    fn visible(&self, cut: &Cut) -> bool {
+        let local = self.center - Vec3::from_slice(&cut.origin);
+        cut.side.iter().all(|&plane| {
+            let n = Vec3::from_slice(&plane);
+            n.dot(local) + plane[3] >= -n.abs().dot(self.half)
+        })
+    }
+}
+
+impl Data {
+    // Each range is consumed at most once. A buffer sized for the whole page
+    // therefore covers even an all-levels cut. Keep triangle order stable.
+    fn validate(&mut self, limits: &w::Limits, gpu: bool) -> Result<Bounds, &'static str> {
+        let bytes = self.vertices.len() as u64;
+        let vertices = bytes / FACADE_STRIDE;
+        let count = self.indices.len() as u64;
+        let n = self.clusters.len() as u64;
+        if vertices == 0
+            || bytes % FACADE_STRIDE != 0
+            || bytes > limits.max_buffer_size
+            || count == 0
+            || count % 3 != 0
+            || count > u32::MAX as u64
+            || 4 * count > limits.max_buffer_size
+            || n == 0
+            || n > count / 3
+        {
+            return Err("invalid vertex/index extent");
+        }
+        if gpu {
+            let max_storage =
+                u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+            if 4 * count > max_storage
+                || n * 64 > max_storage
+                || n.div_ceil(4) > u64::from(limits.max_compute_workgroups_per_dimension.min(65535))
+            {
+                return Err("page exceeds compute binding or dispatch limit");
+            }
+        }
+        if self.indices.iter().any(|&i| u64::from(i) >= vertices) {
+            return Err("index outside packed vertices");
+        }
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        let mut end = 0_u64;
+        for c in &mut self.clusters {
+            if u64::from(c.first) != end || !(1..=128).contains(&c.count) {
+                return Err("cluster gap, overlap or size");
+            }
+            end += u64::from(c.count);
+            for s in [c.bounds, c.own, c.parent] {
+                if s[3] < 0. || !s.iter().all(|v| v.abs() <= 1.0e8) {
+                    return Err("invalid bounding sphere");
+                }
+            }
+            if c.parent_error == f32::INFINITY {
+                c.parent_error = SENTINEL;
+            }
+            if !(0.0..=1.0e8).contains(&c.error)
+                || !(c.parent_error > c.error
+                    && (c.parent_error <= 1.0e8 || c.parent_error == SENTINEL))
+            {
+                return Err("non-monotone or invalid errors");
+            }
+            let center = Vec3::from_slice(&c.bounds);
+            let extent = Vec3::splat(c.bounds[3]);
+            lo = lo.min(center - extent);
+            hi = hi.max(center + extent);
+        }
+        if end * 3 != count {
+            return Err("cluster coverage does not match source indices");
+        }
+        Ok(Bounds {
+            center: (lo + hi) * 0.5,
+            half: (hi - lo) * 0.5 + Vec3::ONE,
+        })
+    }
+}
+
+fn buffer(d: &w::Device, label: &str, size: u64, usage: U) -> w::Buffer {
+    d.create_buffer(&w::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage,
+        mapped_at_creation: false,
+    })
+}
+
+struct Compute {
+    layout: w::BindGroupLayout,
+    params: w::Buffer,
+    steps: [w::ComputePipeline; 3],
+}
+
+impl Compute {
+    fn new(d: &w::Device) -> Option<Self> {
+        let limits = d.limits();
+        if limits.max_storage_buffers_per_shader_stage < 6
+            || limits.max_bindings_per_bind_group < 7
+            || limits.max_compute_workgroup_size_x < 128
+            || limits.max_compute_invocations_per_workgroup < 128
+            || limits.max_compute_workgroup_storage_size < 2048
+        {
+            eprintln!("[B261] insufficient compute resources, using original city");
+            return None;
+        }
+        let entries = [0, 1, 2, 3, 4, 5, 6].map(|binding| w::BindGroupLayoutEntry {
+            binding,
+            visibility: w::ShaderStages::COMPUTE,
+            ty: w::BindingType::Buffer {
+                ty: if binding == 1 {
+                    w::BufferBindingType::Uniform
+                } else {
+                    w::BufferBindingType::Storage {
+                        read_only: matches!(binding, 0 | 4),
+                    }
+                },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        });
+        let layout = d.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+            label: Some("B261 cluster bindings"),
+            entries: &entries,
+        });
+        let pipeline_layout = d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+            label: Some("B261 cluster pipeline layout"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let module = d.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("B261 stable cluster compaction"),
+            source: w::ShaderSource::Wgsl(COMPUTE.into()),
+        });
+        let steps = ["lod_pick", "lod_scan", "lod_copy"].map(|entry| {
+            d.create_compute_pipeline(&w::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        });
+        let params = buffer(
+            d,
+            "B261 view",
+            size_of::<Cut>() as u64,
+            U::UNIFORM | U::COPY_DST,
+        );
+        Some(Self {
+            layout,
+            params,
+            steps,
+        })
+    }
+
+    fn upload(&self, d: &w::Device, data: &Data, output: &w::Buffer) -> Batch {
+        let n = data.clusters.len() as u32;
+        let blocks = n.div_ceil(128);
+        let clusters = array(d, "B261 clusters", &data.clusters, U::STORAGE);
+        let source = array(d, "B261 cluster indices", &data.indices, U::STORAGE);
+        let offsets = buffer(d, "B261 offsets", 4 * u64::from(n + 1), U::STORAGE);
+        let totals = buffer(
+            d,
+            "B261 block offsets",
+            4 * u64::from(blocks + 1),
+            U::STORAGE,
+        );
+        let args = buffer(
+            d,
+            "B261 indexed draw",
+            20,
+            U::STORAGE | U::INDIRECT | U::COPY_SRC,
+        );
+        let resources = [
+            &clusters,
+            &self.params,
+            &offsets,
+            &totals,
+            &source,
+            output,
+            &args,
+        ]
+        .map(|b| b.as_entire_binding());
+        // The bind group retains the source and scratch buffers.
+        let group = bind(d, &self.layout, &resources);
+        Batch::Gpu {
+            group,
+            args,
+            dispatch: [blocks, 1, n.div_ceil(4)],
+        }
+    }
+
+    fn select(
+        &self,
+        encoder: &mut w::CommandEncoder,
+        queue: &w::Queue,
+        cut: &Cut,
+        draws: &[Draw<'_>],
+    ) {
+        if !draws.iter().any(|d| matches!(d, Draw::Page(..))) {
+            return;
+        }
+        // Same submission boundary as the renderer's world uniform.
+        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(cut));
+        let mut p = encoder.begin_compute_pass(&w::ComputePassDescriptor {
+            label: Some("B261 select, scan, compact"),
+            timestamp_writes: None,
+        });
+        for (i, step) in self.steps.iter().enumerate() {
+            p.set_pipeline(step);
+            for draw in draws {
+                if let Draw::Page(
+                    Page {
+                        batch:
+                            Batch::Gpu {
+                                group, dispatch, ..
+                            },
+                        ..
+                    },
+                    _,
+                ) = draw
+                {
+                    p.set_bind_group(0, group, &[]);
+                    p.dispatch_workgroups(dispatch[i], 1, 1);
+                }
+            }
+        }
+    }
+}
+
+enum Batch {
+    Gpu {
+        group: w::BindGroup,
+        args: w::Buffer,
+        dispatch: [u32; 3],
+    },
+    Cpu {
+        clusters: Vec<Cluster>,
+        indices: Vec<u32>,
+    },
+}
+struct Page {
+    bounds: Bounds,
+    vertices: w::Buffer,
+    output: w::Buffer,
+    batch: Batch,
+}
+
+impl Page {
+    fn load(
+        d: &w::Device,
+        compute: Option<&Compute>,
+        id: usize,
+        mesh: &Mesh,
+    ) -> Result<Self, String> {
+        if !FacadeVertex::supports(mesh) {
+            return Err("mixed page".into());
+        }
+        let mut data = loader::load(id, mesh, true)?;
+        let bounds = data.validate(&d.limits(), compute.is_some())?;
+        let vertices = array(d, "B261 facades", &data.vertices, U::VERTEX);
+        let usage = if compute.is_some() {
+            U::STORAGE
+        } else {
+            U::COPY_DST
+        };
+        let output = buffer(
+            d,
+            "B261 visible indices",
+            data.indices.len() as u64 * 4,
+            U::INDEX | usage,
+        );
+        let batch = if let Some(compute) = compute {
+            compute.upload(d, &data, &output)
+        } else {
+            Batch::Cpu {
+                clusters: data.clusters,
+                indices: data.indices,
+            }
+        };
+        Ok(Self {
+            bounds,
+            vertices,
+            output,
+            batch,
+        })
+    }
+}
+
+pub(super) struct Scene {
+    config: Config,
+    compute: Option<Compute>,
+    pages: Vec<Option<Page>>,
+    scratch: RefCell<Vec<u32>>,
+    #[cfg(all(test, target_os = "macos"))]
+    traces: std::cell::Cell<u32>,
+}
+
+impl Scene {
+    pub(super) fn new(d: &w::Device, flight: bool) -> Option<Self> {
+        if !cfg!(all(target_os = "macos", not(feature = "survey143"))) || !flight {
+            return None;
+        }
+        let config = Config::parse(&std::env::var("SKY261_B").ok()?)?;
+        let compute = if config.gpu {
+            Some(Compute::new(d)?)
+        } else {
+            None
+        };
+        Some(Self {
+            config,
+            compute,
+            pages: vec![None], // Page zero also draws ships. It always follows the original path.
+            scratch: RefCell::new(Vec::new()),
+            #[cfg(all(test, target_os = "macos"))]
+            traces: std::cell::Cell::new(
+                std::env::var("SKY261_B_TRACE")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
+            ),
+        })
+    }
+
+    pub(super) fn add(&mut self, d: &w::Device, id: usize, mesh: &Mesh) {
+        assert_eq!(id, self.pages.len(), "B261 district order");
+        let page = Page::load(d, self.compute.as_ref(), id, mesh)
+            .map_err(|reason| {
+                eprintln!("[B261] original page {id:02}: {reason}");
+            })
+            .ok();
+        self.pages.push(page);
+    }
+
+    pub(super) fn finish(self, terrain: &Mesh) -> Option<Self> {
+        let loaded = self.pages.iter().flatten().count();
+        if loaded == 0 {
+            eprintln!("[B261] no compatible pages, using original city");
+            return None;
+        }
+        if let Err(reason) = loader::terrain_valid(terrain) {
+            eprintln!("[B261] rejected whole hierarchy: {reason}");
+            return None;
+        }
+        let vertex_bytes: u64 = self.pages.iter().flatten().map(|p| p.vertices.size()).sum();
+        let index_bytes: u64 = self.pages.iter().flatten().map(|p| p.output.size()).sum();
+        eprintln!("[B261] {:?}, {loaded}/{} districts, packed vertices {vertex_bytes} B, index capacity {index_bytes} B per copy", self.config, self.pages.len()-1);
+        Some(self)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut w::CommandEncoder,
+        vp: Mat4,
+        height: u32,
+        planes: [Vec4; 4],
+        origin: Vec3,
+        eye: Vec3,
+        cutoff: f32,
+    ) -> Option<Frame<'_>> {
+        let cut = self.config.cut(vp, height, planes, origin, eye, cutoff)?;
+        let mut draws = Vec::with_capacity(self.pages.len());
+        for page in &self.pages {
+            let Some(page) = page else {
+                draws.push(Draw::Original);
+                continue;
+            };
+            if !page.bounds.visible(&cut) {
+                draws.push(Draw::Empty);
+                continue;
+            }
+            let count = match &page.batch {
+                Batch::Gpu { .. } => 0,
+                Batch::Cpu { clusters, indices } => {
+                    let mut scratch = self.scratch.borrow_mut();
+                    scratch.clear();
+                    cpu::select(clusters, indices, &cut, &mut scratch);
+                    if scratch.is_empty() {
+                        draws.push(Draw::Empty);
+                        continue;
+                    }
+                    gpu.queue
+                        .write_buffer(&page.output, 0, bytemuck::cast_slice(&scratch));
+                    scratch.len() as u32
+                }
+            };
+            draws.push(Draw::Page(page, count));
+        }
+        #[cfg(all(test, target_os = "macos"))]
+        let tracing = self.traces.get() > 0;
+        #[cfg(not(all(test, target_os = "macos")))]
+        let tracing = false;
+        if tracing {
+            #[cfg(all(test, target_os = "macos"))]
+            {
+                self.traces.set(self.traces.get() - 1);
+                trace(gpu, self.compute.as_ref(), &cut, &mut draws);
+            }
+        } else if let Some(compute) = &self.compute {
+            compute.select(encoder, &gpu.queue, &cut, &draws);
+        }
+        Some(Frame {
+            draws: draws.into_iter(),
+        })
+    }
+}
+
+enum Draw<'a> {
+    Original,
+    Empty,
+    Page(&'a Page, u32),
+}
+pub(super) struct Frame<'a> {
+    draws: std::vec::IntoIter<Draw<'a>>,
+}
+impl Frame<'_> {
+    // Called exactly once per original place, after selecting its main pipeline.
+    pub(super) fn draw_next(&mut self, pass: &mut w::RenderPass<'_>) -> bool {
+        match self.draws.next() {
+            None | Some(Draw::Original) => false,
+            Some(Draw::Empty) => true,
+            Some(Draw::Page(page, count)) => {
+                pass.set_vertex_buffer(0, page.vertices.slice(..));
+                pass.set_index_buffer(page.output.slice(..), w::IndexFormat::Uint32);
+                match &page.batch {
+                    Batch::Gpu { args, .. } => pass.draw_indexed_indirect(args, 0),
+                    Batch::Cpu { .. } => pass.draw_indexed(0..count, 0, 0..1),
+                }
+                true
+            }
+        }
+    }
+}
+
+// Geometry-only instrumentation. In a test build, SKY261_B_TRACE=N causes a
+// separate synchronous submission for the first N active frames. Never time it.
+#[cfg(all(test, target_os = "macos"))]
+fn trace(gpu: &Gpu, compute: Option<&Compute>, cut: &Cut, draws: &mut [Draw<'_>]) {
+    if let Some(compute) = compute {
+        let d = &gpu.device;
+        let mut encoder = d.create_command_encoder(&Default::default());
+        compute.select(&mut encoder, &gpu.queue, cut, draws);
+        let staging = buffer(
+            d,
+            "B261 diagnostic counts",
+            20 * draws.len() as u64,
+            U::MAP_READ | U::COPY_DST,
+        );
+        for (id, draw) in draws.iter().enumerate() {
+            if let Draw::Page(page, _) = draw {
+                if let Batch::Gpu { args, .. } = &page.batch {
+                    encoder.copy_buffer_to_buffer(args, 0, &staging, 20 * id as u64, 20);
+                }
+            }
+        }
+        gpu.queue.submit(Some(encoder.finish()));
+        let words = read_u32(d, &staging);
+        for (draw, fields) in draws.iter_mut().zip(words.chunks_exact(5)) {
+            if let Draw::Page(page, count) = draw {
+                assert_eq!(
+                    &fields[1..],
+                    &[1, 0, 0, 0],
+                    "B261 invalid indirect arguments"
+                );
+                assert!(fields[0] % 3 == 0 && u64::from(fields[0]) * 4 <= page.output.size());
+                *count = fields[0];
+            }
+        }
+    }
+    let mut pages = Vec::new();
+    let mut triangles = 0u64;
+    for (id, draw) in draws.iter().enumerate() {
+        if let Draw::Page(_, count) = draw {
+            pages.push((id, *count / 3));
+            triangles += u64::from(*count / 3);
+        }
+    }
+    eprintln!(
+        "[B261 trace] mode={} eye={:?} gain={} triangles={triangles} pages={pages:?}",
+        if compute.is_some() { "gpu" } else { "cpu" },
+        &cut.eye[..3],
+        cut.eye[3]
+    );
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn read_u32(d: &w::Device, buffer: &w::Buffer) -> Vec<u32> {
+    let slice = buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(w::MapMode::Read, move |status| {
+        let _ = tx.send(status);
+    });
+    let _ = d.poll(w::Maintain::Wait);
+    rx.recv()
+        .expect("B261 map callback")
+        .expect("B261 staging map");
+    let words = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+    buffer.unmap();
+    words
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    fn sample_data(n: u32) -> Data {
+        let mut indices = Vec::new();
+        let mut clusters = Vec::new();
+        for i in 0..n {
+            let first = indices.len() as u32 / 3;
+            let count = 1 + i % 128;
+            indices.extend(first * 3..(first + count) * 3);
+            let x = ((i % 7) as i32 - 3) as f32;
+            let sphere = [x, 0., -10., 0.25];
+            clusters.push(Cluster {
+                bounds: sphere,
+                own: sphere,
+                parent: sphere,
+                error: if i % 3 == 0 { 1. } else { 0. },
+                parent_error: if i % 3 == 1 { 1. } else { f32::INFINITY },
+                first,
+                count,
+            });
+        }
+        Data {
+            vertices: vec![0; indices.len() * FACADE_STRIDE as usize],
+            indices,
+            clusters,
+        }
+    }
+
+    #[test]
+    fn b261_checked_data_rejects_partial_pages() {
+        let limits = w::Limits::default();
+        let mut good = sample_data(257);
+        let bounds = good.validate(&limits, true).unwrap();
+        assert_eq!(good.clusters[0].parent_error, SENTINEL);
+        assert!(bounds.center.is_finite());
+        for corrupt in [
+            (|d: &mut Data| d.clusters[2].first -= 1) as fn(&mut Data),
+            |d| d.clusters[2].count = 129,
+            |d| d.clusters[1].parent_error = 0.,
+            |d| d.clusters[0].bounds[2] = f32::NAN,
+            |d| d.indices[0] = u32::MAX,
+            |d| {
+                d.indices.pop();
+            },
+            |d| {
+                d.vertices.pop();
+            },
+            |d| {
+                d.clusters.pop();
+            },
+        ] {
+            let mut data = sample_data(3);
+            corrupt(&mut data);
+            assert!(data.validate(&limits, true).is_err());
+        }
+        let small = w::Limits {
+            max_storage_buffer_binding_size: 127,
+            ..limits
+        };
+        assert!(good.validate(&small, true).is_err());
+        assert!(good.validate(&small, false).is_ok());
+    }
+
+    #[test]
+    fn b261_cut_uses_world_eye_and_view_near() {
+        for bad in ["", "0", "c", "g-1", "gNaN", "ginf", "c10001", "g0.00001"] {
+            assert!(Config::parse(bad).is_none());
+        }
+        assert_eq!(Config::parse("g1"), Config::parse("1"));
+        let origin = Vec3::new(101., 54., -700.);
+        let eye = origin + Vec3::new(0., 2., 1.);
+        let cfg = Config::parse("c2").unwrap();
+        for near in [0.025, 0.55] {
+            let vp = Mat4::perspective_infinite_reverse_rh(std::f32::consts::FRAC_PI_2, 1.7, near)
+                * Mat4::look_to_rh(eye - origin, Vec3::new(1., 0., -1.).normalize(), Vec3::Y);
+            let cut = cfg
+                .cut(vp, 800, [Vec4::X; 4], origin, eye, f32::INFINITY)
+                .unwrap();
+            assert_eq!(cut.origin, origin.extend(near).to_array());
+            assert_eq!(cut.eye[..3], eye.to_array());
+            assert!((cut.eye[3] - 200.).abs() < 0.001);
+            assert_eq!(cut.extra[0], SENTINEL);
+            assert_eq!(
+                Config::parse("g0")
+                    .unwrap()
+                    .cut(vp, 800, [Vec4::X; 4], origin, eye, 23.)
+                    .unwrap()
+                    .eye[3],
+                SENTINEL
+            );
+        }
+        assert!(cfg
+            .cut(Mat4::IDENTITY, 800, [Vec4::X; 4], origin, eye, 1.)
+            .is_none());
+    }
+
+    #[test]
+    fn b261_shader_layout_and_entry_points() {
+        let module = naga::front::wgsl::parse_str(COMPUTE).unwrap();
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap();
+        let mut bindings: Vec<_> = module
+            .global_variables
+            .iter()
+            .filter_map(|(_, v)| v.binding.as_ref().map(|b| (b.group, b.binding)))
+            .collect();
+        bindings.sort_unstable();
+        assert_eq!(bindings, (0..7).map(|b| (0, b)).collect::<Vec<_>>());
+        for name in ["lod_pick", "lod_scan", "lod_copy"] {
+            let entry = module.entry_points.iter().find(|e| e.name == name).unwrap();
+            assert_eq!(entry.workgroup_size, [128, 1, 1]);
+        }
+        for (name, size) in [
+            ("Cut", size_of::<Cut>()),
+            ("Cluster", size_of::<Cluster>()),
+            ("Draw", 20),
+        ] {
+            let (_, ty) = module
+                .types
+                .iter()
+                .find(|(_, t)| t.name.as_deref() == Some(name))
+                .unwrap();
+            assert!(matches!(ty.inner,naga::TypeInner::Struct {span,..} if span as usize == size));
+        }
+    }
+
+    // Geometry only. No textures or rendering. The integration owner schedules
+    // this test separately from timings and visual review.
+    #[test]
+    #[ignore = "requires the Mac Dev GPU slot"]
+    fn b261_metal_compaction_matches_ordered_cpu() {
+        let instance = w::Instance::new(&w::InstanceDescriptor {
+            backends: w::Backends::METAL,
+            ..Default::default()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (d, queue) =
+            pollster::block_on(adapter.request_device(&Default::default(), None)).unwrap();
+        let compute = Compute::new(&d).unwrap();
+        let mut data = sample_data(257);
+        let bounds = data.validate(&d.limits(), true).unwrap();
+        let bytes = data.indices.len() as u64 * 4;
+        let output = buffer(
+            &d,
+            "B261 test output",
+            bytes,
+            U::STORAGE | U::INDEX | U::COPY_SRC,
+        );
+        let batch = compute.upload(&d, &data, &output);
+        let vertices = buffer(&d, "B261 test placeholder", 24, U::VERTEX);
+        let page = Page {
+            bounds,
+            vertices,
+            output,
+            batch,
+        };
+        let Batch::Gpu { args, .. } = &page.batch else {
+            unreachable!()
+        };
+        let stage = buffer(
+            &d,
+            "B261 test readback",
+            20 + bytes,
+            U::COPY_DST | U::MAP_READ,
+        );
+        for (gain, clip, far) in [
+            (SENTINEL, 5., SENTINEL),
+            (1., 0., SENTINEL),
+            (20., 5., 1.),
+            (20., 5., SENTINEL),
+        ] {
+            let cut = Cut {
+                side: [[1., 0., 0., clip]; 4],
+                eye: [0., 0., 0., gain],
+                origin: [0., 0., 0., 0.55],
+                extra: [far, 0., 0., 0.],
+            };
+            let mut expected = Vec::new();
+            cpu::select(&data.clusters, &data.indices, &cut, &mut expected);
+            let mut encoder = d.create_command_encoder(&Default::default());
+            compute.select(&mut encoder, &queue, &cut, &[Draw::Page(&page, 0)]);
+            encoder.copy_buffer_to_buffer(args, 0, &stage, 0, 20);
+            encoder.copy_buffer_to_buffer(&page.output, 0, &stage, 20, bytes);
+            queue.submit(Some(encoder.finish()));
+            let words = read_u32(&d, &stage);
+            assert_eq!(&words[..5], &[expected.len() as u32, 1, 0, 0, 0]);
+            assert!(
+                &words[5..5 + expected.len()] == expected.as_slice(),
+                "B261 index order"
+            );
+        }
+    }
+}
