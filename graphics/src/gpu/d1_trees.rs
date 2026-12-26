@@ -212,6 +212,8 @@ pub(super) fn prepare(
 
 pub(super) struct Prepared(Lighting);
 pub(super) struct Cards {
+    #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
+    d1_work: std::cell::Cell<Option<[u64; 3]>>,
     light: Lighting,
     index: w::Buffer,
     ambient: Option<w::RenderPipeline>,
@@ -220,6 +222,8 @@ pub(super) struct Cards {
 impl Prepared {
     pub(super) fn build(self, d: &w::Device, make: impl FnOnce() -> w::RenderPipeline) -> Cards {
         Cards {
+            #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
+            d1_work: std::cell::Cell::new(None),
             light: self.0,
             index: array(d, "grove corners", &CORNERS, w::BufferUsages::INDEX),
             ambient: self.0.specialised().then(make),
@@ -319,10 +323,38 @@ impl Cards {
         }
         p.set_index_buffer(self.index.slice(..), w::IndexFormat::Uint16);
         p.set_pipeline(self.ambient.as_ref().unwrap_or(original));
+        #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
+        let mut issued = [0u64; 3];
         for b in batches[..n].iter().flatten() {
             p.set_vertex_buffer(0, b.buffer.slice(b.offset..));
             p.draw_indexed(0..b.vertices, 0, 0..b.instances);
+            #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
+            {
+                let k = if issued[0] == 0 && street > 0 {
+                    assert_eq!((b.vertices, b.instances), (24, street));
+                    0
+                } else if b.vertices == 24 { 2 } else { 1 };
+                issued[k] += u64::from(b.instances);
+            }
         }
+        #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
+        assert!(self.d1_work.replace(Some(issued)).is_none(), "stale tree receipt");
         true
+    }
+}
+
+#[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
+impl Cards {
+    pub(super) fn r9_state(&self) -> (String, String, bool, bool) {
+        ("Light".into(), format!("{:?}", self.light), true, self.ambient.is_some())
+    }
+}
+
+#[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
+impl Cards {
+    pub(super) fn r11_confirm(&self, frame: usize) {
+        let [street, wild12, wild24] = self.d1_work.take().expect("no indexed tree pass");
+        assert_eq!(street, 5248, "street geometry changed");
+        eprintln!("D1_INDEXED r11 frame={frame} street={street} wild12={wild12} wild24={wild24}");
     }
 }
