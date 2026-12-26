@@ -468,7 +468,7 @@ struct Schedule {
     revised: bool,
 }
 impl Schedule {
-    fn build(m: &Mesh, kind: Kind) -> Option<Self> {
+    fn build(m: &Mesh, kind: Kind, _limit: u64) -> Option<Self> {
         let revised = kind == Kind::Anchored;
         if !m.tiles.is_empty()
             || m.atlas.is_none()
@@ -577,6 +577,14 @@ impl Schedule {
             &extents,
             revised,
         )?;
+        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+        if kind == Kind::Clipped && _limit > 0 {
+            match paired_liners(m, &town, &gates, &mut pieces, &mut offsets, _limit) {
+                Some(n) if cfg!(test) => eprintln!("[WINDOW] edge liners core, additional triangles={n}"),
+                None if cfg!(test) => eprintln!("[WINDOW] rejected edge supplement, keeping original schedule"),
+                _ => {}
+            }
+        }
         Some(Self {
             pieces,
             offsets,
@@ -705,11 +713,11 @@ pub(super) struct Plan {
 }
 impl Pending {
     fn build(m: &Mesh, kind: Kind, limit: u64, log: bool) -> Option<Self> {
-        let Some(mut schedule) = Schedule::build(m, kind) else {
+        let Some(mut schedule) = Schedule::build(m, kind, limit) else {
             eprintln!("[WINDOW] rejected {kind:?} source");
             return None;
         };
-        let Some(indices) = schedule.pack(&m.indices, limit) else {
+        let Some(indices) = schedule.pack_for_publish(m, kind, limit) else {
             eprintln!("[WINDOW] rejected {kind:?} index extent");
             return None;
         };
@@ -1065,5 +1073,159 @@ impl ClipList {
             ix.start = best.end;
         }
         if !ix.is_empty() { emit(ix); }
+    }
+}
+
+// Whole authored quads only. Match one complete perimeter edge against a
+// real window in the same source tile and use that window's original gate.
+#[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+fn paired_liners(
+    m: &Mesh, town: &Footprints, gates: &[Gate], pieces: &mut Vec<Piece>,
+    offsets: &mut Vec<usize>, limit: u64,
+) -> Option<usize> {
+    // Maximum added source triangles for a page. A rejection drops the
+    // supplement as one unit, never preferentially shortening later tiles.
+    const MAX_EXTRA: usize = 49_152;
+    const MIN_BODY: f32 = 8.0;
+    const MIN_METAL: f32 = 6.0;
+
+    // Both authored triangles must share their source diagonal by index.
+    // No recomposition, winding change or test against the flight direction.
+    fn face(m: &Mesh, j: usize, window: bool) -> Option<(f32, [Vec3; 4])> {
+        let ix = m.indices.get(j..j + 6)?;
+        if ix[0] != ix[3] || ix[2] != ix[4] || ix[1] == ix[5] { return None; }
+        let (k, p) = material(m, j)?;
+        if window {
+            if !matches!(k, 32. | 32.25 | 37. | 37.25) { return None; }
+        } else if !matches!(k, 0. | 33. | 34.) { return None; }
+        let (other, q) = material(m, j + 3)?;
+        if other != k { return None; }
+        let a = (p[1] - p[0]).cross(p[2] - p[0]);
+        let b = (q[1] - q[0]).cross(q[2] - q[0]);
+        let (u, v) = (a.length(), b.length());
+        let tilt = if window { 0.35 } else { 0.25 };
+        if !(a.y.abs() < tilt * u && b.y.abs() < tilt * v) { return None; }
+        if !window {
+            let min_area = if k == 0. { MIN_BODY } else if k == 33. { MIN_METAL } else { 1.2 };
+            if !((u + v) * 0.5 >= min_area && a.dot(b) >= 0.995 * u * v) { return None; }
+        }
+        Some((k, [p[0], p[1], p[2], q[2]]))
+    }
+    fn building(town: &Footprints, v: [Vec3; 4]) -> Option<usize> {
+        let who = town.owner([v[0], v[1], v[2]])?;
+        if town.owner([v[0], v[2], v[3]]) != Some(who) { return None; }
+        let shell = town.bounds[who];
+        (shell.size().y - 2. * PAD.y <= 36.).then_some(who)
+    }
+    fn touches(q: [Vec3; 4], window: [Vec3; 4], max2: f32) -> bool {
+        for i in 0..4 {
+            for j in 0..4 {
+                if q[i].distance_squared(window[j]) > max2 { continue; }
+                let next = q[(i + 1) % 4];
+                if next.distance_squared(window[(j + 1) % 4]) <= max2
+                    || next.distance_squared(window[(j + 3) % 4]) <= max2 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    let mut links = Vec::new();
+    links.try_reserve_exact(town.bounds.len()).ok()?;
+    links.resize(town.bounds.len(), None::<(usize, usize, usize)>);
+    let mut windows = Vec::<([Vec3; 4], Option<usize>)>::new();
+    let mut merged = Vec::new();
+    merged.try_reserve_exact(pieces.len()).ok()?;
+    let mut next = Vec::new();
+    next.try_reserve_exact(offsets.len()).ok()?;
+    let mut added = 0usize;
+    for (ti, pair) in offsets.windows(2).enumerate() {
+        let base = merged.len();
+        next.push(base);
+        let old = &pieces[pair[0]..pair[1]];
+        if old.is_empty() { continue; }
+        let tile = &m.scenery[ti];
+        windows.clear();
+        for item in old {
+            for j in (item.ix.start..item.ix.end.saturating_sub(3)).step_by(3) {
+                let Some((_, q)) = face(m, j as usize, true) else { continue };
+                let Some(owner) = building(town, q) else { continue };
+                let previous = links[owner].filter(|s| s.0 == ti);
+                if previous.is_some_and(|s| s.1 != item.id) { return None; }
+                windows.try_reserve(1).ok()?;
+                links[owner] = Some((ti, item.id, windows.len()));
+                windows.push((q, previous.map(|s| s.2)));
+            }
+        }
+        let mut at = tile.far.start;
+        for item in old.iter().map(Some).chain(std::iter::once(None)) {
+            let stop = item.map_or(tile.far.end, |p| p.ix.start);
+            if !windows.is_empty() {
+                let mut consumed = at;
+                for j in (at..stop.saturating_sub(3)).step_by(3) {
+                    if j < consumed { continue; }
+                    let Some((k, q)) = face(m, j as usize, false) else { continue };
+                    let Some(owner) = building(town, q) else { continue };
+                    let Some((stamp, id, start)) = links[owner] else { continue };
+                    if stamp != ti { continue; }
+                    // The original ownership search allows a 2.4 m pad.
+                    // A supplemental face must hug the unpadded shell.
+                    let b = town.bounds[owner];
+                    let inset = PAD - Vec3::splat(0.26);
+                    let tight = Bounds { lo: b.lo + inset, hi: b.hi - inset };
+                    if !q.iter().all(|&v| tight.contains(v)) { continue; }
+                    let g = gates[id];
+                    let r = g.r2.sqrt();
+                    let budget = 5000.0 - r - 0.25;
+                    if !(budget > 0.0 && SHORT + tile.radius + tile.center.distance(g.c) + 0.1 < r
+                        && q.iter().all(|v| v.distance_squared(g.c) <= budget*budget)) { continue; }
+                    let gap = if k == 34. { 0.03 } else { 0.24 };
+                    let mut link = Some(start);
+                    while let Some(i) = link {
+                        let (window, tail) = windows[i];
+                        if touches(q, window, gap * gap) {
+                            if added + 2 > MAX_EXTRA { return None; }
+                            merged.try_reserve(1).ok()?;
+                            append(&mut merged, base, id, j..j+6);
+                            consumed = j + 6;
+                            added += 2;
+                            break;
+                        }
+                        link = tail;
+                    }
+                }
+            }
+            if let Some(item) = item {
+                merged.try_reserve(1).ok()?;
+                append(&mut merged, base, item.id, item.ix.clone());
+                at = item.ix.end;
+            }
+        }
+    }
+    next.push(merged.len());
+    let count = merged.iter().map(|p| p.ix.len() as u64).sum::<u64>();
+    if count > u32::MAX as u64 || count * 4 > limit { return None; }
+    if added > 0 {
+        *pieces = merged;
+        *offsets = next;
+    }
+    Some(added)
+}
+
+impl Schedule {
+    fn pack_for_publish(&mut self, m: &Mesh, _kind: Kind, limit: u64) -> Option<Vec<u32>> {
+        if let Some(indices) = self.pack(&m.indices, limit) {
+            return Some(indices);
+        }
+        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+        if _kind == Kind::Clipped {
+            if cfg!(test) { eprintln!("[WINDOW] retry original schedule after index packing failure"); }
+            self.pieces = Vec::new();
+            self.offsets = Vec::new();
+            self.gates = Vec::new();
+            *self = Self::build(m, _kind, 0)?;
+            return self.pack(&m.indices, limit);
+        }
+        None
     }
 }
