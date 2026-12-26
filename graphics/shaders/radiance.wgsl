@@ -118,85 +118,9 @@ fn water_reflection_visibility(local:vec3f)->f32 {
 }
 
 // Elevated and inland water uses the same scene as the ocean.
-fn r47_lake_relief(p:vec3f,r:vec3f,best:Bounce,water:bool)->Bounce{
- if r.y>.78 || (water && r.y<=0.) {return best;}
- var prev=0.;
- var t=6.;
- var r47_endpoints=0u;
- for(var r47_iter=0u;r47_iter<160u;r47_iter++){
-    let r47_end=min(t,best.d);
-    let d=min(prev+96.,r47_end);
-    let q=p+d*r;
-    if any(abs(q.xz)>vec2f(24574.)) || q.y>4200. {break;}
-    let y=bed(q.xz);
-    if q.y<max(y,0.) && (!water || y>p.y+.26) {
-       var hi=d;
-       for(var j=0;j<5;j++){
-          let mid=(prev+hi)*.5;
-          let a=p+mid*r;
-          if a.y<max(0.,bed(a.xz)){hi=mid;}else{prev=mid;}
-       }
-       if hi>=best.d {break;}
-       let h=p+hi*r;
-       let level=bed(h.xz);
-       let step=vec2f(16.,0.);
-       let dx=bed(h.xz+step)-bed(h.xz-step);
-       let dz=bed(h.xz+step.yx)-bed(h.xz-step.yx);
-       let n=normalize(vec3f(-dx,32.,-dz));
-       let rock=smoothstep(.10,.58,1.-n.y);
-       let variation=noise(h.xz*.0059)+.46*noise(h.xz*.023);
-       let snow=snow_coverage(h.xz,level);
-       let albedo=mix(mix(slope_albedo(h.xz,min(970.,level)),vec3f(.173,.162,.161),rock),vec3f(.73,.81,.87),snow);
-       // No direct sun in twilight: skip the solar ridge mask as well.
-       var sun=select(sat(dot(n,g.sun.xyz)),0.,no_direct_sun());
-       // Evaluate the actual reflected slope, not the water hit point.
-       if sun>0. {sun*=1.-.97*horizon_shadow(vec3f(h.x,level,h.z));}
-       var shade=albedo*(vec3f(.145,.194,.25)+sunColor()*sun)*(.73+.39*variation);
-       if level<.2 {shade=mix(vec3f(.015,.079,.109),horizon(),.29*pow(1.-sat(-r.y),3.));}
-       let urban=1.-smoothstep(.71,1.22,length((h.xz-vec2f(2160.,-2430.))/vec2f(1730.,3370.)));
-       if level>.2 && level<90. && urban>0. {
-          let block=noise(h.xz*.013)+.38*noise(h.xz*.09);
-          let paving=mix(vec3f(.071,.117,.104),vec3f(.262,.269,.271),smoothstep(.24,.66,block));
-          shade=mix(shade,paving*(.31+.61*sun),urban);
-       }
-       let haze=exp(-hi*(.000092+.00024*g.climate.x));
-       return Bounce(hi,mix(horizon(),shade,haze),1.-smoothstep(8200.,12600.,hi));
-    }
-    prev=d;
-    if d<r47_end {continue;}
-    r47_endpoints+=1u;
-    if t>=best.d || r47_endpoints>=24u {break;}
-    t=1.29*t+8.;
- }
- return best;
-}
-
-fn r47_lake_ray(p:vec3f,r:vec3f,fp:f32,dist:f32,water:bool)->Bounce{
- var hit=Bounce(12600.,vec3f(0.),0.);
- let reach=mix(500.,1100.,1.-smoothstep(650.,2450.,dist));
- // Clip to the nearest dynamic object before traversing the city and terrain.
- hit=flying(p,r,hit);
- if !water || abs(p.z)<7750. {
-    let limit=min(reach,hit.d);
-    let b=city_ray(p,r,limit);
-    if b.d<limit {
-       hit=Bounce(b.d,building_light(p,r,b,fp,dist),1.-smoothstep(.80*reach,reach,b.d));
-    }
- }
- hit=r47_lake_relief(p,r,hit,water);
- let extinction=select(.000035,3.912/max(1.,g.atmosphere.x),g.atmosphere.x>0.);
- hit.weight*=exp(-hit.d*extinction);
- return hit;
-}
-
 fn water_radiance(p:vec3f,r:vec3f,dist:f32)->vec3f{
  let sky=sky_from(p,vec3f(r.x,max(.018,r.y),r.z));
  if g.optics.x<.5 || g.origin.w>.5 || dist>=3900. || r.y<=0. {return sky;}
- // R47 dense diagnostic, local stage only. Never for production.
- if abs(p.y-19.6)<.002 {
-    let r47_lake_hit=r47_lake_ray(p+vec3f(0.,.04,0.),r,dist*.001,dist,true);
-    return mix(sky,r47_lake_hit.rgb,r47_lake_hit.weight*(1.-smoothstep(2350.,3900.,dist)));
- }
  let hit=scene_ray(p+vec3f(0.,.04,0.),r,dist*.001,dist,true);
  return mix(sky,hit.rgb,hit.weight*(1.-smoothstep(2350.,3900.,dist)));
 }
