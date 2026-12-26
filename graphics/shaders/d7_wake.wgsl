@@ -1,4 +1,4 @@
-// D7_REACH_9
+// D7_TRAIL_7
 // Mac Dev Arc07. No history buffer. Each instance describes one 120 Hz
 // centreline segment, two widths and its measured path distances.
 struct Eddy {
@@ -31,42 +31,29 @@ struct Eddy {
        let step_m=t.flow.z-t.flow.w;
        let flare=abs(t.track.w-t.anchor.w)/max(.01,step_m);
        let thin=smoothstep(.08,.24,step_m)*(1.-smoothstep(.010,.019,flare))*(1.-smoothstep(.30,.50,radius));
-       if thin>0. {
-          // Distance from the live emitter, independent of old segment speeds.
+       if thin>0. && range2>1e-8 {
+          // Ramp over roughly 0.1 seconds of travel. The first knot stays
+          // at the actual emitter. No view-depth based unwinding.
           let body=(transpose(g.body)*vec4f(a,0.)).xyz;
           let gap=length(vec3f(abs(body.x)-7.38,body.y+.25,body.z-3.49));
-          let attach=smoothstep(.10,16.60,gap);
-          let range_m=max(1e-4,sqrt(range2));
-          let ray=select(dir,view/range_m,range2>1e-8);
+          let attach=smoothstep(.10,.10+max(4.3,12.5*step_m),gap);
+          let ray=view*inverseSqrt(range2);
           let raw=cross(dir,ray);
           let sine=length(raw);
           let mean=mix(sine,length(cross(g.direction.xyz,ray)),.55);
-          // The point sightline becomes singular inside a segment. Average
-          // its conditioning over 1.5 segment lengths for the blend alone.
-          let scale=range_m*inverseSqrt(range2+2.25*span*span);
-          let facing=(1.-smoothstep(.23,.75,scale*mean))*(1.-smoothstep(.62,.92,min(1.,2.*scale)*sine));
+          let facing=(1.-smoothstep(.23,.75,mean))*(1.-smoothstep(.62,.92,sine));
           let aspect=span*sine/(2.*radius);
-          let weight=local*thin*attach*facing*(1.-smoothstep(.10,1.,scale*aspect));
+          let weight=local*thin*attach*facing*(1.-smoothstep(.10,1.,aspect));
           if weight>0. {
-             // The transverse axis must agree with the source strip even
-             // when a sightline almost coincides with the segment.
              let ref_axis=select(vec3f(0.,1.,0.),vec3f(1.,0.,0.),abs(ray.y)>.9);
-             let lateral=side-ray*dot(side,ray);
-             let fallback=select(cross(ref_axis,ray),lateral,dot(lateral,lateral)>1e-10);
-             let basis=normalize(select(fallback,raw,dot(raw,raw)>1e-10));
-             let normal=select(basis,-basis,dot(basis,side)<0.);
-             let across=cross(ray,basis);
-             // Carry real longitudinal depth through close passes. Project
-             // each end separately, then preserve the far knot's material
-             // depth. Within the near distance both ends follow the strip.
-             let h=.5*span*dot(dir,ray)*uv.x;
-             let near=g.vp[3].z;
-             let close=1.-smoothstep(near,2.*near,range_m);
-             let hold=max(close,smoothstep(.15,.50,abs(h)/range_m));
-             let project=1.+(1.-hold)*h/max(near,range_m-h);
-             let size=aspect/joint;
-             let stretch=mix(max(1.,size*project),size,select(close,hold,h<0.));
-             let disc=mid+ray*(hold*h/joint)+radius*(across*(uv.x*stretch)+normal*uv.y);
+             let normal=normalize(select(cross(ref_axis,ray),raw,dot(raw,raw)>1e-10));
+             let across=cross(ray,normal);
+             // Project the nearer knot onto the midpoint plane. Allow
+             // up to 40% extra axial reach, without changing the weight.
+             let range_m=dot(view,ray);
+             let front=max(g.vp[3].z,range_m-.5*span*abs(dot(dir,ray)));
+             let stretch=clamp(aspect*range_m/(front*joint),1.,1.4);
+             let disc=mid+radius*(across*(uv.x*stretch)+normal*uv.y);
              source_w=(g.vp*vec4f(p,1.)).w;
              p=mix(p,disc,weight);
              support.z=weight;
