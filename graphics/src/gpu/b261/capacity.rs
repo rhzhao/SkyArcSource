@@ -31,6 +31,13 @@ pub(super) fn capacity(clusters: &[Cluster]) -> Result<u32, String> {
         {
             return Err("bad compact cut record".into());
         }
+        // Reject near-equal finite thresholds before either CPU or GPU
+        // publication. This margin excludes the CE-3 fixture. It is not a
+        // universal floating-point proof. Each dispatch also detects inverted
+        // group decisions before writing its indirect draw.
+        if !root && f64::from(c.parent_error) < 1.0001 * f64::from(c.error) {
+            return Err("unsafe compact cut threshold spacing".into());
+        }
         next += c.count; // at most 262140 * 128, likewise each group total
         if c.error == 0.0 {
             leaves += c.count;

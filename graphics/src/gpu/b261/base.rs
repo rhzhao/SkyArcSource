@@ -68,7 +68,7 @@ fn checked_span(mesh: &Mesh, mask: &[bool], leaves: u64) -> Result<Range<usize>,
 
 impl Scene {
     pub(super) fn load_base(&mut self, d: &w::Device, mesh: &Mesh) -> Result<(), String> {
-        let (data, mask) = base_loader::load_base(mesh)?;
+        let (data, mask, original) = super::timed(super::Phase::Base,||base_loader::load_base(&self.archive,mesh,self.memory.share,d.limits().max_buffer_size))?;
         let leaves = data
             .clusters
             .iter()
@@ -76,10 +76,16 @@ impl Scene {
             .map(|c| u64::from(c.count))
             .sum();
         let span = checked_span(mesh, &mask, leaves)?;
-        let mut data = data;
-        let motion = super::fade::Motion::load(d, 0, &mut data)?;
-        let page = Page::upload(d, self.compute.as_ref(), data, true, mesh, self.memory,0,motion)?;
+        if let Some(choice)=self.window_choice {
+            let compute=self.compute.as_mut().ok_or("mixed window guard requires GPU selection")?;
+            if !compute.packed || !self.memory.leaf || !self.memory.share {return Err("incompatible window guard configuration".into());}
+            compute.window=Some(super::window_guard::Source::read(mesh,span.clone(),choice,&data,original.as_deref())?);
+        }
+        let page = Page::upload(d, self.compute.as_ref(), data, true, original, self.memory,0)?;
         eprintln!("[B261] base {:?} tiles {span:?}, leaf triangles {leaves}, packed vertices {} B, index capacity {} B", self.base_mode, page.vertices.size(),page.output.size());
+        if self.window_choice.is_some() && !self.compute.as_ref().and_then(|c|c.window.as_ref()).is_some_and(|w|w.ready()) {
+            return Err("mixed window program was not certified".into());
+        }
         self.base_span = Some(span);
         self.pages[0] = Some(page);
         Ok(())
