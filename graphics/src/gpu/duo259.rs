@@ -13,6 +13,7 @@ use w::hal::metal::flight_time;
 
 mod envelope259;
 mod pipe259;
+mod d1_replay;
 thread_local! { static CAMERA:Cell<Option<(Vec3,Mat4)>>=const{Cell::new(None)}; }
 pub(super) fn override_camera() -> Option<(Vec3, Mat4)> {
     CAMERA.with(|slot| slot.get())
@@ -59,12 +60,22 @@ fn flight() {
     let route = arg("S259_ROUTE", "fixed");
     let fixed = route == "fixed";
     let nora_mode = route == "nora";
-    assert!(fixed || nora_mode || route == "tour");
+    let d1_leg = match route.as_str() {
+        "tree06" => Some(5usize),
+        "tree07" => Some(6usize),
+        _ => None,
+    };
+    assert!(fixed || nora_mode || route == "tour" || d1_leg.is_some());
     let capture = num("S259_CAPTURE", 0) > 0;
     let inflight = pipe259::depth(capture);
     let size = [num("ARC_WIDTH",1536) as u32,num("ARC_HEIGHT",1081) as u32];
     assert!(size[0] % 64 == 0 && size[1] > 0);
-    let aspect = size[0] as f32 / size[1] as f32;
+    let aspect = if d1_leg.is_some() {
+        assert_eq!(size, [1536, 1081], "old tree shot input size");
+        2853f32 / 2007.
+    } else {
+        size[0] as f32 / size[1] as f32
+    };
     let mut rows = BufWriter::new(fs::File::create(out.join("frames.csv")).unwrap());
     let mut loads = BufWriter::new(fs::File::create(out.join("stream.csv")).unwrap());
     writeln!(rows,"frame,t,leg,period,encode_ms,total_ms,gpu_ms,eye_x,eye_y,eye_z,submit_ms,pending,commands,source_id{}",if inflight.is_some(){pipe259::COLUMNS}else{""}).unwrap();
@@ -127,7 +138,9 @@ fn flight() {
             a..=b
         })
         .collect();
-    let limit = if nora_mode { 690 } else { 3451 };
+    let limit = if let Some(k) = d1_leg {
+        ((d1_replay::LEGS[k].seconds + 2.) * 45.) as usize
+    } else if nora_mode { 690 } else { 3451 };
     assert!(skip < limit && (!fixed || skip == 0));
     let steps = num(
         "S259_N",
@@ -183,16 +196,28 @@ fn flight() {
                 None
             };
             let mut primed = false;
-            let photos: &[usize] = if nora_mode {
+            let photos: &[usize] = if d1_leg.is_some() {
+                &[] // The caller chooses explicit frame numbers for this route.
+            } else if nora_mode {
                 &nora::PHOTOS
             } else {
                 &tour258::PHOTOS
             };
-            let lead = if fixed { warm } else { 60 };
+            let lead = if fixed { warm } else if d1_leg.is_some() { 90 } else { 60 };
             let end = if fixed { warm + steps } else { skip + steps };
             for i in (skip..end).step_by(stride) {
-                let t = (i as f32 - lead as f32) / 30.;
-                let (sample, cam, leg) = if let Some((p, c)) = fix {
+                let t = (i as f32 - lead as f32) / if d1_leg.is_some() { 45. } else { 30. };
+                let (sample, cam, leg) = if let Some(k) = d1_leg {
+                    d1_replay::fly(&mut s, k, t);
+                    let pose = d1_replay::at(k, t);
+                    let p = s.sample();
+                    let tick = ((t + 2.) * 120.).round();
+                    let expected = d1_replay::at(k, tick / 120. - 2.);
+                    if i > 1 {
+                        assert!((p.p - expected.p).length() < 0.01, "historic tree pose drift at {i}");
+                    }
+                    (p, pose.camera(aspect), d1_replay::number(period_id, k))
+                } else if let Some((p, c)) = fix {
                     (
                         p,
                         c,
@@ -211,7 +236,7 @@ fn flight() {
                     (p, tour258::camera(&p, aspect), tour258::marker(t))
                 };
                 assert!(s.live && s.rays && !sample.arc49);
-                CAMERA.with(|slot| slot.set(if fixed || nora_mode { Some(cam) } else { None }));
+                CAMERA.with(|slot| slot.set(if fixed || nora_mode || d1_leg.is_some() { Some(cam) } else { None }));
                 let live_cam = CAMERA.with(|slot| slot.get()).unwrap_or_else(||Renderer::camera_frame(&sample,settings,aspect));
                 let delta = live_cam.1.to_cols_array().into_iter().zip(cam.1.to_cols_array()).map(|(a,b)|(a-b).abs()).fold(0f32,f32::max);
                 assert!((cam.0-live_cam.0).length() < 0.001 && delta < 0.001,"camera mismatch frame={i} diff={delta}");
@@ -335,7 +360,9 @@ fn flight() {
                         None
                     };
                     if let Some(name) = name {
-                        let path = out.join(format!("{name}.png"));
+                        let movie = env::var_os("S259_MOVIE").is_some();
+                        if movie && !name.starts_with('F') {continue;}
+                        let path = out.join(format!("{name}.{}", if movie {"flight"} else {"png"}));
                         assert!(!path.exists());
                         let reads = flight_time::track_submission(|| {
                             benchmark::save(&gpu, &target, &path);
@@ -349,6 +376,18 @@ fn flight() {
                 }
             }
             CAMERA.with(|slot| slot.set(None));
+            if env::var_os("S259_MOVIE").is_some(){
+                assert!(capture && !fixed && stride==1 && extra.len()==1 && burst==0);
+                VIDEO_STREAM.with(|slot| {
+                    let mut stream=slot.borrow_mut().take().expect("no frames recorded");
+                    let last = *extra[0].end();
+                    assert_eq!(stream.end, last);
+                    assert_eq!(stream.first, *extra[0].start());
+                    drop(stream.child.stdin.take());
+                    assert!(stream.child.wait().unwrap().success());
+                    eprintln!("MOVIE {}..={} at {} fps",stream.first,last,stream.rate);
+                });
+            }
             if let Some(pipe) = &mut pipe {
                 pipe.drain(&gpu, &mut rows);
             }
@@ -362,4 +401,26 @@ fn flight() {
         pipe.finish();
     }
 
+}
+
+struct VideoPipe {child:std::process::Child,first:usize,end:usize,rate:usize}
+thread_local! { static VIDEO_STREAM:std::cell::RefCell<Option<VideoPipe>>=const{std::cell::RefCell::new(None)}; }
+pub(super) fn video_output(bytes:&[u8],w:u32,h:u32,path:&std::path::Path){
+    use std::process::{Command,Stdio};
+    let number:usize=path.file_stem().unwrap().to_str().unwrap().strip_prefix('F').unwrap().parse().unwrap();
+    let rate=if arg("S259_ROUTE","").starts_with("tree"){45}else{30};
+    VIDEO_STREAM.with(|slot|{
+        let mut active=slot.borrow_mut();
+        let pipe=active.get_or_insert_with(||{
+            let file=path.with_file_name("flight.mp4");
+            assert!(!file.exists());
+            let child=Command::new("/Volumes/SkyArcStorage/Library/Arc07-261/video/imageio_ffmpeg/binaries/ffmpeg-macos-aarch64-v7.1")
+              .args(["-loglevel","error","-hide_banner","-f","rawvideo","-video_size",&format!("{w}x{h}"),"-pix_fmt","rgba","-framerate",&rate.to_string(),"-i","pipe:0","-an","-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0","-c:v","libx264","-preset","veryfast","-crf","12","-threads","4","-pix_fmt","yuv420p","-movflags","+faststart","-n"])
+              .arg(&file).stdin(Stdio::piped()).spawn().unwrap();
+            VideoPipe{child,first:number,end:number.wrapping_sub(1),rate}
+        });
+        assert_eq!(pipe.end.wrapping_add(1),number);
+        pipe.child.stdin.as_mut().unwrap().write_all(bytes).unwrap();
+        pipe.end=number;
+    });
 }
