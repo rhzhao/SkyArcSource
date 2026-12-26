@@ -77,7 +77,7 @@ impl<'a> Chunks<'a> {
             file,
             key,
             next: 0,
-            scratch: Vec::new(),
+            scratch: vec![0u8; BLOCK],
         }
     }
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -89,38 +89,17 @@ impl<'a> Chunks<'a> {
         }
         Ok(())
     }
-    fn scan(
-        &mut self,
-        mut left: usize,
-        check: impl Fn(&[u8]) -> bool,
-        mut consume: impl FnMut(&[u8]),
-    ) -> io::Result<()> {
-        // The writer never needs a scratch page. The reader allocates
-        // one bounded block per layer, including the offline verifier.
-        if self.scratch.is_empty() && left > 0 {
-            self.scratch
-                .try_reserve_exact(BLOCK)
-                .map_err(|_| io::ErrorKind::OutOfMemory)?;
-            self.scratch.resize(BLOCK, 0);
-        }
-        while left != 0 {
+    fn read(&mut self, bytes: &mut [u8], check: impl Fn(&[u8]) -> bool) -> io::Result<()> {
+        for b in bytes.chunks_mut(BLOCK) {
             let mut seal = [0u8; 32];
             self.file.read_exact(&mut seal)?;
-            let tmp = &mut self.scratch[..left.min(BLOCK)];
+            let tmp = &mut self.scratch[..b.len()];
             self.file.read_exact(tmp)?;
             require(seal == stamp(&[&self.key, &self.next.to_le_bytes(), tmp]) && check(tmp))?;
-            consume(tmp);
-            left -= tmp.len();
+            b.copy_from_slice(tmp);
             self.next += 1;
         }
         Ok(())
-    }
-    fn read(&mut self, bytes: &mut [u8], check: impl Fn(&[u8]) -> bool) -> io::Result<()> {
-        let mut at = 0;
-        self.scan(bytes.len(), check, |part| {
-            bytes[at..at + part.len()].copy_from_slice(part);
-            at += part.len();
-        })
     }
     fn raw<T: bytemuck::Pod + Default>(&mut self, n: usize) -> io::Result<Vec<T>> {
         let mut values = Vec::new();
@@ -140,60 +119,49 @@ impl<'a> Chunks<'a> {
 
 trait Upload {
     type Buffer;
-    fn copy(&self, vertex: bool, bytes: &[u8]) -> io::Result<Self::Buffer>;
-    fn take(
-        &self,
-        vertex: bool,
-        size: usize,
-        c: &mut Chunks,
-        check: impl Fn(&[u8]) -> bool,
-    ) -> io::Result<Self::Buffer>;
-}
-impl Upload for w::Device {
-    type Buffer = w::Buffer;
     fn copy(&self, vertex: bool, bytes: &[u8]) -> io::Result<Self::Buffer> {
-        mapped(self, vertex, bytes.len(), |dst| {
+        self.fill(vertex, bytes.len(), |dst| {
             dst.copy_from_slice(bytes);
             Ok(())
         })
     }
-    fn take(
+    fn fill(
         &self,
         vertex: bool,
         size: usize,
-        c: &mut Chunks,
-        check: impl Fn(&[u8]) -> bool,
-    ) -> io::Result<Self::Buffer> {
-        mapped(self, vertex, size, |out| c.read(out, check))
-    }
+        copy: impl FnOnce(&mut [u8]) -> io::Result<()>,
+    ) -> io::Result<Self::Buffer>;
 }
-fn mapped(
-    d: &w::Device,
-    vertex: bool,
-    size: usize,
-    copy: impl FnOnce(&mut [u8]) -> io::Result<()>,
-) -> io::Result<w::Buffer> {
-    let n = (size as u64).next_multiple_of(w::COPY_BUFFER_ALIGNMENT);
-    require(n > 0 && n <= d.limits().max_buffer_size)?;
-    let buffer = d.create_buffer(&w::BufferDescriptor {
-        label: Some(if vertex { "C2 Facade" } else { "C2 indices" }),
-        size: n,
-        usage: if vertex {
-            w::BufferUsages::VERTEX
-        } else {
-            w::BufferUsages::INDEX
-        },
-        mapped_at_creation: true,
-    });
-    let result = {
-        let mut mapped = buffer.slice(..).get_mapped_range_mut();
-        let (payload, pad) = mapped.as_mut().split_at_mut(size);
-        pad.fill(0);
-        copy(payload)
-    };
-    buffer.unmap();
-    result?;
-    Ok(buffer)
+impl Upload for w::Device {
+    type Buffer = w::Buffer;
+    fn fill(
+        &self,
+        vertex: bool,
+        size: usize,
+        copy: impl FnOnce(&mut [u8]) -> io::Result<()>,
+    ) -> io::Result<Self::Buffer> {
+        let n = (size as u64).next_multiple_of(w::COPY_BUFFER_ALIGNMENT);
+        require(n > 0 && n <= self.limits().max_buffer_size)?;
+        let buffer = self.create_buffer(&w::BufferDescriptor {
+            label: Some(if vertex { "C2 Facade" } else { "C2 indices" }),
+            size: n,
+            usage: if vertex {
+                w::BufferUsages::VERTEX
+            } else {
+                w::BufferUsages::INDEX
+            },
+            mapped_at_creation: true,
+        });
+        let result = {
+            let mut mapped = buffer.slice(..).get_mapped_range_mut();
+            let (payload, pad) = mapped.as_mut().split_at_mut(size);
+            pad.fill(0);
+            copy(payload)
+        };
+        buffer.unmap();
+        result?;
+        Ok(buffer)
+    }
 }
 
 struct Page<B> {
@@ -310,9 +278,9 @@ fn read<U: Upload>(device: &U, src: &Source, path: &Path) -> io::Result<Layer<U:
         let [nv, ni, nt, width] = info;
         shape(&mut rem, info)?;
         let (scenery, dry) = tiles(&c.raw::<[u32; 9]>(nt as usize)?, ni)?;
-        let v = device.take(true, nv as usize * 24, &mut c, |_| true)?;
-        let i = device.take(false, ni as usize * width as usize, &mut c, |b| {
-            valid_draw(b, width, nv)
+        let v = device.fill(true, nv as usize * 24, |out| c.read(out, |_| true))?;
+        let i = device.fill(false, ni as usize * width as usize, |out| {
+            c.read(out, |b| valid_draw(b, width, nv))
         })?;
         pages.push(Page {
             v,
@@ -522,20 +490,19 @@ fn c2_prepare() {
     let dir = directory("full", &mode).expect("SKY261_C2=full and existing absolute SKY261_C2_DIR");
     struct Cpu;
     impl Upload for Cpu {
-        type Buffer = Vec<Digest>;
-        fn copy(&self, _: bool, bytes: &[u8]) -> io::Result<Self::Buffer> {
-            Ok(bytes.chunks(BLOCK).map(super::digest).collect())
-        }
-        fn take(
+        type Buffer = Digest;
+        fn fill(
             &self,
             _: bool,
             size: usize,
-            c: &mut Chunks,
-            check: impl Fn(&[u8]) -> bool,
-        ) -> io::Result<Self::Buffer> {
-            let mut parts = Vec::with_capacity(size.div_ceil(BLOCK));
-            c.scan(size, check, |bytes| parts.push(super::digest(bytes)))?;
-            Ok(parts)
+            copy: impl FnOnce(&mut [u8]) -> io::Result<()>,
+        ) -> io::Result<Digest> {
+            let mut scratch = vec![0u8; size];
+            copy(&mut scratch)?;
+            Ok(super::digest(&scratch))
+        }
+        fn copy(&self, _: bool, bytes: &[u8]) -> io::Result<Digest> {
+            Ok(super::digest(bytes))
         }
     }
     let mut seen = 0;
@@ -553,8 +520,8 @@ fn c2_prepare() {
         assert_eq!(a.pages.len(), b.pages.len());
         for (x, y) in a.pages.iter().zip(&b.pages) {
             assert_eq!(
-                (&x.v, &x.i, x.len, x.small, &x.dry),
-                (&y.v, &y.i, y.len, y.small, &y.dry)
+                (x.v, x.i, x.len, x.small, &x.dry),
+                (y.v, y.i, y.len, y.small, &y.dry)
             );
             assert_eq!(x.scenery.len(), y.scenery.len());
             for (p, q) in x.scenery.iter().zip(&y.scenery) {
