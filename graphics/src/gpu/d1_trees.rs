@@ -10,53 +10,6 @@ const CORNERS: [u16; 24] = [
 ];
 const STRIDE: u64 = std::mem::size_of::<Vertex>() as u64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Lighting {
-    General,
-    Direct,
-    Sunset,
-    Night,
-}
-
-impl Lighting {
-    fn select(policy: TwilightPolicy) -> Self {
-        match policy {
-            TwilightPolicy::DevFlight(period) => {
-                let look = period.look();
-                if look.intensity > 0. {
-                    Self::Direct
-                } else if look.bits() & world::lighting::period::bits::PURPLE_SKY != 0 {
-                    Self::Sunset
-                } else {
-                    Self::Night
-                }
-            }
-            _ => Self::General,
-        }
-    }
-    fn specialised(self) -> bool {
-        matches!(self, Self::Sunset | Self::Night)
-    }
-    // Reject stale specialisation before binding anything. The public renderer
-    // supports live period changes and always uses the complete original tree_fs.
-    fn accepts(self, sun: f32, bits: f32) -> bool {
-        if !(sun.is_finite()
-            && sun >= 0.
-            && (0.0..16_777_216.).contains(&bits)
-            && bits.fract() == 0.)
-        {
-            return false;
-        }
-        let purple = bits as u32 & world::lighting::period::bits::PURPLE_SKY != 0;
-        match self {
-            Self::General => true,
-            Self::Direct => sun > 0.,
-            Self::Sunset => sun == 0. && purple,
-            Self::Night => sun == 0. && !purple,
-        }
-    }
-}
-
 // Match the WGSL line terminators used by Naga 24. A comment separates
 // tokens. Nested blocks cannot supply code to a declaration or an entry.
 fn active_wgsl(source: &str) -> Option<String> {
@@ -128,101 +81,30 @@ fn checked(source: &str) -> Option<String> {
     valid.then_some(active)
 }
 
-fn specialise(scene: &str, light: Lighting) -> Option<String> {
-    const HEADER: &str = "@fragment fn tree_fs(s:Surface)->@location(0) vec4f {";
-    if scene.contains("d1_ambient")
-        || world::lighting::period::bits::PURPLE_SKY != 1
-        || ![
-            "const PERIOD_PURPLE_SKY=1u;",
-            "fn period_has(bit:u32)->bool{return (u32(g.canopy_origin.w)&bit)!=0u;}",
-            "fn sunset()->bool{return period_has(PERIOD_PURPLE_SKY);}",
-            "fn at_night()->bool {return g.sun.w==0.&&!sunset();}",
-            "fn no_direct_sun()->bool{return g.sun.w<=0.;}",
-            "fn afterglow()->bool{return sunset()&&no_direct_sun();}",
-        ]
-        .iter()
-        .all(|s| scene.matches(s).count() == 1)
-    {
-        return None;
-    }
-    let (_, rest) = scene.split_once(HEADER)?;
-    let (body, _) = rest.split_once("\n}")?;
-    let (common, rest) = body.split_once("    if at_night(){")?;
-    let (night, rest) = rest.split_once("}\n    if afterglow(){")?;
-    let (sunset, _) = rest.split_once("\n    }\n    let incidence=dot(n,g.sun.xyz);")?;
-    let branch = match light {
-        Lighting::Night
-            if night.starts_with("return tonemap(fog(pigment*") && night.ends_with("s.p));") =>
-        {
-            night
-        }
-        Lighting::Sunset
-            if sunset.ends_with("return tonemap(fog(colour*ambient*(.73+.41*h),s.p));") =>
-        {
-            sunset
-        }
-        _ => return None,
-    };
-    let mut code = format!(
-        "\n@fragment fn d1_ambient(s:Surface)->@location(0) vec4f {{{common}{branch}\n}}\n"
-    );
-    for (local, declaration) in [
-        ("d", "    let d=length(toward);\n"),
-        ("pos", "    let pos=s.p+g.origin.xyz+(point-s.n)*scale;\n"),
-        ("n", "    let n=normalize(point/scale);\n"),
-    ] {
-        if local == "n" && light == Lighting::Sunset {
-            continue;
-        }
-        if !code.contains(declaration) {
-            return None;
-        }
-        code = code.replacen(declaration, "", 1);
-        // 's.n' reads a Surface field, unlike the dropped local.
-        if code
-            .replace("s.n", "")
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .any(|w| w == local)
-        {
-            return None;
-        }
-    }
-    Some(code)
-}
-
 pub(super) fn prepare(
     scene: &mut Cow<'_, str>,
     samples: u32,
     flight: bool,
-    policy: TwilightPolicy,
+    _policy: TwilightPolicy,
 ) -> Option<Prepared> {
     if !cfg!(all(target_os = "macos", feature = "dev", not(any(feature = "apple-native", feature = "survey143"))))
         || !flight || STRIDE != 44 || !matches!(samples, 1 | 4)
     {
         return None;
     }
-    let active = checked(scene)?;
-    let light = Lighting::select(policy);
-    if light.specialised() {
-        let code = specialise(&active, light)?;
-        scene.to_mut().push_str(&code);
-    }
-    Some(Prepared(light))
+    checked(scene)?;
+    Some(Prepared)
 }
 
-pub(super) struct Prepared(Lighting);
+pub(super) struct Prepared;
 pub(super) struct Cards {
-    light: Lighting,
     index: w::Buffer,
-    ambient: Option<w::RenderPipeline>,
 }
 
 impl Prepared {
-    pub(super) fn build(self, d: &w::Device, make: impl FnOnce() -> w::RenderPipeline) -> Cards {
+    pub(super) fn build(self, d: &w::Device) -> Cards {
         Cards {
-            light: self.0,
             index: array(d, "grove corners", &CORNERS, w::BufferUsages::INDEX),
-            ambient: self.0.specialised().then(make),
         }
     }
 }
@@ -262,7 +144,11 @@ impl Cards {
         sun: f32,
         bits: f32,
     ) -> bool {
-        if !self.light.accepts(sun, bits) {
+        if !(sun.is_finite()
+            && sun >= 0.
+            && (0.0..16_777_216.).contains(&bits)
+            && bits.fract() == 0.)
+        {
             return false;
         }
         if near.len() > stream::SLOTS || !origin.is_finite() || !eye.is_finite() {
@@ -318,7 +204,7 @@ impl Cards {
             n += 1;
         }
         p.set_index_buffer(self.index.slice(..), w::IndexFormat::Uint16);
-        p.set_pipeline(self.ambient.as_ref().unwrap_or(original));
+        p.set_pipeline(original);
         for b in batches[..n].iter().flatten() {
             p.set_vertex_buffer(0, b.buffer.slice(b.offset..));
             p.draw_indexed(0..b.vertices, 0, 0..b.instances);

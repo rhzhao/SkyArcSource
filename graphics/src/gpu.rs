@@ -1620,7 +1620,7 @@ impl Renderer {
             e2_filter,
             e2_depth,
             trees: pipe("grove_vs", "tree_fs", &stems, false),
-            d1_trees: d1_prepared.map(|plan| plan.build(d, || pipe("grove_vs", "d1_ambient", &stems, false))),
+            d1_trees: d1_prepared.map(|plan| plan.build(d)),
             sea_pipe,
             shade_pipe,
             district,
