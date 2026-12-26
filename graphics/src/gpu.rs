@@ -4,12 +4,13 @@ mod benchmark;
 mod duo259;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
-mod b261;
 mod city_bounds;
 mod crowns;
 mod flight_rays;
+mod a2_exterior;
 mod mixsets;
-mod house261;
+mod facade_importance;
+mod facade_importance_gpu;
 mod pages;
 mod stream;
 mod surf;
@@ -443,6 +444,7 @@ fn mist_crop(clip: Mat4, dim: [u32; 2], wing_only: bool) -> Option<[u32; 4]> {
 struct Geometry {
     facade: bool,
     pure35: Box<[bool]>,
+    a5_importance: facade_importance_gpu::PageImportance,
     above_water: MirrorFlags,
     stems: crowns::Stems,
     v: w::Buffer,
@@ -466,16 +468,13 @@ impl Geometry {
         Self::page(d, m, facade)
     }
     fn page(d: &w::Device, m: Mesh, facade: bool) -> Self {
-        Self::prepared(d,m,facade,None)
-    }
-    fn prepared(d:&w::Device,m:Mesh,facade:bool,stream:Option<(w::Buffer,w::Buffer)>)->Self {
         let above_water = MirrorFlags::new(&m, facade);
         let pure35 = if !facade && !m.scenery.is_empty() {
             mixsets::classify_scenery(&m)
         } else {
             Box::new([])
         };
-        let v = if let Some((v,_))=&stream {v.clone()} else if facade {
+        let v = if facade {
             packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode)
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
             packed_buffer(d, "World survey", w::BufferUsages::VERTEX, &m.vertices, SurveyVertex::quantize)
@@ -484,8 +483,9 @@ impl Geometry {
         };
         let stems = crowns::stems(&m);
         let small = world::stream::small_indices(&m);
+        let a5_importance = facade_importance_gpu::prepare_page(d, &m, facade, small, true, 1);
         drop(m.vertices);
-        let (i, index_format) = if let Some((_,i))=stream {(i,w::IndexFormat::Uint32)} else if small {
+        let (i, index_format) = if small {
             (
                 packed_buffer(d, "local indices", w::BufferUsages::INDEX, &m.indices, |&i| i as u16),
                 w::IndexFormat::Uint16,
@@ -503,6 +503,7 @@ impl Geometry {
             above_water,
             facade,
             pure35,
+            a5_importance,
             stems,
             len: m.indices.len() as u32,
             cut: m.cut,
@@ -661,9 +662,8 @@ pub struct Renderer {
     mist_pipe: w::RenderPipeline,
     land: Geometry,
     places: Vec<Geometry>,
-    house261: Option<house261::Plan>,
-    b261: Option<b261::Scene>,
     terrain: std::cell::RefCell<stream::Stream>,
+    a5_eval: std::cell::RefCell<facade_importance_gpu::Evaluator>,
     vehicles: Vec<Vehicle>,
     canopy: w::RenderPipeline,
     rotor: Option<w::RenderPipeline>,
@@ -889,25 +889,6 @@ pub struct FlightRenderer {
     renderer: Renderer,
     period: TimeOfDay,
 }
-/// Register the asynchronous observation only after submitting its encoder.
-#[doc(hidden)]
-pub struct B261Observation(Option<b261::watch::Ticket>);
-impl B261Observation {
-    pub fn submitted(self) {
-        if let Some(sample) = self.0 { sample.submitted(); }
-    }
-}
-impl FlightRenderer {
-    #[doc(hidden)]
-    pub fn b261_observe(&self, d: &w::Device, e: &mut w::CommandEncoder, last: bool) -> B261Observation {
-        B261Observation(self.renderer.b261.as_ref().and_then(|s|s.sample(d,e,last)))
-    }
-    /// Cumulative all-leaf batches, rejected batches, status bits and missed samples.
-    #[doc(hidden)]
-    pub fn b261_health(&self) -> (u64,u64,u32,u64) {
-        self.renderer.b261.as_ref().map_or((0,0,0,0),b261::Scene::health)
-    }
-}
 impl FlightRenderer {
     pub fn new(gpu: &Gpu, size: [u32; 2], samples: u32, period: TimeOfDay, drone: bool) -> Self {
         Self {
@@ -926,13 +907,7 @@ impl FlightRenderer {
         self.renderer.prime_view(gpu, session, camera);
     }
     pub fn stats(&self) -> String {
-        let mut text = self.renderer.stats();
-        let (all_leaf, rejected, flags, missed) = self.b261_health();
-        if all_leaf != 0 || rejected != 0 || missed != 0 {
-            use std::fmt::Write;
-            let _ = write!(&mut text, " b261_leaf={all_leaf} b261_rejected={rejected} b261_flags={flags} b261_samples_missed={missed}");
-        }
-        text
+        self.renderer.stats()
     }
     pub fn draw(
         &self,
@@ -981,10 +956,9 @@ impl Renderer {
         Self::build_with(gpu, size, samples, bake, drone, atlas, TwilightPolicy::PublicApi)
     }
     fn build_with(gpu: &Gpu, size: [u32; 2], samples: u32, bake: world::lighting::Bake, _drone: bool, atlas:Option<u8>, twilight_policy: TwilightPolicy) -> Self {
-        use b261::startup::{timed,Phase};
-        let _b261_start=b261::startup::Construction::begin();
         let night_only = bake == world::lighting::Bake::Night;
         let d = &gpu.device;
+        let _a5_map_guard = facade_importance_gpu::MapBuildGuard::new(atlas.is_some());
         let (msaa, depth) = targets(gpu, size, samples);
         let shadow = view(&attachment(
             d,
@@ -1012,82 +986,25 @@ impl Renderer {
         let districts = Some(127);
         let mut city = world::map_settlements(true,bake,districts);
         let mut places = Vec::new();
-        let mut b261 = b261::Scene::new(d, atlas.is_none());
-        let prepare_ground = |check:Option<&b261::Scene>| {
-            let (terrain,heights)=world::terrain_for(bake);
-            let valid=check.is_none_or(|s|s.preflight(&terrain));
-            // Freeze both visibility data and height texture from these same posts.
-            let ridge_mask = {
-                let data = world::lighting::horizon::build(heights, bake);
-                let side = if data.len() == 1 {1} else {world::NODES as u32};
-                bytes_map(gpu, side, w::TextureFormat::Rgba8Unorm, bytemuck::cast_slice(&data))
-            };
-            let land = Geometry::upload(d, terrain);
-            (land,ridge_mask,valid,heights)
-        };
-        let prepared_ground=b261.as_ref().map(|scene|prepare_ground(Some(scene)));
-        if prepared_ground.as_ref().is_some_and(|p| !p.2) { b261=None }
-        #[cfg(not(feature = "survey143"))]
-        let mut district_direct=false;
-        #[cfg(not(feature = "survey143"))]
-        let delayed=b261.as_ref().is_some_and(b261::staged::requested);
         #[cfg(not(feature = "survey143"))]
         if districts.is_some() {
-            timed(Phase::Districts,||world::kovik::districts(&mut city, |page| {
-                if b261.as_mut().is_some_and(|scene| !scene.add(d, places.len() + 1, &page)) {
-                    b261=None;
-                }
-                if delayed && (b261.is_some() || district_direct) {
-                    district_direct=true;
-                    places.push(b261::staged::District::hold(page,b261.is_some()));
-                    return;
-                }
-                let stream=b261.as_ref().and_then(|s|s.stream(places.len()+1,&page));
-                district_direct|=stream.is_some();
-                let geometry=timed(Phase::Original,||if stream.is_some() {
-                    Geometry::prepared(d,page,true,stream)
-                }else{Geometry::district(d,page)});
-                places.push(b261::staged::District::Ready(geometry));
-            }));
+            world::kovik::districts(&mut city, |page| places.push(Geometry::district(d, page)));
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
-        let (land,ridge_mask,_,heights)=prepared_ground.unwrap_or_else(||prepare_ground(None));
-        let b261 = b261.and_then(|scene| scene.finish(d, &city));
-        #[cfg(not(feature = "survey143"))]
-        let (b261,mut places)=b261::staged::resolve(b261,places);
+        let (terrain, heights) = world::terrain_for(bake);
+        // Freeze both visibility data and height texture from these same posts.
+        let ridge_mask = {
+            let data = world::lighting::horizon::build(heights, bake);
+            let side = if data.len() == 1 {1} else {world::NODES as u32};
+            bytes_map(gpu, side, w::TextureFormat::Rgba8Unorm, bytemuck::cast_slice(&data))
+        };
+        let land = Geometry::upload(d, terrain);
         let vessels = city.vessels.clone();
-        let house261 = house261::Plan::new(d, &city, atlas.is_none());
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
-        let stream=b261.as_ref().and_then(|s|s.stream(0,&city));
-        #[cfg(not(feature = "survey143"))]
-        let stream=stream.or_else(|| {
-            if !delayed {return None}
-            b261::staged::base(b261.as_ref()?,&city)
-        });
-        #[cfg(not(feature = "survey143"))]
-        let base_direct=stream.is_some();
-        let (blocks,street,avenues,base)=timed(Phase::Original,||if stream.is_some(){
-            Self::upload_prepared_city(d,city,grid,stream)
-        }else{Self::upload_city(d,city,grid)});
+        let (a2_profiles, scene) = if matches!(twilight_policy, TwilightPolicy::DevFlight(TimeOfDay::Night)) { (a2_exterior::Profiles::default(), scene) } else { a2_exterior::prepare(&mut city, scene, atlas.is_some()) };
+        let (blocks,street,avenues,base)=Self::upload_city(d,city,grid);
         places.insert(0, base);
-        let mut house261=house261;
-        let b261=b261.and_then(|scene|timed(Phase::Publication,||scene.publish(&mut places)));
-        #[cfg(not(feature = "survey143"))]
-        b261::startup::settle(&mut places,district_direct,base_direct,b261.is_some(),|base,places|{
-            // Embedded district draw streams are generated independently of
-            // the destination mesh. Do not append metadata twice to the city.
-            let mut source=if base.is_some(){Mesh::default()}else{
-                world::map_settlements(true,bake,districts)
-            };
-            if districts.is_some(){
-                world::kovik::districts(&mut source,|page|places.push(Geometry::district(d,page)));
-            }
-            if base.is_none() {
-                house261=house261.take().and_then(|plan|plan.replay(d,&source));
-            }
-            places.insert(0,base.unwrap_or_else(||Geometry::upload(d,source)));
-        });
         // Both variants use the same scene text and validated grid. Night
         // shares twilight's renderer and needs no page variant.
         let city_pages = (!night_only).then(|| {
@@ -1226,7 +1143,7 @@ impl Renderer {
                 let flight_bvh = array(
                     d,
                     "Aircraft reflection trees",
-                    &scene_trees.with_vehicle(model, &proxy),
+                    &a2_profiles.append(scene_trees.with_vehicle(model, &proxy), matches!(model, Model::Jet { arc49: false })),
                     w::BufferUsages::STORAGE,
                 );
                 let group = |frame| shared.group(d, frame, &blocks, &crowns, &flight_bvh);
@@ -1481,7 +1398,6 @@ impl Renderer {
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
         let plume_pipe = pipe("plume_vs", "plume_fs", &[], true);
-        let house261 = house261.and_then(|plan| plan.publish(&places,d,b261.as_ref().is_some_and(b261::Scene::owns_mixed_page)));
         Self {
             post: crate::post::Post::new(gpu, size),
                     #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -1520,9 +1436,8 @@ impl Renderer {
             mist_pipe: pipe("sky_vs", "mist_fs", &[], true),
             land,
             places,
-            house261,
-            b261,
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
+            a5_eval: std::cell::RefCell::new(facade_importance_gpu::Evaluator::new_for_renderer(atlas.is_none())),
             vehicles,
             canopy,
             rotor,
@@ -1602,9 +1517,6 @@ impl Renderer {
         }
     }
     fn upload_city(d:&w::Device,city:Mesh,grid:city_bounds::Prepared)->(w::Buffer,u32,Option<w::Buffer>,Geometry){
-        Self::upload_prepared_city(d,city,grid,None)
-    }
-    fn upload_prepared_city(d:&w::Device,city:Mesh,grid:city_bounds::Prepared,stream:Option<(w::Buffer,w::Buffer)>)->(w::Buffer,u32,Option<w::Buffer>,Geometry){
         let blocks = array(
             d,
             "City reflection grid",
@@ -1621,7 +1533,7 @@ impl Renderer {
                 w::BufferUsages::VERTEX,
             )
         });
-        (blocks,street,avenues,Geometry::prepared(d,city,false,stream))
+        (blocks,street,avenues,Geometry::upload(d, city))
     }
     pub fn resize(&mut self, gpu: &Gpu, size: [u32; 2]) {
         self.post.resize(gpu, size);
@@ -1806,9 +1718,6 @@ impl Renderer {
             (t.center - s.p - eye).length_squared() <= (t.reach * ratio + t.radius).powi(2)
         };
         let main_planes = planes(vp);
-        let b261_frame = self.b261.as_ref()
-            .filter(|_| !map && matches!(model, Model::Jet { arc49: false }) && quality != SceneQuality::Economy && settings.tracked.is_none())
-            .and_then(|scene| scene.prepare(gpu, encoder, vp, self.dim[0], self.dim[1], main_planes, s.p, s.p + eye, cutoff));
         // The normal non-RT fallback draws a second scene out to 1.9 km.
         // Economy uses the analytic water shading without a mirror pass.
         let mirror_mix = quality.mirror(settings.time_of_day, s.p.y + eye.y);
@@ -2211,27 +2120,40 @@ impl Renderer {
         // Retain every shell, road and nearby detail during navigation. Restore
         // distant glazing and trim on the first settled frame (also for picking).
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
-        for (b261_id,page) in self.places.iter().enumerate() {
-            if self.b261.as_ref().is_some_and(b261::Scene::batched) && b261_frame.as_ref().is_some_and(|frame|frame.skip(b261_id)){continue}
+        let a5_target_view = !map
+            && matches!(model, Model::Jet { arc49: false })
+            && quality != SceneQuality::Economy
+            && settings.tracked.is_none()
+            && !preview;
+        let mut a5_eval = self.a5_eval.borrow_mut();
+        let a5_ctx = a5_eval.is_active().then(|| {
+            a5_eval.begin_frame(
+                vp,
+                s.p + eye,
+                self.dim,
+                settings.time_of_day,
+                u.climate[0],
+                visibility,
+                detail_range,
+                preview,
+                settings.economy,
+                s.time,
+                a5_target_view,
+            )
+        });
+        for page in &self.places {
             p.set_pipeline(&self.city[page.facade as usize].main);
-            if b261_id == 0 && b261_frame.as_ref().is_some_and(|frame| frame.draw_base(
-                &mut p, page, self, |t| in_view(&main_planes, t) && near_enough(t, detail_range), &mut submitted,
-            )) {
-                continue;
-            }
-            if b261_frame.as_ref().is_some_and(|frame| frame.draw_page(b261_id,&mut p,&mut submitted)) {
-                continue;
-            }
             page.bind(&mut p);
-            if let Some(houses) = self.house261.as_ref().filter(|_| {
-                !map && matches!(model, Model::Jet { arc49: false })
-                    && quality != SceneQuality::Economy && settings.tracked.is_none()
-            }) {
-                if let Some(n) = houses.draw(
-                    self, page, &mut p, vp, s.p, eye,
+            if let Some(ctx) = a5_ctx.as_ref() {
+                if let Some(n) = a5_eval.draw_page(
+                    ctx,
+                    page,
+                    true,
+                    &self.city[page.facade as usize].main,
+                    (!page.facade).then(|| self.city_pure35.as_ref().map(|c| &c.main)).flatten(),
+                    &mut p,
                     |t| in_view(&main_planes, t),
                     |t| near_enough(t, detail_range),
-                    s.time,
                 ) {
                     submitted += n;
                     continue;
@@ -2272,6 +2194,7 @@ impl Renderer {
             }
         }
 
+        drop(a5_eval);
         if let Some(traffic) = &self.traffic {
             submitted += traffic.draw(&mut p, &gpu.queue, s.p + eye, s.time, &main_planes, cutoff);
         }
