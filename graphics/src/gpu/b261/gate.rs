@@ -258,22 +258,3 @@ mod tests {
         }
     }
 }
-
-// The standalone kernel probes do not create a whole Scene. Reuse the strict
-// parser even for them. In particular no test silently treats a typo as off.
-#[cfg(test)]
-pub(super) fn probe_kernel() -> Option<(bool, bool, bool)> {
-    let read = |key| match key {
-        "SKY261_B" => Ok("g1".into()),
-        "SKY261_B_PACK" | "SKY261_B_SLIM" | "SKY261_B_COPY" => match std::env::var(key) {
-            Ok(value) => Ok(value),
-            Err(std::env::VarError::NotPresent) => Ok(String::new()),
-            Err(_) => Err(format!("invalid text for {key}")),
-        },
-        _ => Ok(String::new()),
-    };
-    let request = parse(read, |_|Some(false))
-        .map_err(|e| eprintln!("[B261] invalid standalone kernel probe, {e}"))
-        .ok()??;
-    Some((request.packed, request.classic, request.slim))
-}
