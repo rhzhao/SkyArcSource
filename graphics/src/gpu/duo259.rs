@@ -53,8 +53,7 @@ fn pinned(mut pose: Sample, x: &[f32], aspect: f32) -> (Sample, (Vec3, Mat4)) {
 #[test]
 #[ignore = "Mac Dev serialized offscreen measurements and separate captures"]
 fn flight() {
-    super::arc_probe("initial");
-            let out = PathBuf::from(env::var_os("S259_OUT").unwrap());
+    let out = PathBuf::from(env::var_os("S259_OUT").unwrap());
     fs::create_dir_all(&out).unwrap();
     fs::write(out.join("baseline.wgsl"), SCENE).unwrap();
     let route = arg("S259_ROUTE", "fixed");
@@ -164,7 +163,6 @@ fn flight() {
         // Start each fixed view with a new terrain stream. Compare with isolated
         // runs before using for timing; never reuse between periods.
         for &id in if fixed { &ids[..] } else { &[0usize][..] } {
-            super::arc_probe("constructed_gpu");
             let started = Instant::now();
             let samples = num("S259_SAMPLES",1) as u32;
             assert!(matches!(samples,1|4));
@@ -173,7 +171,6 @@ fn flight() {
             eprintln!("diagnostic samples={samples} visibility={vis}");
             let render = FlightRenderer::new(&gpu, size, samples, period, false);
             eprintln!("Arc07 Dev {} period={} build_s={:.4} size={:?} RT=Dev balanced", crate::dev_build_label(),period_id,started.elapsed().as_secs_f64(),size);
-            super::arc_probe("constructed_scene");
             let settings = FlightRenderer::pin_settings(render.period, settings);
             let mut s = Session::new(10, true);
             s.rays = true;
@@ -201,7 +198,6 @@ fn flight() {
             let lead = if fixed { warm } else { 60 };
             let end = if fixed { warm + steps } else { skip + steps };
             for i in (skip..end).step_by(stride) {
-                if i==skip||i==1||i==5||i%30==0 {super::arc_probe(&format!("f{i}"));}
                 let t = (i as f32 - lead as f32) / 30.;
                 let (sample, cam, leg) = if let Some((p, c)) = fix {
                     (
@@ -388,7 +384,6 @@ fn flight() {
             }
             rows.flush().unwrap();
             loads.flush().unwrap();
-            super::arc_probe("flight_end");
             eprintln!("end {route} {period:?} {id} {}", render.stats());
 
         }

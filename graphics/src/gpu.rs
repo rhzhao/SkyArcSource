@@ -12,7 +12,6 @@ mod d1_trees;
 mod flight_rays;
 mod mixsets;
 mod e2_mirror;
-mod house261;
 mod pages;
 mod stream;
 mod surf;
@@ -667,7 +666,6 @@ pub struct Renderer {
     mist_pipe: w::RenderPipeline,
     land: Geometry,
     places: Vec<Geometry>,
-    house261: Option<house261::Plan>,
     b261: Option<b261::Scene>,
     a3t: Option<a3t::Overlay>,
     terrain: std::cell::RefCell<stream::Stream>,
@@ -1000,7 +998,6 @@ impl Renderer {
     }
     fn build_with(gpu: &Gpu, size: [u32; 2], samples: u32, bake: world::lighting::Bake, _drone: bool, atlas:Option<u8>, twilight_policy: TwilightPolicy) -> Self {
         use b261::startup::{timed,Phase};
-        arc_probe("renderer");
         let _b261_start=b261::startup::Construction::begin();
         let night_only = bake == world::lighting::Bake::Night;
         let d = &gpu.device;
@@ -1029,9 +1026,7 @@ impl Renderer {
         let districts = atlas;
         #[cfg(not(feature = "survey143"))]
         let districts = Some(127);
-        arc_probe("city");
         let mut city = world::map_settlements(true,bake,districts);
-        arc_probe("cluster");
         let e2_build = e2_mirror::Build::enter(atlas.is_some(), samples);
         let mut places = Vec::new();
         let mut b261 = b261::Scene::new(d, atlas.is_none());
@@ -1049,11 +1044,9 @@ impl Renderer {
             let land = Geometry::upload(d, terrain);
             (land,ridge_mask,valid,heights)
         };
-        arc_probe("ground");
         let prepared_ground=b261.as_ref().map(|scene|prepare_ground(Some(scene)));
         if prepared_ground.as_ref().is_some_and(|p| !p.2) { b261=None }
         #[cfg(not(feature = "survey143"))]
-        arc_probe("districts");
         let mut district_direct=false;
         #[cfg(not(feature = "survey143"))]
         let delayed=b261.as_ref().is_some_and(b261::staged::requested);
@@ -1078,17 +1071,12 @@ impl Renderer {
             }));
         }
         let lights = std::mem::take(&mut city.lights);
-        arc_probe("trees");
         let scene_trees = flight_rays::SceneTrees::new(&city);
         let (land,ridge_mask,_,heights)=prepared_ground.unwrap_or_else(||prepare_ground(None));
-        arc_probe("resolve");
         let b261 = b261.and_then(|scene| scene.finish(d, &city));
         #[cfg(not(feature = "survey143"))]
         let (b261,mut places)=b261::staged::resolve(b261,places);
-        arc_probe("facade");
         let vessels = city.vessels.clone();
-        let house261 = house261::Plan::new(d, &city, atlas.is_none());
-        arc_probe("city_bounds");
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
         let stream=b261.as_ref().and_then(|s|s.stream(0,&city));
         #[cfg(not(feature = "survey143"))]
@@ -1098,13 +1086,10 @@ impl Renderer {
         });
         #[cfg(not(feature = "survey143"))]
         let base_direct=stream.is_some();
-        arc_probe("upload");
         let (blocks,street,avenues,base)=timed(Phase::Original,||if stream.is_some(){
             Self::upload_prepared_city(d,city,grid,stream)
         }else{Self::upload_city(d,city,grid)});
-        arc_probe("publish");
         places.insert(0, base);
-        let mut house261=house261;
         let b261=b261.and_then(|scene|timed(Phase::Publication,||scene.publish(&mut places)));
         #[cfg(not(feature = "survey143"))]
         b261::startup::settle(&mut places,district_direct,base_direct,b261.is_some(),|base,places|{
@@ -1116,17 +1101,12 @@ impl Renderer {
             if districts.is_some(){
                 world::kovik::districts(&mut source,|page|places.push(Geometry::district(d,page)));
             }
-            if base.is_none() {
-                house261=house261.take().and_then(|plan|plan.replay(d,&source));
-            }
             places.insert(0,base.unwrap_or_else(||Geometry::upload(d,source)));
         });
         // Both variants use the same scene text and validated grid. Night
         // shares twilight's renderer and needs no page variant.
-        arc_probe("glass");
         let (a3t,scene)=a3t::Plan::shader(a3t,scene,&d.limits(),b261.as_ref().and_then(|b|b.a3t.as_ref()));
         let mut e2_pages_ok = true;
-        arc_probe("pages");
         let city_pages = (!night_only).then(|| {
             d.create_shader_module(w::ShaderModuleDescriptor {
                 label: Some("City pages"),
@@ -1164,7 +1144,6 @@ impl Renderer {
             w::TextureFormat::R32Float,
             bytemuck::cast_slice(heights),
         );
-        arc_probe("maps");
         let seed = crate::vapour::seed();
         let letters = crate::hud::instrument_font(gpu);
         let grove = bytes_map(
@@ -1233,7 +1212,6 @@ impl Renderer {
                 tex(w::TextureSampleType::Float { filterable: true }),
             ],
         );
-        arc_probe("lighting");
         let omit_twilight = twilight_policy.omit_twilight();
         let twilight = if omit_twilight {
             bytes_map(gpu, 1, w::TextureFormat::Rg8Unorm, &[0; 2])
@@ -1297,7 +1275,6 @@ impl Renderer {
                 }
             })
             .collect();
-        arc_probe("post_rt");
         drop(scene_trees);
         let mirror_layout =
             group_layout(d, &[tex(w::TextureSampleType::Float { filterable: true })]);
@@ -1548,7 +1525,6 @@ impl Renderer {
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
         let plume_pipe = pipe("plume_vs", "plume_fs", &[], true);
-        let house261 = house261.and_then(|plan| plan.publish(&places,d,b261.as_ref().is_some_and(b261::Scene::owns_mixed_page)));
         Self {
             post: crate::post::Post::new(gpu, size),
                     #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -1587,7 +1563,6 @@ impl Renderer {
             mist_pipe: pipe("sky_vs", "mist_fs", &[], true),
             land,
             places,
-            house261,
             b261,
             a3t,
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
@@ -1879,7 +1854,7 @@ impl Renderer {
         let main_planes = planes(vp);
         let b261_frame = self.b261.as_ref()
             .filter(|_| !map && matches!(model, Model::Jet { arc49: false }) && quality != SceneQuality::Economy && settings.tracked.is_none())
-            .and_then(|scene| scene.prepare(gpu, encoder, vp, self.dim[0], self.dim[1], main_planes, s.p, s.p + eye, cutoff));
+            .and_then(|scene| scene.prepare(gpu, encoder, vp, self.dim[0], self.dim[1], main_planes, s.p, s.p + eye, cutoff, eye));
         // The normal non-RT fallback draws a second scene out to 1.9 km.
         // Economy uses the analytic water shading without a mirror pass.
         let mirror_mix = quality.mirror(settings.time_of_day, s.p.y + eye.y);
@@ -2334,20 +2309,6 @@ impl Renderer {
                 continue;
             }
             page.bind(&mut p);
-            if let Some(houses) = self.house261.as_ref().filter(|_| {
-                !map && matches!(model, Model::Jet { arc49: false })
-                    && quality != SceneQuality::Economy && settings.tracked.is_none()
-            }) {
-                if let Some(n) = houses.draw(
-                    self, page, &mut p, vp, s.p, eye,
-                    |t| in_view(&main_planes, t),
-                    |t| near_enough(t, detail_range),
-                    s.time,
-                ) {
-                    submitted += n;
-                    continue;
-                }
-            }
             if let Some(pure) = if !page.facade {
                 self.city_pure35.as_ref()
             } else {
@@ -2749,23 +2710,3 @@ fn quad_separates_translucent_rotors_and_has_no_tree_instances() {
     }
     assert!(rotors.iter().all(|&n| n > 0 && n == rotors[0]));
 }
-
-// Mac test nodes only. C header declaration of proc_pid_rusage uses an opaque buffer.
-// rusage_info_v4 starts with a 16-byte UUID followed by 35 uint64_t fields.
-// The caller supplies a generously sized, 8-byte aligned buffer. A header-check
-// program also verifies the offsets used by the reporting path on this SDK.
-#[cfg(all(test,target_os="macos"))]
-fn arc_probe(phase:&str) {
-    use std::{sync::OnceLock,time::Instant};
-    static START:OnceLock<Instant>=OnceLock::new();
-    let t=START.get_or_init(Instant::now);
-    unsafe extern "C" {fn proc_pid_rusage(pid:i32,flavor:i32,data:*mut std::ffi::c_void)->i32;}
-    let mut data=[0u64;96];
-    let rc=unsafe{proc_pid_rusage(std::process::id() as i32,4,data.as_mut_ptr().cast())};
-    assert_eq!(rc,0);
-    let m=&data[2..];
-    eprintln!("ArcMem,{},{:.6},{},{},{},{},{},{},{},{}",phase,t.elapsed().as_secs_f64(),
-        m[0],m[1],m[4],m[6],m[7],m[16],m[17],m[28]);
-}
-#[cfg(not(all(test,target_os="macos")))]
-fn arc_probe(_phase:&str){}

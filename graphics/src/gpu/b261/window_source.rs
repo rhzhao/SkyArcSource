@@ -1,85 +1,8 @@
-//! Preserve selected source facade sets on the mixed page only.
-//! One immutable plan per city generation. Original index order and ranges win.
-use super::{w, Geometry, Mesh, Renderer, Tile};
-use glam::{Mat4, Vec3};
-use std::{collections::HashMap, ops::Range};
-
+use super::Mesh; use crate::world::Tile; use glam::{Vec3,Mat4}; use std::{collections::HashMap,ops::Range};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Bounded,
     Anchored,
-}
-fn logging() -> bool {
-    cfg!(all(test, target_os = "macos")) && std::env::var("SKY261_HOUSE_LOG").as_deref() == Ok("1")
-}
-fn selected() -> Option<Kind> {
-    let kind = match std::env::var("SKY261_WINDOW").as_deref() {
-        Ok("bounded") => Kind::Bounded,
-        Ok("anchored") => Kind::Anchored,
-        Err(_) | Ok("" | "0" | "off") => return None,
-        Ok(other) => {
-            eprintln!("[WINDOW] unknown SKY261_WINDOW={other:?}, expect bounded or anchored");
-            return None;
-        }
-    };
-    let mut conflicts = Vec::new();
-    for key in [
-        "SKY261_HOUSE",
-        "SKY261_A",
-        "SKY261_A1",
-        "SKY261_A2",
-        "SKY261_A5",
-        "SKY261_A6",
-        "SKY261_A6R2",
-        "SKY261_A6R3",
-        "SKY261_A6R4",
-        "SKY261_A6R5",
-        "SKY261_B_WINDOW",
-        "SKY261_D2",
-        "SKY261_C_SURVEY",
-        "SKY261_C",
-        "SKY261_C4",
-        "SKY261_C4_IO",
-        "SKY261_C5",
-        "SKY261_C6",
-        "SKY261_C6_PAGE",
-        "SKY261_C6_KEY",
-    ] {
-        let Ok(value) = std::env::var(key) else {
-            continue;
-        };
-        let v = value.trim().to_ascii_lowercase();
-        if matches!(v.as_str(), "" | "0" | "off")
-            || (!key.starts_with("SKY261_A6") && matches!(v.as_str(), "base" | "false"))
-        {
-            continue;
-        }
-        let h = v.split(':').next().unwrap_or("");
-        if key.starts_with("SKY261_C")
-            && key != "SKY261_C_SURVEY"
-            && !h.ends_with("_all")
-            && !h.ends_with("-all")
-            && !h.contains("survey")
-            && h != "all"
-        {
-            continue;
-        }
-        conflicts.push(format!("{key}={value}"));
-    }
-    if std::env::var("SKY261_HOUSE_PACK")
-        .as_deref()
-        .is_ok_and(|s| s != "1")
-    {
-        conflicts.push("SKY261_HOUSE_PACK must be 1 or absent".into());
-    }
-    if !conflicts.is_empty() {
-        eprintln!(
-            "[WINDOW] incompatible 00 owner or numbering: {}",
-            conflicts.join(", ")
-        );
-        return None;
-    }
-    Some(kind)
 }
 
 const MAX: usize = 8192;
@@ -649,303 +572,7 @@ impl Schedule {
             revised,
         })
     }
-    fn pack(&mut self, stream: &[u32], limit: u64) -> Option<Vec<u32>> {
-        let count = self
-            .pieces
-            .iter()
-            .filter(|p| self.gates[p.id].r2 > 0.)
-            .map(|p| p.ix.len())
-            .sum::<usize>();
-        if count == 0 || count > u32::MAX as usize || count as u64 * 4 > limit {
-            return None;
-        }
-        let mut ix = Vec::new();
-        ix.try_reserve_exact(count).ok()?;
-        let mut compact = Vec::new();
-        let mut offsets = Vec::with_capacity(self.offsets.len());
-        for r in self.offsets.windows(2) {
-            let base = compact.len();
-            offsets.push(base);
-            for p in &self.pieces[r[0]..r[1]] {
-                if self.gates[p.id].r2 <= 0. {
-                    continue;
-                }
-                let start = ix.len() as u32;
-                ix.extend_from_slice(stream.get(p.ix.start as usize..p.ix.end as usize)?);
-                append(&mut compact, base, p.id, start..ix.len() as u32);
-            }
-        }
-        offsets.push(compact.len());
-        self.pieces = compact;
-        self.offsets = offsets;
-        Some(ix)
-    }
-    fn mask(&self, origin: Vec3, offset: Vec3) -> [u64; MAX / 64] {
-        let mut mask = [0u64; MAX / 64];
-        for (i, g) in self.gates.iter().enumerate() {
-            let d = if self.revised {
-                g.c - origin - offset
-            } else {
-                g.c - (origin + offset)
-            };
-            if g.r2 > 0. && d.length_squared() <= g.r2 {
-                mask[i / 64] |= 1u64 << (i % 64);
-            }
-        }
-        mask
-    }
-    fn runs(
-        &self,
-        tiles: &[Tile],
-        pure: &[bool],
-        mask: &[u64; MAX / 64],
-        visible: impl Fn(&Tile) -> bool,
-        near: impl Fn(&Tile) -> bool,
-        mut draw: impl FnMut(bool, bool, Range<u32>),
-    ) -> (u64, u64) {
-        let mut pending: Option<(bool, bool, Range<u32>)> = None;
-        let mut n = 0;
-        let mut add = 0;
-        let mut accept = |extra: bool, fast: bool, ix: Range<u32>| {
-            n += ix.len() as u64;
-            if extra {
-                add += ix.len() as u64;
-            }
-            if let Some((old, all, r)) = &mut pending {
-                if extra == *old && r.end == ix.start {
-                    r.end = ix.end;
-                    *all &= fast;
-                    return;
-                }
-            }
-            if let Some((old, all, r)) = pending.replace((extra, fast, ix)) {
-                draw(old, all, r);
-            }
-        };
-        for (i, t) in tiles.iter().enumerate() {
-            if !visible(t) {
-                continue;
-            }
-            if near(t) {
-                accept(false, pure[i], t.far.clone());
-                continue;
-            }
-            for p in &self.pieces[self.offsets[i]..self.offsets[i + 1]] {
-                if mask[p.id / 64] & (1u64 << (p.id % 64)) != 0 {
-                    accept(true, true, p.ix.clone());
-                }
-            }
-        }
-        if let Some((old, all, r)) = pending {
-            draw(old, all, r);
-        }
-        (n, add)
-    }
 }
-// Keep the compact CPU stream private until B has published or replayed.
-// A rejected mixed-page candidate must not invalidate the fallback windows.
-pub(super) struct Pending {
-    kind: Kind,
-    schedule: Schedule,
-    indices: Vec<u32>,
-    layout: (u64, u32, Range<u32>),
-    tiles: Vec<Stamp>,
-    log: bool,
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Stamp(usize, [u32; 5], Range<u32>);
-fn stamp(t: &Tile) -> Stamp {
-    Stamp(
-        t.id,
-        [t.center.x, t.center.y, t.center.z, t.radius, t.reach].map(f32::to_bits),
-        t.far.clone(),
-    )
-}
-pub(super) struct Plan {
-    schedule: Schedule,
-    packed: w::Buffer,
-    log: bool,
-}
-impl Pending {
-    fn build(m: &Mesh, kind: Kind, limit: u64, log: bool) -> Option<Self> {
-        let Some(mut schedule) = Schedule::build(m, kind) else {
-            eprintln!("[WINDOW] rejected {kind:?} source");
-            return None;
-        };
-        let Some(indices) = schedule.pack(&m.indices, limit) else {
-            eprintln!("[WINDOW] rejected {kind:?} index extent");
-            return None;
-        };
-        let n = u32::try_from(m.indices.len()).ok()?;
-        let layout = (
-            u64::try_from(m.vertices.len())
-                .ok()?
-                .checked_mul(super::SURVEY_STRIDE)?,
-            n,
-            m.casters.clone(),
-        );
-        if log {
-            eprintln!(
-                "[WINDOW] {kind:?} 00 prepared {} indices {} pieces",
-                indices.len(),
-                schedule.pieces.len()
-            );
-        }
-        Some(Self {
-            kind,
-            schedule,
-            indices,
-            layout,
-            tiles: m.scenery.iter().map(stamp).collect(),
-            log,
-        })
-    }
-    // Called only when settle() regenerates page 00 from its source, as
-    // opposed to keeping the existing untouched page. Never reread policy.
-    pub(super) fn replay(self, d: &w::Device, m: &Mesh) -> Option<Self> {
-        let (kind, log) = (self.kind, self.log);
-        drop(self);
-        Self::build(m, kind, d.limits().max_buffer_size, log)
-    }
-    fn accept(
-        &self,
-        owned: bool,
-        v_bytes: u64,
-        i_bytes: u64,
-        n: u32,
-        casters: &Range<u32>,
-        tiles: &[Tile],
-        pure_len: usize,
-    ) -> bool {
-        !owned
-            && v_bytes == self.layout.0
-            && i_bytes == u64::from(self.layout.1) * 4
-            && n == self.layout.1
-            && *casters == self.layout.2
-            && tiles.len() + 1 == self.schedule.offsets.len()
-            && pure_len == tiles.len()
-            && self.tiles.len() == tiles.len()
-            && self.tiles.iter().zip(tiles).all(|(a, t)| *a == stamp(t))
-    }
-    pub(super) fn publish(self, places: &[Geometry], d: &w::Device, owned: bool) -> Option<Plan> {
-        if owned {
-            eprintln!(
-                "[WINDOW] B published 00, independent {:?} standby discarded",
-                self.kind
-            );
-            return None;
-        }
-        if !places.first().is_some_and(|p| {
-            !p.facade
-                && p.index_format == w::IndexFormat::Uint32
-                && self.accept(
-                    owned,
-                    p.v.size(),
-                    p.i.size(),
-                    p.len,
-                    &p.casters,
-                    &p.scenery,
-                    p.pure35.len(),
-                )
-        }) {
-            eprintln!("[WINDOW] rejected changed 00 layout, using original page");
-            return None;
-        }
-        let packed = super::array(
-            d,
-            "Mixed page window extension",
-            &self.indices,
-            w::BufferUsages::INDEX,
-        );
-        if self.log {
-            eprintln!("[WINDOW] mixed page published");
-        }
-        Some(Plan {
-            schedule: self.schedule,
-            packed,
-            log: self.log,
-        })
-    }
-}
-impl Plan {
-    pub(super) fn new(d: &w::Device, m: &Mesh, flight: bool) -> Option<Pending> {
-        if !flight || !cfg!(all(target_os = "macos", not(feature = "survey143"))) {
-            return None;
-        }
-        Pending::build(m, selected()?, d.limits().max_buffer_size, logging())
-    }
-    pub(super) fn draw(
-        &self,
-        renderer: &Renderer,
-        page: &Geometry,
-        p: &mut w::RenderPass,
-        vp: Mat4,
-        origin: Vec3,
-        offset: Vec3,
-        visible: impl Fn(&Tile) -> bool,
-        near: impl Fn(&Tile) -> bool,
-        _time: f32,
-    ) -> Option<u64> {
-        if !std::ptr::eq(page, renderer.places.first()?) || !(origin + offset).is_finite() {
-            return None;
-        }
-        if self.schedule.revised {
-            review::focal(vp, renderer.dim)?;
-        } else {
-            let rows = vp.transpose();
-            let f = (0.5 * renderer.dim[0] as f32 * rows.x_axis.truncate().length())
-                .max(0.5 * renderer.dim[1] as f32 * rows.y_axis.truncate().length());
-            if !vp.is_finite()
-                || renderer.dim.contains(&0)
-                || !f.is_finite()
-                || f <= 0.
-                || (rows.w_axis.truncate().length_squared() - 1.).abs() > 1e-3
-            {
-                return None;
-            }
-        }
-        let mask = self.schedule.mask(origin, offset);
-        let mut packed = false;
-        let mut fast = false;
-        let (n, add) = self.schedule.runs(
-            &page.scenery,
-            &page.pure35,
-            &mask,
-            visible,
-            near,
-            |extra, pure, ix| {
-                if extra != packed {
-                    let buffer = if extra { &self.packed } else { &page.i };
-                    p.set_index_buffer(buffer.slice(..), w::IndexFormat::Uint32);
-                    packed = extra;
-                }
-                if let Some(special) = &renderer.city_pure35 {
-                    if pure != fast {
-                        p.set_pipeline(if pure {
-                            &special.main
-                        } else {
-                            &renderer.city[0].main
-                        });
-                        fast = pure;
-                    }
-                }
-                p.draw_indexed(ix, 0, 0..1);
-            },
-        );
-        if self.log {
-            eprintln!(
-                "[WINDOW] 00 t={_time:.4} source_tri={} extra_tri={}",
-                (n - add) / 3,
-                add / 3
-            );
-        }
-        Some(n)
-    }
-}
-
-// AN56 reviewed
-// Split only an unsafe shared gate back into its constituent owners.
-// The original mixed page is always authoritative for each near range.
 fn separate_invalid(
     tiles: &[Tile],
     pieces: &mut [Piece],
@@ -1000,4 +627,53 @@ fn separate_invalid(
         }
     }
     Some(())
+}
+
+// This code is included in the private CPU schedule module. No GPU functions.
+pub(super) fn scope(
+    m: &Mesh,
+    span: Range<usize>,
+    revised: bool,
+) -> Option<(Vec<super::Band>, Vec<(u32, u32)>)> {
+    let s = Schedule::build(
+        m,
+        if revised {
+            Kind::Anchored
+        } else {
+            Kind::Bounded
+        },
+    )?;
+    let mut bands = Vec::new();
+    let mut faces = Vec::new();
+    for (ti, range) in s.offsets.windows(2).enumerate() {
+        let t = &m.scenery[ti];
+        let mut slots = HashMap::new();
+        for piece in &s.pieces[range[0]..range[1]] {
+            let gate = &s.gates[piece.id];
+            if gate.r2 <= 0. {
+                continue;
+            }
+            if !span.contains(&ti)
+                || t.reach != SHORT
+                || t.center.distance(gate.c) + SHORT + t.radius + 0.1 >= gate.r2.sqrt()
+            {
+                return None;
+            }
+            let slot = *slots.entry(piece.id).or_insert_with(|| {
+                let id = bands.len();
+                bands.push(super::Band {
+                    gate: gate.c,
+                    limit2: gate.r2,
+                    tile: t.center,
+                    radius: t.radius,
+                });
+                id
+            });
+            let slot = u32::try_from(slot).ok()?;
+            for first in piece.ix.clone().step_by(3) {
+                faces.push((first, slot));
+            }
+        }
+    }
+    (!faces.is_empty()).then_some((bands, faces))
 }
