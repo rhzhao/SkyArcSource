@@ -1,2 +1,2 @@
-const NWORDS:usize=222000;
-const TABLE_REV:u32=0x710104d9;
+const NWORDS:usize=214405;
+const TABLE_REV:u32=0x782cc5e0;
