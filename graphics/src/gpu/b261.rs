@@ -599,7 +599,10 @@ impl Scene {
         if !cfg!(all(target_os = "macos", not(feature = "survey143"))) || !flight {
             return None;
         }
-        let config=Config{gpu:true,tau:daily::TAU};
+        let q=q28();
+        let tau=match q { "g0"=>0., "g2"=>2., "g6"=>6., _=>daily::TAU };
+        let config=Config{gpu:true,tau};
+        eprintln!("[Q28] arm={q} tau={tau}");
         let memory=share::Memory{leaf:true,share:true};
         let (batch,direct)=(daily::BATCH,daily::DIRECT);
         let stage=true;
@@ -1047,4 +1050,16 @@ fn b261_scratch_prefix_is_independent_of_window_tail() {
             assert_eq!(scratch_bytes(128,rules,protected,1),(prefix,None,prefix-4));
         }
     }
+}
+
+pub(super) fn q28()->&'static str {
+    #[cfg(test)] {
+        static Q:std::sync::OnceLock<String>=std::sync::OnceLock::new();
+        Q.get_or_init(|| {
+            let arm=std::env::var("SKY261_Q28").expect("explicit Q28 arm");
+            assert!(matches!(arm.as_str(),"core"|"nohouse"|"nosolid"|"plain"|"g0"|"g2"|"g6"|"guard2"|"guard3"));
+            arm
+        }).as_str()
+    }
+    #[cfg(not(test))] { "core" }
 }
