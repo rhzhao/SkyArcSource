@@ -7,9 +7,9 @@ mod cloud_bench;
 mod city_bounds;
 mod crowns;
 mod flight_rays;
+mod facade_importance;
+mod facade_importance_gpu;
 mod mixsets;
-#[cfg(all(test, target_os = "macos"))]
-mod sky261_a;
 mod pages;
 mod stream;
 mod surf;
@@ -441,10 +441,9 @@ fn mist_crop(clip: Mat4, dim: [u32; 2], wing_only: bool) -> Option<[u32; 4]> {
 }
 
 struct Geometry {
-    #[cfg(all(test, target_os = "macos"))]
-    a1_detail: Option<Box<sky261_a::Page>>,
     facade: bool,
     pure35: Box<[bool]>,
+    a5_importance: facade_importance_gpu::PageImportance,
     above_water: MirrorFlags,
     stems: crowns::Stems,
     v: w::Buffer,
@@ -467,7 +466,8 @@ impl Geometry {
         let facade = FacadeVertex::supports(&m);
         Self::page(d, m, facade)
     }
-    fn page(d: &w::Device, m: Mesh, facade: bool) -> Self {
+    fn page(d: &w::Device, mut m: Mesh, facade: bool) -> Self {
+        let a5_importance = facade_importance_gpu::prepare_page(&mut m, 1);
         let above_water = MirrorFlags::new(&m, facade);
         let pure35 = if !facade && !m.scenery.is_empty() {
             mixsets::classify_scenery(&m)
@@ -483,8 +483,6 @@ impl Geometry {
         };
         let stems = crowns::stems(&m);
         let small = world::stream::small_indices(&m);
-        #[cfg(all(test, target_os = "macos"))]
-        let a1_detail = sky261_a::Page::new(d, &m);
         drop(m.vertices);
         let (i, index_format) = if small {
             (
@@ -500,12 +498,11 @@ impl Geometry {
         Self {
             v,
             i,
-            #[cfg(all(test, target_os = "macos"))]
-            a1_detail,
             index_format,
             above_water,
             facade,
             pure35,
+            a5_importance,
             stems,
             len: m.indices.len() as u32,
             cut: m.cut,
@@ -664,7 +661,11 @@ pub struct Renderer {
     mist_pipe: w::RenderPipeline,
     land: Geometry,
     places: Vec<Geometry>,
+    // SKY261_A6: main-view twin of the 2500 m facade ranges, off by default.
+    #[cfg(not(feature = "survey143"))]
+    a6_far: Option<Geometry>,
     terrain: std::cell::RefCell<stream::Stream>,
+    a5_eval: std::cell::RefCell<facade_importance_gpu::Evaluator>,
     vehicles: Vec<Vehicle>,
     canopy: w::RenderPipeline,
     rotor: Option<w::RenderPipeline>,
@@ -1002,6 +1003,16 @@ impl Renderer {
         let land = Geometry::upload(d, terrain);
         let vessels = city.vessels.clone();
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
+        // Built from the page about to be uploaded, before it is consumed.
+        #[cfg(not(feature = "survey143"))]
+        let a6_far = world::facade_far_mesh::mode().filter(|_| atlas.is_none()).and_then(|mode| {
+            let clock = std::time::Instant::now();
+            let m = world::facade_far_mesh::twin(&city, mode);
+            eprintln!("SKY261_A6 {mode:?}: {} ranges, {} triangles, {:.2} s",
+                m.as_ref().map_or(0, |m| m.scenery.len()),
+                m.as_ref().map_or(0, |m| m.indices.len() / 3), clock.elapsed().as_secs_f32());
+            m.map(|m| Geometry::upload(d, m))
+        });
         let (blocks,street,avenues,base)=Self::upload_city(d,city,grid);
         places.insert(0, base);
         // Both variants use the same scene text and validated grid. Night
@@ -1435,7 +1446,10 @@ impl Renderer {
             mist_pipe: pipe("sky_vs", "mist_fs", &[], true),
             land,
             places,
+            #[cfg(not(feature = "survey143"))]
+            a6_far,
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
+            a5_eval: Default::default(),
             vehicles,
             canopy,
             rotor,
@@ -2118,26 +2132,33 @@ impl Renderer {
         // Retain every shell, road and nearby detail during navigation. Restore
         // distant glazing and trim on the first settled frame (also for picking).
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
+        let mut a5_eval = self.a5_eval.borrow_mut();
+        let a5_ctx = a5_eval.is_active().then(|| {
+            a5_eval.begin_frame(
+                vp,
+                s.p + eye,
+                self.dim,
+                settings.time_of_day,
+                u.climate[0],
+                visibility,
+                detail_range,
+                preview,
+                settings.economy,
+                s.time,
+            )
+        });
         for page in &self.places {
             p.set_pipeline(&self.city[page.facade as usize].main);
             page.bind(&mut p);
-            #[cfg(all(test, target_os = "macos"))]
-            let near_enough = {
-                let a1 = page.a1_detail.as_deref().filter(|_| {
-                    matches!(model, Model::Jet { arc49: false }) && quality != SceneQuality::Economy
-                });
-                if let Some(detail) = a1 {
-                    if let Some(n) = detail.selective_draw(
-                        self, page, &mut p, s.time,
-                        |t| in_view(&main_planes, t),
-                        |t| near_enough(t, detail_range),
-                    ) {
-                        submitted += n;
-                        continue;
-                    }
+            let accept_city = |t: &Tile| {
+                if !in_view(&main_planes, t) {
+                    return false;
                 }
-                let full = a1.is_some_and(sky261_a::Page::full);
-                move |tile: &Tile, ratio: f32| full || near_enough(tile, ratio)
+                let base_near = near_enough(t, detail_range);
+                match a5_ctx.as_ref() {
+                    Some(ctx) => a5_eval.accept_tile(ctx, &page.a5_importance, page.scenery.len(), t, base_near),
+                    None => base_near,
+                }
             };
             if let Some(pure) = if !page.facade {
                 self.city_pure35.as_ref()
@@ -2148,7 +2169,7 @@ impl Renderer {
                 mixsets::runs(
                     &page.scenery,
                     &page.pure35,
-                    |t| in_view(&main_planes, t) && near_enough(t, detail_range),
+                    accept_city,
                     |is_pure, ix| {
                         if is_pure != bound_pure {
                             p.set_pipeline(if is_pure {
@@ -2165,13 +2186,38 @@ impl Renderer {
             } else {
                 runs(
                     &page.scenery,
-                    |t| in_view(&main_planes, t) && near_enough(t, detail_range),
+                    accept_city,
                     |ix| {
                         submitted += ix.len() as u64;
                         p.draw_indexed(ix, 0, 0..1)
                     },
                 );
             }
+        }
+        drop(a5_eval);
+
+        #[cfg(not(feature = "survey143"))]
+        if let Some(far) = self.a6_far.as_ref().filter(|_| {
+            !map && !quad && !model.arc49() && !settings.economy
+        }) {
+            p.set_pipeline(&self.city[0].main);
+            far.bind(&mut p);
+            let first = submitted;
+            runs(
+                &far.scenery,
+                |t| in_view(&main_planes, t)
+                    && world::facade_far_mesh::shows(t, s.p + eye, detail_range),
+                |ix| {
+                    submitted += ix.len() as u64;
+                    p.draw_indexed(ix, 0, 0..1)
+                },
+            );
+            #[cfg(test)]
+            if std::env::var_os("SKY261_A6_LOG").is_some() {
+                eprintln!("SKY261_A6 frame: {} triangles", (submitted - first) / 3);
+            }
+            #[cfg(not(test))]
+            let _ = first;
         }
 
         if let Some(traffic) = &self.traffic {
