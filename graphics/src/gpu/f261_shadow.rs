@@ -66,45 +66,7 @@ fn replace(src: &mut String, anchor: &str, new: &str) -> Option<()> {
     src.replace_range(at..at + anchor.len(), new);
     Some(())
 }
-// For ambient-only masonry, keep local casts but shorten distant city rays
-// smoothly when the projected detail scale becomes sub-raster. Unlike the
-// umbra midpoint this path still intersects geometry at every active scale.
-const RANGE: &str = r#"       var f261_limit=1150.;
-       if f261_rt && !airport && !landing && s.part==3.5 && f261_nl< -.01 && abs(n.y)<.70 {
-          let f261_k=round(s.paint.w);
-          if (f261_k>=1. && f261_k<=5.) || (f261_k>=33. && f261_k<=35.) ||
-             (f261_k>=38. && f261_k<=45.) || (f261_k>=54. && f261_k<=58.) || f261_k==64. {
-             /*F261_COUNT(23)*/
-             let r=smoothstep(.30,.62,f261_scale(s,footprint))*smoothstep(.01,.18,-f261_nl);
-             // Retain a longer corridor for a low sun and its long shadows.
-             let nearest=mix(256.,144.,smoothstep(.15,.72,g.sun.y));
-             f261_limit=mix(1150.,nearest,r);
-          }
-       }
-       city=f261_city_shade(p,s.p,dist,f261_limit);"#;
-fn cap_city(s: &mut String) -> Option<()> {
-    replace(
-        s,
-        "fn town_sun(p:vec3f,dist:f32)->f32{",
-        "fn town_sun(p:vec3f,dist:f32)->f32{return f261_town(p,dist,1150.);}
-fn f261_town(p:vec3f,dist:f32,limit:f32)->f32{",
-    )?;
-    replace(
-        s,
-        " let limit=1150.;\n let blocker=city_query(",
-        " if limit<1150. { /*F261_COUNT(24)*/ }\n let blocker=city_query(",
-    )?;
-    replace(s,"fn city_shade(p:vec3f,local:vec3f,dist:f32)->f32{",
-        "fn city_shade(p:vec3f,local:vec3f,dist:f32)->f32{return f261_city_shade(p,local,dist,1150.);}
-fn f261_city_shade(p:vec3f,local:vec3f,dist:f32,cap:f32)->f32{")?;
-    replace(
-        s,
-        " return town_sun(p,dist);",
-        " return f261_town(p,dist,cap);",
-    )?;
-    replace(s, CITY, RANGE)
-}
-fn build(src: &str, shade: bool, range: bool) -> Option<String> {
+fn build(src: &str, shade: bool) -> Option<String> {
     if src.contains("fn f261_independent(") {
         return None;
     }
@@ -127,7 +89,7 @@ fn build(src: &str, shade: bool, range: bool) -> Option<String> {
             return None;
         }
     }
-    let helpers = if shade || range {
+    let helpers = if shade {
         HELPERS
     } else {
         HELPERS.split_once("// Packed rays")?.0
@@ -150,24 +112,19 @@ fn build(src: &str, shade: bool, range: bool) -> Option<String> {
         )?;
         replace(&mut s,"   let relief_shadow=relief_umbra(s.paint.w,p);","   if f261_ridge<0. {f261_ridge=relief_umbra(s.paint.w,p);}\n   let relief_shadow=f261_ridge;")?;
     }
-    if range {
-        cap_city(&mut s)?;
-    }
     Some(s)
 }
 pub(super) fn apply(src: Cow<'static, str>, flight: bool) -> Cow<'static, str> {
     if !cfg!(target_os = "macos") || !flight {
         return src;
     }
-    let (shade, range) = match std::env::var("SKY261_F2").as_deref() {
-        Ok("1" | "shade") => (true, false),
-        Ok("range") => (false, true),
-        Ok("combo") => (true, true),
-        Ok("exact") => (false, false),
+    let shade = match std::env::var("SKY261_F2").as_deref() {
+        Ok("1" | "shade") => true,
+        Ok("exact") => false,
         _ => return src,
     };
-    if let Some(scene) = build(&src, shade, range) {
-        eprintln!("SKY261_F2 activated, adaptive={shade} range={range}");
+    if let Some(scene) = build(&src, shade) {
+        eprintln!("SKY261_F2 activated, adaptive={shade}");
         scene.into()
     } else {
         eprintln!("SKY261_F2 skipped: shader contract changed");
@@ -178,13 +135,13 @@ pub(super) fn apply(src: Cow<'static, str>, flight: bool) -> Cow<'static, str> {
 #[test]
 fn f261_valid() {
     let scene = super::scene_source();
-    for (shade, range) in [(false, false), (true, false), (false, true), (true, true)] {
+    for shade in [false, true] {
         for text in [
             scene.to_string(),
             scene.replace("CITY_BOUNDS:bool=false", "CITY_BOUNDS:bool=true"),
         ] {
-            let ordinary = build(&text, shade, range).unwrap();
-            assert!(build(&ordinary, shade, range).is_none());
+            let ordinary = build(&text, shade).unwrap();
+            assert!(build(&ordinary, shade).is_none());
             for src in [super::pages::source(&ordinary), ordinary] {
                 let m = naga::front::wgsl::parse_str(&src).unwrap();
                 naga::valid::Validator::new(
