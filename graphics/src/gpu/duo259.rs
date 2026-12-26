@@ -55,6 +55,8 @@ fn pinned(mut pose: Sample, x: &[f32], aspect: f32) -> (Sample, (Vec3, Mat4)) {
 fn flight() {
     let out = PathBuf::from(env::var_os("S259_OUT").unwrap());
     fs::create_dir_all(&out).unwrap();
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] let _mem261_flight = crate::gpu::mem261::begin(&out,"r17gate");
+
     fs::write(out.join("baseline.wgsl"), SCENE).unwrap();
     let route = arg("S259_ROUTE", "fixed");
     let fixed = route == "fixed";
@@ -110,11 +112,17 @@ fn flight() {
         .split(',')
         .map(|v| v.parse().unwrap())
         .collect();
-    let gpu = pollster::block_on(Gpu::open(None, size));
+    
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("gpu.open");
+let gpu = pollster::block_on(Gpu::open(None, size));
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] let _mem261_binding = crate::gpu::mem261::attach(&gpu.device);
+
     assert_eq!(gpu.format, OUTPUT);
     let target = attachment(&gpu.device, size, gpu.format, 1, w::TextureUsages::COPY_SRC);
     let view = target.create_view(&Default::default());
     let mut pipe = inflight.map(|cap| pipe259::Pipe::new(&gpu, cap, size, &out));
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("targets.ready");
+
     let warm = num("S259_WARM", 8);
     let skip = num("S259_START", 0);
     let requested = arg("S259_FRAMES", "");
@@ -169,7 +177,11 @@ fn flight() {
             let vis = num("S259_VIS",0);
             assert!(vis<=3);
             eprintln!("diagnostic samples={samples} visibility={vis}");
-            let render = FlightRenderer::new(&gpu, size, samples, period, false);
+            
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] let _mem261_scene = crate::gpu::mem261::scene(period_id,id);
+let render = FlightRenderer::new(&gpu, size, samples, period, false);
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("scene.ready");
+
             eprintln!("Arc07 Dev {} period={} build_s={:.4} size={:?} RT=Dev balanced", crate::dev_build_label(),period_id,started.elapsed().as_secs_f64(),size);
             let settings = FlightRenderer::pin_settings(render.period, settings);
             let mut s = Session::new(10, true);
@@ -198,6 +210,8 @@ fn flight() {
             let lead = if fixed { warm } else { 60 };
             let end = if fixed { warm + steps } else { skip + steps };
             for i in (skip..end).step_by(stride) {
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::frame(i,skip,lead,end,stride);
+
                 let t = (i as f32 - lead as f32) / 30.;
                 let (sample, cam, leg) = if let Some((p, c)) = fix {
                     (
@@ -246,12 +260,18 @@ fn flight() {
                         std::thread::sleep(std::time::Duration::from_millis(2));
                     }
                     if !primed {
-                        envelope259::flush(&gpu);
+                        
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("priming.flush.begin");
+envelope259::flush(&gpu);
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("priming.flush.end");
+
                         primed = true;
                         eprintln!("start {route} {period:?} {id} {eye:?} {}", render.stats());
                     }
                 }
                 let prep = prep_start.elapsed().as_secs_f64() * 1000.;
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::point("frame.prepared");
+
 
                 if let Some(pipe) = &mut pipe {
                     let meta = pipe259::Meta {
@@ -263,6 +283,7 @@ fn flight() {
                         id,
                         pending: 0,
                     };
+                    let mut recovery = None;
                     pipe.frame(&gpu, meta, |encoder, view| {
                         render.renderer.draw_scene(
                             &gpu,
@@ -273,8 +294,12 @@ fn flight() {
                             settings,
                             None,
                         );
+                        recovery = Some(render.b261_observe(&gpu.device, encoder, i.saturating_add(stride) >= end));
                     });
+                    if let Some(ticket) = recovery { ticket.submitted(); }
                     pipe.pending(render.renderer.map_pending());
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::point("frame.queued");
+
                     log_state(&render, period_id, id, i, prep);
                     writeln!(
                         loads,
@@ -299,10 +324,14 @@ fn flight() {
                             settings,
                             None,
                         );
+                        let recovery = render.b261_observe(&gpu.device, &mut encoder, i.saturating_add(stride) >= end);
                         let cmd = encoder.finish();
                         encoded = start.elapsed().as_secs_f64() * 1000.;
                         gpu.queue.submit(Some(cmd));
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::point("frame.submitted");
+
                         submitted = start.elapsed().as_secs_f64() * 1000.;
+                        recovery.submitted();
                     });
                     for c in &commands {
                         c.wait_until_completed();
@@ -312,6 +341,8 @@ fn flight() {
                         .read(&commands, start)
                         .unwrap_or_else(|why| panic!("{period:?} {id} frame {i}: {why}"));
                     gpu.device.poll(w::Maintain::Poll);
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::point("frame.polled");
+
                     (encoded, total, envelope, submitted - encoded)
                 });
                 meter.row(i, period_id, id, &envelope);
@@ -375,16 +406,24 @@ fn flight() {
                 });
             }
             if let Some(pipe) = &mut pipe {
-                pipe.drain(&gpu, &mut rows);
+                
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("pipe.drain.begin");
+pipe.drain(&gpu, &mut rows);
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("pipe.drain.end");
+
             }
             rows.flush().unwrap();
             loads.flush().unwrap();
             eprintln!("end {route} {period:?} {id} {}", render.stats());
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("scene.before_drop");
+
 
         }
     }
     if let Some(pipe) = pipe {
         pipe.finish();
+    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("pipe.finished");
+
     }
 
 }
