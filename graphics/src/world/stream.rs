@@ -231,6 +231,11 @@ impl<G> Drop for Stream<G> {
     }
 }
 impl<G: Page> Stream<G> {
+    // P2 paced261 Mac Dev diagnostic r2
+    #[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
+    pub(crate) fn p2_stream(&self) -> (usize, usize, usize, usize, bool) {
+        (self.misses, self.active.len(), self.loaded, self.evicted, self.stopped)
+    }
     /// Every page is uploaded by the caller of `advance`.
     #[cfg_attr(not(feature = "dev"), allow(dead_code))]
     pub(crate) fn new(bake: Bake, atlas: Option<u8>) -> Self {
