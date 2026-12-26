@@ -303,6 +303,7 @@ fn vertices<P:Pod>(m:&Mesh,r:&Row,parts:&mut Parts<'_>,share:bool,encode:fn(&cra
     if digest(&dst)?!=if share{r.shared}else{r.vertices}{return Err("packed live vertices changed".into())}
     let original=if share{
         let indices:Vec<u32>=m.indices.iter().map(|&i|map[i as usize]).collect();
+        if r.id!=0 {super::super::e2_mirror::verify_shared(m,&map,stride,&dst);}
         if digest(bytemuck::cast_slice(&indices))?!=r.original{return Err("shared order changed".into())}
         Some(indices)
     }else{None};
