@@ -494,13 +494,38 @@ pub fn context(own: &[Face], others: &[Face], cell: f32) -> Vec<Face> {
     list
 }
 
+// halves() is a tile-wide adjacency hint. A shared edge can also be a fold
+// into a roof, another wall, or a wall that stays verbatim. A fitted wall
+// cannot speak for a face it never rasterized. Restrict the hint before
+// *both* the cost/ordering decision and the two paired() expansions.
+// Wall parts have disjoint source IDs. Only private tile scratch is changed.
+fn own_pairs(halves: &mut [u32], member: &mut [bool], part: &[Wall]) {
+    let own = halves.len();
+    let local = || part.iter().map(|w| w.face as usize).filter(|&i| i < own);
+    for i in local() {
+        member[i] = true;
+    }
+    for i in local() {
+        let h = halves[i] as usize;
+        if !member[h] {
+            debug_assert_eq!(halves[h] as usize, i);
+            halves[i] = i as u32;
+            halves[h] = h as u32;
+        }
+    }
+    for i in local() {
+        member[i] = false;
+    }
+}
+
 /// `faces`: one finite-range tile in `..own`, then `context()` of its
 /// neighbours, which shapes shared walls but is never emitted. `base`: every
 /// nearby wall that is still drawn beyond this tile's range.
 pub fn build(faces: &[Face], own: usize, base: &[Face], cfg: &Config) -> Far {
     let mut out = Far::default();
     out.stats.source_tris = own;
-    let halves = halves(&faces[..own]);
+    let mut halves = halves(&faces[..own]);
+    let mut member = vec![false; own];
     let curves = Curves::of(faces);
     let mut walls = vec![];
     // With the place in `base`; authored windows belong to the tiles instead.
@@ -677,6 +702,7 @@ pub fn build(faces: &[Face], own: usize, base: &[Face], cfg: &Config) -> Far {
                         n: lead.n,
                         o: faces[lead.face as usize].p[0].map(f64::from),
                     };
+                    own_pairs(&mut halves, &mut member, part);
                     if !wall(set, &halves, part, shell, own_plane, cfg, &mut out) {
                         leftover(part, &mut out, |s| &mut s.narrow);
                     }
@@ -697,6 +723,7 @@ pub fn build(faces: &[Face], own: usize, base: &[Face], cfg: &Config) -> Far {
     // Source order again: it decides ties between coplanar faces.
     out.kept.sort_unstable();
     out.kept.dedup();
+    debug_assert!(out.stood.iter().all(|id| out.kept.binary_search(id).is_err()));
     out.relies.sort_unstable();
     out.relies.dedup();
     out
