@@ -78,6 +78,7 @@ fn flight() {
     .unwrap();
     let settled = num("S259_SETTLE", 1) > 0;
     let mut keys = Vec::with_capacity(256);
+    let mut lens = BufWriter::new(fs::File::create(out.join("camera.tsv")).unwrap());
     let mut log_state = |r: &FlightRenderer, per: usize, id: usize, i: usize, prep: f64| {
         use std::hash::{Hash, Hasher};
         keys.clear();
@@ -223,6 +224,9 @@ fn flight() {
                 let delta = live_cam.1.to_cols_array().into_iter().zip(cam.1.to_cols_array()).map(|(a,b)|(a-b).abs()).fold(0f32,f32::max);
                 assert!((cam.0-live_cam.0).length() < 0.001 && delta < 0.001,"camera mismatch frame={i} diff={delta}");
                 let eye = sample.p + live_cam.0;
+                writeln!(lens,"{period_id}\t{id}\t{i}\t{leg}\t{:?}\t{:?}\t{:?}\t{:?}\t{:?}",
+                    live_cam.0.to_array().map(f32::to_bits), live_cam.1.to_cols_array().map(f32::to_bits),
+                    sample.p.to_array().map(f32::to_bits),s.visibility, size).unwrap();
                 let prep_start = Instant::now();
                 if !primed || settled {
                     let (focus, vel) = sample.streaming_focus(0, cam.0);
