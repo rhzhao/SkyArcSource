@@ -1147,7 +1147,6 @@ impl Renderer {
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
         #[cfg(all(feature = "dev", target_os = "macos", not(feature = "apple-native")))]
         let scene = d7_wake::derived(scene);
-        let scene = b261::glass::shader(scene);
         let stream=b261.as_ref().and_then(|s|s.stream(0,&city));
         #[cfg(not(feature = "survey143"))]
         let stream=stream.or_else(|| {
