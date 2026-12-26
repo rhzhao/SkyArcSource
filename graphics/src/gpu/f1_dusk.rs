@@ -70,7 +70,8 @@ const REPLACEMENT: &str = r#" if k>=1.&&k<=5.&&abs(n.y)<.58{
    let aa=clamp(vec2f(.55*fp)/pitch,vec2f(.005),vec2f(.45));
    let d=length(p-g.origin.xyz-g.eye.xyz);
    let f1_shared=d>480. && g.optics.x==1. && g.origin.w==0. && g.canopy_origin.z==0. &&
-      g.flap.w==0. && g.seat.z>= -5. && !at_night();
+      g.flap.w==0. && g.seat.z>= -5. && !at_night() &&
+      (k==1. || k==2. || k==4.) && a.w-k<=.3125;
    let band=1.-smoothstep(w-aa,w+aa,panes);
    let fade=smoothstep(.75,3.8,fp);
    let mask=mix(band.x*band.y,w.x*w.y*4.,fade);
@@ -184,9 +185,9 @@ pub(super) fn source<'a>(mut scene: Cow<'a, str>) -> Cow<'a, str> {
             && !scene.contains("const A2_FILM")
     }) {
         scene.to_mut().replace_range(start..start + ORIGINAL.len(), REPLACEMENT);
-        eprintln!("F1 R7 installed Dusk share-all range>480 Arc07 primary");
+        eprintln!("F1 R7 installed Dusk share range>480 Arc07 primary");
     } else {
-        eprintln!("F1 R7 declined Dusk share-all source");
+        eprintln!("F1 R7 declined Dusk share source");
     }
     scene
 }
