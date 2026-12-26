@@ -99,7 +99,6 @@ impl Grid {
 pub(super) struct Source {
     pub(super) v: Vec<FacadeVertex>,
     pub(super) i: Vec<u32>,
-    pub(super) primary: Vec<u32>,
     pub(super) ranges: Vec<Range<u32>>,
 }
 impl Source {
@@ -157,81 +156,8 @@ impl Source {
         self.ranges.push(begin as u32..self.i.len() as u32);
         Some(())
     }
-// Indexed in the same stream as local trim. When a B district is not
-// active the ordinary city already retains these permanent walls.
-pub(super) fn adjacent(
-    &mut self,
-    m: &Mesh,
-    t: &Tile,
-    panes: &[FacadeVertex],
-    map: &mut [u32],
-    slots: &mut std::collections::HashSet<u32>,
-) -> Option<()> {
-    let local = self.ranges.last_mut()?;
-    self.primary.push(local.end);
-    let grid = Grid::new(panes)?;
-    for source in &m.scenery {
-        if source.reach != f32::INFINITY
-            || source.center.distance_squared(t.center)
-                > (source.radius + t.radius + MARGIN + 0.002).powi(2)
-        {
-            continue;
-        }
-        for (ordinal, ids) in m
-            .indices
-            .get(source.far.start as usize..source.far.end as usize)?
-            .chunks_exact(3)
-            .enumerate()
-        {
-            let a = m.vertices.get(ids[0] as usize)?;
-            if a.paint[3] != 33. {
-                continue;
-            }
-            let raw = [
-                a,
-                m.vertices.get(ids[1] as usize)?,
-                m.vertices.get(ids[2] as usize)?,
-            ];
-            let xyz = raw.map(|v| Vec3::from(v.p));
-            if !xyz.iter().all(|v| v.is_finite()) {
-                return None;
-            }
-            // The narrowest safe bound is the warm tile sphere used
-            // by the draw predicate. Do not enlarge it or move geometry.
-            if !grid.near(Bounds::points(xyz))
-                || xyz.iter().any(|p| p.distance(t.center) > t.radius)
-            {
-                continue;
-            }
-            let slot = source
-                .far
-                .start
-                .checked_add(u32::try_from(ordinal * 3).ok()?)?;
-            if !slots.insert(slot) {
-                continue;
-            }
-            if self.i.len() + 3 > MAX_VERTICES {
-                return None;
-            }
-            for (&i, v) in ids.iter().zip(raw) {
-                if v.paint[3] != 33. || !v.n.iter().chain(v.paint.iter()).all(|x| x.is_finite()) {
-                    return None;
-                }
-                let j = map.get_mut(i as usize)?;
-                if *j == u32::MAX {
-                    *j = u32::try_from(self.v.len()).ok()?;
-                    self.v.push(FacadeVertex::encode(v));
-                }
-                self.i.push(*j);
-            }
-        }
-    }
-    local.end = u32::try_from(self.i.len()).ok()?;
-    Some(())
-}
     pub(super) fn fits(&self, count: usize, limit: u64) -> bool {
-        (self.primary.is_empty() || self.primary.len()==count && self.ranges.iter().zip(&self.primary).all(|(r,e)|r.start<=*e && *e<=r.end))
-            && self.ranges.len() == count
+        self.ranges.len() == count
             && std::mem::size_of_val(&self.v[..]) as u64 <= limit
             && std::mem::size_of_val(&self.i[..]) as u64 <= limit
     }
@@ -242,7 +168,6 @@ pub(super) fn adjacent(
         Some(Resident {
             v: array(d, "A3T local trim", &self.v, w::BufferUsages::VERTEX),
             i: array(d, "A3T local trim indices", &self.i, w::BufferUsages::INDEX),
-            primary: self.primary.clone(),
             ranges: self.ranges.clone(),
         })
     }
@@ -250,7 +175,6 @@ pub(super) fn adjacent(
 pub(super) struct Resident {
     v: w::Buffer,
     i: w::Buffer,
-    primary: Vec<u32>,
     ranges: Vec<Range<u32>>,
 }
 impl Resident {
@@ -258,15 +182,12 @@ impl Resident {
         &self,
         p: &mut w::RenderPass,
         pipe: &w::RenderPipeline,
-        pooled: bool,
         spans: &[Tile],
         accept: impl Fn(&Tile) -> bool,
     ) {
         let mut run: Range<u32> = 0..0;
         let mut bound = false;
-        for (k,(part,range)) in spans.iter().zip(&self.ranges).enumerate() {
-            let end = if pooled {range.end} else {self.primary.get(k).copied().unwrap_or(range.end)};
-            let ix=range.start..end;
+        for (part, ix) in spans.iter().zip(&self.ranges) {
             if ix.is_empty() || !accept(part) {
                 continue;
             }
@@ -567,7 +488,6 @@ impl Plan {
         }
         self.pages += 1;
         let mut remap = Vec::new();
-        let mut adjacent=std::collections::HashSet::new();
         let first = self.v.len();
         let solid = self.solid();
         for target in [true, false] {
@@ -638,9 +558,6 @@ impl Plan {
                 if begin != output.len() {
                     if target && solid {
                         self.trim.add(m, t, &output[begin..], &mut remap)?;
-                        if self.owns {
-                            self.trim.adjacent(m,t,&output[begin..],&mut remap,&mut adjacent)?;
-                        }
                     }
                     spans.push(Tile {
                         center: t.center,
@@ -939,7 +856,7 @@ impl Overlay {
                 } else {
                     plain
                 };
-                trim.draw(p, pipe, pooled, &self.spans, |t| {
+                trim.draw(p, pipe, &self.spans, |t| {
                     visible(t) && support(t, pooled, &close)
                 });
             }
