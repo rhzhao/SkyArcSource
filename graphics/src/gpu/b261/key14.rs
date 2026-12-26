@@ -86,7 +86,7 @@ pub(super) fn choose() -> Option<Mode> {
     if !cfg!(all(target_os="macos",feature="dev",not(any(feature="apple-native",feature="survey143")))) {
         return None;
     }
-    Some(Mode::Guard)
+    Some(Mode::Pack)
 }
 
 pub(super) fn transform(

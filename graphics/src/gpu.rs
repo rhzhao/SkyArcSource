@@ -1583,8 +1583,8 @@ impl Renderer {
         };
         let a3t=a3t.map(|a|a.upload(d,a3t_space.as_ref(),&facade,
             if night_only {"land_fs"} else {pages::ENTRIES[0]},&pipe));
-        eprintln!("[K17] fixed=guard active={} pages={} owner={} night={} glass_overlay={} e2_candidate={}",
-            k14_mode == Some(b261::key14::Mode::Guard), places.len(), a3t_space.is_some(),
+        eprintln!("[K17] fixed=pack active={} pages={} owner={} night={} glass_overlay={} e2_candidate={}",
+            k14_mode == Some(b261::key14::Mode::Pack), places.len(), a3t_space.is_some(),
             night_only, a3t.is_some(), e2_filter.is_some());
         let has_mixed_pure35 = !night_only
             && places
