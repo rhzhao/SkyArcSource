@@ -71,11 +71,7 @@ impl Scene {
             || compute.window.is_some() || compute.reach.is_some() {
             return Err("incompatible finite page configuration".into())
         }
-        
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("finite.begin",crate::gpu::mem261::v(&data.vertices),crate::gpu::mem261::v(&data.indices),crate::gpu::mem261::v(&data.clusters));
-compute.reach=Some(super::reach::Source::read(mesh,span.clone(),&mut data,original.as_deref())?);
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("finite.ready",crate::gpu::mem261::v(&data.vertices),crate::gpu::mem261::v(&data.indices),crate::gpu::mem261::v(&data.clusters));
-
+        compute.reach=Some(super::reach::Source::read(mesh,span.clone(),&mut data,original.as_deref())?);
         let page = Page::upload(d, self.compute.as_ref(), data, true, original, self.memory,0)?;
         eprintln!("[B261] base {:?} tiles {span:?}, leaf triangles {leaves}, packed vertices {} B, index capacity {} B", self.base_mode, page.vertices.size(),page.output.size());
         if !self.compute.as_ref().and_then(|c|c.reach.as_ref()).is_some_and(|w|w.ready()) {
@@ -83,8 +79,6 @@ compute.reach=Some(super::reach::Source::read(mesh,span.clone(),&mut data,origin
         }
         self.base_span = Some(span);
         self.pages[0] = Some(page);
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("finite.published_page");
-
         Ok(())
     }
 }

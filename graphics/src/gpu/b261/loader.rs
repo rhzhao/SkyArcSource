@@ -179,25 +179,15 @@ impl Archive{
     if id>=NPAGES{return Err("invalid skipped page".into())}
     self.verify(id,m)?;
     let r=&self.rows[id];
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("dag.verify_only.begin");
-
     read(&path(&self.dir,id),r.bytes as usize,&r.payload)?;
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("dag.verify_only.end");
-
     Ok(())
  }
  pub(super) fn load(&self,id:usize,m:&Mesh,share:bool,max:u64)->Checked<(Data,Option<Vec<u32>>)>{
     if id>=NPAGES{return Err("invalid cluster page".into())}
     self.verify(id,m)?;
     let r=&self.rows[id];
-    
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::mark("dag.read");
-let bytes=read(&path(&self.dir,id),r.bytes as usize,&r.payload)?;
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("dag.payload",crate::gpu::mem261::v(&bytes),(0,0),(0,0));
-
+    let bytes=read(&path(&self.dir,id),r.bytes as usize,&r.payload)?;
     let (mut d,original)=decode(r,m,&bytes,share,max)?;
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("dag.decoded",crate::gpu::mem261::v(&d.vertices),crate::gpu::mem261::v(&d.indices),crate::gpu::mem261::v(&d.clusters));
-
     strict_spheres(&d.clusters)?;
     if id!=0 {
         if let Some(light)=self.mend{
@@ -307,11 +297,7 @@ fn vertices<P:Pod>(m:&Mesh,r:&Row,parts:&mut Parts<'_>,share:bool,encode:fn(&cra
         if digest(bytemuck::cast_slice(&indices))?!=r.original{return Err("shared order changed".into())}
         Some(indices)
     }else{None};
-    
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("dag.vertices",crate::gpu::mem261::v(&dst),crate::gpu::mem261::v(&map),(0,0));
-
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::sizes("dag.original",original.as_ref().map_or(0,|v|v.len() as u64*4),0,0);
-Ok((dst,original))
+    Ok((dst,original))
 }
 
 pub(super) fn decode(r:&Row,m:&Mesh,bytes:&[u8],share:bool,max:u64)->Checked<(Data,Option<Vec<u32>>)>{
@@ -331,9 +317,7 @@ pub(super) fn decode(r:&Row,m:&Mesh,bytes:&[u8],share:bool,max:u64)->Checked<(Da
         if back==0{next+=1}
         indices.push(i);
     }
-    
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("dag.indices",crate::gpu::mem261::v(&vertices),crate::gpu::mem261::v(&indices),crate::gpu::mem261::v(&encoded));
-if !src.is_empty() || next!=r.nv || digest(bytemuck::cast_slice(&indices))?!=r.indices {
+    if !src.is_empty() || next!=r.nv || digest(bytemuck::cast_slice(&indices))?!=r.indices {
         return Err("invalid DAG index stream".into())
     }
     drop(encoded);
@@ -344,9 +328,7 @@ if !src.is_empty() || next!=r.nv || digest(bytemuck::cast_slice(&indices))?!=r.i
         return Err("invalid cluster stream".into())
     }
     bytemuck::cast_slice_mut(&mut clusters).copy_from_slice(&encoded);
-    
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))] crate::gpu::mem261::vecs("dag.clusters",crate::gpu::mem261::v(&vertices),crate::gpu::mem261::v(&indices),crate::gpu::mem261::v(&clusters));
-Ok((Data{vertices,indices,clusters},original))
+    Ok((Data{vertices,indices,clusters},original))
 }
 // Use double precision *before* subtraction. A relative tolerance on the
 // parent radius can be larger than the near plane of a cockpit projection.

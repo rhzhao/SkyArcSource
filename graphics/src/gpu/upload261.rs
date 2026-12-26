@@ -154,9 +154,7 @@ pub(super) fn finish(build: Build, published: bool) {
         return;
     }
     let valid=published && (!mode.direct() || c.b_bytes.iter().all(|x|*x>0));
-    super::mem261::sizes("upload.direct", c.bytes[0], c.bytes[1], c.bytes[2]);
     let relieved=if valid && mode.pressure() {reclaim()} else {0};
-    super::mem261::sizes("upload.settled", relieved as u64, u64::from(published), u64::from(valid));
     eprintln!("[UPLOAD261] mode={mode:?} admitted={valid} published={published} count={} v={} i={} s={} bv={} bi={} bs={} relieved={relieved}",
               c.count,c.bytes[0],c.bytes[1],c.bytes[2],c.b_bytes[0],c.b_bytes[1],c.b_bytes[2]);
 }
