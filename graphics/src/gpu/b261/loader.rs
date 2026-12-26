@@ -373,7 +373,7 @@ fn revision(bytes: &[u8]) -> u32 {
     c.sum()
 }
 
-const TABLE: &[u8] = include_bytes!("mend.bin");
+pub(super) const TABLE: &[u8] = include_bytes!("mend.bin");
 const TABLE_CRC: u32 = 0xf7e47aed;
 fn amend(id: usize, clusters: &mut [Cluster], light: bool) -> Checked<()> {
     let bytes=TABLE;

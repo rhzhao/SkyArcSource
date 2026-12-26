@@ -586,6 +586,7 @@ pub(super) struct Scene {
     pub(super) k14: Option<key14::Mode>,
     pub(super) a3t: Option<super::a3t::Tracker>,
     pub(super) glow: Option<glow::Kind>,
+    glow_common: bool,
     pools: Vec<glow::Pool>,
     gauge: watch::Gauge,
     observation: std::cell::Cell<FlightObservation>,
@@ -633,6 +634,7 @@ impl Scene {
             archive,
             a3t: None,
             glow: None,
+            glow_common: false,
             pools: Vec::new(),
             stage,
             config,
@@ -1038,6 +1040,8 @@ mod packed_tests;
 impl Scene {
     pub(super) fn glow_start(&mut self, time: crate::period::TimeOfDay) {
         self.glow = self.k14.and_then(|_| glow_kind(time, std::env::var("SKY261_B6GLOW").ok().as_deref()));
+        self.glow_common = self.glow.is_some() && std::env::var("SKY261_B6_COMMON").as_deref()==Ok("1");
+        if self.glow_common { eprintln!("[B6A] common=1 source=MEND rooms=authored"); }
         if let Some(kind) = self.glow {
             eprintln!("[B6] glow={kind:?} time={time:?}");
         }
@@ -1064,7 +1068,11 @@ impl Scene {
             eprintln!("[B6] owner={} rows={} records={} groups={}", p.owner, p.vertices,
                 p.table.records.len(), p.table.groups.len() - 1);
         }
-        glow::shade(text, kind, self.config.tau)
+        if self.glow_common {
+            glow::shade_common(text, kind, self.config.tau)
+        } else {
+            glow::shade(text, kind, self.config.tau)
+        }
     }
 }
 fn glow_kind(time: crate::period::TimeOfDay, arm: Option<&str>) -> Option<glow::Kind> {

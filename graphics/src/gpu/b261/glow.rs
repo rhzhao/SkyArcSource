@@ -215,6 +215,16 @@ pub(crate) fn split(
     kind: Kind,
     owned: bool,
 ) -> Result<Option<Page>, &'static str> {
+    split_bound(vertices,indices,spans,kind,owned,None)
+}
+pub(crate) mod common { include!("glow_common.rs"); }
+
+pub(crate) fn split_bound(
+    vertices: &mut Vec<u8>, indices: &mut [u32], spans: &[Span],
+    kind: Kind, owned: bool, bound: Option<(usize,&[u32])>,
+) -> Result<Option<Page>, &'static str> {
+    let started=bound.map(|_|std::time::Instant::now());
+    if bound.is_some_and(|(_,g)|g.len()!=spans.len()) {return Err("B6 common span extent");}
     if vertices.len() % STRIDE != 0 || indices.len() % 3 != 0 {
         return Err("B6 invalid page");
     }
@@ -226,15 +236,31 @@ pub(crate) fn split(
     let mut slots = Map::<[u32; 5], u32>::default();
     let mut faces = Vec::<Face>::new();
     let mut end = 0usize;
-    for &(start, count, own, error, up, parent) in spans {
+    for (span,&(start, count, own, error, up, parent)) in spans.iter().enumerate() {
+        let pair=bound.map_or(0,|(_,g)|g[span]);
+        if bound.is_some() && ((pair&65535!=0)!=(parent<1e29) || (pair>>16!=0)!=(error>0.)
+            || !(error>=0. && error<parent) || count==0 || count>128) {
+            return Err("B6 common group role");
+        }
         if start as usize != end {
             return Err("B6 cluster extent");
         }
         end += count as usize;
-        let mut slot = |s: [f32; 4], e: f32| -> Result<u32, &'static str> {
+        let mut slot = |s: [f32; 4], e: f32, group: u32| -> Result<u32, &'static str> {
             let law = [s[0], s[1], s[2], s[3], e];
             if !law.iter().all(|x| x.is_finite()) || e <= 0. {
                 return Err("B6 invalid group");
+            }
+            if bound.is_some() {
+                let i=group as usize;
+                if !(1..SLOTS).contains(&i) {return Err("B6 common slot range");}
+                if table.groups.len()<=i {table.groups.resize(i+1,[0.;5]);}
+                let old=table.groups[i];
+                if old[4]!=0. && old.map(f32::to_bits)!=law.map(f32::to_bits) {
+                    return Err("B6 common changed law");
+                }
+                table.groups[i]=law;
+                return Ok(group);
             }
             Ok(*slots.entry(law.map(f32::to_bits)).or_insert_with(|| {
                 table.groups.push(law);
@@ -242,8 +268,8 @@ pub(crate) fn split(
             }))
         };
         let side = [
-            if parent < 1e29 { slot(up, parent)? } else { 0 },
-            if error > 0. { slot(own, error)? } else { 0 },
+            if parent < 1e29 { slot(up, parent,pair&65535)? } else { 0 },
+            if error > 0. { slot(own, error,pair>>16)? } else { 0 },
         ];
         if side == [0; 2] {
             continue;
@@ -271,6 +297,10 @@ pub(crate) fn split(
             if !(area > 0.) || (kind == Kind::Night && n[1].abs() >= 1.34 * area) {
                 continue;
             }
+            if bound.is_some() {
+                faces.push(Face { slot: t, side, light: shine * area, axis: 0, wind: 0, q });
+                continue;
+            }
             let turn = n[2].atan2(n[0]) / std::f64::consts::PI * AXES as f64 + 0.5;
             let bin = (turn.floor() as i64).rem_euclid(2 * AXES);
             let (axis, wind) = ((bin % AXES) as u8, (bin / AXES) as usize);
@@ -280,17 +310,25 @@ pub(crate) fn split(
     if end * 3 != indices.len() || table.groups.len() > SLOTS {
         return Err("B6 incomplete page");
     }
+    let common=if bound.is_some() {
+        Some(common::resolve(&faces,vertices,indices,&table)?)
+    } else {None};
     // [side][winding]
     let mut sums = Map::<Cell, [[f64; 2]; 2]>::default();
+    if common.is_none() {
     for f in &faces {
         for (k, &g) in f.side.iter().enumerate().filter(|(_, g)| **g != 0) {
             let size = CELL * table.groups[g as usize][4] as f64;
             f.cells(g, size, |c, w| sums.entry(c).or_default()[k][f.wind] += w);
         }
     }
+    }
     let mut records = Map::<u32, u32>::default();
     let mut rows = Map::<(u32, u32, [u8; 2]), u32>::default();
-    for f in &faces {
+    for (i,f) in faces.iter().enumerate() {
+        let (side,share) = if let Some((v,_))=&common {
+            (v[i].side,v[i].share)
+        } else {
         let share: [u8; 2] = std::array::from_fn(|k| {
             let g = f.side[k];
             if g == 0 {
@@ -302,12 +340,13 @@ pub(crate) fn split(
             });
             (kept / f.light * LEVELS).round().clamp(0., LEVELS) as u8
         });
-        // At Night the rooms of an equal pane still need their common direction.
-        if share == [LEVELS as u8; 2] && kind == Kind::Dusk {
+            (f.side,share)
+        };
+        if share == [LEVELS as u8; 2] && (kind == Kind::Dusk || common.is_some()) {
             continue;
         }
         let axis = if kind == Kind::Night { f.axis as u32 } else { 0 };
-        let pair = f.side[1] | f.side[0] << 14 | axis << 28;
+        let pair = side[1] | side[0] << 14 | axis << 28;
         let next = records.len() as u32;
         let record = *records.entry(pair).or_insert_with(|| {
             table.records.push(pair);
@@ -333,6 +372,10 @@ pub(crate) fn split(
     }
     if vertices.len() / STRIDE > 1 << 21 {
         return Err("B6 page vertex range");
+    }
+    if let (Some((id,_)),Some((_,stats)),Some(clock))=(bound,&common,started) {
+        eprintln!("[B6A] page={id:02} kind={kind:?} owned={owned} lit={} rows={} records={} groups={} us={} {stats:?}",
+            faces.len(),vertices.len()/STRIDE-first,table.records.len(),table.groups.len()-1,clock.elapsed().as_micros());
     }
     Ok((!table.records.is_empty()).then_some(Page { table, first }))
 }
@@ -444,4 +487,26 @@ pub(crate) fn shade(source: &str, kind: Kind, tau: f32) -> Option<String> {
         out.push_str(NIGHT_TEXT);
     }
     Some(out)
+}
+
+// Preserve the authored room exactly. No second room lookup, no axis bits,
+// no interpolated blend direction. Use the original private weight encoding.
+pub(crate) fn shade_common(source: &str, kind: Kind, tau: f32) -> Option<String> {
+    let mut text=shade(source,kind,tau)?;
+    let body=text.find("fn b6_rooms(")?;
+    let next=text.find("fn b6_near(")?;
+    if body>=next { return None; }
+    text.replace_range(body..next,"");
+    let call="b6_rooms(p,n,fp,glass||terminal,terminal,ordinary,s.paint.w)";
+    if text.matches(call).count()!=1 { return None; }
+    text=text.replacen(call,"room_light(p,n,fp,glass||terminal,terminal,ordinary)*b6_weight(s.paint.w)",1);
+    let paint=text.find("fn b6_paint(")?;
+    let start=paint+text[paint..].find(" let turn=")?;
+    let end=paint+text[paint..].find(" return vec4f(paint.x,")?;
+    if start>=end || !text[start..end].contains("let code=u32(round((1.-light)*127.))") {
+        return None;
+    }
+    text.replace_range(start..end," let code=u32(round((1.-light)*127.));\n");
+    if text.contains("b6_rooms(") || text.contains("((pair>>28u)<<12u)") {return None;}
+    Some(text)
 }
