@@ -7,8 +7,8 @@ use glam::Mat3;
 use std::io::{BufReader, Read};
 
 mod commons;
-mod river;
 pub(super) mod infill;
+mod river;
 pub(super) mod studio06;
 
 /// Removed plots and kit houses are matched by their catalogue
@@ -339,15 +339,17 @@ impl Mesh {
         for tri in 0..edges / 3 {
             let indices: [u32; 3] = get(&mut r);
             let deleted = roads.next_if_eq(&tri).is_some();
-            if cut.next_if_eq(&tri).is_some() || tri < river::OLD_TRIANGLES
+            if cut.next_if_eq(&tri).is_some()
+                || tri < river::OLD_TRIANGLES
                 || (deleted && !river::bridge(tri))
             {
                 continue;
             }
             if super::dam06::DECK.contains(&tri) {
-                debug_assert!(indices
-                    .iter()
-                    .all(|&i| self.vertices[first + i as usize - river::OLD_VERTICES].paint[3] == 25.));
+                debug_assert!(indices.iter().all(|&i| self.vertices
+                    [first + i as usize - river::OLD_VERTICES]
+                    .paint[3]
+                    == 25.));
                 continue;
             }
             self.indices.extend(indices.map(|i| {
@@ -426,9 +428,7 @@ impl Mesh {
                     omitted[1] += local.len();
                     continue;
                 }
-                if super::dam06::retired(batch, ordinal)
-                    || river::old_wall(batch, ordinal)
-                {
+                if super::dam06::retired(batch, ordinal) || river::old_wall(batch, ordinal) {
                     debug_assert_eq!(mode, 0);
                     omitted[0] += points.len();
                     omitted[1] += local.len();

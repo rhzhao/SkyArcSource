@@ -118,7 +118,9 @@ fn valid_grid_layout(blocks: &[[f32; 4]]) -> bool {
         return true;
     }
     let n = count as usize;
-    n > 0 && n < blocks.len() && n as f32 == count
+    n > 0
+        && n < blocks.len()
+        && n as f32 == count
         && columns == (n as f64).sqrt().ceil() as f32
         && grid == (FLEET + 1 + n) as f32
         && FLEET + 1 + n + 192 * 192 + TAIL <= blocks.len()
@@ -150,7 +152,10 @@ impl Inputs {
         blocks: &[[f32; 4]],
     ) -> Result<Self, String> {
         if !valid_grid_layout(blocks) {
-            return Err(format!("incomplete city and vessel grid: {} rows", blocks.len()));
+            return Err(format!(
+                "incomplete city and vessel grid: {} rows",
+                blocks.len()
+            ));
         }
         let n = NOISE_SIDE;
         let noise = upload(d, "noise", [n, n], MTLPixelFormat::RG8Unorm, 2, &noise())?;
@@ -192,8 +197,12 @@ impl Inputs {
             bytemuck::cast_slice(ridge),
         )?;
         let twilight = upload(
-            d, "Map-fixed twilight clouds", [crate::world::lighting::CLOUD_SIDE;2],
-            MTLPixelFormat::RG8Unorm, 2, crate::world::lighting::CLOUDS,
+            d,
+            "Map-fixed twilight clouds",
+            [crate::world::lighting::CLOUD_SIDE; 2],
+            MTLPixelFormat::RG8Unorm,
+            2,
+            crate::world::lighting::CLOUDS,
         )?;
         let blocks = buffer(d, bytemuck::cast_slice(blocks))
             .ok_or_else(|| "blocks: allocation failed".to_string())?;
@@ -205,6 +214,12 @@ impl Inputs {
             grove,
             ridge_mask,
             twilight,
+                "Arc 49 paint",
+                [2048; 2],
+                MTLPixelFormat::RGBA8Unorm,
+                4,
+                include_bytes!("../../assets/external-aircraft.rgba8"),
+            )?,
             repeat: sampler(d, true),
             shadow: sampler(d, false),
             blocks,

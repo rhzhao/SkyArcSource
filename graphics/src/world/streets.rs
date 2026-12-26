@@ -566,7 +566,12 @@ pub(super) fn populate(m: &mut Mesh) {
     let mut spacing = Lots::default();
     for e in &edges {
         let q = (e.a + e.b) * 0.5;
-        if e.width == 8.5 || super::district::downtown(q.x,q.y) || q.y > 4320. || q.x < 820. || e.width < 0.9 {
+        if e.width == 8.5
+            || super::district::downtown(q.x, q.y)
+            || q.y > 4320.
+            || q.x < 820.
+            || e.width < 0.9
+        {
             continue;
         }
         let seed = seed_at(q);
@@ -606,7 +611,11 @@ pub(super) fn populate(m: &mut Mesh) {
             r: Vec2::splat([14., 43., 19., 14., 0., 21., 16.][kind]),
             ..patch
         };
-        if super::district::downtown(patch.p.x, patch.p.y) || !spacing.free(gap) || !lots.free(patch) || !patch.buildable() {
+        if super::district::downtown(patch.p.x, patch.p.y)
+            || !spacing.free(gap)
+            || !lots.free(patch)
+            || !patch.buildable()
+        {
             continue;
         }
         spacing.insert(gap);
@@ -620,7 +629,7 @@ pub(super) fn populate(m: &mut Mesh) {
     let mut trunks = 0usize;
     for e in &edges {
         let q = (e.a + e.b) * 0.5;
-        if e.width == 8.5 || super::district::downtown(q.x,q.y) || q.y > 4300. || e.width < 1.6 {
+        if e.width == 8.5 || super::district::downtown(q.x, q.y) || q.y > 4300. || e.width < 1.6 {
             continue;
         }
         let lamp = Rect {
@@ -632,7 +641,10 @@ pub(super) fn populate(m: &mut Mesh) {
             r: Vec2::splat(if e.width > 3. { 12. } else { 18. }),
             ..lamp
         };
-        if super::district::downtown(lamp.p.x, lamp.p.y) || !poles.free(zone) || !lots.free(lamp) || !lamp.buildable()
+        if super::district::downtown(lamp.p.x, lamp.p.y)
+            || !poles.free(zone)
+            || !lots.free(lamp)
+            || !lamp.buildable()
             || super::dam06::on_new_road(lamp.p.x, lamp.p.y)
         {
             continue;
@@ -674,7 +686,7 @@ pub(super) fn populate(m: &mut Mesh) {
             minor.div_ceil(3)
         );
         assert_eq!(m.lamps.len(), trunks + minor.div_ceil(3));
-        assert!(m.lamps.iter().all(|l| (3.5..7.).contains(&(l.y-l.w))));
+        assert!(m.lamps.iter().all(|l| (3.5..7.).contains(&(l.y - l.w))));
         eprintln!("Street sites: {paths} walks, {count:?} parking, shelters, kiosks, gardens, lights, cycle stands, allotments, {} vertices",m.vertices.len()-start);
         assert!(m.vertices[start..]
             .iter()

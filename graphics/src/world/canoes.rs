@@ -144,7 +144,10 @@ fn rentals_fit_the_open_water() {
     m.canoes();
     assert_eq!(m.vessels.len(), COLORS.len());
     assert_eq!(m.vessels.first().unwrap().indices.start, 0);
-    assert_eq!(m.vessels.last().unwrap().indices.end as usize, m.indices.len());
+    assert_eq!(
+        m.vessels.last().unwrap().indices.end as usize,
+        m.indices.len()
+    );
     for pair in m.vessels.windows(2) {
         assert_eq!(pair[0].indices.end, pair[1].indices.start);
     }

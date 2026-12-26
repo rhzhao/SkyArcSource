@@ -37,7 +37,7 @@ struct Stamp {
 }
 struct Row {
     prefix: String,
-    sample218: (super::lab218::Stats, (u32,u64,bool)),
+    sample218: (super::lab218::Stats, (u32, u64, bool)),
     stamp: Arc<Mutex<Stamp>>,
 }
 pub(super) struct Trial {
@@ -83,19 +83,33 @@ impl Trial {
                 .map(|p| p[1].as_str())
         };
         let mode = arg("--duo")?;
-        let airframe = mode == "airframe" && cfg!(feature = "arc49");
+        let airframe = mode == "airframe" && cfg!(any());
         let nora = if matches!(mode, "nora" | "nora-photos" | "nora-stages") {
-            if args.iter().any(|a| matches!(a.as_str(), "--only-shot" | "--photo-weather" | "--mist-test" | "--full-mirror")) {
+            if args.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "--only-shot" | "--photo-weather" | "--mist-test" | "--full-mirror"
+                )
+            }) {
                 return None;
             }
-            Some(arg("--only-period").unwrap_or("1").parse::<u8>().ok().filter(|&n| n <= 1)?)
+            Some(
+                arg("--only-period")
+                    .unwrap_or("1")
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&n| n <= 1)?,
+            )
         } else {
             None
         };
-        if nora.is_none() && !airframe && !matches!(
-            mode,
-            "photos" | "timing" | "stages" | "city" | "check" | "shock"
-        ) {
+        if nora.is_none()
+            && !airframe
+            && !matches!(
+                mode,
+                "photos" | "timing" | "stages" | "city" | "check" | "shock"
+            )
+        {
             return None;
         }
         let photos = matches!(mode, "photos" | "nora-photos") || airframe;
@@ -131,7 +145,9 @@ impl Trial {
         {
             order.retain(|i| i + 1 == n);
         }
-        if nora.is_some() { order = vec![0]; }
+        if nora.is_some() {
+            order = vec![0];
+        }
         if order.is_empty() {
             return None;
         }
@@ -190,7 +206,11 @@ impl Trial {
             checked: None,
         })
     }
-    pub fn camera(&self, sample: &crate::session::Sample, aspect: f32) -> (glam::Vec3, glam::Mat4, u8) {
+    pub fn camera(
+        &self,
+        sample: &crate::session::Sample,
+        aspect: f32,
+    ) -> (glam::Vec3, glam::Mat4, u8) {
         use glam::{Mat4, Vec2, Vec3};
         if self.nora.is_some() {
             let (eye, vp) = nora::camera(self.pose, aspect);
@@ -218,18 +238,24 @@ impl Trial {
     pub fn rejected(&mut self) {
         self.rejected += 1
     }
-    pub fn inspecting_arc49(&self) -> bool { self.airframe }
+    pub fn inspecting_arc49(&self) -> bool {
+        self.airframe
+    }
     pub fn settle(&self) -> bool {
         self.nora.is_none() && (self.photos || self.diagnostic)
     }
     fn capture(&self) -> bool {
-        self.photos && (self.nora.is_none() ||
-            nora::PHOTOS.contains(&self.frames.len().wrapping_sub((nora::LEAD * 30.) as usize)))
+        self.photos
+            && (self.nora.is_none()
+                || nora::PHOTOS
+                    .contains(&self.frames.len().wrapping_sub((nora::LEAD * 30.) as usize)))
     }
     // Clock, simulation, chase, caches and streaming stay live at all markers.
     // Index deterministic captures by committed frames, retrying a lost drawable.
     fn advance_nora(&mut self, s: &mut Session, now: Instant, period: u8) -> bool {
-        if self.interrupted { return false; }
+        if self.interrupted {
+            return false;
+        }
         if self.epoch.is_none() {
             *s = Session::new(10, true);
             self.epoch = Some(now);
@@ -241,13 +267,19 @@ impl Trial {
         } else {
             now.duration_since(self.epoch.unwrap()).as_secs_f32() - nora::LEAD
         };
-        if self.local >= nora::DURATION { return false; }
+        if self.local >= nora::DURATION {
+            return false;
+        }
         self.pose = nora::fly(s, self.local);
         self.nora_throttle = s.cur().extra[0];
         let id = nora::marker(self.local);
         if self.id != id {
             self.id = id;
-            eprintln!("{} period={period} t={:.4}", nora::LABELS[id - 1], self.local);
+            eprintln!(
+                "{} period={period} t={:.4}",
+                nora::LABELS[id - 1],
+                self.local
+            );
         }
         true
     }
@@ -260,10 +292,17 @@ impl Trial {
         } else {
             self.advance_survey(s, now)
         };
-        if ready && self.checked.is_none_or(|prev| now.duration_since(prev).as_secs_f32() >= 0.5) {
+        if ready
+            && self
+                .checked
+                .is_none_or(|prev| now.duration_since(prev).as_secs_f32() >= 0.5)
+        {
             unsafe {
                 let info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
-                self.thermal = (msg_send![info, thermalState], msg_send![info, isLowPowerModeEnabled]);
+                self.thermal = (
+                    msg_send![info, thermalState],
+                    msg_send![info, isLowPowerModeEnabled],
+                );
             }
             self.checked = Some(now);
         }
@@ -299,12 +338,21 @@ impl Trial {
                 *s = Session::for_jet(demo, true, sky_sim::Profile::Arcade, true);
                 s.set_weather(self.photo_weather);
                 while s.cur().tick < ticks && !s.finished() {
-                    s.tick(sky_sim::PilotInput { wheel_brake: demo == 1, ..Default::default() });
+                    s.tick(sky_sim::PilotInput {
+                        wheel_brake: demo == 1,
+                        ..Default::default()
+                    });
                 }
                 let f = s.sample();
                 let (heading, pitch, roll) = f.q.to_euler(glam::EulerRot::YXZ);
-                self.pose = route::Pose { p: f.p, v: f.v, q: f.q, bank: -roll.to_degrees(),
-                    yaw: -heading.to_degrees(), pitch: -pitch.to_degrees() };
+                self.pose = route::Pose {
+                    p: f.p,
+                    v: f.v,
+                    q: f.q,
+                    bank: -roll.to_degrees(),
+                    yaw: -heading.to_degrees(),
+                    pitch: -pitch.to_degrees(),
+                };
                 self.local = f.time;
                 eprintln!("Arc49 A{:02} {name} period={period} tick={} gear={:.3} ground={} net_n={:.1} gain={} end={:?}",
                     self.id, s.cur().tick, f.act[3], s.cur().state[27], s.cur().state[35],
@@ -417,22 +465,42 @@ impl Trial {
         self.cpu.elapsed().as_secs_f64()*1e3,self.hud,self.enc,self.wait,
         self.thermal.0,self.thermal.1,d.current_allocated_size(),stream as u8,std::mem::take(&mut self.rejected),
         v.quality,v.rays as u8,fx as u8,input[0],input[1],out[0],out[1]);
-        let traffic=std::mem::take(&mut self.nora_stats);
+        let traffic = std::mem::take(&mut self.nora_stats);
         if self.nora.is_some() {
             if self.frames.is_empty() {
                 // Anchor real time at the first successful submission. Exclude
                 // pipeline creation, first-city initialization and retry waits.
                 let now = Instant::now();
                 let start = self.epoch.replace(now).unwrap();
-                eprintln!("Nora startup_ms={:.3}", now.duration_since(start).as_secs_f64() * 1000.);
+                eprintln!(
+                    "Nora startup_ms={:.3}",
+                    now.duration_since(start).as_secs_f64() * 1000.
+                );
             }
             let (tiles, bytes, planar) = traffic;
-            let (serial, shot) = (self.frames.len()+1, self.capture());
+            let (serial, shot) = (self.frames.len() + 1, self.capture());
             let c = v.pose.p + v.eye;
-            self.telemetry.push(format!("{serial},{:02},{:.5},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.4},{},{aircraft},{:.4}",
-                self.id,self.local,tiles,bytes,planar as u8,c.x,c.y,c.z,self.pose.agl(),v.pose.act[3],shot as u8,self.nora_throttle));
+            self.telemetry.push(format!(
+                "{serial},{:02},{:.5},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.4},{},{aircraft},{:.4}",
+                self.id,
+                self.local,
+                tiles,
+                bytes,
+                planar as u8,
+                c.x,
+                c.y,
+                c.z,
+                self.pose.agl(),
+                v.pose.act[3],
+                shot as u8,
+                self.nora_throttle
+            ));
         }
-        self.frames.push(Row { prefix, stamp, sample218: (self.sample218,traffic) });
+        self.frames.push(Row {
+            prefix,
+            stamp,
+            sample218: (self.sample218, traffic),
+        });
     }
     pub fn start_diagnostic(&mut self, d: &DeviceRef) {
         if !self.initialized {
@@ -530,10 +598,17 @@ impl Trial {
     }
     fn flush(&self) -> io::Result<()> {
         if self.nora.is_some() {
-            if self.telemetry.len() != self.frames.len() { return Err(io::Error::other("Nora telemetry mismatch")); }
+            if self.telemetry.len() != self.frames.len() {
+                return Err(io::Error::other("Nora telemetry mismatch"));
+            }
             let mut out = io::BufWriter::new(fs::File::create(self.path.join("nora.csv"))?);
-            writeln!(out,"serial,id,t,uploads,charged_bytes,planar,cx,cy,cz,agl,gear,shot,aircraft,throttle")?;
-            for line in &self.telemetry { writeln!(out,"{line}")?; }
+            writeln!(
+                out,
+                "serial,id,t,uploads,charged_bytes,planar,cx,cy,cz,agl,gear,shot,aircraft,throttle"
+            )?;
+            for line in &self.telemetry {
+                writeln!(out, "{line}")?;
+            }
             out.flush()?;
         }
         if let Some(row) = &self.cold_photo {
@@ -544,11 +619,21 @@ impl Trial {
         }
         let mut ext = io::BufWriter::new(fs::File::create(self.path.join("route218.csv"))?);
         writeln!(ext,"serial,arm,library,uploads,charged,planar,hidden_sea,batches,candidates,tris,candidate_tris")?;
-        let arm=super::lab218::arm();
-        for (i,r) in self.frames.iter().enumerate() {
-            let (s,(n,b,m))=r.sample218;
-            writeln!(ext,"{},{arm:?},{},{n},{b},{},{},{},{},{},{}",i+1,s.library,m as u8,
-                s.hidden_sea as u8,s.batches,s.rejected,s.selected,s.triangles)?;
+        let arm = super::lab218::arm();
+        for (i, r) in self.frames.iter().enumerate() {
+            let (s, (n, b, m)) = r.sample218;
+            writeln!(
+                ext,
+                "{},{arm:?},{},{n},{b},{},{},{},{},{},{}",
+                i + 1,
+                s.library,
+                m as u8,
+                s.hidden_sea as u8,
+                s.batches,
+                s.rejected,
+                s.selected,
+                s.triangles
+            )?;
         }
         ext.flush()?;
         self.write_rows(self.path.join("flight.csv"), &self.frames)

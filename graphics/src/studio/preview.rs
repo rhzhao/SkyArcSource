@@ -50,7 +50,9 @@ extern "C" fn sa_edit(
         // Explicit kit placement uses the same land, road and footprint
         // validation as automatic planning. Yaw is in radians.
         13 if p.len() == 4 && p[3].abs() <= std::f32::consts::TAU => {
-            let Some(id) = count(p[2], models().len() - 1) else { return false; };
+            let Some(id) = count(p[2], models().len() - 1) else {
+                return false;
+            };
             l.focus = poly[0];
             l.lot(poly[0], p[3], id, &[])
         }
@@ -83,37 +85,41 @@ extern "C" fn sa_ground(x: f32, z: f32) -> f32 {
 
 // Sample the first channel of the renderer's fixed noise table at z=0.
 fn snow_cover(xz: Vec2, height: f32) -> f32 {
-    if height <= 1340. { return 0.; }
-    if height >= 1860. { return 1.; }
+    if height <= 1340. {
+        return 0.;
+    }
+    if height >= 1860. {
+        return 1.;
+    }
     let field = |p: Vec2| crate::vapour::noise(p.extend(0.));
     let mountain = field(xz / 815.);
     let bowl = field(xz / 173. + Vec2::new(17., -9.));
     let drift = field(xz / 39. + Vec2::new(-4., 56.));
-    let offset = 100. * (3.1 * (0.58*mountain + 0.28*bowl + 0.14*drift - 0.5)).clamp(-1.,1.);
+    let offset = 100. * (3.1 * (0.58 * mountain + 0.28 * bowl + 0.14 * drift - 0.5)).clamp(-1., 1.);
     let t = ((height - 1440. - offset) / 320.).clamp(0., 1.);
     t * t * (3. - 2. * t)
 }
 
 #[test]
 fn snow_line_is_continuous_bounded_and_anchored() {
-    let mut range = (1f32,0f32);
+    let mut range = (1f32, 0f32);
     for x in -64..64 {
         for z in -64..64 {
-            let p=Vec2::new(x as f32,z as f32)*173.;
-            let mid=snow_cover(p,1600.);
-            range=(range.0.min(mid),range.1.max(mid));
-            assert!(snow_cover(p,1500.)<=0.5 && snow_cover(p,1700.)>=0.5);
-            assert_eq!((snow_cover(p,1340.),snow_cover(p,1860.)),(0.,1.));
-            assert!((mid-snow_cover(p+Vec2::X,1600.)).abs()<0.02);
-            let mut prev=0.;
+            let p = Vec2::new(x as f32, z as f32) * 173.;
+            let mid = snow_cover(p, 1600.);
+            range = (range.0.min(mid), range.1.max(mid));
+            assert!(snow_cover(p, 1500.) <= 0.5 && snow_cover(p, 1700.) >= 0.5);
+            assert_eq!((snow_cover(p, 1340.), snow_cover(p, 1860.)), (0., 1.));
+            assert!((mid - snow_cover(p + Vec2::X, 1600.)).abs() < 0.02);
+            let mut prev = 0.;
             for y in (1340..=1860).step_by(10) {
-                let now=snow_cover(p,y as f32);
-                assert!((0.0..0.047).contains(&(now-prev)));
-                prev=now;
+                let now = snow_cover(p, y as f32);
+                assert!((0.0..0.047).contains(&(now - prev)));
+                prev = now;
             }
         }
     }
-    assert!(range.0<0.15 && range.1>0.85);
+    assert!(range.0 < 0.15 && range.1 > 0.85);
 }
 
 fn grid(layer: &Layer, center: Vec2, dist: f32, send: Emit) {
@@ -149,8 +155,7 @@ fn grid(layer: &Layer, center: Vec2, dist: f32, send: Emit) {
             } else {
                 green.lerp(stone, ((1. - n.y) * 4. + y / 1580.).clamp(0., 1.))
             };
-            land.lerp(Vec3::splat(0.92), snow_cover(p, y))
-                * (0.34 + n.dot(sun).max(0.) * 0.88)
+            land.lerp(Vec3::splat(0.92), snow_cover(p, y)) * (0.34 + n.dot(sun).max(0.) * 0.88)
         };
         pts.extend([p.x, h, p.y, c.x, c.y, c.z, 1.]);
     };
@@ -285,7 +290,7 @@ extern "C" fn sa_preview(
     match part {
         0 => grid(&l, center, d, send),
         6 => {
-            let dimensions: Vec<_> = models().iter().flat_map(|m| [m.w,m.d,m.h]).collect();
+            let dimensions: Vec<_> = models().iter().flat_map(|m| [m.w, m.d, m.h]).collect();
             emit(&dimensions, &[], send);
         }
         1 => geometry(scenery(), center, d, true, send),
@@ -296,7 +301,16 @@ extern "C" fn sa_preview(
         }
         4 => {
             let h = l.bed(center);
-            emit(&[h, l.level(center), l.links.len() as f32,l.lakes.len() as f32], &[], send);
+            emit(
+                &[
+                    h,
+                    l.level(center),
+                    l.links.len() as f32,
+                    l.lakes.len() as f32,
+                ],
+                &[],
+                send,
+            );
         }
         3 => {
             let y: Vec<_> = l

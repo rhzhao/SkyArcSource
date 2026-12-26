@@ -32,9 +32,17 @@ fn use_daylight(time: TimeOfDay, v: &View, flight: bool, hw: bool, u: &Uniforms)
         TimeOfDay::Dusk => 0.24,
         _ => return false,
     };
-    flight && !v.map && !v.preview && v.rays && v.quality == 1 && hw
-        && u.origin[3] == 0. && u.sun[3] == gain && u.sun[1] > 0.
-        && u.optics[0] == 1. && u.canopy_origin[3] == 0.
+    flight
+        && !v.map
+        && !v.preview
+        && v.rays
+        && v.quality == 1
+        && hw
+        && u.origin[3] == 0.
+        && u.sun[3] == gain
+        && u.sun[1] > 0.
+        && u.optics[0] == 1.
+        && u.canopy_origin[3] == 0.
         && Vec3::from_slice(&u.sun) == time.sun()
 }
 
@@ -46,11 +54,24 @@ fn use_clear_dusk(daylight: bool, time: TimeOfDay, u: &Uniforms) -> bool {
 fn daylight_matches_only_validated_periods_and_frames() {
     use bytemuck::Zeroable;
     let mut u = Uniforms::zeroed();
-    let mut v = View { pose: crate::session::Sample::map(Vec3::ZERO, 1.),
-        eye: Vec3::ZERO, vp: Mat4::IDENTITY, quality: 1, period: 0,
-        preview: false, rays: true, map: false, camera: 0 };
+    let mut v = View {
+        pose: crate::session::Sample::map(Vec3::ZERO, 1.),
+        eye: Vec3::ZERO,
+        vp: Mat4::IDENTITY,
+        quality: 1,
+        period: 0,
+        preview: false,
+        rays: true,
+        map: false,
+        camera: 0,
+    };
     u.optics[0] = 1.;
-    for t in [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset, TimeOfDay::Night] {
+    for t in [
+        TimeOfDay::Day,
+        TimeOfDay::Dusk,
+        TimeOfDay::Sunset,
+        TimeOfDay::Night,
+    ] {
         u.sun = t.sun().extend(t.look().intensity).to_array();
         u.canopy_origin[3] = t.look().bits() as f32;
         let check = |v: &View, u: &Uniforms| use_daylight(t, v, true, true, u);
@@ -72,7 +93,10 @@ fn daylight_matches_only_validated_periods_and_frames() {
         v.map = true;
         assert!(!check(&v, &u));
         v.map = false;
-        for q in [0, 2] { v.quality = q; assert!(!check(&v, &u)); }
+        for q in [0, 2] {
+            v.quality = q;
+            assert!(!check(&v, &u));
+        }
         v.quality = 1;
         u.canopy_origin[3] = 1.;
         assert!(!check(&v, &u));
@@ -333,12 +357,7 @@ pub(super) fn runs<'a>(
         draw(ix);
     }
 }
-fn subset<'a>(
-    m: &Geometry,
-    e: &Encoder,
-    tiles: &'a [Tile],
-    visible: impl FnMut(&'a Tile) -> bool,
-) {
+fn subset<'a>(m: &Geometry, e: &Encoder, tiles: &'a [Tile], visible: impl FnMut(&'a Tile) -> bool) {
     runs(tiles, visible, |ix| m.draw(e, ix));
 }
 // The ranges and order of `subset` on a mixed city page. A run takes the
@@ -418,7 +437,12 @@ struct Airframe {
 impl Airframe {
     /// `outfit` and `proxy` come from the same type's selectors that fed
     /// its Vehicle BLAS, so raster and RT consume one ordered range.
-    fn load(d: &DeviceRef, arc49: bool, outfit: world::Mesh, proxy: world::Mesh) -> Result<Self, String> {
+    fn load(
+        d: &DeviceRef,
+        arc49: bool,
+        outfit: world::Mesh,
+        proxy: world::Mesh,
+    ) -> Result<Self, String> {
         Ok(Self {
             jet: skin(d, world::aircraft_for(arc49))?,
             mid: skin(d, world::medium_aircraft_for(arc49))?,
@@ -429,12 +453,20 @@ impl Airframe {
     }
 }
 /// Types loaded into this package: Arc07 always, Arc49 with the feature.
-const FLEET: &[bool] = if cfg!(any()) { &[false, true] } else { &[false] };
+const FLEET: &[bool] = if cfg!(any()) {
+    &[false, true]
+} else {
+    &[false]
+};
 
 fn skin(d: &DeviceRef, m: world::Mesh) -> Result<Geometry, String> {
     // All interpolated material IDs must stay below the daytime
     // navigation-light cutout. The cockpit uses air_fs separately.
-    if !m.vertices.iter().all(|v| world::skin_finish(v.paint[3]) < 9.75) {
+    if !m
+        .vertices
+        .iter()
+        .all(|v| world::skin_finish(v.paint[3]) < 9.75)
+    {
         return Err("Unexpected cutout material in opaque fuselage".into());
     }
     Geometry::upload(d, m)
@@ -457,7 +489,15 @@ impl Scene {
         data: &Uniforms,
     ) {
         let pipes = &self.raster;
-        for depth in [&self.shadow, &self.district, &self.foliage, &self.vessel_depth].into_iter().chain(self.landing_depth.iter()) {
+        for depth in [
+            &self.shadow,
+            &self.district,
+            &self.foliage,
+            &self.vessel_depth,
+        ]
+        .into_iter()
+        .chain(self.landing_depth.iter())
+        {
             begin_pass(cmd, "Discarded depth", None, Some(depth), false).end_encoding();
         }
         for rgb in [&t.mirror, &t.cloud] {
@@ -536,7 +576,10 @@ impl Scene {
     // Take the fixed 3.5 pairs out, or put them back. Shadows do not use them.
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn swap_pure35(&mut self, held: &mut [Option<super::pipeline::Pure35>; 2]) {
-        for (set, held) in [&mut self.daylight, &mut self.clear_dusk].into_iter().zip(held) {
+        for (set, held) in [&mut self.daylight, &mut self.clear_dusk]
+            .into_iter()
+            .zip(held)
+        {
             if let Some(p) = set {
                 std::mem::swap(&mut p.pure35, held);
             }
@@ -577,7 +620,10 @@ impl Scene {
             b.sun_bounds(&mut blocks);
         }
         let land = Geometry::upload(d, terrain)?;
-        let outfits: Vec<_> = FLEET.iter().map(|&arc49| world::outfit_for(arc49)).collect();
+        let outfits: Vec<_> = FLEET
+            .iter()
+            .map(|&arc49| world::outfit_for(arc49))
+            .collect();
         let proxies: Vec<_> = FLEET
             .iter()
             .zip(&outfits)
@@ -632,15 +678,20 @@ impl Scene {
             let before = d.current_allocated_size();
             objc::rc::autoreleasepool(|| match Programs::nocturnal(d) {
                 Ok(n) => {
-                    eprintln!("SkyArc night N ready in {:?} (+{} bytes)", start.elapsed(),
-                        d.current_allocated_size().saturating_sub(before));
+                    eprintln!(
+                        "SkyArc night N ready in {:?} (+{} bytes)",
+                        start.elapsed(),
+                        d.current_allocated_size().saturating_sub(before)
+                    );
                     (Some(n), None)
                 }
                 Err(e) => {
                     eprintln!("SkyArc night N unavailable, using existing town path: {e}");
-                    let old = Programs::night_town(d).map_err(|error| {
-                        eprintln!("SkyArc night town using regular hardware RT: {error}");
-                    }).ok();
+                    let old = Programs::night_town(d)
+                        .map_err(|error| {
+                            eprintln!("SkyArc night town using regular hardware RT: {error}");
+                        })
+                        .ok();
                     (None, old)
                 }
             })
@@ -653,8 +704,11 @@ impl Scene {
             let result = objc::rc::autoreleasepool(|| Programs::daylight(d));
             match result {
                 Ok(library) => {
-                    eprintln!("SkyArc daylight D ready in {:?} (+{} bytes)", start.elapsed(),
-                        d.current_allocated_size().saturating_sub(before));
+                    eprintln!(
+                        "SkyArc daylight D ready in {:?} (+{} bytes)",
+                        start.elapsed(),
+                        d.current_allocated_size().saturating_sub(before)
+                    );
                     Some(library)
                 }
                 Err(e) => {
@@ -668,8 +722,11 @@ impl Scene {
             let before = d.current_allocated_size();
             match objc::rc::autoreleasepool(|| Programs::clear_dusk(d)) {
                 Ok(programs) => {
-                    eprintln!("SkyArc clear dusk ready in {:?} (+{} bytes)", start.elapsed(),
-                        d.current_allocated_size().saturating_sub(before));
+                    eprintln!(
+                        "SkyArc clear dusk ready in {:?} (+{} bytes)",
+                        start.elapsed(),
+                        d.current_allocated_size().saturating_sub(before)
+                    );
                     Some(programs)
                 }
                 Err(e) => {
@@ -691,7 +748,9 @@ impl Scene {
         Ok(Self {
             mist_test: MistTest::Normal,
             full_mirror: false,
-            proof218: super::lab218::arm().sea().then(||sea_proof::Relief::new(heights)),
+            proof218: super::lab218::arm()
+                .sea()
+                .then(|| sea_proof::Relief::new(heights)),
             experiment218: Default::default(),
             planar_encoded: false,
             cover: super::mirror_crop::Cover::new(heights),
@@ -758,7 +817,9 @@ impl Scene {
         self.stream.close_early();
     }
     // Admissions and their pre-compaction charge, including worker uploads.
-    pub(super) fn uploaded(&self) -> (u32, u64) { self.stream.uploaded }
+    pub(super) fn uploaded(&self) -> (u32, u64) {
+        self.stream.uploaded
+    }
     pub fn streaming(&self) -> bool {
         self.stream.pending()
     }
@@ -779,8 +840,13 @@ impl Scene {
     fn jet_depth(&self, u: &Uniforms) -> &Texture {
         // The same predicate selects the caster and both receiver passes.
         // No sampling from a previous frame or from the other resolution.
-        if u.sun[3] > 0. && u.sun[1] > 0. && u.sun[1] < 0.25 && u.controls[3] > 0.9
-            && u.power[3] < 16. && u.flap[3] < 0.5 && u.canopy_origin[2] < 0.5
+        if u.sun[3] > 0.
+            && u.sun[1] > 0.
+            && u.sun[1] < 0.25
+            && u.controls[3] > 0.9
+            && u.power[3] < 16.
+            && u.flap[3] < 0.5
+            && u.canopy_origin[2] < 0.5
             && u.optics[0] >= 0.
         {
             return self.landing_depth.as_ref().unwrap_or(&self.shadow);
@@ -881,7 +947,8 @@ impl Scene {
         settle: bool,
     ) {
         let (focus, drift) = v.pose.streaming_focus(v.camera, v.eye);
-        self.stream.advance(d, &self.land.tiles, focus, drift, settle);
+        self.stream
+            .advance(d, &self.land.tiles, focus, drift, settle);
         self.settle_at = self.stream.pending().then_some((focus, drift));
         // Initialize once per scene. No second stream advance, simulation
         // tick, drawable, presentation or pass counter sample.
@@ -893,12 +960,25 @@ impl Scene {
             // Use exactly the upcoming frame's pipelines, including D/N.
             #[cfg(target_os = "ios")]
             {
-                for depth in [&self.shadow, &self.district, &self.foliage, &self.vessel_depth]
-                    .into_iter().chain(self.landing_depth.iter())
+                for depth in [
+                    &self.shadow,
+                    &self.district,
+                    &self.foliage,
+                    &self.vessel_depth,
+                ]
+                .into_iter()
+                .chain(self.landing_depth.iter())
                 {
                     begin_pass(before, "Initialize depth", None, Some(depth), false).end_encoding();
                 }
-                begin_pass(before, "Initialize reflection", Some(&t.mirror), None, false).end_encoding();
+                begin_pass(
+                    before,
+                    "Initialize reflection",
+                    Some(&t.mirror),
+                    None,
+                    false,
+                )
+                .end_encoding();
                 if let Some(layer) = &t.shock {
                     begin_pass(before, "Condensation", Some(layer), None, false).end_encoding();
                 }
@@ -908,7 +988,16 @@ impl Scene {
             // Priming with the full RT pass alone reproduced the outliers.
             #[cfg(target_os = "macos")]
             {
-                let u = frame::make(v.vp, v.eye, &v.pose, session, t.size, view_time(v), 0, v.camera);
+                let u = frame::make(
+                    v.vp,
+                    v.eye,
+                    &v.pose,
+                    session,
+                    t.size,
+                    view_time(v),
+                    0,
+                    v.camera,
+                );
                 self.prime_first(before, t, v, &u);
                 // Exercise the real pipelines too, with the same first-frame
                 // snapshot. The clipped raster draws alone miss RT first use.
@@ -985,8 +1074,13 @@ impl Scene {
             u.pulse = [0.; 4];
         }
         u.canopy_origin[0] = self.block_count as f32;
-        let specialized = self.daylight.is_some() && use_daylight(time, v, !map, hardware.is_some(), &u);
-        let pipes = self.daylight.as_ref().filter(|_| specialized).unwrap_or(pipes);
+        let specialized =
+            self.daylight.is_some() && use_daylight(time, v, !map, hardware.is_some(), &u);
+        let pipes = self
+            .daylight
+            .as_ref()
+            .filter(|_| specialized)
+            .unwrap_or(pipes);
         let clear = self.clear_dusk.is_some() && use_clear_dusk(specialized, time, &u);
         let pipes = self.clear_dusk.as_ref().filter(|_| clear).unwrap_or(pipes);
         if clear {
@@ -997,9 +1091,14 @@ impl Scene {
         // Select once for every encoder. A night frame never creates a
         // foliage or district sunlight cache, so the daylight key stays valid.
         #[cfg(any(target_os = "ios", test))]
-        let eligible_night = use_night_town(time, v.quality, !map && !v.map, hardware.is_some(), &u);
+        let eligible_night =
+            use_night_town(time, v.quality, !map && !v.map, hardware.is_some(), &u);
         #[cfg(any(target_os = "ios", test))]
-        let pipes = self.nocturnal.as_ref().filter(|_| eligible_night).unwrap_or(pipes);
+        let pipes = self
+            .nocturnal
+            .as_ref()
+            .filter(|_| eligible_night)
+            .unwrap_or(pipes);
         let clip = planes(v.vp);
         let cutoff = if u.atmosphere[0] > 0. {
             u.atmosphere[0] * 1.35
@@ -1088,17 +1187,25 @@ impl Scene {
             // A depth-only pass has no fragment table and no RT buffers.
             let sizes = [self.block_count as u32 * 16, 0, 0];
             e.set_vertex_bytes(20, 12, sizes.as_ptr().cast());
-            e.set_render_pipeline_state(self.raster.vessel.as_ref().expect("raster vessel pipeline"));
+            e.set_render_pipeline_state(
+                self.raster.vessel.as_ref().expect("raster vessel pipeline"),
+            );
             for (slot, ship) in self.vessels.iter().enumerate() {
                 let [x, y, w] = world::vessels::tile(slot, self.vessels.len());
                 e.set_scissor_rect(MTLScissorRect {
-                    x: x.into(), y: y.into(), width: w.into(), height: w.into(),
+                    x: x.into(),
+                    y: y.into(),
+                    width: w.into(),
+                    height: w.into(),
                 });
                 self.city[0].draw_vessel(e, ship.indices.clone(), slot as u64);
             }
             e.end_encoding();
         }
-        let cell = ([(absolute.x / 192.).round(), (absolute.z / 192.).round()], time);
+        let cell = (
+            [(absolute.x / 192.).round(), (absolute.z / 192.).round()],
+            time,
+        );
         if hardware.is_none() && direct && self.cell != Some(cell) {
             let e = pass("District depth", None, Some(&self.district));
             e.set_depth_stencil_state(&self.shade);
@@ -1114,8 +1221,10 @@ impl Scene {
                 subset(m, e, &m.scenery, |t| {
                     // Offscreen and fog-hidden buildings still cast into view.
                     // Cache membership depends on the light cell and time only.
-                    m.casters.contains(&t.far.start) && sides.iter().all(|side|
-                        side.dot((t.center - s.p).extend(1.)) >= -t.radius)
+                    m.casters.contains(&t.far.start)
+                        && sides
+                            .iter()
+                            .all(|side| side.dot((t.center - s.p).extend(1.)) >= -t.radius)
                 });
             }
             e.end_encoding();
@@ -1131,7 +1240,11 @@ impl Scene {
             };
             for tile in &self.land.tiles {
                 if tile.center.distance_squared(absolute) <= (tile.radius + 2060.).powi(2)
-                    && self.stream.active.get(&tile.id).is_some_and(|g| !clear || g.has_trees())
+                    && self
+                        .stream
+                        .active
+                        .get(&tile.id)
+                        .is_some_and(|g| !clear || g.has_trees())
                 {
                     key.mark(tile.id);
                 }
@@ -1160,27 +1273,56 @@ impl Scene {
                 .peekable();
         // Match the tested 217 SEA guard. Never infer lake visibility from the planar pass.
         self.experiment218 = super::lab218::Stats::default();
-        self.experiment218.library = if self.rt.as_ref().is_some_and(|(p,_)|std::ptr::eq(p,pipes)) {1}
-            else if self.daylight.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) {2}
-            else if self.clear_dusk.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) {3} else {0};
+        self.experiment218.library = if self
+            .rt
+            .as_ref()
+            .is_some_and(|(p, _)| std::ptr::eq(p, pipes))
+        {
+            1
+        } else if self
+            .daylight
+            .as_ref()
+            .is_some_and(|p| std::ptr::eq(p, pipes))
+        {
+            2
+        } else if self
+            .clear_dusk
+            .as_ref()
+            .is_some_and(|p| std::ptr::eq(p, pipes))
+        {
+            3
+        } else {
+            0
+        };
         #[cfg(any(target_os = "ios", test))]
-        if self.nocturnal.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) { self.experiment218.library=4; }
+        if self
+            .nocturnal
+            .as_ref()
+            .is_some_and(|p| std::ptr::eq(p, pipes))
+        {
+            self.experiment218.library = 4;
+        }
         self.experiment218.hidden_sea = self.proof218.is_some()
             && !self.full_mirror
-            && !map && !v.map && !v.preview && !quad && !cabin && v.camera == 0
-            && matches!(t.size,[2853,2007] | [1536,1081] | [2048,1440])
+            && !map
+            && !v.map
+            && !v.preview
+            && !quad
+            && !cabin
+            && v.camera == 0
+            && matches!(t.size, [2853, 2007] | [1536, 1081] | [2048, 1440])
             && u.atmosphere[3] > 0.
             && sea.peek().is_some()
-            && self.proof218.as_ref().is_some_and(|r|r.hidden(v.vp, eye, absolute, cutoff));
-        self.planar_encoded = u.atmosphere[3] > 0. && sea.peek().is_some() && !self.experiment218.hidden_sea;
+            && self
+                .proof218
+                .as_ref()
+                .is_some_and(|r| r.hidden(v.vp, eye, absolute, cutoff));
+        self.planar_encoded =
+            u.atmosphere[3] > 0. && sea.peek().is_some() && !self.experiment218.hidden_sea;
         if self.planar_encoded {
             let rev = u.mirror();
             let sides = planes(Mat4::from_cols_array(&rev.vp));
-            let e = pass(
-                "Planar reflection",
-                Some(&t.mirror),
-                Some(&t.mirror_depth),
-            );
+            let e = pass("Planar reflection", Some(&t.mirror), Some(&t.mirror_depth));
             self.bind(e, &rev, t);
             e.set_depth_stencil_state(&self.opaque);
             if !self.full_mirror && !map && absolute.y >= 64. {
@@ -1303,19 +1445,22 @@ impl Scene {
             town
         };
         if super::lab218::arm().city() && !v.preview && !v.map && !map && v.vp.is_finite() {
-            let [near,far]=super::lab218::depth_planes(v.vp);
-            let p6=[clip[0],clip[1],clip[2],clip[3],near,far];
-            let stats=&mut self.experiment218;
+            let [near, far] = super::lab218::depth_planes(v.vp);
+            let p6 = [clip[0], clip[1], clip[2], clip[3], near, far];
+            let stats = &mut self.experiment218;
             // Count conservative candidates only. All drawing, including
             // index bundling and primitive order, uses the baseline loop.
             for m in &self.city {
-                for (i,tile) in m.scenery.iter().enumerate() {
-                    if !visible(&clip,tile) || !range(tile,detail) { continue; }
-                    stats.batches+=1;
-                    stats.selected+=tile.far.len() as u64 / 3;
-                    if m.occ.len()==m.scenery.len() && super::lab218::reject(&m.occ[i],s.p,&p6) {
-                        stats.rejected+=1;
-                        stats.triangles+=tile.far.len() as u64 / 3;
+                for (i, tile) in m.scenery.iter().enumerate() {
+                    if !visible(&clip, tile) || !range(tile, detail) {
+                        continue;
+                    }
+                    stats.batches += 1;
+                    stats.selected += tile.far.len() as u64 / 3;
+                    if m.occ.len() == m.scenery.len() && super::lab218::reject(&m.occ[i], s.p, &p6)
+                    {
+                        stats.rejected += 1;
+                        stats.triangles += tile.far.len() as u64 / 3;
                     }
                 }
             }
@@ -1472,7 +1617,11 @@ fn mixed_city_runs_keep_the_picture() {
             0,
             0,
             MTLOrigin { x: 0, y: 0, z: 0 },
-            MTLSize { width: w, height: h, depth: 1 },
+            MTLSize {
+                width: w,
+                height: h,
+                depth: 1,
+            },
             &out,
             0,
             w * 4,
@@ -1777,7 +1926,11 @@ pub(super) mod sea_proof {
                         let mut m = f32::INFINITY;
                         for (dx, dz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                             let (x, z) = (2 * i + dx, 2 * j + dz);
-                            m = m.min(if x < s && z < s { prev[z * s + x] } else { f32::NEG_INFINITY });
+                            m = m.min(if x < s && z < s {
+                                prev[z * s + x]
+                            } else {
+                                f32::NEG_INFINITY
+                            });
                         }
                         next[j * n + i] = m;
                     }
@@ -1863,11 +2016,15 @@ pub(super) mod sea_proof {
             let inv = vp.inverse();
             // Homogeneous w is affine in screen x,y. Require a finite,
             // front-facing perspective ray across the entire clip rectangle.
-            if !inv.is_finite() { return false; }
+            if !inv.is_finite() {
+                return false;
+            }
             for x in [-1., 1.] {
                 for y in [-1., 1.] {
-                    let h = inv * Vec4::new(x,y,0.5,1.);
-                    if !h.is_finite() || h.w <= 0. { return false; }
+                    let h = inv * Vec4::new(x, y, 0.5, 1.);
+                    if !h.is_finite() || h.w <= 0. {
+                        return false;
+                    }
                 }
             }
             let dir = |x: f32, y: f32| {
@@ -2157,9 +2314,15 @@ pub(super) mod sea_proof {
         #[test]
         fn lowest_is_conservative_and_rejects_outside() {
             let r = relief(50.);
-            assert_eq!(r.lowest(Vec2::splat(-SPAN - 1.), Vec2::ZERO), f32::NEG_INFINITY);
+            assert_eq!(
+                r.lowest(Vec2::splat(-SPAN - 1.), Vec2::ZERO),
+                f32::NEG_INFINITY
+            );
             assert_eq!(r.lowest(Vec2::ZERO, Vec2::splat(SPAN)), f32::NEG_INFINITY);
-            assert_eq!(r.lowest(Vec2::splat(f32::NAN), Vec2::ZERO), f32::NEG_INFINITY);
+            assert_eq!(
+                r.lowest(Vec2::splat(f32::NAN), Vec2::ZERO),
+                f32::NEG_INFINITY
+            );
             assert!(r.lowest(Vec2::ZERO, Vec2::splat(5000.)) <= 50.);
         }
     }
@@ -2181,8 +2344,13 @@ fn stationary_map_requests_one_final_draw_after_the_last_cut() {
             vp: Mat4::perspective_infinite_reverse_rh(60_f32.to_radians(), 1.6, 0.15)
                 * Mat4::from_rotation_x(18_f32.to_radians())
                 * Mat4::from_rotation_y(10_f32.to_radians()),
-            eye: Vec3::ZERO, camera: 0, map: true, preview: false,
-            quality: 1, period: 0, rays: true,
+            eye: Vec3::ZERO,
+            camera: 0,
+            map: true,
+            preview: false,
+            quality: 1,
+            period: 0,
+            rays: true,
         };
         let draw = |scene: &mut Scene, v: &View| {
             let cmd = q.new_command_buffer();

@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 use sky_arc::{capture, gpu, hud, session};
-mod window_test;
-mod flight_limit;
 mod direct;
+mod flight_limit;
+mod window_test;
 use gpu::{FlightRenderer, Gpu, Settings};
 use session::Session;
 use sky_sim::{Event, PilotInput, Profile};
@@ -179,12 +179,13 @@ impl Game {
         if self.s.is_quad() {
             return PilotInput {
                 axes: [
-                    (axis(KeyS, KeyW) + axis(ArrowDown, ArrowUp)).clamp(-1,1) as f64,
-                    (axis(KeyD, KeyA) + axis(ArrowRight, ArrowLeft)).clamp(-1,1) as f64,
+                    (axis(KeyS, KeyW) + axis(ArrowDown, ArrowUp)).clamp(-1, 1) as f64,
+                    (axis(KeyD, KeyA) + axis(ArrowRight, ArrowLeft)).clamp(-1, 1) as f64,
                     axis(KeyE, KeyQ) as f64,
                 ],
                 throttle_rate: (i8::from(down(ShiftLeft) || down(ShiftRight) || down(Equal))
-                    - i8::from(down(ControlLeft) || down(ControlRight) || down(Minus))) as f64,
+                    - i8::from(down(ControlLeft) || down(ControlRight) || down(Minus)))
+                    as f64,
                 ..Default::default()
             };
         }
@@ -250,9 +251,9 @@ impl Game {
                 KeyH => self.hud = !self.hud,
                 KeyL => self.opt.time_of_day = self.opt.time_of_day.next(),
                 Space => self.s.paused = !self.s.paused,
-                F2 | Comma => self.s.set_weather((self.s.weather+1)%3),
+                F2 | Comma => self.s.set_weather((self.s.weather + 1) % 3),
                 F3 | Slash => self.s.rays = !self.s.rays,
-                F4 | Semicolon => self.s.visibility = (self.s.visibility+1)%4,
+                F4 | Semicolon => self.s.visibility = (self.s.visibility + 1) % 4,
                 _ => {}
             }
             return;
@@ -387,16 +388,26 @@ impl Game {
             self.gpu_stalled = true;
             return false;
         }
-        if stop.requested() { return false; }
+        if stop.requested() {
+            return false;
+        }
         if d.period != self.opt.time_of_day {
             drop(d.renderer.take());
             d.period = self.opt.time_of_day;
             d.destination = None;
-            let renderer = FlightRenderer::new(&d.gpu, d.dim, if self.fast { 1 } else { 4 }, d.period, self.s.is_quad());
+            let renderer = FlightRenderer::new(
+                &d.gpu,
+                d.dim,
+                if self.fast { 1 } else { 4 },
+                d.period,
+                self.s.is_quad(),
+            );
             d.renderer = Some(renderer);
             d.last = Instant::now();
         }
-        if stop.requested() { return false; }
+        if stop.requested() {
+            return false;
+        }
         if d.dim != d.wanted {
             d.dim = d.wanted;
             d.gpu.resize(d.dim);
@@ -430,11 +441,15 @@ impl Game {
             }
         }
         let d = self.d.as_ref().unwrap();
-        if stop.requested() { return false; }
+        if stop.requested() {
+            return false;
+        }
         let request = Instant::now();
         let frame = d.gpu.surface.as_ref().unwrap().get_current_texture();
         let acquired = Instant::now();
-        if stop.requested() { return false; }
+        if stop.requested() {
+            return false;
+        }
         // Consume input received while waiting for VSync. A resize drops
         // this obsolete drawable before reconfiguring the surface.
         for event in input_rx.try_iter() {
@@ -452,10 +467,20 @@ impl Game {
         if d.period != self.opt.time_of_day || d.dim != d.wanted || d.hidden {
             return true;
         }
-        let destination = (self.s.demo, if self.opt.camera >= 8 { self.opt.camera } else { 0 });
+        let destination = (
+            self.s.demo,
+            if self.opt.camera >= 8 {
+                self.opt.camera
+            } else {
+                0
+            },
+        );
         let loading = d.destination != Some(destination);
         if loading {
-            d.renderer.as_ref().unwrap().prime_view(&d.gpu, &self.s, self.opt.camera);
+            d.renderer
+                .as_ref()
+                .unwrap()
+                .prime_view(&d.gpu, &self.s, self.opt.camera);
         }
         let frame = match frame {
             Ok(v) => v,
@@ -487,9 +512,13 @@ impl Game {
         let overlay = self
             .hud
             .then(|| d.hud.prepare(&d.gpu, &self.s, self.opt, (d.dim, d.fps)));
-        d.renderer.as_ref().unwrap()
+        d.renderer
+            .as_ref()
+            .unwrap()
             .draw(&d.gpu, &mut e, &view, &self.s, self.opt, overlay);
-        if stop.requested() { return false; }
+        if stop.requested() {
+            return false;
+        }
         d.gpu.queue.submit(Some(e.finish()));
         if !self.fast {
             d.gpu.queue.on_submitted_work_done(d.limit.mark());
@@ -562,14 +591,34 @@ impl Game {
 
         true
     }
-    fn open(&mut self, _window: Arc<Window>, gpu: Gpu, dim: [u32; 2], start: Instant, stop: &direct::Stop) {
-        let renderer = FlightRenderer::new(&gpu, dim, if self.fast { 1 } else { 4 }, self.opt.time_of_day, self.s.is_quad());
+    fn open(
+        &mut self,
+        _window: Arc<Window>,
+        gpu: Gpu,
+        dim: [u32; 2],
+        start: Instant,
+        stop: &direct::Stop,
+    ) {
+        let renderer = FlightRenderer::new(
+            &gpu,
+            dim,
+            if self.fast { 1 } else { 4 },
+            self.opt.time_of_day,
+            self.s.is_quad(),
+        );
         let hud = hud::Hud::new(&gpu);
         // Own the device and renderer before warmup can submit to the queue.
         self.d = Some(Display {
             limit: flight_limit::Limit::default(),
             dirty: true,
-            destination: Some((self.s.demo, if self.opt.camera >= 8 { self.opt.camera } else { 0 })),
+            destination: Some((
+                self.s.demo,
+                if self.opt.camera >= 8 {
+                    self.opt.camera
+                } else {
+                    0
+                },
+            )),
             hidden: false,
             wanted: dim,
             #[cfg(not(target_os = "macos"))]
@@ -588,9 +637,13 @@ impl Game {
         let gpu = &d.gpu;
         let renderer = d.renderer.as_ref().unwrap();
         // Display now owns all uploads and the normal drain remains authoritative.
-        if stop.requested() { return; }
+        if stop.requested() {
+            return;
+        }
         renderer.prime_view(gpu, &self.s, self.opt.camera);
-        if stop.requested() { return; }
+        if stop.requested() {
+            return;
+        }
         {
             let target = gpu::attachment(
                 &gpu.device,
@@ -603,7 +656,9 @@ impl Game {
             let mut e = gpu.device.create_command_encoder(&Default::default());
             let overlay = Some(d.hud.prepare(gpu, &self.s, self.opt, (dim, 0)));
             renderer.draw(gpu, &mut e, &view, &self.s, self.opt, overlay);
-            if stop.requested() { return; }
+            if stop.requested() {
+                return;
+            }
             gpu.queue.submit(Some(e.finish()));
             self.gpu_stalled = !flight_limit::drain(gpu, "warmup", self.smoke);
         }
@@ -613,7 +668,12 @@ impl Game {
         );
     }
 
-    fn run(&mut self, input_rx: &Receiver<WindowEvent>, output: &EventLoopProxy<Notice>, stop: &direct::Stop) {
+    fn run(
+        &mut self,
+        input_rx: &Receiver<WindowEvent>,
+        output: &EventLoopProxy<Notice>,
+        stop: &direct::Stop,
+    ) {
         while let Ok(event) = input_rx.recv() {
             if matches!(event, WindowEvent::CloseRequested) {
                 return;
@@ -709,7 +769,8 @@ impl Game {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if self.drag {
-                    self.opt.pan_vehicle(self.s.is_quad(),
+                    self.opt.pan_vehicle(
+                        self.s.is_quad(),
                         ((position.x - self.x) / d.dim[0] as f64 * std::f64::consts::TAU) as f32,
                         -((position.y - self.y) / d.dim[1] as f64 * 2.4) as f32,
                     );
@@ -776,66 +837,77 @@ impl ApplicationHandler<Notice> for Host {
         self.surface = Arc::downgrade(gpu.surface.as_ref().expect("window surface"));
         let notify = self.output.clone();
         self.flight = Some(direct::Flight::start(
-                move |stop| {
-                    if stop.requested() { return true; }
-                    let mut game = Game::new(&args);
-                    if stop.requested() { return true; }
-                    // Complete GPU shutdown outside stack unwinding, even if a
-                    // surface or the render loop failed. Preserve the failure.
-                    let flight = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        frame_scope(|| game.open(window, gpu, dim, start, &stop));
-                        if !stop.requested() && !game.gpu_stalled && output.send_event(Notice::Show).is_ok() {
-                            game.run(&rx, &output, &stop);
-                        }
-                    }));
-                    // No display existed yet if renderer creation itself failed.
-                    if game.d.is_none() {
-                        if let Err(payload) = flight {
-                            std::panic::resume_unwind(payload);
-                        }
-                        return false;
+            move |stop| {
+                if stop.requested() {
+                    return true;
+                }
+                let mut game = Game::new(&args);
+                if stop.requested() {
+                    return true;
+                }
+                // Complete GPU shutdown outside stack unwinding, even if a
+                // surface or the render loop failed. Preserve the failure.
+                let flight = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    frame_scope(|| game.open(window, gpu, dim, start, &stop));
+                    if !stop.requested()
+                        && !game.gpu_stalled
+                        && output.send_event(Notice::Show).is_ok()
+                    {
+                        game.run(&rx, &output, &stop);
                     }
-                    // Keep the session alive if the final poll itself panics.
-                    // Metal draw commands can use unretained resource references.
-                    let game = std::mem::ManuallyDrop::new(game);
-                    if stop.abandoned() { return false; }
-                    let clean = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        frame_scope(|| {
-                            let d = game.d.as_ref().unwrap();
-                            // Always drain, including after an earlier timeout. Late
-                            // retirement permits destruction but never counts as success.
-                            use flight_limit::Drain;
-                            let end = flight_limit::finish(&d.gpu, "shutdown", game.smoke);
-                            if end == Drain::Pending || stop.abandoned() {
-                                // Fatal, not a recoverable scene switch. Keep the device
-                                // and its resources alive until this process exits.
-                                eprintln!("Flight shutdown: pending GPU work, retaining session");
-                                return false;
-                            }
-                            let ok = !game.gpu_stalled && end == Drain::Complete && d.limit.done();
-                            let trace = game.smoke && ok && flight.is_ok();
-                            let limited = !game.fast;
-                            // Drop without unwinding. A device failure in Queue::drop
-                            // is caught independently from the render loop.
-                            drop(std::mem::ManuallyDrop::into_inner(game));
-                            if trace {
-                                eprintln!("Flight queue drained cap_active={limited} pending=0");
-                            }
-                            ok
-                        })
-                    }));
-                    // Preserve the original failure even if cleanup also failed.
-                    match (flight, clean) {
-                        (Err(first), Err(secondary)) => {
-                            // Panic payloads can panic themselves when dropped.
-                            std::mem::forget(secondary);
-                            std::panic::resume_unwind(first)
-                        }
-                        (Err(first), _) | (_, Err(first)) => std::panic::resume_unwind(first),
-                        (Ok(()), Ok(complete)) => complete,
+                }));
+                // No display existed yet if renderer creation itself failed.
+                if game.d.is_none() {
+                    if let Err(payload) = flight {
+                        std::panic::resume_unwind(payload);
                     }
-                },
-                move || { let _ = notify.send_event(Notice::Finished); },
+                    return false;
+                }
+                // Keep the session alive if the final poll itself panics.
+                // Metal draw commands can use unretained resource references.
+                let game = std::mem::ManuallyDrop::new(game);
+                if stop.abandoned() {
+                    return false;
+                }
+                let clean = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    frame_scope(|| {
+                        let d = game.d.as_ref().unwrap();
+                        // Always drain, including after an earlier timeout. Late
+                        // retirement permits destruction but never counts as success.
+                        use flight_limit::Drain;
+                        let end = flight_limit::finish(&d.gpu, "shutdown", game.smoke);
+                        if end == Drain::Pending || stop.abandoned() {
+                            // Fatal, not a recoverable scene switch. Keep the device
+                            // and its resources alive until this process exits.
+                            eprintln!("Flight shutdown: pending GPU work, retaining session");
+                            return false;
+                        }
+                        let ok = !game.gpu_stalled && end == Drain::Complete && d.limit.done();
+                        let trace = game.smoke && ok && flight.is_ok();
+                        let limited = !game.fast;
+                        // Drop without unwinding. A device failure in Queue::drop
+                        // is caught independently from the render loop.
+                        drop(std::mem::ManuallyDrop::into_inner(game));
+                        if trace {
+                            eprintln!("Flight queue drained cap_active={limited} pending=0");
+                        }
+                        ok
+                    })
+                }));
+                // Preserve the original failure even if cleanup also failed.
+                match (flight, clean) {
+                    (Err(first), Err(secondary)) => {
+                        // Panic payloads can panic themselves when dropped.
+                        std::mem::forget(secondary);
+                        std::panic::resume_unwind(first)
+                    }
+                    (Err(first), _) | (_, Err(first)) => std::panic::resume_unwind(first),
+                    (Ok(()), Ok(complete)) => complete,
+                }
+            },
+            move || {
+                let _ = notify.send_event(Notice::Finished);
+            },
         ));
     }
     fn user_event(&mut self, el: &ActiveEventLoop, event: Notice) {
@@ -981,7 +1053,11 @@ fn main() -> std::process::ExitCode {
         eprintln!("SkyArc Dev: event loop failed: {error}");
         return ExitCode::FAILURE;
     }
-    if app.failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+    if app.failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -1086,7 +1162,9 @@ mod tests {
         app.keys.extend([Key::KeyW, Key::KeyQ, Key::ShiftLeft]);
         assert_eq!(app.input().axes, [-1., 0., -1.]);
         assert_eq!(app.input().throttle_rate, 1.);
-        for k in [Key::KeyN, Key::KeyG, Key::Digit3, Key::KeyR, Key::KeyC] { app.key(k); }
+        for k in [Key::KeyN, Key::KeyG, Key::Digit3, Key::KeyR, Key::KeyC] {
+            app.key(k);
+        }
         assert!(app.s.is_quad());
         assert_eq!(app.opt.camera, 0);
     }

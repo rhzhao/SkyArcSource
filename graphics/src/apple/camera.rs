@@ -177,7 +177,11 @@ fn cockpit_ray_hits_the_drawn_screens() {
                     continue; // turned away from this screen
                 }
                 let ray = cockpit_ray(orbit, uv, aspect).unwrap();
-                assert_eq!(cockpit_hit(Vec3::ZERO, ray), Some(id), "{aspect} {orbit} {id}");
+                assert_eq!(
+                    cockpit_hit(Vec3::ZERO, ray),
+                    Some(id),
+                    "{aspect} {orbit} {id}"
+                );
             }
         }
         // Straight ahead is open sky; off-screen points are rejected.
@@ -186,6 +190,13 @@ fn cockpit_ray_hits_the_drawn_screens() {
         assert!(cockpit_ray(Vec2::ZERO, Vec2::new(1.2, 0.5), aspect).is_none());
     }
     // 仪表特写 (orbit 0, look −0.37) faces the centre MFD.
-    let uv = cockpit_uv(Vec2::new(0., -0.37), Vec3::new(0., -0.297, -0.6125), 667. / 375.);
-    assert!((0. ..=1.).contains(&uv.x) && (0. ..=1.).contains(&uv.y), "{uv}");
+    let uv = cockpit_uv(
+        Vec2::new(0., -0.37),
+        Vec3::new(0., -0.297, -0.6125),
+        667. / 375.,
+    );
+    assert!(
+        (0. ..=1.).contains(&uv.x) && (0. ..=1.).contains(&uv.y),
+        "{uv}"
+    );
 }

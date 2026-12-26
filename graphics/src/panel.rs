@@ -136,7 +136,10 @@ mod tests {
     #[test]
     fn horizontal_drag_reverses_only_in_free_chase() {
         for (camera, expected) in [(1, -0.4), (7, 0.4), (0, 0.)] {
-            let mut view = Settings { camera, ..Default::default() };
+            let mut view = Settings {
+                camera,
+                ..Default::default()
+            };
             view.center();
             view.pan_view(0.4, 0.2);
             assert_eq!(view.orbit, expected);

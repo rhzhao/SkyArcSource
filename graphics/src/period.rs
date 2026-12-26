@@ -56,5 +56,9 @@ pub(crate) fn twilight_camera(id: u8) -> (Vec3, f32, f32) {
         7 => (11000., 0., -46.),
         _ => unreachable!(),
     };
-    (Vec3::new(26000., y, 19000.), (344.09245 + yaw).to_radians(), pitch.to_radians())
+    (
+        Vec3::new(26000., y, 19000.),
+        (344.09245 + yaw).to_radians(),
+        pitch.to_radians(),
+    )
 }

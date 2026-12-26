@@ -193,7 +193,7 @@ mod tests {
             for f in [0.01, 0.37, 0.96] {
                 assert_eq!(incoming_height(6., h, f), 6.);
                 assert_eq!(incoming_height(h, 6., f), 6.);
-                assert!(incoming_height(h, -5., f)<0.);
+                assert!(incoming_height(h, -5., f) < 0.);
             }
         }
         assert_eq!(incoming_height(25., 5., 0.25), 20.);

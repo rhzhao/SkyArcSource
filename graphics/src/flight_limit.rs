@@ -2,7 +2,10 @@
 //! drawable before *all* passes have retired. This uses the FIFO retirement
 //! watermark, not a renderer-success or presentation signal.
 use super::Gpu;
-use std::sync::{atomic::{AtomicU64, Ordering}, Arc};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 
 const BUDGET: Duration = Duration::from_secs(60);
@@ -16,14 +19,18 @@ pub(super) struct Limit {
 
 impl Limit {
     pub(super) fn full(&self) -> bool {
-        self.issued.saturating_sub(self.retired.load(Ordering::Acquire)) >= 2
+        self.issued
+            .saturating_sub(self.retired.load(Ordering::Acquire))
+            >= 2
     }
 
     pub(super) fn mark(&mut self) -> impl FnOnce() + Send + 'static {
         self.issued += 1;
         let id = self.issued;
         let completed = self.retired.clone();
-        move || { completed.fetch_max(id, Ordering::Release); }
+        move || {
+            completed.fetch_max(id, Ordering::Release);
+        }
     }
 
     pub(super) fn done(&self) -> bool {

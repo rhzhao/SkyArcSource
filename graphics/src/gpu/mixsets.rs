@@ -127,15 +127,20 @@ mod tests {
     fn classify_scenery_requires_exact_part_3_5_on_every_indexed_vertex() {
         let mut m = Mesh::default();
         // Tile 0: pure 3.5 with fractional paint.w (must be accepted for SurveyVertex + page_fs).
-        m.vertices.extend([vert(3.5, 32.25), vert(3.5, 37.25), vert(3.5, 1.375)]);
+        m.vertices
+            .extend([vert(3.5, 32.25), vert(3.5, 37.25), vert(3.5, 1.375)]);
         // Tile 1: mixed with part=3.0.
-        m.vertices.extend([vert(3.5, 0.), vert(3.0, 0.), vert(3.5, 0.)]);
+        m.vertices
+            .extend([vert(3.5, 0.), vert(3.0, 0.), vert(3.5, 0.)]);
         // Tile 2: mixed with part=3.51 (unrestored).
-        m.vertices.extend([vert(3.5, 0.), vert(3.51, 0.), vert(3.5, 0.)]);
+        m.vertices
+            .extend([vert(3.5, 0.), vert(3.51, 0.), vert(3.5, 0.)]);
         // Tile 3: NaN part.
-        m.vertices.extend([vert(3.5, 0.), vert(f32::NAN, 0.), vert(3.5, 0.)]);
+        m.vertices
+            .extend([vert(3.5, 0.), vert(f32::NAN, 0.), vert(3.5, 0.)]);
         // Tile 4: part=7.0 water.
-        m.vertices.extend([vert(7.0, 0.), vert(7.0, 0.), vert(7.0, 0.)]);
+        m.vertices
+            .extend([vert(7.0, 0.), vert(7.0, 0.), vert(7.0, 0.)]);
         m.indices = (0..15).collect();
         m.scenery = vec![
             tile(0, 0..3),
@@ -174,15 +179,16 @@ mod tests {
                 |p, r| got.push((p, r)),
             );
             let ranges: Vec<_> = got.iter().map(|(_, r)| r.clone()).collect();
-            assert_eq!(ranges, base, "mask={mask:#b} must never split or alter runs");
+            assert_eq!(
+                ranges, base,
+                "mask={mask:#b} must never split or alter runs"
+            );
             for (is_pure, r) in got {
                 let expected = tiles
                     .iter()
                     .enumerate()
                     .filter(|(_, t)| {
-                        (mask & (1 << t.id)) != 0
-                            && t.far.start >= r.start
-                            && t.far.end <= r.end
+                        (mask & (1 << t.id)) != 0 && t.far.start >= r.start && t.far.end <= r.end
                     })
                     .all(|(i, _)| pure[i]);
                 assert_eq!(is_pure, expected, "mask={mask:#b} range={r:?}");
@@ -218,15 +224,16 @@ mod tests {
                 |dry, p, r| got.push((dry, p, r)),
             );
             let stripped: Vec<_> = got.iter().map(|(d, _, r)| (*d, r.clone())).collect();
-            assert_eq!(stripped, base, "mask={mask:#b} mirror runs must match exactly");
+            assert_eq!(
+                stripped, base,
+                "mask={mask:#b} mirror runs must match exactly"
+            );
             for (_, is_pure, r) in got {
                 let expected = tiles
                     .iter()
                     .enumerate()
                     .filter(|(_, t)| {
-                        (mask & (1 << t.id)) != 0
-                            && t.far.start >= r.start
-                            && t.far.end <= r.end
+                        (mask & (1 << t.id)) != 0 && t.far.start >= r.start && t.far.end <= r.end
                     })
                     .all(|(i, _)| pure[i]);
                 assert_eq!(is_pure, expected, "mask={mask:#b} mirror range={r:?}");
@@ -237,7 +244,8 @@ mod tests {
     #[cfg(not(feature = "survey143"))]
     #[test]
     fn real_settlement_pure35_tiles_only_carry_part_3_5_class_127() {
-        let m = crate::world::map_settlements(true, crate::world::lighting::Bake::Survey, Some(127));
+        let m =
+            crate::world::map_settlements(true, crate::world::lighting::Bake::Survey, Some(127));
         let pure = classify_scenery(&m);
         assert_eq!(pure.len(), m.scenery.len());
         let mut pure_tiles = 0usize;
@@ -256,8 +264,17 @@ mod tests {
                 mixed_tiles += 1;
             }
         }
-        assert!(pure_tiles >= 250, "expected >=250 pure35 tiles, got {pure_tiles}");
-        assert!(mixed_tiles >= 50, "expected >=50 mixed tiles, got {mixed_tiles}");
-        assert!(pure_tris >= 3_000_000, "expected >=3M pure35 tris, got {pure_tris}");
+        assert!(
+            pure_tiles >= 250,
+            "expected >=250 pure35 tiles, got {pure_tiles}"
+        );
+        assert!(
+            mixed_tiles >= 50,
+            "expected >=50 mixed tiles, got {mixed_tiles}"
+        );
+        assert!(
+            pure_tris >= 3_000_000,
+            "expected >=3M pure35 tris, got {pure_tris}"
+        );
     }
 }

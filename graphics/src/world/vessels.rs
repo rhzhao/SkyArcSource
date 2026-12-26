@@ -57,13 +57,21 @@ pub(crate) fn register(m: &mut Mesh, first: usize) {
     if indices.is_empty() {
         return;
     }
-    let waterline = if m.vertices[indices[0] as usize].part == 87. { 738. } else { 0. };
+    let waterline = if m.vertices[indices[0] as usize].part == 87. {
+        738.
+    } else {
+        0.
+    };
     let mut low = Vec3::splat(f32::INFINITY);
     let mut high = -low;
     for &ix in indices {
         let v = &m.vertices[ix as usize];
         let p = Vec3::from_array(v.p);
-        let axes = if v.part == 87. { Vec3::new(1., 1., 0.) } else { Vec3::Y };
+        let axes = if v.part == 87. {
+            Vec3::new(1., 1., 0.)
+        } else {
+            Vec3::Y
+        };
         let offset = axes * displacement(v);
         low = low.min(p - offset);
         high = high.max(p + offset);
@@ -90,7 +98,7 @@ fn cell(x: f32) -> usize {
 pub(super) fn append(data: &mut Vec<[f32; 4]>, ships: &[Vessel], bake: Bake) {
     assert_eq!(super::SPAN * 2., SIDE as f32 * CELL);
     if ships.is_empty() || bake == Bake::Night {
-        data.push([0.;4]);
+        data.push([0.; 4]);
         return;
     }
     let start = data.len();
@@ -160,23 +168,34 @@ mod tests {
                 let lake = boat.waterline == 738.;
                 total[usize::from(lake)] += 1;
                 let center = Vec3::from_slice(&boat.sphere);
-                let model = m.indices[r.start as usize..r.end as usize].iter().all(|&ix| {
-                    let v = &m.vertices[ix as usize];
-                    let belongs = if lake {
-                        v.part == 87. && v.paint[3] == slot as f32
-                    } else {
-                        v.part == 5. || (70.0..84.0).contains(&v.part)
-                    };
-                    let p = Vec3::from_array(v.p);
-                    belongs && p.cmpge(boat.low).all() && p.cmple(boat.high).all()
-                        && center.distance(p) < boat.sphere[3]
-                });
-                let visible = m.scenery.iter().any(|t| t.far.start <= r.start && t.far.end >= r.end);
-                if !model || !visible { stale.push(slot); }
-                if m.casters.start < r.end && m.casters.end > r.start { duplicate.push(slot); }
+                let model = m.indices[r.start as usize..r.end as usize]
+                    .iter()
+                    .all(|&ix| {
+                        let v = &m.vertices[ix as usize];
+                        let belongs = if lake {
+                            v.part == 87. && v.paint[3] == slot as f32
+                        } else {
+                            v.part == 5. || (70.0..84.0).contains(&v.part)
+                        };
+                        let p = Vec3::from_array(v.p);
+                        belongs
+                            && p.cmpge(boat.low).all()
+                            && p.cmple(boat.high).all()
+                            && center.distance(p) < boat.sphere[3]
+                    });
+                let visible = m
+                    .scenery
+                    .iter()
+                    .any(|t| t.far.start <= r.start && t.far.end >= r.end);
+                if !model || !visible {
+                    stale.push(slot);
+                }
+                if m.casters.start < r.end && m.casters.end > r.start {
+                    duplicate.push(slot);
+                }
             }
             eprintln!("atlas {atlas:?} sea/lake {total:?} misbound {stale:?} static {duplicate:?}");
-            assert_eq!(total,[26,6]);
+            assert_eq!(total, [26, 6]);
             assert!(stale.is_empty() && duplicate.is_empty());
         }
     }
@@ -193,8 +212,8 @@ mod tests {
         assert!(data[0][3] > 0. && data[0][3] < 60.);
         let grid = data[0][2] as usize;
         for (slot, v) in m.vessels.iter().enumerate() {
-            let [x, y, w] = tile(slot,n);
-            assert!(x+w <= side(n) && y+w <= side(n) && rects.insert([x,y]));
+            let [x, y, w] = tile(slot, n);
+            assert!(x + w <= side(n) && y + w <= side(n) && rects.insert([x, y]));
             if v.waterline == 0. {
                 assert!(v.high.y <= data[0][3]);
             } else {
@@ -209,8 +228,9 @@ mod tests {
                     for sign in [-1., 1.] {
                         let q = p + Vec3::Y * (sign * displacement(a));
                         let r = q - light * ((q.y - v.waterline + SEA).max(0.) / light.y);
-                        let record = data[grid+cell(r.x)+SIDE*cell(r.z)];
-                        assert!(data[record[0] as usize..record[1] as usize].iter()
+                        let record = data[grid + cell(r.x) + SIDE * cell(r.z)];
+                        assert!(data[record[0] as usize..record[1] as usize]
+                            .iter()
                             .any(|e| e[0] as usize == slot));
                     }
                 }
@@ -230,7 +250,7 @@ mod tests {
         assert!(m.vessels.len() >= 18);
         let mut night = vec![];
         append(&mut night, &m.vessels, Bake::Night);
-        assert_eq!(night, [[0.;4]]);
+        assert_eq!(night, [[0.; 4]]);
         let mut flags = [false; 2];
         for bake in [Bake::Survey, Bake::Sun(true), Bake::Sun(false)] {
             let mut data = Vec::new();

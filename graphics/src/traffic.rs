@@ -45,10 +45,10 @@ impl Cursor {
 pub fn fleet() -> &'static Fleet {
     for_map(false)
 }
-pub(crate) fn for_map(atlas:bool)->&'static Fleet {
+pub(crate) fn for_map(atlas: bool) -> &'static Fleet {
     static F: OnceLock<Fleet> = OnceLock::new();
     static BASE: OnceLock<Fleet> = OnceLock::new();
-    let store=if atlas{&BASE}else{&F};
+    let store = if atlas { &BASE } else { &F };
     store.get_or_init(|| {
         let mut src = Cursor(DATA);
         assert_eq!(src.word(), 0x31524143);
@@ -57,8 +57,10 @@ pub(crate) fn for_map(atlas:bool)->&'static Fleet {
             .map(|_| (0..src.word()).map(|_| Vec3::from(src.vec())).collect())
             .collect();
         #[cfg(not(feature = "survey143"))]
-        if !atlas{crate::world::kovik::traffic(&mut roads);}
-        if atlas || cfg!(feature="survey143"){
+        if !atlas {
+            crate::world::kovik::traffic(&mut roads);
+        }
+        if atlas || cfg!(feature = "survey143") {
             // Keep the two approach streets up to the next surviving junction.
             // Divert vehicles from the three closed links onto the perimeter.
             roads[17].truncate(80);

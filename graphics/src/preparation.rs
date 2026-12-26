@@ -13,7 +13,10 @@ pub(crate) struct Permit(#[allow(dead_code)] MutexGuard<'static, ()>);
 /// while already holding a permit.
 #[allow(dead_code)] // Unused by builds that have neither the map nor the mobile host.
 pub(crate) fn exclusive() -> Permit {
-    debug_assert!(!main_thread(), "world build permit requested on the main thread");
+    debug_assert!(
+        !main_thread(),
+        "world build permit requested on the main thread"
+    );
     // The permit guards no data. A panicked build must not block the next one.
     Permit(BUILD.lock().unwrap_or_else(PoisonError::into_inner))
 }
@@ -194,12 +197,16 @@ mod tests {
         let (started, entered) = channel();
         let (release, gate) = channel::<()>();
         let count = alive.clone();
-        let first = Job::spawn((), |_| (), move |_| {
-            assert_eq!(count.fetch_add(1, SeqCst), 0);
-            started.send(()).unwrap();
-            gate.recv().unwrap();
-            World(count)
-        })
+        let first = Job::spawn(
+            (),
+            |_| (),
+            move |_| {
+                assert_eq!(count.fetch_add(1, SeqCst), 0);
+                started.send(()).unwrap();
+                gate.recv().unwrap();
+                World(count)
+            },
+        )
         .unwrap();
         entered.recv_timeout(LIMIT).unwrap();
 
@@ -208,11 +215,15 @@ mod tests {
         let flag = ran.clone();
         let skipped = Job::spawn((), |_| (), move |_| flag.store(true, SeqCst)).unwrap();
         let count = alive.clone();
-        let last = Job::spawn((), |_| (), move |_| {
-            // The cancelled world was released before this permit was granted.
-            let previous = count.fetch_add(1, SeqCst);
-            (previous, World(count))
-        })
+        let last = Job::spawn(
+            (),
+            |_| (),
+            move |_| {
+                // The cancelled world was released before this permit was granted.
+                let previous = count.fetch_add(1, SeqCst);
+                (previous, World(count))
+            },
+        )
         .unwrap();
         // The first build is still blocked here. A joining drop would hang.
         drop(first);
@@ -258,11 +269,15 @@ mod tests {
         for n in 0..400u64 {
             let count = alive.clone();
             let (built, done) = channel();
-            let job = Job::spawn((), |_| (), move |_| {
-                count.fetch_add(1, SeqCst);
-                built.send(()).unwrap();
-                World(count)
-            })
+            let job = Job::spawn(
+                (),
+                |_| (),
+                move |_| {
+                    count.fetch_add(1, SeqCst);
+                    built.send(()).unwrap();
+                    World(count)
+                },
+            )
             .unwrap();
             done.recv_timeout(LIMIT).unwrap();
             for _ in 0..n * 8 {
@@ -287,7 +302,14 @@ mod tests {
     fn settling_does_not_hold_the_permit() {
         let _serial = serial();
         let (release, gate) = channel::<()>();
-        let slow = Job::spawn((), move |_| { let _ = gate.recv(); }, |_| ()).unwrap();
+        let slow = Job::spawn(
+            (),
+            move |_| {
+                let _ = gate.recv();
+            },
+            |_| (),
+        )
+        .unwrap();
         let other = Job::spawn((), |_| (), |_| ()).unwrap();
         wait(&other).unwrap();
         release.send(()).unwrap();

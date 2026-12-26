@@ -36,7 +36,8 @@ impl Mesh {
             let [count, num, hero, _, _] = header;
             // Studio 06 razed sites: consume the profile like a retired tower.
             let razed = studio06::FACADES.binary_search(&block).is_ok();
-            let garden = infill::PARKS.binary_search(&block).is_ok() || infill::SHOP_FRONTS.binary_search(&block).is_ok();
+            let garden = infill::PARKS.binary_search(&block).is_ok()
+                || infill::SHOP_FRONTS.binary_search(&block).is_ok();
             let matte = infill::MATTE.binary_search(&block).is_ok();
             let ordinary = infill::ORDINARY.binary_search(&block).is_ok();
             assert!(hero == 0 || !(garden || matte || ordinary));

@@ -10,7 +10,7 @@ pub(crate) struct Model {
     vertices: Vec<Vertex>,
     indices: Vec<u32>,
 }
-#[cfg(any(target_os = "macos",target_os="ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 impl Model {
     pub(crate) fn size(&self) -> usize {
         self.vertices.len()
@@ -154,7 +154,8 @@ impl Mesh {
         self.indices.extend(m.indices.iter().map(|i| start + i));
         self.day_site(first_index, "kit", origin, id as u32);
         if id < 40 {
-            self.entries.push(super::streets::Entry::new(origin,x,w,d,"kit"));
+            self.entries
+                .push(super::streets::Entry::new(origin, x, w, d, "kit"));
         }
         self.reflector(
             origin + Vec3::Y * m.h * 0.44,

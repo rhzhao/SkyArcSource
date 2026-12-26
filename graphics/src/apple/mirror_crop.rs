@@ -2,9 +2,9 @@
 //! screen rectangle fails for narrow sea channels and for repeat-addressed
 //! water taps. Instead build a union of possible taps, then occlude its
 //! complement in reverse Z. Never crop or rescale the actual projection.
-use crate::world::{NODES, SPAN};
 #[cfg(test)]
 use crate::world::Tile;
+use crate::world::{NODES, SPAN};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
 const W: usize = 64;

@@ -53,18 +53,30 @@ fn ramp(a: f32) -> f32 {
     let u = a.clamp(0., 1.);
     u * u * (3. - 2. * u)
 }
-fn protected(x: f32, z: f32,atlas:Option<u8>) -> bool {
+fn protected(x: f32, z: f32, atlas: Option<u8>) -> bool {
     #[cfg(not(feature = "survey143"))]
-    if atlas.map_or_else(||super::kovik::cleared(x,z),|mask|super::kovik::zone(x,z)&mask!=0) { return true; }
+    if atlas.map_or_else(
+        || super::kovik::cleared(x, z),
+        |mask| super::kovik::zone(x, z) & mask != 0,
+    ) {
+        return true;
+    }
     if atlas.is_some() {
         #[cfg(not(feature = "survey143"))]
-        if super::kovik::port_clear(x,z) { return true; }
+        if super::kovik::port_clear(x, z) {
+            return true;
+        }
         if (-800. ..800.).contains(&x) && (-2400. ..-800.).contains(&z) {
             const CLEAR: &[u8; 20000] = include_bytes!("../../assets/atlas154/grove.bin");
-            let bit = ((z + 2400.) as usize / 4).min(399)*400 + ((x+800.) as usize / 4).min(399);
-            if CLEAR[bit/8] & (1 << (bit%8)) != 0 { return true; }
+            let bit =
+                ((z + 2400.) as usize / 4).min(399) * 400 + ((x + 800.) as usize / 4).min(399);
+            if CLEAR[bit / 8] & (1 << (bit % 8)) != 0 {
+                return true;
+            }
         }
-        if (1904. ..2400.).contains(&x) && (3216. ..3904.).contains(&z) { return true; }
+        if (1904. ..2400.).contains(&x) && (3216. ..3904.).contains(&z) {
+            return true;
+        }
     }
     sky_world::airfield_reserve(x, z)
         || super::lodge::reserve(x, z)
@@ -87,7 +99,14 @@ fn patch(a: f32, b: f32) -> Dice {
 // Integrate projected crown areas on the existing 16 m irradiance grid.
 // A vertex sees portions of the surrounding four stands. Small crowns
 // contribute less shade, unlike an altitude-based uniform forest mask.
-fn canopy(atlas:Option<u8>,bake: super::lighting::Bake, vertices: &mut [Vertex], first: usize, x: f32, z: f32) {
+fn canopy(
+    atlas: Option<u8>,
+    bake: super::lighting::Bake,
+    vertices: &mut [Vertex],
+    first: usize,
+    x: f32,
+    z: f32,
+) {
     if bake == super::lighting::Bake::Night {
         return;
     }
@@ -127,7 +146,7 @@ fn canopy(atlas:Option<u8>,bake: super::lighting::Bake, vertices: &mut [Vertex],
             // plants. Shared edge nodes use a common biome estimate.
             let [a, h, b] = v.p;
             let density = 0.22 + 0.14 * (0.013 * a - 0.0108 * b + 1.6 * (0.009 * b).sin()).sin();
-            let shade = if protected(a,b,atlas) {
+            let shade = if protected(a, b, atlas) {
                 0.
             } else {
                 density
@@ -265,7 +284,7 @@ impl Mesh {
                         ne + (1. - fu) * (nw - ne) + (1. - fv) * (se - ne)
                     };
                     let bank = py - sky_world::water(px.into(), pz.into()) as f32;
-                    if bank < 3.8 || py > line || protected(px,pz,self.atlas) {
+                    if bank < 3.8 || py > line || protected(px, pz, self.atlas) {
                         continue;
                     }
                     let cohort = if dice.next() < 0.63 {
@@ -321,7 +340,8 @@ impl Mesh {
             }
         }
 
-        canopy(self.atlas,
+        canopy(
+            self.atlas,
             self.bake,
             &mut self.vertices,
             self.glass_start as usize,
@@ -505,7 +525,7 @@ mod tests {
                     assert!(k < 36);
                     assert_eq!(k >= 12, q >= land.casters.start as usize);
                     assert_eq!(k >= 24, q >= land.casters.end as usize);
-                    assert!(!protected(u,v,None));
+                    assert!(!protected(u, v, None));
                     let y = root + stem.n[0] * 0.06 + 0.11;
                     assert!(y > sky_world::water(u.into(), v.into()) as f32 + 3.79);
                     counts[k] += 1;

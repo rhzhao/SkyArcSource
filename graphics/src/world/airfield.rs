@@ -21,10 +21,17 @@ impl Mesh {
         self.indices.reserve(panels.len() / 8);
         // Object boundaries from Airport.blend, in apron.py export order.
         let mut objects = [
-            (3477, "airport-north"), (7083, "airport-south"), (3330, "airport-tower"),
-            (1932, "airport-fire"), (3517, "airport-freight"), (2691, "airport-west"),
-            (462, ""), (986, "airport-bridges"), (422, "airport-entry"),
-        ].into_iter();
+            (3477, "airport-north"),
+            (7083, "airport-south"),
+            (3330, "airport-tower"),
+            (1932, "airport-fire"),
+            (3517, "airport-freight"),
+            (2691, "airport-west"),
+            (462, ""),
+            (986, "airport-bridges"),
+            (422, "airport-entry"),
+        ]
+        .into_iter();
         let mut current = objects.next();
         let mut start = self.indices.len();
         while !panels.is_empty() {
@@ -275,7 +282,12 @@ impl Mesh {
                     Vec3::new(5., 0.41, 0.41),
                     zinc,
                 );
-                self.day_site(start, "airport-storage", p - Vec3::X * sky_world::PARALLEL[0], 0);
+                self.day_site(
+                    start,
+                    "airport-storage",
+                    p - Vec3::X * sky_world::PARALLEL[0],
+                    0,
+                );
             }
             trim(
                 self,
@@ -408,36 +420,72 @@ impl Mesh {
     // Keep the light plane level while the embankment drops into the bay.
     fn approaches(&mut self) {
         let [cx, cz, _, extent] = FIELD[0];
-        let orange = [0.72,0.164,0.038,0.];
-        let steel = [0.32,0.34,0.32,0.];
-        for x in [cx, cx-sky_world::PARALLEL[0]] {
-            for side in [-1.,1.] {
+        let orange = [0.72, 0.164, 0.038, 0.];
+        let steel = [0.32, 0.34, 0.32, 0.];
+        for x in [cx, cx - sky_world::PARALLEL[0]] {
+            for side in [-1., 1.] {
                 for i in 1..=12 {
-                    let z = cz + side*(extent + i as f32*61.);
-                    let bed = super::bed(x,z);
+                    let z = cz + side * (extent + i as f32 * 61.);
+                    let bed = super::bed(x, z);
                     let deck = 24.32;
-                    let p = Vec3::new(x,deck,z);
+                    let p = Vec3::new(x, deck, z);
                     if bed < 22. {
                         // The first span overlaps the sea wall, the following
                         // spans share their supports. Extend feet below the tide.
-                        for dx in [-1.05,1.05] {
+                        for dx in [-1.05, 1.05] {
                             let bottom = bed.max(-4.) - 1.;
-                            self.block(Vec3::new(x+dx,bottom,z),Vec3::new(0.64,deck-bottom,0.64),FIXTURE,3.);
-                            self.block(p+Vec3::new(dx,-2.,0.),Vec3::new(0.76,1.65,0.76),orange,3.);
-                            self.block(p+Vec3::new(dx,-0.8,-side*30.5),Vec3::new(0.34,0.55,61.),FIXTURE,3.);
-                            self.block(p+Vec3::new(dx,0.33,-side*30.5),Vec3::new(0.09,0.1,61.),steel,3.);
+                            self.block(
+                                Vec3::new(x + dx, bottom, z),
+                                Vec3::new(0.64, deck - bottom, 0.64),
+                                FIXTURE,
+                                3.,
+                            );
+                            self.block(
+                                p + Vec3::new(dx, -2., 0.),
+                                Vec3::new(0.76, 1.65, 0.76),
+                                orange,
+                                3.,
+                            );
+                            self.block(
+                                p + Vec3::new(dx, -0.8, -side * 30.5),
+                                Vec3::new(0.34, 0.55, 61.),
+                                FIXTURE,
+                                3.,
+                            );
+                            self.block(
+                                p + Vec3::new(dx, 0.33, -side * 30.5),
+                                Vec3::new(0.09, 0.1, 61.),
+                                steel,
+                                3.,
+                            );
                         }
-                        self.block(p-Vec3::new(0.,0.31,side*30.5),Vec3::new(2.45,0.31,61.),steel,3.);
-                        self.block(p-Vec3::Y*0.9,Vec3::new(5.,0.6,1.45),orange,3.);
+                        self.block(
+                            p - Vec3::new(0., 0.31, side * 30.5),
+                            Vec3::new(2.45, 0.31, 61.),
+                            steel,
+                            3.,
+                        );
+                        self.block(p - Vec3::Y * 0.9, Vec3::new(5., 0.6, 1.45), orange, 3.);
                     }
-                    let span = if i==5 {10} else if i<=7 {2} else {0};
-                    self.block(p,Vec3::new(0.52,0.87,0.54),orange,3.);
-                    self.block(p+Vec3::Y*0.73,Vec3::new(2.*span as f32+0.97,0.23,0.65),steel,3.);
+                    let span = if i == 5 {
+                        10
+                    } else if i <= 7 {
+                        2
+                    } else {
+                        0
+                    };
+                    self.block(p, Vec3::new(0.52, 0.87, 0.54), orange, 3.);
+                    self.block(
+                        p + Vec3::Y * 0.73,
+                        Vec3::new(2. * span as f32 + 0.97, 0.23, 0.65),
+                        steel,
+                        3.,
+                    );
                     for offset in -span..=span {
-                        let socket = p+Vec3::new(offset as f32,0.96,0.);
-                        self.block(socket,Vec3::new(0.59,0.45,0.54),FIXTURE,3.);
-                        let lamp = socket+Vec3::new(0.,0.04,side*0.19);
-                        self.block(lamp,Vec3::new(0.49,0.43,0.31),[1.,0.922,0.76,2.],4.);
+                        let socket = p + Vec3::new(offset as f32, 0.96, 0.);
+                        self.block(socket, Vec3::new(0.59, 0.45, 0.54), FIXTURE, 3.);
+                        let lamp = socket + Vec3::new(0., 0.04, side * 0.19);
+                        self.block(lamp, Vec3::new(0.49, 0.43, 0.31), [1., 0.922, 0.76, 2.], 4.);
                     }
                 }
             }
@@ -494,14 +542,18 @@ mod tests {
     fn each_runway_end_has_a_continuous_light_axis_over_water() {
         let mut mesh = Mesh::default();
         mesh.approaches();
-        let [cx,cz,_,extent] = FIELD[0];
-        for x in [cx,cx-sky_world::PARALLEL[0]] {
-            for side in [-1.,1.] {
+        let [cx, cz, _, extent] = FIELD[0];
+        for x in [cx, cx - sky_world::PARALLEL[0]] {
+            for side in [-1., 1.] {
                 for i in 1..=12 {
-                    let z = cz+side*(extent+61.*i as f32);
-                    assert!(mesh.vertices.iter().any(|v| v.part==4. &&
-                        (v.p[0]-x).abs()<0.5 && (v.p[2]-z).abs()<0.5 && v.p[1]>25.));
-                    if i==12 { assert!(super::super::bed(x,z)<0.); }
+                    let z = cz + side * (extent + 61. * i as f32);
+                    assert!(mesh.vertices.iter().any(|v| v.part == 4.
+                        && (v.p[0] - x).abs() < 0.5
+                        && (v.p[2] - z).abs() < 0.5
+                        && v.p[1] > 25.));
+                    if i == 12 {
+                        assert!(super::super::bed(x, z) < 0.);
+                    }
                 }
             }
         }

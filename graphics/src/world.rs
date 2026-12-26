@@ -1,12 +1,12 @@
+mod airfield;
+mod canoes;
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod proxy;
 #[cfg(test)]
 mod proxy_replay;
-pub(crate) mod survey;
 pub(crate) mod quad;
-mod airfield;
-mod canoes;
+pub(crate) mod survey;
 // The old district compiler is used for the offline perimeter export. Some
 // helpers (e.g. airport trim and Studio model access) are shared with flight.
 #[cfg_attr(not(feature = "survey143"), allow(dead_code))]
@@ -15,9 +15,9 @@ mod coral;
 #[cfg_attr(not(feature = "survey143"), allow(dead_code))]
 mod dam06;
 #[cfg_attr(not(feature = "survey143"), allow(dead_code))]
-mod district;
-#[cfg_attr(not(feature = "survey143"), allow(dead_code))]
 pub(crate) mod daylight;
+#[cfg_attr(not(feature = "survey143"), allow(dead_code))]
+mod district;
 #[cfg(feature = "survey143")]
 pub(crate) use district::beacon_data;
 pub(crate) use district::downtown;
@@ -48,13 +48,13 @@ pub(crate) mod kit;
 mod landmark_detail;
 mod lodge;
 mod mainland;
-pub(crate) mod stream;
 mod reflection;
-pub(crate) mod vessels;
-mod street_shadows;
 mod skerries;
+pub(crate) mod stream;
+mod street_shadows;
 #[cfg_attr(not(feature = "survey143"), allow(dead_code))]
 mod streets;
+pub(crate) mod vessels;
 // Linear RGB + material 46. All adjoining pours use the same world-space
 // expansion joints and aggregate sampled by district_paving.
 const APRON_CONCRETE: [f32; 4] = [0.36, 0.338, 0.308, 46.];
@@ -86,7 +86,7 @@ pub struct Tile {
 pub struct Mesh {
     pub(crate) vessels: Vec<vessels::Vessel>,
     pub(crate) atlas: Option<u8>,
-    pub(crate) lights:Vec<[f32;4]>,
+    pub(crate) lights: Vec<[f32; 4]>,
     bake: lighting::Bake,
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
@@ -131,7 +131,11 @@ pub(crate) const RIGID: f32 = 100.;
 /// Keep this in step with articulate() before classifying cutout materials.
 #[cfg(any(feature = "apple-native", test))]
 pub(crate) fn skin_finish(w: f32) -> f32 {
-    if w >= RIGID { w - RIGID } else { w }
+    if w >= RIGID {
+        w - RIGID
+    } else {
+        w
+    }
 }
 #[cfg(test)]
 pub(crate) fn flight_deck() -> Mesh {
@@ -168,21 +172,35 @@ pub(crate) fn outfit_for(arc49: bool) -> Mesh {
 fn outfit07() -> Mesh {
     let mut m = decode(include_bytes!("../assets/outfit.mesh"));
     for side in [-1., 1.] {
-        let lens = if side < 0. { [1., 0.004, 0.001, 11.] } else { [0.002, 1., 0.045, 11.] };
+        let lens = if side < 0. {
+            [1., 0.004, 0.001, 11.]
+        } else {
+            [0.002, 1., 0.045, 11.]
+        };
         let base = Vec3::new(side * 7.956, -0.192, 1.94);
         m.block(base, Vec3::new(0.242, 0.174, 0.52), lens, 0.);
         let x = Vec3::X * 0.121;
         let z = Vec3::Z * 0.26;
-        m.face([base-x-z, base+x-z, base+x+z, base-x+z], lens, 0.);
-        let skin = |x: f32, z: f32| {
-            Vec3::new(side*x, 0.080-0.051*(x-4.5)-0.05*(z-1.7), z)
-        };
+        m.face(
+            [base - x - z, base + x - z, base + x + z, base - x + z],
+            lens,
+            0.,
+        );
+        let skin =
+            |x: f32, z: f32| Vec3::new(side * x, 0.080 - 0.051 * (x - 4.5) - 0.05 * (z - 1.7), z);
         for i in 0..3 {
             let a = 4.45 + 0.94 * i as f32;
             let b = a + 0.83;
-            let mut strip = [skin(a,1.654),skin(a,1.746),skin(b,1.746),skin(b,1.654)];
-            if side<0. {strip.reverse();}
-            m.face(strip, [0.29,0.79,0.88,10.], 0.);
+            let mut strip = [
+                skin(a, 1.654),
+                skin(a, 1.746),
+                skin(b, 1.746),
+                skin(b, 1.654),
+            ];
+            if side < 0. {
+                strip.reverse();
+            }
+            m.face(strip, [0.29, 0.79, 0.88, 10.], 0.);
         }
     }
     m
@@ -220,7 +238,8 @@ pub(crate) fn aircraft_proxy_for(details: &Mesh, arc49: bool) -> Mesh {
     let gear = decode_parts(frame[1], 3..u32::MAX);
     let first = m.vertices.len() as u32;
     m.vertices.extend(gear.vertices);
-    m.indices.extend(gear.indices.into_iter().map(|v| first + v));
+    m.indices
+        .extend(gear.indices.into_iter().map(|v| first + v));
     m
 }
 pub fn decode(data: &[u8]) -> Mesh {
@@ -424,7 +443,11 @@ impl Mesh {
         #[cfg(feature = "survey143")]
         self.district(instanced_trees);
         #[cfg(not(feature = "survey143"))]
-        if self.atlas.is_some() { kovik::components(self,instanced_trees); } else {kovik::populate(self, instanced_trees);}
+        if self.atlas.is_some() {
+            kovik::components(self, instanced_trees);
+        } else {
+            kovik::populate(self, instanced_trees);
+        }
     }
 }
 
@@ -434,11 +457,15 @@ pub fn detailed(id: usize) -> Mesh {
 }
 #[cfg(test)]
 pub(crate) fn detailed_for(id: usize, bake: lighting::Bake) -> Mesh {
-    detailed_map(id,bake,None)
+    detailed_map(id, bake, None)
 }
-pub(crate) fn detailed_map(id:usize,bake:lighting::Bake,atlas:Option<u8>)->Mesh{
+pub(crate) fn detailed_map(id: usize, bake: lighting::Bake, atlas: Option<u8>) -> Mesh {
     let (i, j) = (id % SIDE, id / SIDE);
-    let mut m = Mesh { bake,atlas, ..Default::default() };
+    let mut m = Mesh {
+        bake,
+        atlas,
+        ..Default::default()
+    };
     let mut shade = lighting::Shade::new(bake);
     let x = i as f32 * 1024. - SPAN;
     let z = j as f32 * 1024. - SPAN;
@@ -570,7 +597,14 @@ pub(crate) fn terrain_for(bake: lighting::Bake) -> (Mesh, &'static [f32]) {
                     if cascade {
                         let stride = NODES as u32;
                         for a in [q, q + 1, q + stride, q + stride + 1] {
-                            m.indices.extend([a, a + stride, a + 1, a + 1, a + stride, a + stride + 1]);
+                            m.indices.extend([
+                                a,
+                                a + stride,
+                                a + 1,
+                                a + 1,
+                                a + stride,
+                                a + stride + 1,
+                            ]);
                         }
                     } else if u == 0 || v == 0 || u == 31 || v == 31 {
                         for (a, b, outside) in [
@@ -648,7 +682,6 @@ pub(crate) fn terrain_for(bake: lighting::Bake) -> (Mesh, &'static [f32]) {
                         (q % NODES) as f32 * 16. - SPAN,
                         (q / NODES) as f32 * 16. - SPAN,
                     );
-
                 }
             });
         }
@@ -731,10 +764,14 @@ pub fn settlements() -> Mesh {
     build_settlements(false, lighting::Bake::Survey)
 }
 fn build_settlements(instanced_trees: bool, bake: lighting::Bake) -> Mesh {
-    map_settlements(instanced_trees,bake,None)
+    map_settlements(instanced_trees, bake, None)
 }
-pub(crate) fn map_settlements(instanced_trees:bool,bake:lighting::Bake,atlas:Option<u8>)->Mesh{
-    let (mut m, start) = map_sites(instanced_trees, bake,atlas);
+pub(crate) fn map_settlements(
+    instanced_trees: bool,
+    bake: lighting::Bake,
+    atlas: Option<u8>,
+) -> Mesh {
+    let (mut m, start) = map_sites(instanced_trees, bake, atlas);
     m.daylight_sites.clear();
     m.cluster(start as usize);
     m.casters = start..m.indices.len() as u32;
@@ -747,12 +784,16 @@ pub(crate) fn map_settlements(instanced_trees:bool,bake:lighting::Bake,atlas:Opt
     crate::harbour::populate(&mut m);
     m
 }
-#[cfg(all(feature="survey143",test))]
+#[cfg(all(feature = "survey143", test))]
 fn site_mesh(instanced_trees: bool, bake: lighting::Bake) -> (Mesh, u32) {
-    map_sites(instanced_trees,bake,None)
+    map_sites(instanced_trees, bake, None)
 }
-fn map_sites(instanced_trees:bool,bake:lighting::Bake,atlas:Option<u8>)->(Mesh,u32){
-    let mut m = Mesh { bake,atlas, ..Default::default() };
+fn map_sites(instanced_trees: bool, bake: lighting::Bake, atlas: Option<u8>) -> (Mesh, u32) {
+    let mut m = Mesh {
+        bake,
+        atlas,
+        ..Default::default()
+    };
     eastern_water(&mut m);
     #[cfg(not(feature = "survey143"))]
     kovik::water(&mut m);
@@ -768,7 +809,9 @@ fn map_sites(instanced_trees:bool,bake:lighting::Bake,atlas:Option<u8>)->(Mesh,u
             let (sin, cos) = (n as f32 * std::f32::consts::TAU / 128.).sin_cos();
             Vec3::new(c * rx * cos + s * rz * sin, 0., c * rz * sin - s * rx * cos)
         };
-        if bake == lighting::Bake::Sunset || (cfg!(feature="apple-native") && bake == lighting::Bake::Survey && atlas.is_some()) {
+        if bake == lighting::Bake::Sunset
+            || (cfg!(feature = "apple-native") && bake == lighting::Bake::Survey && atlas.is_some())
+        {
             // Split the original perimeter without moving the bank. At low
             // sun the shadow can cross the lake several times along a radius.
             const RINGS: u32 = 80;
@@ -780,7 +823,16 @@ fn map_sites(instanced_trees:bool,bake:lighting::Bake,atlas:Option<u8>)->(Mesh,u
                 n: Vec3::NEG_Y.to_array(),
                 // Negative w encodes a fixed mountain mask. Positive w is
                 // reserved for rapids. This avoids a ray per vertex per frame.
-                paint: [0., 0., 0., -1. - if legacy_shadow { lighting::eclipse(point, bake.direction(false)) } else { 0. }],
+                paint: [
+                    0.,
+                    0.,
+                    0.,
+                    -1. - if legacy_shadow {
+                        lighting::eclipse(point, bake.direction(false))
+                    } else {
+                        0.
+                    },
+                ],
                 part: 7.,
             };
             m.vertices.push(vertex(center));
@@ -789,20 +841,29 @@ fn map_sites(instanced_trees:bool,bake:lighting::Bake,atlas:Option<u8>)->(Mesh,u
                 let row = m.vertices.len() as u32;
                 for k in 0..SECTORS {
                     let e = edge(k / 2);
-                    let offset = if k % 2 == 0 { e } else { e.lerp(edge(k / 2 + 1), 0.5) };
+                    let offset = if k % 2 == 0 {
+                        e
+                    } else {
+                        e.lerp(edge(k / 2 + 1), 0.5)
+                    };
                     m.vertices.push(vertex(center + radius * offset));
                     let a = row + k;
                     let b = row + (k + 1) % SECTORS;
                     if ring == 1 {
                         m.indices.extend([first, a, b]);
                     } else {
-                        m.indices.extend([a - SECTORS, a, b, a - SECTORS, b, b - SECTORS]);
+                        m.indices
+                            .extend([a - SECTORS, a, b, a - SECTORS, b, b - SECTORS]);
                     }
                 }
             }
         } else {
             for k in 0..128 {
-                m.face([center, center + edge(k), center + edge(k + 1), center], [0.; 4], 7.);
+                m.face(
+                    [center, center + edge(k), center + edge(k + 1), center],
+                    [0.; 4],
+                    7.,
+                );
             }
         }
     }
@@ -817,7 +878,9 @@ fn map_sites(instanced_trees:bool,bake:lighting::Bake,atlas:Option<u8>)->(Mesh,u
         m.grandstands();
         m.waterfront_details();
     }
-    if atlas.is_none(){ m.obstruction_posts(); }
+    if atlas.is_none() {
+        m.obstruction_posts();
+    }
     #[cfg(feature = "survey143")]
     m.expansion();
     #[cfg(target_os = "macos")]
@@ -1019,7 +1082,15 @@ mod tests {
         let mut varied = 0;
         // Kovik west shore, city lakes and harbour, airport quay, both
         // mountain lakes, and a shore on the clamped map border.
-        for (col, row) in [(0, -2), (2, -3), (1, -1), (1, 6), (-7, 3), (8, -8), (-24, 20)] {
+        for (col, row) in [
+            (0, -2),
+            (2, -3),
+            (1, -1),
+            (1, 6),
+            (-7, 3),
+            (8, -8),
+            (-24, 20),
+        ] {
             let id = (row + 24) as usize * SIDE + (col + 24) as usize;
             let mut masks = std::collections::HashSet::new();
             for bake in [Sun(true), Sun(false), Sunset, Night, Survey] {
@@ -1039,7 +1110,11 @@ mod tests {
                 for patch in coast.chunks_exact(81) {
                     check(patch, 9, 2., patch[0].p[0], patch[0].p[2]);
                 }
-                masks.insert(grid.iter().map(|v| [bits(v)[6], bits(v)[7]]).collect::<Vec<_>>());
+                masks.insert(
+                    grid.iter()
+                        .map(|v| [bits(v)[6], bits(v)[7]])
+                        .collect::<Vec<_>>(),
+                );
             }
             varied += usize::from(masks.len() == 5);
         }
@@ -1070,7 +1145,8 @@ mod tests {
                             for &byte in parts.into_iter().flatten() {
                                 hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
                             }
-                            log += &format!("tile {bake:?} {id} {} {hash:016x}\n", m.vertices.len());
+                            log +=
+                                &format!("tile {bake:?} {id} {} {hash:016x}\n", m.vertices.len());
                         }
                         eprintln!("{bake:?} {:?}", start.elapsed());
                         log
@@ -1119,9 +1195,14 @@ mod tests {
     fn scenery_batches_cover_all_static_geometry_without_gaps() {
         let m = settlements();
         // No quay, vessels, runway, village or lights in the former settlement.
-        let cleared = |x: f32, z: f32| (2700. ..4450.).contains(&x) && (19560. ..21360.).contains(&z);
+        let cleared =
+            |x: f32, z: f32| (2700. ..4450.).contains(&x) && (19560. ..21360.).contains(&z);
         for v in &m.vertices {
-            assert!(!cleared(v.p[0], v.p[2]), "unexpected south coast object {:?}", v.p);
+            assert!(
+                !cleared(v.p[0], v.p[2]),
+                "unexpected south coast object {:?}",
+                v.p
+            );
         }
         assert!(m.lamps.iter().all(|p| !cleared(p.x, p.z)));
         assert!(m.shells.iter().all(|s| !cleared(s.center.x, s.center.z)));
@@ -1210,19 +1291,34 @@ mod tests {
         let base = decode(include_bytes!("../assets/arc09-lod2.mesh"));
         let added = &proxy.indices[base.cut as usize..proxy.cut as usize];
         let mid = decode(include_bytes!("../assets/arc09-lod1.mesh"));
-        let gear = |m: &Mesh| m.indices[m.cut as usize..].iter().map(|&i| {
-            let v = m.vertices[i as usize];
-            (v.part as u8, v.p)
-        }).collect::<Vec<_>>();
+        let gear = |m: &Mesh| {
+            m.indices[m.cut as usize..]
+                .iter()
+                .map(|&i| {
+                    let v = m.vertices[i as usize];
+                    (v.part as u8, v.p)
+                })
+                .collect::<Vec<_>>()
+        };
         let wheels = gear(&proxy);
         assert_eq!(wheels, gear(&mid));
         // Support distance over a full roll, independent of outlet order.
-        for (id, y, z, r) in [(4,-1.70,-5.13,0.30),(6,-1.60,1.02,0.40),(8,-1.60,1.02,0.40)] {
+        for (id, y, z, r) in [
+            (4, -1.70, -5.13, 0.30),
+            (6, -1.60, 1.02, 0.40),
+            (8, -1.60, 1.02, 0.40),
+        ] {
             for step in 0..120 {
-                let (a,b) = (step as f32 * std::f32::consts::TAU / 120.).sin_cos();
-                let support = wheels.iter().filter(|v| v.0==id)
-                    .map(|(_,p)| (p[1]-y)*a+(p[2]-z)*b).fold(f32::NEG_INFINITY, f32::max);
-                assert!((support-r).abs() < 0.009, "gear {id} at {step}: {support}");
+                let (a, b) = (step as f32 * std::f32::consts::TAU / 120.).sin_cos();
+                let support = wheels
+                    .iter()
+                    .filter(|v| v.0 == id)
+                    .map(|(_, p)| (p[1] - y) * a + (p[2] - z) * b)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                assert!(
+                    (support - r).abs() < 0.009,
+                    "gear {id} at {step}: {support}"
+                );
             }
         }
         let mut expected = Vec::new();
@@ -1241,16 +1337,24 @@ mod tests {
             }
         }
         assert!(expected.len() > 3000);
-        assert!(added.iter().map(|&i| {
-            let v = proxy.vertices[i as usize];
-            (v.part, v.p)
-        }).eq(expected));
+        assert!(added
+            .iter()
+            .map(|&i| {
+                let v = proxy.vertices[i as usize];
+                (v.part, v.p)
+            })
+            .eq(expected));
         for side in [-1., 1.] {
             let tip = |start: f32, end: f32, up: bool| {
-                details.vertices.iter().filter(|v| {
-                    let x = side * v.p[0];
-                    v.part == 9. && x >= start && x <= end && (v.p[1] > 0.) == up
-                }).map(|v| v.p[2]).fold(0f32, f32::max)
+                details
+                    .vertices
+                    .iter()
+                    .filter(|v| {
+                        let x = side * v.p[0];
+                        v.part == 9. && x >= start && x <= end && (v.p[1] > 0.) == up
+                    })
+                    .map(|v| v.p[2])
+                    .fold(0f32, f32::max)
             };
             let top = tip(0.89, 0.96, true);
             let lower = tip(0.89, 0.96, false);
@@ -1267,7 +1371,10 @@ mod tests {
                 // The former round hardware and moving root edges must
                 // never show up inside the dark mouth.
                 if z > 6.29 && y.abs() < 0.79 {
-                    assert!(x.abs() > 1.77, "unexpected geometry in rear cutout {x} {y} {z}");
+                    assert!(
+                        x.abs() > 1.77,
+                        "unexpected geometry in rear cutout {x} {y} {z}"
+                    );
                 }
             }
         }
@@ -1285,17 +1392,26 @@ mod tests {
         assert!(m.glass_start < m.cut && m.glass_start > 0);
         let detail = outfit();
         for side in [-1., 1.] {
-            let count = |tag| detail.vertices.iter().filter(|v| v.paint[3]==tag && v.p[0]*side>0.).count();
-            let recess = detail.vertices.iter().filter(|v| v.paint[3]==9. && v.p[0]*side>0.);
+            let count = |tag| {
+                detail
+                    .vertices
+                    .iter()
+                    .filter(|v| v.paint[3] == tag && v.p[0] * side > 0.)
+                    .count()
+            };
+            let recess = detail
+                .vertices
+                .iter()
+                .filter(|v| v.paint[3] == 9. && v.p[0] * side > 0.);
             let mut span = Vec3::ZERO;
             for v in recess {
                 assert_eq!(v.part, 9.);
-                span = span.max((Vec3::from_array(v.p)-Vec3::X*(side*0.925)).abs());
+                span = span.max((Vec3::from_array(v.p) - Vec3::X * (side * 0.925)).abs());
             }
-            assert!(span.x > 0.69 && span.y > 0.22 && (2.7..3.1).contains(&(span.x/span.y)));
+            assert!(span.x > 0.69 && span.y > 0.22 && (2.7..3.1).contains(&(span.x / span.y)));
             assert!(count(12.) > 0);
-            assert_eq!(count(10.),12);
-            assert_eq!(count(11.),24);
+            assert_eq!(count(10.), 12);
+            assert_eq!(count(11.), 24);
         }
         assert!(detail.indices.len() > 30000);
     }
@@ -1336,19 +1452,30 @@ mod tests {
         assert!(!detail.vertices.iter().any(rigid));
         let proxy = aircraft_proxy_for(&detail, false);
         assert!(!proxy.vertices.iter().any(rigid));
-        let gear = |m: &Mesh| m.indices[m.cut as usize..].iter().map(|&i| {
-            let v = m.vertices[i as usize];
-            (v.part as u8, v.p)
-        }).collect::<Vec<_>>();
+        let gear = |m: &Mesh| {
+            m.indices[m.cut as usize..]
+                .iter()
+                .map(|&i| {
+                    let v = m.vertices[i as usize];
+                    (v.part as u8, v.p)
+                })
+                .collect::<Vec<_>>()
+        };
         assert_eq!(gear(&proxy), gear(&medium_aircraft_for(false)));
-        assert_eq!(flight_deck_for(false).indices, decode(include_bytes!("../assets/cabin.mesh")).indices);
+        assert_eq!(
+            flight_deck_for(false).indices,
+            decode(include_bytes!("../assets/cabin.mesh")).indices
+        );
         // Legacy entry points still follow the compile-time choice.
         let d = DEFAULT_ARC49;
         assert_eq!(aircraft().indices, aircraft_for(d).indices);
         assert_eq!(medium_aircraft().indices, medium_aircraft_for(d).indices);
         assert_eq!(outfit().indices, outfit_for(d).indices);
         assert_eq!(flight_deck().indices, flight_deck_for(d).indices);
-        assert_eq!(aircraft_proxy(&outfit()).indices, aircraft_proxy_for(&outfit_for(d), d).indices);
+        assert_eq!(
+            aircraft_proxy(&outfit()).indices,
+            aircraft_proxy_for(&outfit_for(d), d).indices
+        );
     }
     #[cfg(not(any()))]
     #[test]

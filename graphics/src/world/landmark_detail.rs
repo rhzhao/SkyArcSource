@@ -33,10 +33,14 @@ const SITES: [Site; 6] = [
 impl Mesh {
     pub(super) fn landmark_details(&mut self) {
         for ((x, z, yaw, build), name) in SITES.into_iter().zip([
-            "anchor-gateway.0", "anchor-beacon.0", "anchor-sail.0",
-            "anchor-observation.0", "anchor-spiral.0", "anchor-wheel.0",
+            "anchor-gateway.0",
+            "anchor-beacon.0",
+            "anchor-sail.0",
+            "anchor-observation.0",
+            "anchor-spiral.0",
+            "anchor-wheel.0",
         ]) {
-            if name != "anchor-wheel.0" && super::district::downtown(x,z) {
+            if name != "anchor-wheel.0" && super::district::downtown(x, z) {
                 continue;
             }
             let first = self.indices.len();
