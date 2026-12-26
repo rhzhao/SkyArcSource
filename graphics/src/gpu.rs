@@ -5,8 +5,6 @@ mod duo259;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
 mod city_bounds;
-#[cfg(all(target_os = "macos", not(feature = "survey143")))]
-mod a3t;
 mod crowns;
 mod flight_rays;
 mod mixsets;
@@ -681,8 +679,6 @@ pub struct Renderer {
     land_pipe: w::RenderPipeline,
     city: [CityPipelines; 2],
     city_pure35: Option<MixedPure35Pipelines>,
-    #[cfg(all(target_os = "macos", not(feature = "survey143")))]
-    a3t: Option<a3t::Overlay>,
     ridge_pipe: w::RenderPipeline,
     mirror_ridge: MirrorPipelines,
     trees: w::RenderPipeline,
@@ -984,15 +980,9 @@ impl Renderer {
         let districts = Some(127);
         let mut city = world::map_settlements(true,bake,districts);
         let mut places = Vec::new();
-        #[cfg(all(target_os = "macos", not(feature = "survey143")))]
-        let mut a3t = a3t::Plan::start(atlas.is_some(), _drone);
         #[cfg(not(feature = "survey143"))]
         if districts.is_some() {
-            world::kovik::districts(&mut city, |page| {
-                #[cfg(all(target_os = "macos", not(feature = "survey143")))]
-                a3t::Plan::take(&mut a3t, &page);
-                places.push(Geometry::district(d, page));
-            });
+            world::kovik::districts(&mut city, |page| places.push(Geometry::district(d, page)));
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
@@ -1011,8 +1001,6 @@ impl Renderer {
         places.insert(0, base);
         // Both variants use the same scene text and validated grid. Night
         // shares twilight's renderer and needs no page variant.
-        #[cfg(all(target_os = "macos", not(feature = "survey143")))]
-        let (a3t, scene) = a3t::Plan::shader(a3t, scene, d.limits().max_buffer_size);
         let city_pages = (!night_only).then(|| {
             d.create_shader_module(w::ShaderModuleDescriptor {
                 label: Some("City pages"),
@@ -1341,8 +1329,6 @@ impl Renderer {
                 main,
             }
         };
-        #[cfg(all(target_os = "macos", not(feature = "survey143")))]
-        let a3t = a3t.map(|plan| plan.upload(d, pipe("facade_vs", "a3t_fs", &facade, true)));
         let has_mixed_pure35 = !night_only
             && places
                 .iter()
@@ -1461,8 +1447,6 @@ impl Renderer {
             land_pipe,
             city: city_pipelines,
             city_pure35,
-            #[cfg(all(target_os = "macos", not(feature = "survey143")))]
-            a3t,
             ridge_pipe,
             mirror_ridge,
             trees: pipe("grove_vs", "tree_fs", &stems, false),
@@ -2139,7 +2123,7 @@ impl Renderer {
                     && quality != SceneQuality::Economy && settings.tracked.is_none()
             }) {
                 if let Some(n) = houses.draw(
-                    self, page, &mut p, vp, s.p + eye,
+                    self, page, &mut p, vp, s.p, eye,
                     |t| in_view(&main_planes, t),
                     |t| near_enough(t, detail_range),
                     s.time,
@@ -2267,14 +2251,6 @@ impl Renderer {
         p.set_pipeline(&self.sky_pipe);
         p.draw(0..3, 0..1);
         // Depth-tested against the complete opaque city, before smoke and glazing.
-        #[cfg(all(target_os = "macos", not(feature = "survey143")))]
-        if let Some(window) = self.a3t.as_ref().filter(|_| {
-            !map && !preview && matches!(model, Model::Jet { arc49: false })
-                && quality != SceneQuality::Economy && settings.tracked.is_none()
-                && matches!(settings.time_of_day, TimeOfDay::Dusk | TimeOfDay::Sunset)
-        }) {
-            window.draw(&mut p, |t| in_view(&main_planes, t), near_enough);
-        }
         p.set_pipeline(&self.beacon_pipe);
         p.set_vertex_buffer(0, self.beacons.slice(..));
         p.draw(0..6, 0..(self.beacons.size() / 16) as u32);

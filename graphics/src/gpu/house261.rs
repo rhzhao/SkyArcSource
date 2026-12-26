@@ -15,6 +15,7 @@ enum Windows {
     Coat,
     Frame,
     Bounded,
+    Anchored,
 }
 impl Windows {
     fn parse(v: &str) -> Option<Self> {
@@ -24,6 +25,7 @@ impl Windows {
             "coat" => Some(Self::Coat),
             "frame" => Some(Self::Frame),
             "bounded" => Some(Self::Bounded),
+            "anchored" => Some(Self::Anchored),
             _ => None,
         }
     }
@@ -320,6 +322,7 @@ fn buildings(m: &Mesh, mode: Mode) -> Option<Vec<Bounds>> {
 /// Sparse footprints populated along their entire horizontal extent.
 /// An AABB that fits inside a padded block must have its first corner there.
 struct Footprints {
+    review:Option<review::Index>,
     bins: HashMap<(i32, i32), Vec<usize>>,
     bounds: Vec<Bounds>,
 }
@@ -342,9 +345,16 @@ impl Footprints {
                 }
             }
         }
-        Some(Self { bins, bounds })
+        Some(Self { bins, bounds, review:None })
+    }
+    fn make_for(shells:&[Bounds],revised:bool)->Option<Self> {
+        if revised {review::Index::make(shells)} else {Self::make(shells)}
+    }
+    fn contains(&self,p:Vec3)->bool{
+        self.bins.contains_key(&cell(p)) || self.review.as_ref().is_some_and(|r|r.contains(p))
     }
     fn owner(&self, p: [Vec3; 3]) -> Option<usize> {
+        if let Some(r)=&self.review {return r.owner(&self.bins,p);}
         let options = self.bins.get(&cell(p[0]))?;
         let mut best = None;
         let mut d = f32::INFINITY;
@@ -410,6 +420,8 @@ impl Layout {
 }
 pub(super) struct Plan {
     bounded:bool,
+    revised:bool,
+    factors:Vec<Vec3>,
     layout: Layout,
     volumes: Vec<Volume>,
     compact: Option<w::Buffer>,
@@ -451,9 +463,11 @@ impl Plan {
         if !flight || cfg!(feature = "survey143") || !cfg!(target_os = "macos") {
             return None;
         }
-        let mode = match std::env::var("SKY261_HOUSE").as_deref() {
+        let request=std::env::var("SKY261_HOUSE");
+        let meter=request.as_deref().is_ok_and(|s|s.starts_with("meter-"));
+        let mode = match request.as_deref() {
             Err(_) | Ok("" | "0" | "off") => None,
-            Ok(s) => Some(Mode::parse(s)?),
+            Ok(s) => Some(Mode::parse(s.strip_prefix("meter-").unwrap_or(s))?),
         };
         let windows = Windows::parse(&std::env::var("SKY261_WINDOW").unwrap_or_default())?;
         if mode.is_none() && windows == Windows::Off {
@@ -473,6 +487,10 @@ impl Plan {
             Ok("1") | Err(_) => true,
             _ => return None,
         };
+        if meter && windows!=Windows::Off {
+            eprintln!("[HOUSE] meter-* and WINDOW are separate experiments");
+            return None;
+        }
         let remapped = routing.slots.is_some();
         if windows != Windows::Off && (!pack || remapped) {
             let mut why = routing.slots.into_iter().collect::<Vec<_>>();
@@ -490,13 +508,13 @@ impl Plan {
             );
         }
         let windows = supported(mode, windows, pack && !remapped)?;
-        let mut plan = if windows==Windows::Bounded {
+        let mut plan = if matches!(windows,Windows::Bounded|Windows::Anchored) {
             if mode.is_some() {
                 eprintln!("[HOUSE] SKY261_WINDOW=bounded owns grouping, unset SKY261_HOUSE");
                 return None;
             }
-            bound261::build(m,min)?
-        } else {Self::compose(m, mode, windows, min)?};
+            if windows==Windows::Anchored {bound261::assemble(m,min,true)?} else {bound261::build(m,min)?}
+        } else {Self::compose_kind(m, mode, windows, min, meter)?};
         if pack && !remapped {
             if let Some(ix) = plan.packed_indices(m, d.limits().max_buffer_size) {
                 #[cfg(all(test, target_os = "macos"))]
@@ -563,6 +581,9 @@ impl Plan {
         Self::compose(m, Some(mode), Windows::Off, min)
     }
     fn compose(m: &Mesh, mode: Option<Mode>, windows: Windows, min: f32) -> Option<Self> {
+        Self::compose_kind(m,mode,windows,min,false)
+    }
+    fn compose_kind(m:&Mesh,mode:Option<Mode>,windows:Windows,min:f32,revised:bool)->Option<Self>{
         if mode.is_none() && windows == Windows::Off {
             return None;
         }
@@ -596,7 +617,7 @@ impl Plan {
             None if windows.coated() => buildings(m, Mode::Marked)?,
             None => Vec::new(),
         };
-        let space = Footprints::make(&shells)?;
+        let space = Footprints::make_for(&shells,revised)?;
         let mut pieces = Vec::<Piece>::new();
         let mut offsets = Vec::with_capacity(m.scenery.len() + 1);
         let mut evidence = vec![0f32; shells.len()];
@@ -630,7 +651,7 @@ impl Plan {
                 let pane = windows.glass(k);
                 let backing = windows.backing(k);
                 // Glass-only mode needs neither a spatial index nor a group pass.
-                if !pane && ((mode.is_none() && !backing) || !space.bins.contains_key(&cell(p0))) {
+                if !pane && ((mode.is_none() && !backing) || !space.contains(p0)) {
                     continue;
                 }
                 let b = m.vertices.get(tri[1] as usize)?;
@@ -701,7 +722,7 @@ impl Plan {
             .map(|(i, b)| Volume {
                 c: b.center(),
                 r2: if evidence[i] >= 4. {
-                    0.25 * b.size().length_squared()
+                    if revised {review::safe_radius(shells[i])} else {0.25 * b.size().length_squared()}
                 } else {
                     0.
                 },
@@ -746,6 +767,8 @@ impl Plan {
         }
         Some(Self {
             bounded:false,
+            revised,
+            factors:if revised && mode.is_some() {shells.iter().copied().map(review::factors).collect()} else {Vec::new()},
             layout: Layout {
                 vbytes: m.vertices.len() as u64 * super::SURVEY_STRIDE,
                 n: m.indices.len() as u32,
@@ -774,13 +797,22 @@ impl Plan {
         focal: f32,
         near: impl Fn(&Tile) -> bool,
     ) -> [u64; MAX / 64] {
+        self.mask_pose(tiles,eye,Vec3::ZERO,focal,near)
+    }
+    fn mask_pose(&self,tiles:&[Tile],origin:Vec3,offset:Vec3,focal:f32,near:impl Fn(&Tile)->bool)->[u64;MAX/64] {
+        let eye=origin+offset;
         let mut active = [0; MAX / 64];
         if self.volumes.is_empty() {
             return active;
         }
         let scale = if self.bounded {1.} else {1. + (2. * focal / self.min).powi(2)};
         for (id, b) in self.volumes.iter().enumerate() {
-            if b.r2 > 0. && eye.distance_squared(b.c) <= scale * b.r2 {
+            let on=if self.revised {
+                let delta=b.c-origin-offset;
+                if self.bounded {b.r2>0. && delta.length_squared()<=b.r2}
+                else {review::measured(b,delta,self.factors[id],focal,self.min)}
+            } else {b.r2>0. && eye.distance_squared(b.c)<=scale*b.r2};
+            if on {
                 active[id / 64] |= 1u64 << (id % 64);
             }
         }
@@ -791,7 +823,7 @@ impl Plan {
                 tile = i;
                 close = near(&tiles[i]);
             }
-            if close && self.volumes[id].r2 > 0. {
+            if close && self.volumes[id].r2 > 0. && (!self.revised || review::can_force(&self.volumes[id],self.volumes[id].c-origin-offset)) {
                 active[id / 64] |= 1u64 << (id % 64);
             }
         }
@@ -844,7 +876,7 @@ impl Plan {
             } else {
                 for piece in &pieces[offsets[i]..offsets[i + 1]] {
                     if piece.id == HELD || active[piece.id / 64] & (1u64 << (piece.id % 64)) != 0 {
-                        accept(self.bounded || pure, piece.ix.clone(), true, piece.zero);
+                        accept(self.revised || self.bounded || pure, piece.ix.clone(), true, piece.zero);
                     }
                 }
             }
@@ -862,11 +894,12 @@ impl Plan {
         page: &Geometry,
         p: &mut w::RenderPass,
         vp: Mat4,
-        eye: Vec3,
+        origin: Vec3, offset:Vec3,
         in_view: impl Fn(&Tile) -> bool,
         near: impl Fn(&Tile) -> bool,
         _time: f32,
     ) -> Option<u64> {
+        let eye=origin+offset;
         if page.facade
             || !std::ptr::eq(page, renderer.places.first()?)
             || page.pure35.len() != page.scenery.len()
@@ -884,14 +917,14 @@ impl Plan {
         let rows = vp.transpose();
         let fx = 0.5 * renderer.dim[0] as f32 * rows.x_axis.truncate().length();
         let fy = 0.5 * renderer.dim[1] as f32 * rows.y_axis.truncate().length();
-        let focal = fx.max(fy);
+        let focal = if self.revised {review::focal(vp,renderer.dim)?} else {fx.max(fy)};
         if !focal.is_finite()
             || focal <= 0.
-            || (rows.w_axis.truncate().length_squared() - 1.).abs() > 1e-3
+            || (!self.revised && (rows.w_axis.truncate().length_squared() - 1.).abs() > 1e-3)
         {
             return None;
         }
-        let mask = self.mask(&page.scenery, eye, focal, &near);
+        let mask = self.mask_pose(&page.scenery, origin,offset,focal,&near);
         let mut bound = false;
         let mut packed_bound = false;
         let counters = self.runs(
@@ -966,8 +999,11 @@ fn extra(k: f32) -> bool {
     Mode::Blocks.shell(k) || matches!(k, 38. | 39. | 40. | 41. | 42. | 43. | 44. | 45. | 64.)
 }
 pub(super) fn build(m: &Mesh, min: f32) -> Option<Plan> {
-    let mut plan = Plan::compose(m, None, Windows::Frame, min)?;
-    let space = Footprints::make(&buildings(m, Mode::Town)?)?;
+    assemble(m,min,false)
+}
+pub(super) fn assemble(m:&Mesh,min:f32,revised:bool)->Option<Plan>{
+    let mut plan = Plan::compose_kind(m,None,Windows::Frame,min,revised)?;
+    let space = Footprints::make_for(&buildings(m, Mode::Town)?,revised)?;
     let mut extents = vec![None; space.bounds.len()];
     let mut pieces = Vec::new();
     let mut offsets = Vec::new();
@@ -1060,7 +1096,7 @@ pub(super) fn build(m: &Mesh, min: f32) -> Option<Plan> {
             include(&mut batches[ti], b?);
         }
     }
-    let volumes = batches
+    let mut volumes = batches
         .into_iter()
         .map(|b| {
             b.map(|b| band(b.center(), b.size().length() * 0.5))
@@ -1078,7 +1114,9 @@ pub(super) fn build(m: &Mesh, min: f32) -> Option<Plan> {
             // Entire near source ball is inside this gate. Extra runs
             // neither need a near-owner override nor exceed the far gate.
             if SHORT + t.radius + t.center.distance(gate.c) + 0.1 >= gate.r2.sqrt() {
-                return None;
+                if !revised {return None;}
+                // Reject just this connected batch, not the full mixed page.
+                volumes[id].r2=0.;
             }
             p.id = id;
         }
@@ -1096,6 +1134,161 @@ pub(super) fn build(m: &Mesh, min: f32) -> Option<Plan> {
     plan.force.clear();
     plan.bounded = true;
     Some(plan)
+}
+
+}
+
+mod review {
+// Optional AN4 proof path. Localized large shells and measured façade attachment.
+use super::*;
+const OVERHANG: f32 = 3.2;
+const CONTACT2: f32 = 0.04; // 20 cm at any vertex
+const LIMIT: f32 = 4999.75;
+
+type Bins = HashMap<(i32, i32), Vec<usize>>;
+pub(super) struct Index {
+    raw: Vec<Bounds>,
+    coarse: Bins,
+}
+fn broad(p: Vec3) -> (i32, i32) {
+    let (x, z) = cell(p);
+    (x.div_euclid(4), z.div_euclid(4))
+}
+fn outside(b: Bounds, p: Vec3) -> Vec3 {
+    (b.lo - p).max(p - b.hi)
+}
+// Squared distance to the nearest face of the unpadded box. Inside
+// the box use the nearest face, outside use the closest clamped point.
+fn gap2(b: Bounds, p: Vec3) -> f32 {
+    let d = outside(b, p);
+    let inward = d.max_element().min(0.);
+    d.max(Vec3::ZERO).length_squared() + inward * inward
+}
+impl Index {
+    pub(super) fn make(raw: &[Bounds]) -> Option<Footprints> {
+        if raw.len() > MAX {
+            return None;
+        }
+        let mut bins = Bins::new();
+        let mut coarse = Bins::new();
+        let bounds = raw.iter().map(|b| b.expanded()).collect::<Vec<_>>();
+        for (id, &b) in raw.iter().enumerate() {
+            if !finite(b.lo) || !finite(b.hi) || b.size().min_element() <= 0. {
+                continue;
+            }
+            let lo = b.lo - Vec3::splat(OVERHANG);
+            let hi = b.hi + Vec3::splat(OVERHANG);
+            let span = |(x, z): (i32, i32), (u, v): (i32, i32)| u - x > 12 || v - z > 12;
+            let (mut a, mut c) = (cell(lo), cell(hi));
+            let target = if span(a, c) {
+                a = broad(lo);
+                c = broad(hi);
+                // A huge merged district must never retire unrelated buildings.
+                // Leave this one shell to the original source ranges instead.
+                if span(a, c) {
+                    continue;
+                }
+                &mut coarse
+            } else {
+                &mut bins
+            };
+            for x in a.0..=c.0 {
+                for z in a.1..=c.1 {
+                    target.entry((x, z)).or_default().push(id);
+                }
+            }
+        }
+        Some(Footprints {
+            bins,
+            bounds,
+            review: Some(Self {
+                raw: raw.to_vec(),
+                coarse,
+            }),
+        })
+    }
+    pub(super) fn contains(&self, p: Vec3) -> bool {
+        !self.coarse.is_empty() && self.coarse.contains_key(&broad(p))
+    }
+    pub(super) fn owner(&self, fine: &Bins, p: [Vec3; 3]) -> Option<usize> {
+        let mut best = None;
+        let mut rank = (u8::MAX, f32::INFINITY, f32::INFINITY, usize::MAX);
+        let options = fine
+            .get(&cell(p[0]))
+            .into_iter()
+            .flatten()
+            .chain(self.coarse.get(&broad(p[0])).into_iter().flatten());
+        for &i in options {
+            let b = self.raw[i];
+            let d = p.map(|q| outside(b, q));
+            if d.iter().any(|v| v.max_element() > OVERHANG) {
+                continue;
+            }
+            let gaps = p.map(|q| gap2(b, q));
+            let closest = gaps[0].min(gaps[1]).min(gaps[2]);
+            let attached = closest <= CONTACT2;
+            // A wider extent is allowed only for genuinely attached geometry.
+            // A free-standing triangle at the same distance is not a canopy.
+            if !attached && d.iter().any(|v| !v.cmple(PAD).all()) {
+                continue;
+            }
+            let candidate = (u8::from(!attached), gaps.iter().sum::<f32>(), closest, i);
+            if candidate < rank {
+                best = Some(i);
+                rank = candidate;
+            }
+        }
+        best
+    }
+}
+pub(super) fn focal(vp: Mat4, dim: [u32; 2]) -> Option<f32> {
+    if !vp.is_finite() || dim.contains(&0) {
+        return None;
+    }
+    let r = vp.transpose();
+    let w = r.w_axis.truncate();
+    let norm = w.length();
+    if !norm.is_finite() || norm < 1e-6 {
+        return None;
+    }
+    let dir = w / norm;
+    let lens = |v: Vec3| (v - dir * dir.dot(v)) / norm;
+    let x = lens(r.x_axis.truncate());
+    let y = lens(r.y_axis.truncate());
+    let (lx, ly) = (x.length(), y.length());
+    if lx < 1e-5 || ly < 1e-5 || x.dot(y).abs() > 0.001 * lx * ly {
+        return None;
+    }
+    let f = (0.5 * dim[0] as f32 * lx).max(0.5 * dim[1] as f32 * ly);
+    (f.is_finite() && f > 0.).then_some(f)
+}
+pub(super) fn factors(b: Bounds) -> Vec3 {
+    let d = b.size();
+    Vec3::new(d.y * d.z, d.x * d.z, d.x * d.y)
+}
+// Area of an orthographic projection of an axis-aligned box, as viewed
+// from the current eye, scaled by nearest possible perspective depth.
+// Use a real 5 km envelope independent of the angular threshold.
+pub(super) fn measured(b: &Volume, delta: Vec3, factors: Vec3, focal: f32, min: f32) -> bool {
+    if b.r2 <= 0. || !delta.is_finite() {
+        return false;
+    }
+    let r = b.r2.sqrt();
+    let d = delta.length();
+    if d + r > LIMIT {
+        return false;
+    }
+    if d <= r {
+        return true;
+    }
+    let area = factors.dot(delta.abs()) / d;
+    focal * focal * area >= ((d - r) * min).powi(2)
+}
+pub(super) fn safe_radius(b: Bounds) -> f32 {
+    (b.size() * 0.5 + Vec3::splat(OVERHANG)).length_squared()
+}
+pub(super) fn can_force(b: &Volume, del: Vec3) -> bool {
+    b.r2 > 0. && del.length() + b.r2.sqrt() <= LIMIT
 }
 
 }
