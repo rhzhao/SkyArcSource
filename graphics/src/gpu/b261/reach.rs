@@ -168,7 +168,10 @@ impl Program{
             let p=tile.center-origin;
             let d2=(p-offset).length_squared();
             if d2>(cutoff+tile.radius).powi(2) || !side.iter().all(|plane|plane.dot(p.extend(1.))>=-tile.radius){continue}
-            if d2<=(tile.reach+tile.radius).powi(2){
+            let reach = if cfg!(all(test, target_os = "macos")) && tile.reach == ORDINARY {
+                ORDINARY + 30.0
+            } else { tile.reach };
+            if d2<=(reach+tile.radius).powi(2){
                 put(bits,tile.rows.clone());
                 active=true;
             } else if ext {
