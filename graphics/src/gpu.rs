@@ -6,8 +6,6 @@ mod duo259;
 mod cloud_bench;
 mod b261;
 mod city_bounds;
-#[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-mod f261_shadow;
 mod crowns;
 mod flight_rays;
 mod mixsets;
@@ -628,8 +626,6 @@ impl SceneBindings {
     }
 }
 pub struct Renderer {
-    #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-    f261_dusk_only: bool,
     pub(crate) post: crate::post::Post,
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     pub(crate) world_triangles: std::cell::Cell<u64>,
@@ -988,25 +984,14 @@ impl Renderer {
         #[cfg(not(feature = "survey143"))]
         let districts = Some(127);
         let mut city = world::map_settlements(true,bake,districts);
-        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-        let e1_fused_range = city.e1_base_range();
         let mut places = Vec::new();
         let mut b261 = b261::Scene::new(d, atlas.is_none() && !_drone);
         let prepare_ground = |check:Option<&b261::Scene>| {
             let (terrain,heights)=world::terrain_for(bake);
             let valid=check.is_none_or(|s|s.preflight(&terrain));
             // Freeze both visibility data and height texture from these same posts.
-        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-        let mut f261_plan = f261_shadow::Plan::new(
-            bake == world::lighting::Bake::Sun(true),
-            bake == world::lighting::Bake::Sun(false),
-            matches!(twilight_policy, TwilightPolicy::DevFlight(TimeOfDay::Dusk)),
-            atlas.is_some(),
-        );
             let ridge_mask = {
                 let data = world::lighting::horizon::build(heights, bake);
-            #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-            let data = f261_plan.certify(data, world::NODES as usize);
                 let side = if data.len() == 1 {1} else {world::NODES as u32};
                 bytes_map(gpu, side, w::TextureFormat::Rgba8Unorm, bytemuck::cast_slice(&data))
             };
@@ -1036,19 +1021,7 @@ impl Renderer {
         let (land,ridge_mask,_,heights)=prepared_ground.unwrap_or_else(||prepare_ground(None));
         let b261 = b261.and_then(|scene| scene.finish(d, &city));
         let vessels = city.vessels.clone();
-        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-        let (grid, scene) = if atlas.is_none() && !sky_world::plan::studio_attached() {
-            city_bounds::prepare_e1(&city, e1_fused_range, scene_source())
-        } else {
-            use city_bounds::prepare as unmodified_city;
-            unmodified_city(city.reflection_grid(), scene_source())
-        };
-        #[cfg(not(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143")))))]
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
-        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-        let mut grid = grid;
-        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-        let scene = f261_plan.apply(scene, grid.f261_records());
         let stream=b261.as_ref().and_then(|s|s.stream(0,&city));
         #[cfg(not(feature = "survey143"))]
         let base_direct=stream.is_some();
@@ -1464,8 +1437,6 @@ impl Renderer {
         let plume_pipe = pipe("plume_vs", "plume_fs", &[], true);
         Self {
             post: crate::post::Post::new(gpu, size),
-            #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-            f261_dusk_only: f261_plan.dusk_only(),
                     #[cfg(all(target_os = "ios", target_abi = "sim"))]
             world_triangles: std::cell::Cell::new(0),
             mirror,
@@ -1702,8 +1673,6 @@ impl Renderer {
     fn draw_scene(&self,gpu:&Gpu,encoder:&mut w::CommandEncoder,
         targets:(&w::TextureView,Option<&w::TextureView>,bool),session:Option<&Session>,s:Sample,
         settings:Settings,overlay:Option<(&crate::hud::Hud,u32)>) {
-        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-        f261_shadow::Plan::assert_period(self.f261_dusk_only, settings.time_of_day == TimeOfDay::Dusk);
         let (output, spatial_depth, advance_terrain) = targets;
         let target = &self.post.target;
 
