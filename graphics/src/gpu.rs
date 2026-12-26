@@ -1091,7 +1091,7 @@ impl Renderer {
         #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
         let mut e2_original = upload261::Originals::default();
         let mut places = Vec::new();
-        let mut b261 = b261::Scene::new(d, atlas.is_none() &&
+        let mut b261 = b261::Scene::new(d, atlas.is_none() && !sky_world::plan::studio_attached() &&
             matches!(twilight_policy,TwilightPolicy::DevFlight(_)));
         let k19_hot = atlas.is_none() &&
             matches!(twilight_policy,TwilightPolicy::DevFlight(TimeOfDay::Dusk | TimeOfDay::Sunset));
@@ -1124,6 +1124,10 @@ impl Renderer {
             (land,ridge_mask,valid,heights)
         };
         let prepared_ground=b261.as_ref().map(|scene|prepare_ground(Some(scene)));
+        #[cfg(not(feature = "survey143"))]
+        let k21_staged = b261.as_ref().is_some_and(|s| s.k14.is_some());
+        #[cfg(feature = "survey143")]
+        let k21_staged = false;
         if prepared_ground.as_ref().is_some_and(|p| !p.2) { b261=None }
         #[cfg(not(feature = "survey143"))]
         let mut district_direct=false;
@@ -1182,7 +1186,21 @@ impl Renderer {
         // All district/source data are available. Nothing has been published.
         // Keep the original derived scene for the ordinary replay path.
         let k19_requested = b261.as_ref().is_some_and(|s| s.k14.is_some());
-        let mut k19_ready = if k19_requested {
+        // A staged candidate must already bind every original index to the
+        // same V/I pair that publish will consume. Do not close the upload
+        // ledger here: an unsuccessful publication still needs a full replay.
+        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+        let e2_owners = if e2_build.enabled() || k19_requested {
+            b261.as_ref().and_then(|s| s.e2_owner(&land, &places))
+        } else { None };
+        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+        let k21_current = district_direct && !base_direct
+            && e2_owners.as_ref().is_some_and(|(mixed, handles)| !*mixed && handles.len() == 24)
+            && (!e2_build.enabled() || e2_build.permits(true))
+            && !sky_world::plan::studio_attached();
+        #[cfg(not(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native")))))]
+        let k21_current = false;
+        let mut k19_ready = if k19_requested && k21_current {
             a3t::Plan::settle(&mut a3t,b261.as_ref().is_some_and(b261::Scene::a3t_owns_districts));
             let (overlay, text) = a3t::Plan::shader(
                 a3t.take(), scene.clone(), &d.limits(), b261.as_ref().and_then(|b| b.a3t.as_ref()),
@@ -1197,9 +1215,14 @@ impl Renderer {
                 let page_source = if night_only {
                     None
                 } else {
-                    if !b261::key14::can_specialize(&text) { return None; }
-                    let src = b261::key14::pages(pages::source(&text), true);
-                    if !b261::key14::mirror_contract(&src, Some(false)) { return None; }
+                    let src = b261::key14::pages(pages::checked_source(&text)?, true);
+                    let mut allowed = true;
+                    let src = if e2_build.enabled() {
+                        e2_mirror::checked_pages(src, &mut allowed)
+                    } else { src };
+                    if !allowed || !b261::key14::mirror_contract(&src, Some(false)) {
+                        return None;
+                    }
                     Some(src)
                 };
                 let d1 = d1_trees::prepare(&mut text, samples, atlas.is_none(), twilight_policy);
@@ -1207,7 +1230,10 @@ impl Renderer {
                     !b261::key14::owner_after_d1(&text, &owner_proof) {
                     return None;
                 }
-                Some((overlay, text, page_source, d1))
+                let (module, pages) = b261::key14::checked_modules(
+                    d, &text, page_source.as_deref(),
+                )?;
+                Some((overlay, text, pages, d1, module, true))
             })()
         } else {
             None
@@ -1217,12 +1243,13 @@ impl Renderer {
             drop(b261);
             None
         } else { b261 };
-        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
-        let e2_owners = if e2_build.enabled() { b261.as_ref().and_then(|s|s.e2_owner(&land, &places)) } else { None };
         let b261=b261.and_then(|scene|timed(Phase::Publication,||scene.publish(&mut places)));
         // Publication itself can still fail. Never keep masks tied to rejected
         // vertex IDs. Collect the original plan as each district replays.
-        let k19_replay = k19_requested && b261.is_none();
+        #[cfg(not(feature = "survey143"))]
+        let k19_replay = k21_staged && district_direct && b261.is_none();
+        #[cfg(feature = "survey143")]
+        let k19_replay = k21_staged && b261.is_none();
         if k19_replay {
             drop(k19_ready.take());
             a3t = a3t::Plan::start(k19_hot);
@@ -1264,46 +1291,44 @@ impl Renderer {
         let k14_mode = b261.as_ref().and_then(|s| s.k14);
         let k14 = k14_mode.is_some();
         let k14_guard = k14_mode == Some(b261::key14::Mode::Guard);
-        let (a3t, scene, k19_page_source, d1_prepared) = if let Some(ready) = k19_ready {
+        // Only modules for the published generation reach pipeline creation.
+        let (a3t, scene, city_pages, d1_prepared, shader, e2_pages_ok) = if let Some(ready) = k19_ready {
             ready
         } else {
             a3t::Plan::settle(&mut a3t,b261.as_ref().is_some_and(b261::Scene::a3t_owns_districts));
             let (overlay,mut text)=a3t::Plan::shader(a3t,scene,&d.limits(),b261.as_ref().and_then(|b|b.a3t.as_ref()));
-            let pages = (!night_only && b261::key14::can_specialize(&text)).then(|| pages::source(&text));
+            let pages = if night_only { None } else { pages::checked_source(&text) };
             let d1 = d1_trees::prepare(&mut text, samples, atlas.is_none(), twilight_policy);
-            (overlay, text, pages, d1)
+            let mut allowed = night_only || pages.is_some();
+            let pages = pages.map(|src| {
+                let source = if atlas.is_none() && e2_build.enabled() {
+                    e2_mirror::checked_pages(src, &mut allowed)
+                } else { src };
+                d.create_shader_module(w::ShaderModuleDescriptor {
+                    label: Some("City pages"),
+                    source: w::ShaderSource::Wgsl(source.into()),
+                })
+            });
+            let module = d.create_shader_module(w::ShaderModuleDescriptor {
+                label: Some("Arc daylight"),
+                source: w::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(text.as_ref())),
+            });
+            (overlay, text, pages, d1, module, allowed)
         };
-        let k19_specialized = k19_page_source.is_some();
-        let mut e2_pages_ok = night_only || k19_specialized;
-        let city_pages = k19_page_source.map(|source| {
-            d.create_shader_module(w::ShaderModuleDescriptor {
-                label: Some("City pages"),
-                source: w::ShaderSource::Wgsl({
-                    if atlas.is_none() && e2_build.enabled() {
-                        e2_mirror::checked_pages(source, &mut e2_pages_ok)
-                    } else { source }
-                }.into()),
-            })
-        });
-        let e2_filter;
-        let shader = d.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("Arc daylight"),
-            source: w::ShaderSource::Wgsl({
-                e2_filter = if atlas.is_some() || !e2_build.permits(b261.is_some())
-                    || sky_world::plan::studio_attached() || !e2_pages_ok {
-                    None
-                } else {
-                    #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
-                    { e2_mirror::Filter::new(&scene, heights, samples, &land, &places, (d, b261.is_some(), e2_owners.as_ref(), &e2_original)) }
-                    #[cfg(not(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native")))))]
-                    { e2_mirror::Filter::new(&scene, heights, samples, &land, &places) }
-                };
-                #[cfg(all(test, target_os = "macos"))]
-                e2_build.report(b261.is_some(), e2_filter.is_some());
-                drop(e2_build);
-                scene
-            }),
-        });
+        let k19_specialized = city_pages.is_some();
+        let e2_filter = if atlas.is_some() || !e2_build.permits(b261.is_some())
+            || sky_world::plan::studio_attached() || !e2_pages_ok {
+            None
+        } else {
+            #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+            { e2_mirror::Filter::new(&scene, heights, samples, &land, &places, (d, b261.is_some(), e2_owners.as_ref(), &e2_original)) }
+            #[cfg(not(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native")))))]
+            { e2_mirror::Filter::new(&scene, heights, samples, &land, &places) }
+        };
+        #[cfg(all(test, target_os = "macos"))]
+        e2_build.report(b261.is_some(), e2_filter.is_some());
+        drop(e2_build);
+        drop(scene);
         let (indices, patches) = world::water::grid();
         let grid = array(d, "water rings", &indices, w::BufferUsages::INDEX);
         let height = bytes_map(

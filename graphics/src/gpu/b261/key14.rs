@@ -135,13 +135,8 @@ pub(in crate::gpu) fn owner_after_d1(scene: &str, proof: &SolidProof) -> bool {
             .all(|item| items.iter().filter(|x| **x == item).count() == 1)
 }
 
-// The parent's specialized pages::source applies one unique replacement.
-// Do not call that infallible parent API unless its prerequisite holds.
-const PAGES_HEAD: &str = r#"fn landscape(s:Surface)->vec4f{
- let p=select(s.local,s.local+(g.eye.xyz+g.origin.xyz),s.part==3.5);
- var n=district_normal(s.n,s.local,s.part==3.5);"#;
 pub(in crate::gpu) fn can_specialize(text: &str) -> bool {
-    text.matches(PAGES_HEAD).count() == 1
+    super::super::pages::specializable(text)
 }
 
 #[inline(never)]
@@ -344,4 +339,30 @@ pub(in crate::gpu) fn mirror_contract(shader: &str, fragments: Option<bool>) -> 
             (if night { expected(FACT_NIGHT) } else { expected(FACT_DAY) && expected(FACT_PAGES) })
                 && expected(FACT_FRAGMENTS)
         })
+}
+
+// Scoped to a synchronous Mac Dev constructor, before the pipeline workers.
+// The successful path keeps these exact objects. No second WGSL parse, no
+// extra queue submission and no process-wide or per-frame shader cache.
+#[inline(never)]
+pub(in crate::gpu) fn checked_modules(
+    device: &wgpu::Device,
+    text: &str,
+    page_text: Option<&str>,
+) -> Option<(wgpu::ShaderModule, Option<wgpu::ShaderModule>)> {
+    let create = |label: &'static str, src: &str| {
+        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(src)),
+        })
+    };
+    // Validation is recoverable for a derived program. Device loss,
+    // allocation failure and internal errors retain the host's error path.
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let pages = page_text.map(|src| create("City pages", src));
+    let scene = create("Arc daylight", text);
+    if pollster::block_on(device.pop_error_scope()).is_some() {
+        return None;
+    }
+    Some((scene, pages))
 }
