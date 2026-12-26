@@ -36,6 +36,8 @@ pub(super) fn stride(page: usize) -> usize {
 }
 /// Largest value of [`Move::step`].
 const FULL: f32 = 32767.;
+/// See [`postpone_snaps`]. Room for 25 more steps of [`GROWTH`] to [`LARGEST`].
+const FARTHEST: f32 = 3e5;
 /// Groups B1 would refuse: checked here before anything is handed over.
 const LARGEST: f32 = 1e8;
 
@@ -122,7 +124,7 @@ impl<'a> Recipe<'a> {
     /// by number and hold for the files they were made from, no others.
     pub fn read(words: &'a [u32], id: usize, pin: (usize, u32)) -> Result<Self, String> {
         if seams::PINS.get(id) != Some(&pin) || words.len() * 4 != pin.0 {
-            return Err("seams.rs was made for another hierarchy, run r2/tables.sh again".into());
+            return Err("seams.rs was made for another hierarchy, run B6/r4/tables.sh again".into());
         }
         let (h, mut rest) = words.split_at_checked(11).ok_or("short header")?;
         if bytemuck::cast_slice::<_, u8>(&h[..2]) != b"SKYLOD04" {
@@ -209,6 +211,40 @@ impl<'a> Recipe<'a> {
     }
 }
 
+fn sum(b: &[u8]) -> (usize, u32) {
+    let mut c = flate2::Crc::new();
+    c.update(b);
+    (b.len(), c.sum())
+}
+/// Length and checksum of vertices and indices, the geometry, no picture.
+pub(super) fn seal(data: &Data) -> [(usize, u32); 2] {
+    [sum(&data.vertices), sum(bytemuck::cast_slice(&data.indices))]
+}
+/// Whether the stream of [`Move`]s still belongs to `data`. All indices of the
+/// clusters stay below its length, see [`Change::check`], and are the same as
+/// then. Vertices may follow behind it, as SKY261_B_MEMORY=share appends some
+/// for the original city: no cluster names them and no pipeline that reads the
+/// stream draws them.
+pub(super) fn sealed(seal: &[(usize, u32); 2], data: &Data) -> bool {
+    data.vertices.get(..seal[0].0).is_some_and(|b| sum(b) == seal[0]) && sum(bytemuck::cast_slice(&data.indices)) == seal[1]
+}
+/// Entries of the two tables for one page and for all: seams, folds. Goes into
+/// the log, so that a run shows which tables it was made with.
+pub(super) fn tables(page: usize) -> [usize; 4] {
+    let here = |p: u8| usize::from(usize::from(p) == page);
+    [seams::SEAMS.iter().map(|s| here(s.0)).sum(), seams::FOLDS.iter().map(|f| here(f.0)).sum(), seams::COUNT[0], seams::COUNT[1]]
+}
+
+/// The entries themselves, for the tests.
+#[cfg(test)]
+pub(super) fn folds(page: usize) -> impl Iterator<Item = usize> {
+    seams::FOLDS.iter().filter(move |f| usize::from(f.0) == page).map(|f| usize::from(f.1))
+}
+#[cfg(test)]
+pub(super) fn seams(page: usize) -> impl Iterator<Item = (usize, f32)> {
+    seams::SEAMS.iter().filter(move |f| usize::from(f.0) == page).map(|f| (usize::from(f.1), f.2))
+}
+
 /// Everything [`attach`] wants to change. The page is not touched before
 /// [`Change::commit`], so that limits can be checked in between.
 pub(super) struct Change {
@@ -216,6 +252,7 @@ pub(super) struct Change {
     extra: Vec<u8>,
     indices: Vec<u32>,
     clusters: Vec<Cluster>,
+    stride: usize,
     /// Lengths of the page it was made for.
     made_for: [usize; 3],
 }
@@ -229,7 +266,15 @@ impl Change {
     pub fn check(&self) -> Result<(), String> {
         let fine = |s: &[f32; 4]| s[3] >= 0. && s.iter().all(|x| x.abs() <= LARGEST);
         let good = |c: &Cluster| fine(&c.bounds) && fine(&c.own) && fine(&c.parent) && (0. ..=LARGEST).contains(&c.error) && c.parent_error > c.error && (c.parent_error <= LARGEST || c.parent_error >= NEVER);
-        if self.clusters.iter().all(good) { Ok(()) } else { Err("a cluster leaves the accepted range".into()) }
+        if !self.clusters.iter().all(good) {
+            return Err("a cluster leaves the accepted range".into());
+        }
+        // One Move for every vertex there is now, and no index beyond them.
+        let moves = self.morph.moves.len();
+        if moves * self.stride != self.vertices() || self.indices.iter().any(|&i| i as usize >= moves) {
+            return Err("vertices and moves differ in number".into());
+        }
+        Ok(())
     }
     pub fn commit(self, data: &mut Data) -> Result<Morph, String> {
         if self.made_for != [data.vertices.len(), data.indices.len(), data.clusters.len()] {
@@ -239,6 +284,22 @@ impl Change {
         (data.indices, data.clusters) = (self.indices, self.clusters);
         Ok(self.morph)
     }
+}
+
+/// [`Move::tint`] from one look to another, 0 where it changes at the switch.
+fn tint(a: &[u8; 12], b: &[u8; 12]) -> u32 {
+    let colour = |l: &[u8; 12]| -> [f32; 3] {
+        let u: f32 = bytemuck::pod_read_unaligned(&l[4..8]);
+        let vw: [i16; 2] = bytemuck::pod_read_unaligned(&l[8..]);
+        [u, f32::from(vw[0]) / 1024., f32::from(vw[1]) / 1024.]
+    };
+    // Channels below zero mean something else to the shader: not mixed.
+    if a[4..] == b[4..] || colour(a).into_iter().chain(colour(b)).any(|c| c < 0. || !c.is_finite()) {
+        return 0;
+    }
+    let q = colour(b).map(|c| (c.sqrt() * 512.).round() as u32);
+    // Brighter than 3.99 does not fit.
+    if q.iter().any(|&c| c > 1023) { 0 } else { q[0] | q[1] << 10 | q[2] << 20 | 1 << 30 }
 }
 
 /// Split the vertices of `data` where neighbours change differently and return
@@ -297,19 +358,9 @@ pub(super) fn attach(recipe: &Recipe, data: &Data, fade: bool, snap: f32) -> Res
         pair.push(i);
     }
 
-    let colour = |l: &[u8; 12]| -> [f32; 3] {
-        let u: f32 = bytemuck::pod_read_unaligned(&l[4..8]);
-        let vw: [i16; 2] = bytemuck::pod_read_unaligned(&l[8..]);
-        [u, f32::from(vw[0]) / 1024., f32::from(vw[1]) / 1024.]
-    };
     let goal = |from: u32, to: u32| -> u32 {
         let find = |f: u32| look.get(f as usize).copied().flatten();
-        let (Some(a), Some(b)) = (find(from), find(to)) else { return 0 };
-        if a[4..] == b[4..] {
-            return 0;
-        }
-        let q = colour(&b).map(|c| ((c.max(0.).sqrt() * 512.).round() as u32).min(1023));
-        q[0] | q[1] << 10 | q[2] << 20 | 1 << 30
+        find(from).zip(find(to)).map_or(0, |(a, b)| tint(&a, &b))
     };
 
     // Groups that must not be seen half way, by the builder or by our own look.
@@ -390,7 +441,7 @@ pub(super) fn attach(recipe: &Recipe, data: &Data, fade: bool, snap: f32) -> Res
     mend(recipe, &pair, &mut morph)?;
     morph.publish(&mut clusters);
     postpone_snaps(snap, &mut morph, &mut clusters)?;
-    Ok(Change { morph, extra: added, indices, clusters, made_for: [data.vertices.len(), data.indices.len(), data.clusters.len()] })
+    Ok(Change { morph, stride, extra: added, indices, clusters, made_for: [data.vertices.len(), data.indices.len(), data.clusters.len()] })
 }
 
 impl Morph {
@@ -509,9 +560,8 @@ fn mend(recipe: &Recipe, pair: &[u32], morph: &mut Morph) -> Result<(), String> 
     }
     // Where no order helps, the group waits until the hole fits the tolerance.
     for &(_, g, width) in seams::SEAMS.iter().filter(|s| usize::from(s.0) == recipe.page) {
-        if let Some(g) = morph.groups.get_mut(usize::from(g)) {
-            g.error = g.error.max(width);
-        }
+        let g = morph.groups.get_mut(usize::from(g)).ok_or("table is for another hierarchy")?;
+        g.error = g.error.max(width);
     }
     morph.mended = [pairs, morph.settle(&before)?];
     morph.before = before;
@@ -526,7 +576,10 @@ fn postpone_snaps(factor: f32, morph: &mut Morph, clusters: &mut [Cluster]) -> R
         return Ok(());
     }
     for g in morph.groups[1..].iter_mut().filter(|g| g.start >= SNAP) {
-        g.error *= factor;
+        // Farther than anybody flies it makes no difference, and B1 has a limit.
+        if g.error * factor < FARTHEST {
+            g.error *= factor;
+        }
     }
     let before = std::mem::take(&mut morph.before);
     morph.settle(&before)?;
