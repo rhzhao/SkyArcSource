@@ -326,3 +326,10 @@ impl Cards {
         true
     }
 }
+
+#[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
+impl Cards {
+    pub(super) fn r9_state(&self) -> (String, String, bool, bool) {
+        ("Light".into(), format!("{:?}", self.light), true, self.ambient.is_some())
+    }
+}
