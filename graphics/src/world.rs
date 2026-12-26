@@ -40,6 +40,12 @@ fn shade_tree(paint: &mut [f32; 4], height: f32) {
 mod expansion;
 #[cfg_attr(not(feature = "survey143"), allow(dead_code))]
 mod facades;
+#[cfg(not(feature = "survey143"))]
+mod a6r9;
+#[cfg(not(feature = "survey143"))]
+pub(crate) mod a6r9_switch;
+#[cfg(not(feature = "survey143"))]
+pub(crate) mod a6r9_mesh;
 mod fleet;
 pub(super) mod grove;
 #[cfg_attr(not(feature = "survey143"), allow(dead_code))]
