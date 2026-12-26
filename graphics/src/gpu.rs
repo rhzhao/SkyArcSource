@@ -1116,6 +1116,10 @@ impl Renderer {
         if districts.is_some() {
             timed(Phase::Districts,||world::kovik::districts(&mut city, |page| {
                 a3t::Plan::take(&mut a3t,&page);
+                if b261.is_some() && places.len()==10 {
+                    eprintln!("[F34] throw at district 11 direct={}",district_direct);
+                    b261=None;
+                }
                 if b261.as_mut().is_some_and(|scene| !scene.add(d, places.len() + 1, &page)) {
                     b261=None;
                 }
@@ -1164,10 +1168,6 @@ impl Renderer {
         let mut house261=house261;
         #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
         let e2_owners = if e2_build.enabled() { b261.as_ref().and_then(|s|s.e2_owner(&land, &places)) } else { None };
-        let b261=b261.filter(|_| {
-            eprintln!("[F34] throw before publication direct={} base={}",district_direct,base_direct);
-            false
-        });
         let b261=b261.and_then(|scene|timed(Phase::Publication,||scene.publish(&mut places)));
         #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
         let e2_owners = if b261.is_some() { e2_owners } else {
