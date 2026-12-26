@@ -975,9 +975,10 @@ impl FlightRenderer {
     pub fn new(gpu: &Gpu, size: [u32; 2], samples: u32, period: TimeOfDay, drone: bool) -> Self {
         #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
         let upload = upload261::Build::begin(&gpu.device);
-        let renderer = Renderer::for_single_period_flight(gpu, size, samples, period, drone);
+        #[allow(unused_mut)]
+        let mut renderer = Renderer::for_single_period_flight(gpu, size, samples, period, drone);
         #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
-        upload.finish(renderer.b261.is_some());
+        upload.finish(&mut renderer, samples == 1 && !sky_world::plan::studio_attached());
         Self { renderer, period }
     }
     fn pin_settings(period: TimeOfDay, mut settings: Settings) -> Settings {
@@ -1084,6 +1085,8 @@ impl Renderer {
         let districts = Some(127);
         let mut city = world::map_settlements(true,bake,districts);
         let e2_build = e2_mirror::Build::enter(atlas.is_some() || !matches!(twilight_policy, TwilightPolicy::DevFlight(_)), samples);
+        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+        let mut e2_original = upload261::Originals::default();
         let mut places = Vec::new();
         let mut b261 = b261::Scene::new(d, atlas.is_none() &&
             matches!(twilight_policy,TwilightPolicy::DevFlight(_)));
@@ -1124,12 +1127,16 @@ impl Renderer {
                 let geometry=timed(Phase::Original,||if stream.is_some() {
                     Geometry::prepared(d,page,true,stream)
                 }else{Geometry::district(d,page)});
+                #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+                if e2_build.enabled() && b261.is_none() { e2_original.district(places.len()+1, &geometry); }
                 places.push(b261::staged::District::Ready(geometry));
             }));
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
         let (land,ridge_mask,_,heights)=prepared_ground.unwrap_or_else(||prepare_ground(None));
+        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+        if e2_build.enabled() { e2_original.ground(&land); }
         let b261 = b261.and_then(|scene| scene.finish(d, &city));
         #[cfg(not(feature = "survey143"))]
         let (b261,mut places)=b261::staged::resolve(b261,places);
@@ -1149,11 +1156,19 @@ impl Renderer {
         let (blocks,street,avenues,base)=timed(Phase::Original,||if stream.is_some(){
             Self::upload_prepared_city(d,city,grid,stream)
         }else{Self::upload_city(d,city,grid)});
+        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+        if e2_build.enabled() && !base_direct { e2_original.base(&base); }
         places.insert(0, base);
         let mut house261=house261;
         #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
         let e2_owners = if e2_build.enabled() { b261.as_ref().and_then(|s|s.e2_owner(&land, &places)) } else { None };
         let b261=b261.and_then(|scene|timed(Phase::Publication,||scene.publish(&mut places)));
+        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+        let e2_owners = if b261.is_some() { e2_owners } else {
+            drop(e2_owners);
+            upload261::discard_plan(d);
+            None
+        };
         #[cfg(not(feature = "survey143"))]
         b261::startup::settle(&mut places,district_direct,base_direct,b261.is_some(),|base,places|{
             // Embedded district draw streams are generated independently of
@@ -1162,12 +1177,22 @@ impl Renderer {
                 world::map_settlements(true,bake,districts)
             };
             if districts.is_some(){
-                world::kovik::districts(&mut source,|page|places.push(Geometry::district(d,page)));
+                world::kovik::districts(&mut source,|page| {
+                    let geometry = Geometry::district(d,page);
+                    #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+                    if e2_build.enabled() { e2_original.district(places.len()+1, &geometry); }
+                    places.push(geometry);
+                });
             }
             if base.is_none() {
                 house261=house261.take().and_then(|plan|plan.replay(d,&source));
             }
-            places.insert(0,base.unwrap_or_else(||Geometry::upload(d,source)));
+            places.insert(0,base.unwrap_or_else(|| {
+                let geometry = Geometry::upload(d,source);
+                #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+                if e2_build.enabled() { e2_original.base(&geometry); }
+                geometry
+            }));
         });
         // Both variants use the same scene text and validated grid. Night
         // shares twilight's renderer and needs no page variant.
@@ -1196,7 +1221,7 @@ impl Renderer {
                     None
                 } else {
                     #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
-                    { e2_mirror::Filter::new(&scene, heights, samples, &land, &places, (d, b261.is_some(), e2_owners.as_ref())) }
+                    { e2_mirror::Filter::new(&scene, heights, samples, &land, &places, (d, b261.is_some(), e2_owners.as_ref(), &e2_original)) }
                     #[cfg(not(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native")))))]
                     { e2_mirror::Filter::new(&scene, heights, samples, &land, &places) }
                 };
