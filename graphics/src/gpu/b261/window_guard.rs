@@ -46,6 +46,9 @@ struct Book {
     losses: usize,
 }
 pub(super) struct Source {
+    ordered: source::Ordered,
+    ordered_indices: Vec<u32>,
+    ordered_buffer: Option<w::Buffer>,
     choice: Choice,
     book: Book,
     bound: OnceLock<Bound>,
@@ -75,7 +78,7 @@ fn derive(
     revised: bool,
     d: &Data,
     ix: &[u32],
-) -> Result<Book, String> {
+) -> Result<(Book,source::Ordered,Vec<u32>), String> {
     use std::collections::{BTreeMap, HashMap};
     if d.vertices.len() % 28 != 0 || ix.len() != m.indices.len() {
         return Err("invalid source mapping".into());
@@ -84,7 +87,7 @@ fn derive(
     if nv == u32::MAX || ix.iter().any(|&i| i >= nv) {
         return Err("source vertex outside mixed page".into());
     }
-    let (bands, faces) = source::scope(m, span, revised).ok_or("window ownership changed")?;
+    let (bands, faces, ordered, ordered_indices) = source::stage(m, span, revised, ix)?;
     let plan = rescue::Plan::build(&d.clusters, d.indices.len(), false, nv);
     if !plan.certified || plan.records.len() != d.clusters.len() {
         return Err("mixed window source not certified".into());
@@ -210,12 +213,12 @@ fn derive(
             extent: (hi - lo) * 0.5,
         })
         .collect();
-    Ok(Book {
+    Ok((Book {
         bands,
         direct,
         faces: faces.len(),
         losses,
-    })
+    },ordered,ordered_indices))
 }
 
 impl Link {
@@ -350,9 +353,12 @@ impl Source {
         map: Option<&[u32]>,
     ) -> Result<Self, String> {
         let ix = map.ok_or("mixed window protection needs the original mapping")?;
-        let book = derive(m, span, choice.revised, data, ix)?;
+        let (book,ordered,ordered_indices) = derive(m, span, choice.revised, data, ix)?;
         Ok(Self {
             choice,
+            ordered,
+            ordered_indices,
+            ordered_buffer:None,
             book,
             bound: OnceLock::new(),
         })
@@ -418,29 +424,60 @@ impl Source {
     }
 }
 
-// Mixed page 00 only. Export order follows source index offsets, with a
-// u32 slot into [gate.x, gate.y, gate.z, gate.radius_squared]. A slot
-// belongs to one source tile even if several tiles share the same gate.
-pub(super) fn reach_scope(
-    mesh: &Mesh,
-    span: Range<usize>,
-) -> Result<(Vec<[f32; 4]>, Vec<(u32, u32)>), String> {
-    if span.is_empty() || span.end > mesh.scenery.len() {
-        return Err("invalid original mixed-page span".into());
-    }
-    let first = mesh.scenery[span.start].far.start;
-    let end = mesh.scenery[span.end - 1].far.end;
-    let (bands, faces) = source::scope(mesh, span, false)
-        .ok_or("bounded mixed-page ownership changed")?;
-    let mut start = first;
-    for &(at, slot) in &faces {
-        if at % 3 != 0 || at < start || at >= end || slot as usize >= bands.len() {
-            return Err("out-of-order or invalid mixed-page face".into());
+
+// Fixed diagnostic build: page 00 uses the published remapped base and
+// source-order windows. Districts 01..22 still execute the usual B passes.
+impl super::Scene {
+    pub(in super::super) fn order_base(mut self, d:&w::Device)->Option<Self> {
+        let page = self.pages.first()?.as_ref()?;
+        self.base_span.as_ref()?;
+        page.original.as_ref()?;
+        let src = self.compute.as_mut()?.window.as_mut()?;
+        let bytes = (src.ordered_indices.len() as u64).checked_mul(4)?;
+        if !src.ready() || bytes==0 || bytes>d.limits().max_buffer_size {
+            eprintln!("[ordered 00] extension unavailable, using original city");
+            return None;
         }
-        start = at.checked_add(3).ok_or("mixed-page index overflow")?;
+        let indices=std::mem::take(&mut src.ordered_indices);
+        src.ordered_buffer=Some(super::super::array(
+            d, "Ordered 00 shared window indices", &indices, w::BufferUsages::INDEX,
+        ));
+        Some(self)
     }
-    if start > end || bands.iter().any(|b| !b.gate.is_finite() || !b.limit2.is_finite() || b.limit2 <= 0.) {
-        return Err("invalid bounded distance gate".into());
+    pub(in super::super) fn retire_base_cut(mut self)->Self {
+        // Publication has already moved page.original and cloned vertices
+        // into places[0]. No further cut, guard update or indirect draw for
+        // this page. The source and compact extension remain in the scene.
+        self.pages[0]=None;
+        self.base_span=None;
+        self
     }
-    Ok((bands.into_iter().map(|b| b.gate.extend(b.limit2).to_array()).collect(), faces))
+    pub(in super::super) fn ordered_base_draw(
+        &self, renderer: &super::super::Renderer, page:&super::super::Geometry,
+        pass:&mut w::RenderPass<'_>, vp:glam::Mat4, origin:Vec3, offset:Vec3,
+        visible:impl Fn(&crate::world::Tile)->bool, near:impl Fn(&crate::world::Tile)->bool
+    )->Option<u64>{
+        if !std::ptr::eq(page,renderer.places.first()?) || self.base_span.is_some()
+            || self.pages.first()?.is_some() || page.facade
+            || page.index_format!=w::IndexFormat::Uint32 {return None;}
+        let src = self.compute.as_ref()?.window.as_ref()?;
+        let packed=src.ordered_buffer.as_ref()?;
+        page.bind(pass);
+        let (mut compact,mut fast)=(false,false);
+        src.ordered.runs(&page.scenery,&page.pure35,page.len as usize,vp,origin,offset,visible,near,
+            |extra,pure,ix|{
+                if extra!=compact {
+                    let index=if extra{packed}else{&page.i};
+                    pass.set_index_buffer(index.slice(..),w::IndexFormat::Uint32);
+                    compact=extra;
+                }
+                if let Some(special)=&renderer.city_pure35 {
+                    if pure!=fast {
+                        pass.set_pipeline(if pure{&special.main}else{&renderer.city[0].main});
+                        fast=pure;
+                    }
+                }
+                pass.draw_indexed(ix,0,0..1);
+            })
+    }
 }

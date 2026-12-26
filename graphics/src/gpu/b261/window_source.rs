@@ -635,11 +635,11 @@ fn separate_invalid(
 }
 
 // This code is included in the private CPU schedule module. No GPU functions.
-pub(super) fn scope(
+fn enumerate(
     m: &Mesh,
     span: Range<usize>,
     revised: bool,
-) -> Option<(Vec<super::Band>, Vec<(u32, u32)>)> {
+) -> Option<(Vec<super::Band>, Vec<(u32, u32)>, Schedule)> {
     let s = Schedule::build(
         m,
         if revised {
@@ -680,5 +680,279 @@ pub(super) fn scope(
             }
         }
     }
-    (!faces.is_empty()).then_some((bands, faces))
+    (!faces.is_empty()).then_some((bands, faces, s))
+}
+
+impl Schedule {
+    fn pack(&mut self, stream: &[u32], limit: u64) -> Option<Vec<u32>> {
+        let count = self
+            .pieces
+            .iter()
+            .filter(|p| self.gates[p.id].r2 > 0.)
+            .map(|p| p.ix.len())
+            .sum::<usize>();
+        if count == 0 || count > u32::MAX as usize || count as u64 * 4 > limit {
+            return None;
+        }
+        let mut ix = Vec::new();
+        ix.try_reserve_exact(count).ok()?;
+        let mut compact = Vec::new();
+        let mut offsets = Vec::with_capacity(self.offsets.len());
+        for r in self.offsets.windows(2) {
+            let base = compact.len();
+            offsets.push(base);
+            for p in &self.pieces[r[0]..r[1]] {
+                if self.gates[p.id].r2 <= 0. {
+                    continue;
+                }
+                let start = ix.len() as u32;
+                ix.extend_from_slice(stream.get(p.ix.start as usize..p.ix.end as usize)?);
+                append(&mut compact, base, p.id, start..ix.len() as u32);
+            }
+        }
+        offsets.push(compact.len());
+        self.pieces = compact;
+        self.offsets = offsets;
+        Some(ix)
+    }
+    fn mask(&self, origin: Vec3, offset: Vec3) -> [u64; MAX / 64] {
+        let mut mask = [0u64; MAX / 64];
+        for (i, g) in self.gates.iter().enumerate() {
+            let d = if self.revised {
+                g.c - origin - offset
+            } else {
+                g.c - (origin + offset)
+            };
+            if g.r2 > 0. && d.length_squared() <= g.r2 {
+                mask[i / 64] |= 1u64 << (i % 64);
+            }
+        }
+        mask
+    }
+    fn runs(
+        &self,
+        tiles: &[Tile],
+        pure: &[bool],
+        mask: &[u64; MAX / 64],
+        visible: impl Fn(&Tile) -> bool,
+        near: impl Fn(&Tile) -> bool,
+        mut draw: impl FnMut(bool, bool, Range<u32>),
+    ) -> (u64, u64) {
+        let mut pending: Option<(bool, bool, Range<u32>)> = None;
+        let mut n = 0;
+        let mut add = 0;
+        let mut accept = |extra: bool, fast: bool, ix: Range<u32>| {
+            n += ix.len() as u64;
+            if extra {
+                add += ix.len() as u64;
+            }
+            if let Some((old, all, r)) = &mut pending {
+                if extra == *old && r.end == ix.start {
+                    r.end = ix.end;
+                    *all &= fast;
+                    return;
+                }
+            }
+            if let Some((old, all, r)) = pending.replace((extra, fast, ix)) {
+                draw(old, all, r);
+            }
+        };
+        for (i, t) in tiles.iter().enumerate() {
+            if !visible(t) {
+                continue;
+            }
+            if near(t) {
+                accept(false, pure[i], t.far.clone());
+                continue;
+            }
+            for p in &self.pieces[self.offsets[i]..self.offsets[i + 1]] {
+                if mask[p.id / 64] & (1u64 << (p.id % 64)) != 0 {
+                    accept(true, true, p.ix.clone());
+                }
+            }
+        }
+        if let Some((old, all, r)) = pending {
+            draw(old, all, r);
+        }
+        (n, add)
+    }
+}
+// A main-view refinement of the original ordered draw list. No occlusion,
+// temporal state, mesh substitution, vertex remapping or added GPU buffers.
+const CLIP_INDICES: usize = 384 * 3;
+const CLIP_MIN_SPLIT: usize = 6144 * 3;
+
+struct ClipBlock {
+    ix: Range<u32>,
+    center: Vec3,
+    half: Vec3,
+}
+struct ClipView {
+    origin: Vec3,
+    sides: [(Vec3, Vec3, f32); 4],
+}
+impl ClipView {
+    fn new(vp: Mat4, origin: Vec3) -> Option<Self> {
+        if !vp.is_finite() || !finite(origin) {
+            return None;
+        }
+        let r = vp.transpose();
+        let mut sides = [(Vec3::ZERO, Vec3::ZERO, 0.); 4];
+        for (side, axis) in sides.iter_mut().zip([r.x_axis, -r.x_axis, r.y_axis, -r.y_axis]) {
+            // The shader evaluates w and x/y separately. Allow for their
+            // individual rounding, even for a highly asymmetric projection.
+            let plane = r.w_axis + axis;
+            let normal = plane.truncate();
+            let len = normal.length();
+            if !plane.is_finite() || !len.is_finite() || len < 1e-5 {
+                return None;
+            }
+            let bound = (r.w_axis.abs() + axis.abs()).dot(Vec3::splat(131072.).extend(1.));
+            let guard = len + 64. * f32::EPSILON * bound;
+            if !guard.is_finite() || !(plane.w + guard).is_finite() {
+                return None;
+            }
+            *side = (normal, normal.abs(), plane.w + guard);
+        }
+        Some(Self { origin, sides })
+    }
+    #[inline]
+    fn outside(&self, b: &ClipBlock) -> bool {
+        let delta = b.center - self.origin;
+        self.sides.iter().any(|&(n, an, w)| n.dot(delta) + an.dot(b.half) + w < 0.)
+    }
+}
+struct ClipList {
+    ordinary: Vec<ClipBlock>,
+    extra: Vec<ClipBlock>,
+}
+impl ClipList {
+    fn build(m: &Mesh, packed: &[u32]) -> Option<Self> {
+        // Schedule::build already checked lengths, alignment and disjoint
+        // ranges. A missing/animated corner leaves the entire chunk intact.
+        let mut ordinary = Vec::new();
+        let mut extra = Vec::new();
+        let eligible = || m.scenery.iter().filter(|t| t.reach == SHORT && bounded(t, m));
+        ordinary.try_reserve_exact(eligible().map(|t| t.far.len().div_ceil(CLIP_INDICES)).sum()).ok()?;
+        extra.try_reserve_exact(packed.len().div_ceil(CLIP_INDICES)).ok()?;
+        let collect = |dst: &mut Vec<ClipBlock>, ix: &[u32], start: u32| {
+            'block: for (i, chunk) in ix.chunks(CLIP_INDICES).enumerate() {
+                let mut lo = Vec3::splat(f32::INFINITY);
+                let mut hi = Vec3::splat(f32::NEG_INFINITY);
+                for &id in chunk {
+                    let Some(v) = m.vertices.get(id as usize) else { continue 'block };
+                    let p = Vec3::from(v.p);
+                    if v.part != 3.5 || !finite(p) { continue 'block; }
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                }
+                let first = start + (i * CLIP_INDICES) as u32;
+                dst.push(ClipBlock {
+                    ix: first..first + chunk.len() as u32,
+                    center: (lo + hi) * 0.5,
+                    half: (hi - lo) * 0.5,
+                });
+            }
+        };
+        for t in eligible() {
+            collect(&mut ordinary, &m.indices[t.far.start as usize..t.far.end as usize], t.far.start);
+        }
+        collect(&mut extra, packed, 0);
+        Some(Self { ordinary, extra })
+    }
+    #[inline]
+    fn submit(&self, extra: bool, mut ix: Range<u32>, view: &ClipView, mut emit: impl FnMut(Range<u32>)) {
+        let blocks = if extra { &self.extra } else { &self.ordinary };
+        let start = blocks.partition_point(|v| v.ix.end <= ix.start);
+        let mut best = 0..0;
+        let mut gap = 0..0;
+        for b in &blocks[start..] {
+            if b.ix.start >= ix.end { break; }
+            if !view.outside(b) { continue; }
+            let first = b.ix.start.max(ix.start);
+            let end = b.ix.end.min(ix.end);
+            if first == ix.start {
+                ix.start = end;
+            } else if first == gap.end {
+                gap.end = end;
+            } else {
+                if gap.len() > best.len() { best = gap; }
+                gap = first..end;
+            }
+        }
+        // Prefix and suffix cost no additional submission. Pay for a single
+        // interior split only when a sufficiently large contiguous span goes.
+        if gap.end == ix.end { ix.end = gap.start; }
+        else if gap.len() > best.len() { best = gap; }
+        if best.len() >= CLIP_MIN_SPLIT {
+            emit(ix.start..best.start);
+            ix.start = best.end;
+        }
+        if !ix.is_empty() { emit(ix); }
+    }
+}
+
+// Built from a verified archive map. Raw index values are not valid after
+// publication, although the number, order and offsets of triangles survive.
+pub(super) struct Ordered {
+    schedule: Schedule,
+    clip: Option<ClipList>,
+    len: usize,
+    tiles: usize,
+}
+pub(super) fn stage(
+    m: &Mesh, span: Range<usize>, revised: bool, original: &[u32],
+) -> Result<(Vec<super::Band>, Vec<(u32,u32)>, Ordered, Vec<u32>), String> {
+    if revised || span.is_empty() || span.end > m.scenery.len() || original.len()!=m.indices.len() {
+        return Err("expected bounded original mixed-page stream".into());
+    }
+    let (bands, faces, mut schedule) = enumerate(m, span, revised)
+        .ok_or("ordered window ownership changed")?;
+    let mut packed = schedule.pack(&m.indices, u64::MAX)
+        .ok_or("invalid mixed-page extension size")?;
+    if faces.len().checked_mul(3)!=Some(packed.len()) {
+        return Err("ordered window count differs from bounded".into());
+    }
+    // Only original source indices may address m.vertices for static bounds.
+    let clip = ClipList::build(m, &packed);
+    let mut next = 0;
+    for (&(at,slot), dst) in faces.iter().zip(packed.chunks_exact_mut(3)) {
+        let idx = at as usize;
+        if idx < next || idx % 3 != 0 || slot as usize >= bands.len()
+            || m.indices.get(idx..idx+3) != Some(&*dst) {
+            return Err("ordered packed triangles changed".into());
+        }
+        dst.copy_from_slice(&original[idx..idx+3]);
+        next = idx+3;
+    }
+    let bundle = Ordered{schedule,clip,len:original.len(),tiles:m.scenery.len()};
+    Ok((bands, faces, bundle, packed))
+}
+impl Ordered {
+    pub(super) fn runs(
+        &self,
+        tiles: &[Tile], pure: &[bool], len: usize, vp:Mat4, origin:Vec3, offset:Vec3,
+        visible: impl Fn(&Tile)->bool, near: impl Fn(&Tile)->bool,
+        mut emit: impl FnMut(bool,bool,Range<u32>)
+    ) -> Option<u64> {
+        if len!=self.len || tiles.len()!=self.tiles || pure.len()!=tiles.len()
+            || !vp.is_finite() || !(origin+offset).is_finite() {
+            return None;
+        }
+        let mask = self.schedule.mask(origin, offset);
+        let view = self.clip.as_ref().and_then(|_|ClipView::new(vp, origin));
+        let mut n = 0;
+        self.schedule.runs(tiles,pure,&mask,visible,near,|extra,fast,range|{
+            let mut push = |ix:Range<u32>| {
+                n += ix.len() as u64;
+                emit(extra,fast,ix);
+            };
+            if let (Some(list),Some(v))=(&self.clip,&view) {
+                list.submit(extra,range,v,&mut push);
+            } else {
+                push(range);
+            }
+        });
+        Some(n)
+    }
 }

@@ -8,7 +8,6 @@ use wgpu::{self as w, BufferUsages as U};
 
 mod base;
 mod window_guard;
-mod reach;
 mod base_loader;
 #[cfg(test)]
 mod cpu;
@@ -232,7 +231,6 @@ mod slim_tests;
 
 struct Compute {
     window: Option<window_guard::Source>,
-    reach: Option<reach::Source>,
     slim:bool,
     #[cfg(all(test,target_os="macos"))]
     slim_calls:std::cell::Cell<u32>,
@@ -305,7 +303,6 @@ impl Compute {
         );
         Some(Self {
             window: None,
-            reach: None,
             layout,
             params,
             steps,
@@ -350,12 +347,8 @@ impl Compute {
         } else {
             pack::Source{clusters:data.clusters,words:data.indices}
         };
-        let mut plan=rescue::Plan::build(&source.clusters,source.words.len(),self.packed,vertices);
+        let plan=rescue::Plan::build(&source.clusters,source.words.len(),self.packed,vertices);
         if !plan.certified {return Err("uncertified compact source".into())}
-        if let Some(reach)=&self.reach {
-            if !self.packed || self.window.is_some() {return Err("mixed reach binding conflict".into())}
-            reach.arm(&mut plan)?;
-        }
         let (batch,other)=self.upload_plan(d,&plan,&source.words,output);
         Ok((batch,source.words.len() as u64*4,other))
     }
@@ -375,9 +368,7 @@ impl Compute {
         let groups = array(d, "B261 cut groups", &plan.rules, U::STORAGE);
         let source = array(d, "B261 cluster indices", indices, U::STORAGE);
         let (_,tail,bytes)=scratch_bytes(n,rules,self.window.is_some(),trim[0]);
-        let offsets = if let Some(reach)=self.reach.as_ref().filter(|_|trim==[0,0]) {
-            reach.offsets(d,bytes)
-        } else if let (Some(window),Some(start))=(&self.window,tail) {
+        let offsets = if let (Some(window),Some(start))=(&self.window,tail) {
             let buffer=buffer(d,"B261 offsets, cut and protected groups",bytes,U::STORAGE | U::COPY_DST);
             if let Err(why)=window.publish(plan,&buffer,start){
                 eprintln!("[B windows] rejecting mixed page: {why}");
@@ -682,8 +673,7 @@ impl Scene {
                 draws.push(Draw::Original);
                 continue;
             };
-            let finite_page=draws.is_empty() && self.compute.as_ref().is_some_and(|c|c.reach.is_some());
-            if page.capacity==0 || (!finite_page && !page.bounds.visible(&cut))
+            if page.capacity==0 || !page.bounds.visible(&cut)
                 || self.batches.as_ref().is_some_and(|b|b.hidden(draws.len(),&cut)) {
                 draws.push(Draw::Empty);
                 continue;
@@ -695,9 +685,6 @@ impl Scene {
         #[cfg(not(all(test, target_os = "macos")))]
         let tracing = false;
         if matches!(draws.first(),Some(Draw::Page(..))) {
-            if let Some(reach)=self.compute.as_ref().and_then(|v|v.reach.as_ref()) {
-                if !reach.update(&gpu.queue,planes,origin,raw_eye,cutoff)? {draws[0]=Draw::Empty;}
-            }
             if let Some(window)=self.compute.as_ref().and_then(|v|v.window.as_ref()) {
                 window.update(&gpu.queue,planes,origin,raw_eye,cutoff);
             }
