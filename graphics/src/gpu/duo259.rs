@@ -97,7 +97,12 @@ fn flight() {
         )
         .unwrap();
     };
-    let positions: Vec<Vec<f32>> = if !fixed {
+    let d3_mode = d3_views::Mode::from_env();
+    let ids: Vec<usize> = arg("S259_IDS", "7,5")
+        .split(',')
+        .map(|v| v.parse().unwrap())
+        .collect();
+    let positions: Vec<Vec<f32>> = if !fixed || !d3_views::needs_path_file(d3_mode, &ids) {
         Vec::new()
     } else {
         fs::read_to_string(env::var_os("S259_PATH").unwrap())
@@ -106,10 +111,6 @@ fn flight() {
             .map(|s| s.split_whitespace().map(|v| v.parse().unwrap()).collect())
             .collect()
     };
-    let ids: Vec<usize> = arg("S259_IDS", "7,5")
-        .split(',')
-        .map(|v| v.parse().unwrap())
-        .collect();
     let gpu = pollster::block_on(Gpu::open(None, size));
     assert_eq!(gpu.format, OUTPUT);
     let target = attachment(&gpu.device, size, gpu.format, 1, w::TextureUsages::COPY_SRC);
@@ -148,7 +149,13 @@ fn flight() {
 
     let periods = arg("S259_PERIODS", if fixed { "1,2" } else { "1" });
     assert!(!capture || fixed || !periods.contains(','));
-    for period_id in periods.split(',').map(|v| v.parse::<usize>().unwrap()) {
+    let period_list: Vec<usize> = periods
+        .split(',')
+        .map(|v| v.parse::<usize>().unwrap())
+        .collect();
+    d3_views::validate_fixed_plan(d3_mode, fixed, &period_list, &ids)
+        .unwrap_or_else(|e| panic!("D3 fixed plan error: {e}"));
+    for period_id in period_list {
         let period = [
             TimeOfDay::Day,
             TimeOfDay::Dusk,
@@ -162,7 +169,15 @@ fn flight() {
         // Reuse immutable pipelines and scene resources only when requested.
         // Start each fixed view with a new terrain stream. Compare with isolated
         // runs before using for timing; never reuse between periods.
-        for &id in if fixed { &ids[..] } else { &[0usize][..] } {
+        let run_ids: Vec<usize> = if fixed {
+            d3_views::ids_for_period(d3_mode, period_id, &ids)
+        } else {
+            vec![0usize]
+        };
+        if run_ids.is_empty() {
+            continue;
+        }
+        for &id in &run_ids {
             let started = Instant::now();
             let samples = num("S259_SAMPLES",1) as u32;
             assert!(matches!(samples,1|4));
@@ -176,7 +191,13 @@ fn flight() {
             s.rays = true;
             s.visibility = vis as u8;
             assert!(s.live && !s.is_quad() && !s.is_arc49());
-            let fix = if fixed && id >= 10000 {
+            let fix = if fixed && d3_views::handles_id(d3_mode, id) {
+                let (spec, p, c) =
+                    d3_views::reconstruct_for_period(&mut s, d3_mode, period_id, id, aspect)
+                        .unwrap_or_else(|e| panic!("D3 reconstruct error: {e}"));
+                assert_eq!(spec.period, period_id, "D3 period mismatch for id {id}");
+                Some((p, c))
+            } else if fixed && id >= 10000 {
                 tour258::fly(&mut s, (id - 10000) as f32 / 10.);
                 let p = s.sample();
                 Some((p, tour258::camera(&p, aspect)))
