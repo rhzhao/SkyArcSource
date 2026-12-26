@@ -984,6 +984,8 @@ impl Renderer {
         #[cfg(not(feature = "survey143"))]
         let districts = Some(127);
         let mut city = world::map_settlements(true,bake,districts);
+        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+        let e1_fused_range = city.e1_base_range();
         let mut places = Vec::new();
         let mut b261 = b261::Scene::new(d, atlas.is_none() && !_drone);
         let prepare_ground = |check:Option<&b261::Scene>| {
@@ -996,7 +998,7 @@ impl Renderer {
                 bytes_map(gpu, side, w::TextureFormat::Rgba8Unorm, bytemuck::cast_slice(&data))
             };
             let land = Geometry::upload(d, terrain);
-            (land,ridge_mask,valid)
+            (land,ridge_mask,valid,heights)
         };
         let prepared_ground=b261.as_ref().map(|scene|prepare_ground(Some(scene)));
         if prepared_ground.as_ref().is_some_and(|p| !p.2) { b261=None }
@@ -1018,9 +1020,17 @@ impl Renderer {
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
-        let (land,ridge_mask,_)=prepared_ground.unwrap_or_else(||prepare_ground(None));
+        let (land,ridge_mask,_,heights)=prepared_ground.unwrap_or_else(||prepare_ground(None));
         let b261 = b261.and_then(|scene| scene.finish(d, &city));
         let vessels = city.vessels.clone();
+        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+        let (grid, scene) = if atlas.is_none() && !sky_world::plan::studio_attached() {
+            city_bounds::prepare_e1(&city, e1_fused_range, scene_source())
+        } else {
+            use city_bounds::prepare as unmodified_city;
+            unmodified_city(city.reflection_grid(), scene_source())
+        };
+        #[cfg(not(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143")))))]
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
         let stream=b261.as_ref().and_then(|s|s.stream(0,&city));
         #[cfg(not(feature = "survey143"))]

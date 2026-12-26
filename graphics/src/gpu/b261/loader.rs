@@ -65,7 +65,17 @@ pub(super) fn source(id:usize,m:&Mesh)->Checked<Digest>{
     for v in &m.vessels {words.extend([v.indices.start,v.indices.end]);}
     let mut bytes=b"SkyArc/Arc07/Dev/Kovik/source-v4\0".to_vec();
     bytes.extend_from_slice(bytemuck::cast_slice(&words));
-    for block in [bytemuck::cast_slice(&m.indices),bytemuck::cast_slice(&m.street_trees),bytemuck::cast_slice(&m.lights)]{
+    // kovik::tree stores Bake::mask(day,dusk) in paint.w for instanced
+    // part-2 trees. These are never part of the DAG. Keep the live instance
+    // untouched, and canonicalize only this lighting channel to Bake::Night.
+    let mut trees=m.street_trees.clone();
+    for tree in &mut trees{
+        if tree.part==2.{
+            if !tree.paint[3].is_finite(){return Err("invalid tree lighting".into())}
+            tree.paint[3]=0.;
+        }
+    }
+    for block in [bytemuck::cast_slice(&m.indices),bytemuck::cast_slice(&trees),bytemuck::cast_slice(&m.lights)]{
         bytes.extend_from_slice(&digest(block)?);
     }
     if id==99 {
@@ -119,9 +129,14 @@ fn read(file:&Path,bytes:usize,expected:&Digest)->Checked<Vec<u8>>{
     Ok(data)
 }
 pub(super) struct Archive{
+    facade:Option<super::facade_guard::Profile>,
     dir:PathBuf, rows:[Row;24],mend:Option<bool>,
 }
 impl Archive{
+ pub(super) fn with_facade(mut self,tau:f32)->Checked<Self>{
+    self.facade=super::facade_guard::Profile::read(tau,self.mend)?;
+    Ok(self)
+ }
  pub(super) fn open()->Checked<Self>{
     let mend=match env::var("SKY261_B_MEND").as_deref(){
         Ok("1")=>Some(false), Ok("light")=>Some(true),
@@ -160,7 +175,7 @@ impl Archive{
         let m=f.metadata().map_err(|e|format!("{} {e}",f.display()))?;
         if !m.is_file() || m.len()!=r.bytes as u64{return Err(format!("incomplete cluster page {i}"))}
     }
-    Ok(Self{dir,rows,mend})
+    Ok(Self{dir,rows,mend,facade:None})
  }
  pub(super) fn verify(&self,id:usize,m:&Mesh)->Checked<()>{
     let r=self.rows.get(if id==99{NPAGES}else{id}).filter(|v|v.id as usize==id).ok_or("invalid page")?;
@@ -189,6 +204,10 @@ impl Archive{
             amend(id,&mut d.clusters,light)?;
             strict_spheres(&d.clusters)?;
         }
+    }
+    if let Some(profile)=&self.facade{
+        profile.adjust(id,&mut d.clusters)?;
+        strict_spheres(&d.clusters)?;
     }
     Ok((d,original))
  }

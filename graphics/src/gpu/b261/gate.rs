@@ -46,7 +46,7 @@ fn parse(
     let base = choice("SKY261_B_BASE", &["", "0", "1", "only"])?;
     let cpu = choice(
         "SKY261_B_CPU",
-        &["", "0", "reference", "ref", "cache", "slide"],
+        &["", "0", "reference", "ref", "cache", "slide", "exact"],
     )?;
     let copy = choice("SKY261_B_COPY", &["", "compact", "classic"])?;
     choice("SKY261_B_MEND", &["", "0", "1", "light"])?;
@@ -190,7 +190,7 @@ mod tests {
             assert_eq!(req.batch, i);
             assert!(req.config.gpu && req.memory.leaf && req.memory.share && !req.direct);
         }
-        for mode in ["reference", "cache", "slide"] {
+        for mode in ["reference", "cache", "slide", "exact"] {
             assert!(
                 !request(&[("SKY261_B", "c1"), ("SKY261_B_CPU", mode)])
                     .unwrap()
