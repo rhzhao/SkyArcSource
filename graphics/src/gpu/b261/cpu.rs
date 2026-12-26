@@ -49,32 +49,94 @@ fn fits(sphere: &[f32; 4], error: f32, cut: &Cut) -> bool {
     error * gain <= effective
 }
 
-/// Append a stable sequence of complete clusters to the page scratch vector.
-/// Neighbouring draws can be merged only for contiguous *source* indices.
-pub(super) fn select(clusters: &[Cluster], indices: &[u32], cut: &Cut, out: &mut Vec<u32>) {
-    let (mut start, mut end) = (0, 0);
-    for c in clusters {
-        // Use exactly the same predicate on both sides of a group switch.
-        // A tie chooses the coarser geometry for the entire group.
-        if !visible(&c.bounds, cut)
-            || !fits(&c.own, c.error, cut)
-            || fits(&c.parent, c.parent_error, cut)
-        {
-            continue;
-        }
-        let from = c.first as usize * 3;
-        if from != end {
-            out.extend_from_slice(&indices[start..end]);
-            start = from;
-        }
-        end = from + c.count as usize * 3;
-    }
-    out.extend_from_slice(&indices[start..end]);
+use std::{collections::HashMap, fmt, ops::Range};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Span {
+    src: u32,
+    dst: u32,
+    len: u32,
 }
 
-// One cache belongs to one immutable, validated page and one exclusive output
-// allocation. It is rebuilt when the page or its allocation is replaced.
-use std::{collections::HashMap, ops::Range};
+/// Also check invisible transitions. Rounding can accept a parent while
+/// rejecting its own child even if their balls are geometrically nested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fault {
+    Overflow { needed: u32, capacity: u32 },
+    Inverted { cluster: u32 },
+    InvalidMode,
+}
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Overflow { needed, capacity } => write!(
+                f,
+                "capacity overflow, need {needed} indices, capacity {capacity}"
+            ),
+            Self::Inverted { cluster } => write!(f, "non-monotone group cut at cluster {cluster}"),
+            Self::InvalidMode => write!(f, "invalid SKY261_B_CPU"),
+        }
+    }
+}
+fn checked(count: u32, capacity: u32, inverted: Option<u32>) -> Result<u32, Fault> {
+    if count > capacity {
+        return Err(Fault::Overflow {
+            needed: count,
+            capacity,
+        });
+    }
+    if let Some(cluster) = inverted {
+        return Err(Fault::Inverted { cluster });
+    }
+    Ok(count)
+}
+
+/// Scalar oracle. Keep the input order even for coincident triangles.
+fn scalar(clusters: &[Cluster], cut: &Cut, mut emit: impl FnMut(Span)) -> (u32, Option<u32>) {
+    let mut run = Span {
+        src: 0,
+        dst: 0,
+        len: 0,
+    };
+    let mut count = 0;
+    let mut inverted = None;
+    for (i, c) in clusters.iter().enumerate() {
+        let own = fits(&c.own, c.error, cut);
+        let parent = fits(&c.parent, c.parent_error, cut);
+        if parent && !own {
+            inverted.get_or_insert(i as u32);
+        }
+        if !own || parent || !visible(&c.bounds, cut) {
+            continue;
+        }
+        let src = c.first * 3;
+        if src != run.src + run.len {
+            if run.len > 0 {
+                emit(run);
+            }
+            run = Span {
+                src,
+                dst: count,
+                len: 0,
+            };
+        }
+        run.len += c.count * 3;
+        count += c.count * 3;
+    }
+    if run.len > 0 {
+        emit(run);
+    }
+    (count, inverted)
+}
+
+/// Unchecked reference for geometry tests, including deliberately invalid
+/// examples. All live draws use Page::stage and check both failure modes.
+#[allow(dead_code)]
+pub(super) fn select(clusters: &[Cluster], indices: &[u32], cut: &Cut, out: &mut Vec<u32>) {
+    scalar(clusters, cut, |s| {
+        out.extend_from_slice(&indices[s.src as usize..(s.src + s.len) as usize])
+    });
+}
 
 struct Group {
     sphere: [f32; 4],
@@ -87,35 +149,104 @@ struct Entry {
     own: u32,
     parent: u32,
 }
-#[derive(Clone, Copy, Debug)]
-struct Span {
-    src: u32,
-    dst: u32,
-    len: u32,
-}
+const _: () = assert!(std::mem::size_of::<Entry>() == 32);
 const MISSING: u32 = u32::MAX;
-const MIN_SKIP: u32 = 8192; // Leave gaps of at least 32 KiB between writes.
-const MAX_WRITES: usize = 8;
+const MAX_WRITES: usize = 16;
+const MAX_GAP: u32 = 8192;
 
 pub(super) struct Cache {
     indices: Vec<u32>,
     entries: Vec<Entry>,
     groups: Vec<Group>,
     accepted: Vec<bool>,
+    // Last committed draw and current plan never alias. An empty selection
+    // or abandoned multi-page plan leaves last and first unchanged.
     last: Vec<u32>,
+    next: Vec<u32>,
     spans: Vec<Span>,
     dirty: Vec<Range<u32>>,
     anchors: Vec<Span>,
+    rank: Vec<(u32, u32)>,
     first: u32,
+    pending_first: u32,
     slide: bool,
+    exact: bool,
 }
 
 fn mark(dirty: &mut Vec<Range<u32>>, start: u32, end: u32) {
-    let room = dirty.len() < MAX_WRITES;
     match dirty.last_mut() {
-        Some(r) if !room || start - r.end < MIN_SKIP => r.end = end,
+        Some(r) if start == r.end => r.end = end,
         _ => dirty.push(start..end),
     }
+}
+
+// Among all ways of reducing n dirty runs to k calls, the cheapest one
+// bridges the n-k smallest clean gaps. Only spend the optional merge budget
+// on small gaps. The byte-priority 'exact' mode skips this step entirely.
+fn coalesce(dirty: &mut Vec<Range<u32>>, rank: &mut Vec<(u32, u32)>) {
+    if dirty.len() < 2 {
+        return;
+    }
+    rank.clear();
+    let mut raw = dirty[0].len();
+    for i in 1..dirty.len() {
+        raw += dirty[i].len();
+        rank.push((dirty[i].start - dirty[i - 1].end, i as u32));
+    }
+    rank.sort_unstable();
+    let forced = dirty.len().saturating_sub(MAX_WRITES);
+    let mut budget = raw / 8;
+    let mut n = 0;
+    for &(gap, _) in rank.iter() {
+        if n >= forced && (gap >= MAX_GAP || gap as usize > budget) {
+            break;
+        }
+        n += 1;
+        budget = budget.saturating_sub(gap as usize);
+    }
+    if n == 0 {
+        return;
+    }
+    let threshold = rank[n - 1];
+    let mut dst = 0;
+    for i in 1..dirty.len() {
+        let key = (dirty[i].start - dirty[dst].end, i as u32);
+        if key <= threshold {
+            dirty[dst].end = dirty[i].end;
+        } else {
+            dst += 1;
+            dirty[dst] = dirty[i].clone();
+        }
+    }
+    dirty.truncate(dst + 1);
+}
+
+// Count every surviving run at an offset, including runs separated by a
+// source replacement of equal length. Ties prefer the prior base.
+fn best_base(anchors: &[Span], slack: u32, prior: u32, rank: &mut Vec<(u32, u32)>) -> u32 {
+    rank.clear();
+    for s in anchors {
+        if s.src <= slack {
+            rank.push((s.src, s.len));
+        }
+    }
+    rank.sort_unstable();
+    let mut base = (slack / 6) * 3;
+    let mut best = 0;
+    let mut sum = 0;
+    let mut prev = MISSING;
+    for &(offset, len) in rank.iter() {
+        if offset != prev {
+            sum = 0;
+            prev = offset;
+        }
+        sum += len;
+        if sum > best || (sum == best && offset == prior) {
+            best = sum;
+            base = offset;
+        }
+    }
+    base
 }
 
 impl Cache {
@@ -152,6 +283,10 @@ impl Cache {
         accepted[0] = true;
         Self {
             last: vec![MISSING; entries.len()],
+            next: vec![MISSING; entries.len()],
+            rank: Vec::new(),
+            pending_first: 0,
+            exact: false,
             indices,
             entries,
             groups,
@@ -164,26 +299,7 @@ impl Cache {
         }
     }
 
-    // Allow an aligned change in first_index within the same output buffer.
-    // The logical stream and draw count remain identical to the fixed mode.
-    fn anchor(&mut self, count: u32, capacity: u32) {
-        let slack = capacity - count;
-        self.first = self
-            .anchors
-            .iter()
-            .filter(|s| s.src <= slack)
-            .max_by_key(|s| s.len)
-            .map_or((slack / 6) * 3, |s| s.src);
-        for anchor in &self.anchors {
-            if anchor.src != self.first {
-                mark(&mut self.dirty, anchor.dst, anchor.dst + anchor.len);
-            }
-        }
-    }
-
-    /// Re-evaluate view-dependent selection. Reuse only an identical source
-    /// cluster at its exact prior destination. Equal counts alone don't suffice.
-    fn plan(&mut self, cut: &Cut) -> u32 {
+    fn stage(&mut self, cut: &Cut, capacity: u32) -> Result<u32, Fault> {
         for (flag, g) in self.accepted[2..].iter_mut().zip(&self.groups) {
             *flag = fits(&g.sphere, g.error, cut);
         }
@@ -191,22 +307,29 @@ impl Cache {
         self.dirty.clear();
         self.anchors.clear();
         let mut count = 0;
-        for (c, last) in self.entries.iter().zip(&mut self.last) {
-            if !self.accepted[c.own as usize]
-                || self.accepted[c.parent as usize]
-                || !visible(&c.bounds, cut)
-            {
-                *last = MISSING;
+        let mut inverted = None;
+        for (i, ((c, &last), next)) in self
+            .entries
+            .iter()
+            .zip(&self.last)
+            .zip(&mut self.next)
+            .enumerate()
+        {
+            let own = self.accepted[c.own as usize];
+            let parent = self.accepted[c.parent as usize];
+            if parent && !own {
+                inverted.get_or_insert(i as u32);
+            }
+            if !own || parent || !visible(&c.bounds, cut) {
+                *next = MISSING;
                 continue;
             }
             let end = count + c.len;
             if self.slide {
-                // The same cluster stayed in place iff last_first + last_dst
-                // equals candidate_first + current_dst. MISSING cannot match.
-                let required = if *last == MISSING {
+                let required = if last == MISSING {
                     MISSING
                 } else {
-                    (self.first + *last).checked_sub(count).unwrap_or(MISSING)
+                    (self.first + last).checked_sub(count).unwrap_or(MISSING)
                 };
                 match self.anchors.last_mut() {
                     Some(s) if s.src == required => s.len += c.len,
@@ -216,10 +339,10 @@ impl Cache {
                         len: c.len,
                     }),
                 }
-            } else if *last != count {
+            } else if last != count {
                 mark(&mut self.dirty, count, end);
             }
-            *last = count;
+            *next = count;
             match self.spans.last_mut() {
                 Some(s) if s.src + s.len == c.first => s.len += c.len,
                 _ => self.spans.push(Span {
@@ -230,114 +353,166 @@ impl Cache {
             }
             count = end;
         }
-        count
-    }
-
-    /// All lengths and offsets use indices, never bytes. Schedule writes only
-    /// after checking the whole page. None tells the host to use the original
-    /// scene and forces a complete refresh on the next successful selection.
-    pub(super) fn update(
-        &mut self,
-        cut: &Cut,
-        capacity: u32,
-        scratch: &mut Vec<u32>,
-        mut write: impl FnMut(u32, &[u32]),
-    ) -> Option<u32> {
-        let count = self.plan(cut);
-        if count > capacity {
-            self.last.fill(MISSING);
-            return None;
+        checked(count, capacity, inverted)?;
+        if count == 0 {
+            return Ok(0);
         }
+        self.pending_first = 0;
         if self.slide {
-            self.anchor(count, capacity);
-        }
-        let mut cursor = 0;
-        for range in &self.dirty {
-            while self.spans[cursor].dst + self.spans[cursor].len <= range.start {
-                cursor += 1;
-            }
-            let first = self.spans[cursor];
-            if range.end <= first.dst + first.len {
-                let src = first.src + (range.start - first.dst);
-                write(
-                    self.first + range.start,
-                    &self.indices[src as usize..src as usize + range.len()],
-                );
-                continue;
-            }
-            scratch.clear();
-            scratch.reserve(range.len());
-            let mut at = range.start;
-            while at < range.end {
-                let span = self.spans[cursor];
-                let start = (span.src + (at - span.dst)) as usize;
-                let next = (span.dst + span.len).min(range.end);
-                scratch.extend_from_slice(&self.indices[start..start + (next - at) as usize]);
-                at = next;
-                if at == span.dst + span.len {
-                    cursor += 1;
+            self.pending_first =
+                best_base(&self.anchors, capacity - count, self.first, &mut self.rank);
+            for s in &self.anchors {
+                if s.src != self.pending_first {
+                    mark(&mut self.dirty, s.dst, s.dst + s.len);
                 }
             }
-            debug_assert_eq!(scratch.len(), range.len());
-            write(self.first + range.start, scratch);
         }
-        Some(count)
+        if !self.exact {
+            coalesce(&mut self.dirty, &mut self.rank);
+        }
+        Ok(count)
+    }
+    fn commit(&mut self, scratch: &mut Vec<u32>, write: impl FnMut(u32, &[u32])) {
+        if self.spans.is_empty() {
+            return;
+        }
+        upload(
+            &self.indices,
+            &self.spans,
+            &self.dirty,
+            self.pending_first,
+            scratch,
+            write,
+        );
+        self.first = self.pending_first;
+        std::mem::swap(&mut self.last, &mut self.next);
     }
 }
 
-/// Host switch is evaluated once for each independently owned page.
+fn upload(
+    indices: &[u32],
+    spans: &[Span],
+    dirty: &[Range<u32>],
+    base: u32,
+    scratch: &mut Vec<u32>,
+    mut write: impl FnMut(u32, &[u32]),
+) {
+    let mut cursor = 0;
+    for range in dirty {
+        while spans[cursor].dst + spans[cursor].len <= range.start {
+            cursor += 1;
+        }
+        let first = spans[cursor];
+        if range.end <= first.dst + first.len {
+            let src = first.src + (range.start - first.dst);
+            write(
+                base + range.start,
+                &indices[src as usize..src as usize + range.len()],
+            );
+            continue;
+        }
+        scratch.clear();
+        scratch.reserve(range.len());
+        let mut at = range.start;
+        while at < range.end {
+            let span = spans[cursor];
+            let start = (span.src + (at - span.dst)) as usize;
+            let next = (span.dst + span.len).min(range.end);
+            scratch.extend_from_slice(&indices[start..start + (next - at) as usize]);
+            at = next;
+            if at == span.dst + span.len {
+                cursor += 1;
+            }
+        }
+        debug_assert_eq!(scratch.len(), range.len());
+        write(base + range.start, scratch);
+    }
+}
+
+// Exactly one immutable source generation and one exclusive output buffer.
+// The host stages each active page once, then commits all nonempty plans in
+// queue order only after the entire frame passes validation.
 pub(super) enum Page {
-    Reference(Vec<Cluster>, Vec<u32>),
+    Reference(Vec<Cluster>, Vec<u32>, Vec<Span>),
     Retained(Cache),
+    Invalid,
 }
 impl Page {
     pub(super) fn new(clusters: Vec<Cluster>, indices: Vec<u32>) -> Self {
-        match std::env::var("SKY261_B_CPU").as_deref() {
-            Ok("slide") => {
-                let mut cache = Cache::new(clusters, indices);
-                cache.slide = true;
-                Self::Retained(cache)
-            }
-            Ok("cache") => Self::Retained(Cache::new(clusters, indices)),
-            _ => Self::Reference(clusters, indices),
+        match std::env::var("SKY261_B_CPU") {
+            Ok(mode) => Self::configured(&mode, clusters, indices),
+            Err(std::env::VarError::NotPresent) => Self::configured("", clusters, indices),
+            Err(_) => Self::Invalid,
         }
     }
-    #[cfg(all(test, target_os = "macos"))]
+    fn configured(mode: &str, clusters: Vec<Cluster>, indices: Vec<u32>) -> Self {
+        match mode {
+            "" | "0" | "ref" | "reference" => Self::Reference(clusters, indices, Vec::new()),
+            "cache" | "slide" | "exact" => {
+                let mut cache = Cache::new(clusters, indices);
+                cache.slide = mode != "cache";
+                cache.exact = mode == "exact";
+                Self::Retained(cache)
+            }
+            _ => Self::Invalid,
+        }
+    }
     pub(super) fn mode(&self) -> &'static str {
         match self {
             Self::Reference(..) => "reference",
+            Self::Retained(c) if c.exact => "exact",
             Self::Retained(c) if c.slide => "slide",
             Self::Retained(_) => "cache",
+            Self::Invalid => "invalid",
         }
     }
     pub(super) fn range(&self, count: u32) -> Range<u32> {
         let base = match self {
-            Self::Reference(..) => 0,
-            Self::Retained(c) => c.first,
+            Self::Retained(c) if count != 0 => c.first,
+            _ => 0,
         };
         base..base + count
     }
-    pub(super) fn update(
-        &mut self,
-        cut: &Cut,
-        capacity: u32,
-        scratch: &mut Vec<u32>,
-        mut write: impl FnMut(u32, &[u32]),
-    ) -> Option<u32> {
+    /// All active pages must pass before the first queued write. Logging also
+    /// applies outside the diagnostic trace and includes the stable page ID.
+    pub(super) fn prepare(&mut self, cut: &Cut, capacity: u32, id: usize) -> Option<u32> {
+        self.stage(cut, capacity)
+            .map_err(|e| {
+                eprintln!(
+                    "[B261] CPU {e} on page {id}, mode {}, using Dev259 for this frame",
+                    self.mode()
+                );
+            })
+            .ok()
+    }
+    pub(super) fn stage(&mut self, cut: &Cut, capacity: u32) -> Result<u32, Fault> {
         match self {
-            Self::Reference(clusters, indices) => {
-                scratch.clear();
-                select(clusters, indices, cut, scratch);
-                let n = u32::try_from(scratch.len()).ok()?;
-                if n > capacity {
-                    return None;
-                }
-                if n > 0 {
-                    write(0, scratch);
-                }
-                Some(n)
+            Self::Reference(clusters, _, spans) => {
+                spans.clear();
+                let (count, inverted) = scalar(clusters, cut, |s| spans.push(s));
+                checked(count, capacity, inverted)
             }
-            Self::Retained(cache) => cache.update(cut, capacity, scratch, write),
+            Self::Retained(c) => c.stage(cut, capacity),
+            Self::Invalid => Err(Fault::InvalidMode),
+        }
+    }
+    pub(super) fn commit(&mut self, scratch: &mut Vec<u32>, write: impl FnMut(u32, &[u32])) {
+        match self {
+            Self::Reference(_, indices, spans) => {
+                if let Some(last) = spans.last() {
+                    let all = 0..last.dst + last.len;
+                    upload(
+                        indices,
+                        spans,
+                        std::slice::from_ref(&all),
+                        0,
+                        scratch,
+                        write,
+                    );
+                }
+            }
+            Self::Retained(c) => c.commit(scratch, write),
+            Self::Invalid => unreachable!("stage rejected invalid CPU mode"),
         }
     }
 }

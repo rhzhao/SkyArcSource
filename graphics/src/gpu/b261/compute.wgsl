@@ -1,24 +1,31 @@
-// Ordered per-page cluster selection for the Dev main view.
-// Dispatch lod_pick(ceil(n/128)), lod_scan(1), lod_copy(ceil(n/32)) in order.
-// Host validates the complete page before publishing it, including disjoint
-// source ranges, verified bounds, finite values and n <= 4 * 65535 clusters.
+// Arc07 Dev. Dispatch lod_groups, lod_pick, lod_scan, lod_copy in this order.
+// The host materializes three constant-specialized kernels from this source.
+const COMPACT: bool = true;
+const PACKED: bool = false;
+
 struct Cluster {
     bounds: vec4<f32>,
-    own: vec4<f32>,
-    parent: vec4<f32>,
-    error: f32,
-    parent_error: f32,
-    first: u32, // triangles
-    count: u32, // 1..128 triangles
+    own: u32,
+    parent: u32,
+    first: u32,
+    count: u32,
 }
 
+struct Receipt {
+    first: u32, // word address in either format
+    count: u32, // low byte triangle count, kind at 8..9, vertex origin at 10..31
+    leaf: u32,  // index cursor before this cluster in the all-leaf cut
+    own: u32,
+    parent: u32,
+}
+
+struct Rule { x: f32, y: f32, z: f32, radius: f32, error: f32 }
 struct Cut {
-    side: array<vec4<f32>, 4>, // normalized, relative to origin
-    eye: vec4<f32>,           // absolute world position and focal scale / tolerance
-    origin: vec4<f32>,        // floating origin and positive near distance
-    extra: vec4<f32>,         // x: visibility limit, y: inverse horizon distance
+    side: array<vec4<f32>, 4>,
+    eye: vec4<f32>,
+    origin: vec4<f32>,
+    extra: vec4<f32>,
 }
-
 struct Draw {
     index_count: u32,
     instance_count: u32,
@@ -26,6 +33,7 @@ struct Draw {
     base_vertex: i32,
     first_instance: u32,
 }
+struct Commands { args: Draw, status: u32 }
 
 @group(0) @binding(0) var<storage, read> clusters: array<Cluster>;
 @group(0) @binding(1) var<uniform> cut: Cut;
@@ -33,27 +41,54 @@ struct Draw {
 @group(0) @binding(3) var<storage, read_write> blocks: array<u32>;
 @group(0) @binding(4) var<storage, read> src: array<u32>;
 @group(0) @binding(5) var<storage, read_write> dst: array<u32>;
-@group(0) @binding(6) var<storage, read_write> draw: Draw;
+@group(0) @binding(6) var<storage, read_write> command: Commands;
+@group(0) @binding(7) var<storage, read> receipts: array<Receipt>;
+@group(0) @binding(8) var<storage, read> rules: array<Rule>;
 
-// Prefix fields cannot carry into one another. A 128-cluster block has
-// <= 49152 indices in the low 16 bits, <= 128 active clusters in bits 16..23,
-// and <= 128 invalid records in bits 24..31.
 const LOW: u32 = 0xffffu;
 const LIVE: u32 = 0x10000u;
-const BAD: u32 = 0x1000000u;
+const SKIP: u32 = 0xffffffffu;
+// Bits 0, 1 and 3 request a full verified leaf copy. Bit 2 forbids every
+// source access because even the immutable recovery stream is unusable.
+const CORRUPT: u32 = 1u;
+const OVERFLOW: u32 = 2u;
+const UNSAFE: u32 = 4u;
+const INVERTED: u32 = 8u;
+const HIDDEN_INVERSION: u32 = 16u;
 
-// One shared predicate for the same group as seen by either side of the cut.
-// The CPU maps root error and zero tolerance to finite 1e30 sentinels.
-fn accepts(s: vec4<f32>, e: f32) -> bool {
-    if (e == 0.0) { return true; }
-    if (e >= 1e29 || cut.eye.w > 1e29) { return false; }
+fn sound(s: vec4<f32>) -> bool {
+    let b = bitcast<vec4<u32>>(s) & vec4<u32>(0x7fffffffu);
+    return all(b <= vec4<u32>(bitcast<u32>(1e8f))) && s.w >= 0.0;
+}
+
+// A shared group is evaluated exactly once at exactly one call site.
+// Its consumers read this integer only in a subsequent dispatch.
+@compute @workgroup_size(128)
+fn lod_groups(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let id = gid.x;
+    if (id >= arrayLength(&rules)) { return; }
+    let dst_id = arrayLength(&clusters) + 1u + id;
+    if (id < 2u) {
+        offsets[dst_id] = 1u - id; // leaf accepts, root rejects
+        return;
+    }
+    let g = rules[id];
+    let s = vec4<f32>(g.x, g.y, g.z, g.radius);
+    if (!sound(s) || bitcast<u32>(g.error) > bitcast<u32>(1e8f) || g.error <= 0.0) {
+        offsets[dst_id] = 2u;
+        return;
+    }
+    if (cut.eye.w > 1e29) {
+        offsets[dst_id] = 0u;
+        return;
+    }
     let away = max(length(s.xyz - cut.eye.xyz) - s.w, cut.origin.w);
     let lam = cut.extra.y;
     var eff = away;
     if (lam > 0.0) {
         eff = away / (1.0 + away * lam);
     }
-    return e * cut.eye.w <= eff;
+    offsets[dst_id] = select(0u, 1u, g.error * cut.eye.w <= eff);
 }
 
 fn visible(s: vec4<f32>) -> bool {
@@ -70,9 +105,29 @@ fn visible(s: vec4<f32>) -> bool {
     return true;
 }
 
-// Seven inclusive prefix steps. Each step reads only the previous bank.
-// All 128 lanes participate, including padding at the end of a page.
+// Validate the recovery program independently of the live records, including
+// both endpoints of every range. The sentinel carries the exact source and
+// leaf extents. These checks prohibit overlapping fallback writes even when
+// the regular records are corrupt. No operation trusts an unchecked count.
+fn safe(i: u32, n: u32, r: Receipt) -> bool {
+    let count = r.count & 255u;
+    if (count == 0u || count > 128u || r.own == 1u || r.parent == 0u ||
+        r.own >= arrayLength(&rules) || r.parent >= arrayLength(&rules)) { return false; }
+    let kind = (r.count >> 8u) & 3u;
+    if (kind == 3u || ((!PACKED || kind == 0u) && r.count != count)) { return false; }
+    let vertices = receipts[n].count;
+    if (((r.count >> 8u) & 0xfffffcu) >= vertices) { return false; }
+    let words = select(select(count*3u, (count*3u+1u)/2u, kind==1u), count*2u, kind==2u);
+    let limit = arrayLength(&src);
+    if (i == 0u && (r.first != 0u || r.leaf != 0u)) { return false; }
+    if (r.first > limit || words > limit - r.first || r.leaf > n * 384u) { return false; }
+    let next = receipts[i + 1u];
+    return next.first == r.first + words &&
+        next.leaf == r.leaf + select(0u, 3u * count, r.own == 0u);
+}
+
 var<workgroup> sums: array<u32, 256>;
+var<workgroup> faults: atomic<u32>;
 fn inclusive(lane: u32, value: u32) -> u32 {
     var total = value;
     var bank = 0u;
@@ -91,32 +146,46 @@ fn lod_pick(@builtin(global_invocation_id) gid: vec3<u32>,
             @builtin(local_invocation_index) lane: u32) {
     let i = gid.x;
     let n = arrayLength(&clusters);
+    if (lane == 0u) { atomicStore(&faults, 0u); }
+    workgroupBarrier();
     var packet = 0u;
-    if (i < n) {
+    if (i < n && arrayLength(&receipts) == n + 1u) {
         let q = clusters[i];
-        let triangles = arrayLength(&src) / 3u;
-        if (q.count == 0u || q.count > 128u || q.first > triangles || q.count > triangles - q.first) {
-            packet = BAD;
-        } else if (visible(q.bounds)) {
-            if (accepts(q.own, q.error) && !accepts(q.parent, q.parent_error)) {
-                packet = LIVE | (3u * q.count);
+        let r = receipts[i];
+        if (!safe(i, n, r)) {
+            atomicOr(&faults, UNSAFE);
+        } else if (q.first != r.first || q.count != r.count || q.own != r.own ||
+                   q.parent != r.parent || !sound(q.bounds)) {
+            atomicOr(&faults, CORRUPT);
+        } else {
+            let own = offsets[n + 1u + q.own];
+            let parent = offsets[n + 1u + q.parent];
+            if (own > 1u || parent > 1u) {
+                atomicOr(&faults, CORRUPT);
+            } else if (own < parent) {
+                // Nested spheres and monotone error imply parent <= own in
+                // exact arithmetic. Never trust an inverted floating-point cut.
+                atomicOr(&faults, select(HIDDEN_INVERSION, INVERTED, visible(q.bounds)));
+            } else if (own > parent && visible(q.bounds)) {
+                packet = LIVE | (3u * (q.count & 255u));
             }
         }
     }
+    // 128 records * 384 indices fit in 16 bits, active count in 8 bits.
+    // The first barrier of inclusive also publishes every fault bit.
     let end = inclusive(lane, packet);
-    if ((packet & LIVE) != 0u) {
-        // Compact the live teams within this block, in source order. The
-        // first word's high byte is filled by lod_scan, after all writes.
-        let before = end - packet;
-        let slot = (before >> 16u) & 255u;
-        offsets[i - lane + slot] = (lane << 16u) | (before & LOW);
+    if (COMPACT) {
+        if (packet != 0u) {
+            let before = end - packet;
+            let slot = (before >> 16u) & 255u;
+            offsets[i - lane + slot] = (lane << 16u) | (before & LOW);
+        }
+    } else if (i < n) {
+        offsets[i] = select(SKIP, (end - packet) & LOW, packet != 0u);
     }
-    if (lane == 127u) { blocks[i / 128u] = end; }
+    if (lane == 127u) { blocks[i / 128u] = end | (atomicLoad(&faults) << 24u); }
 }
 
-// Each lane owns a contiguous range of blocks. Only its owner reads and
-// writes the block totals and first compact word, including on empty frames.
-var<workgroup> invalid: atomic<u32>;
 @compute @workgroup_size(128)
 fn lod_scan(@builtin(local_invocation_index) lane: u32) {
     let n = arrayLength(&clusters);
@@ -124,50 +193,117 @@ fn lod_scan(@builtin(local_invocation_index) lane: u32) {
     let width = (count + 127u) / 128u;
     let lo = lane * width;
     let hi = min(lo + width, count);
-    if (lane == 0u) { atomicStore(&invalid, 0u); }
+    if (lane == 0u) { atomicStore(&faults, 0u); }
     workgroupBarrier();
     var local = 0u;
     for (var b = lo; b < hi; b++) {
         let k = blocks[b];
-        if (k >= BAD) { atomicStore(&invalid, 1u); }
+        if ((k >> 24u) != 0u) { atomicOr(&faults, k >> 24u); }
         local += k & LOW;
     }
-    // Host dispatch limit bounds the page total to 262140 * 384 indices.
     let end = inclusive(lane, local);
     var base = end - local;
     for (var b = lo; b < hi; b++) {
         let k = blocks[b];
-        let active_count = (k >> 16u) & 255u;
-        let head = b * 128u;
-        if (active_count == 0u) {
-            offsets[head] = 0u;
-        } else {
-            offsets[head] = offsets[head] | (active_count << 24u);
+        if (COMPACT) {
+            let active_count = (k >> 16u) & 255u;
+            let head = b * 128u;
+            if (active_count == 0u) {
+                offsets[head] = 0u;
+            } else {
+                offsets[head] = offsets[head] | (active_count << 24u);
+            }
         }
         blocks[b] = base;
         base += k & LOW;
     }
     if (lane == 127u) {
-        // A legal empty page has one instance. A bad page has zero instances
-        // and zero indices, so B1's geometry trace can flag a fault explicitly.
-        let valid = atomicLoad(&invalid) == 0u && end <= arrayLength(&dst);
-        let total = select(0u, end, valid);
+        var status = atomicLoad(&faults);
+        // A hidden inverted node can contribute excess triangles through
+        // other levels. It cannot invalidate an otherwise legal empty cut.
+        if (end == 0u) { status &= ~HIDDEN_INVERSION; }
+        var leaf = 0u;
+        if (arrayLength(&receipts) == n + 1u) {
+            let tail = receipts[n];
+            leaf = tail.leaf;
+            if (tail.count == 0u || tail.first != arrayLength(&src) || leaf == 0u || leaf > n * 384u) {
+                status |= UNSAFE;
+            }
+        } else {
+            status |= UNSAFE;
+        }
+        if (end > arrayLength(&dst)) { status |= OVERFLOW; }
+        var total = select(end, leaf, status != 0u);
+        if (total > arrayLength(&dst)) { status |= UNSAFE; }
+        let valid = (status & UNSAFE) == 0u;
+        if (!valid) { total = 0u; }
         blocks[count] = total;
         offsets[n] = total;
-        draw = Draw(total, select(0u, 1u, valid), 0u, 0, 0u);
+        // Zero visible triangles on a valid page keeps one instance. Faults
+        // with an intact certified route also draw one instance, all leaves.
+        command = Commands(Draw(total, select(0u, 1u, valid), 0u, 0, 0u), status);
+    }
+}
+
+fn emit(first: u32, packet: u32, base: u32, lane: u32) {
+    let count = packet & 255u;
+    let kind = (packet >> 8u) & 3u;
+    let origin = (packet >> 8u) & 0xfffffcu;
+    // Host verifies every input index and builds immutable source words.
+    // Bound the decoded address even for deliberately poisoned test words.
+    let last = receipts[arrayLength(&clusters)].count - 1u;
+    if (PACKED && kind == 1u) {
+        let n = count * 3u;
+        for (var j = lane; j < (n + 1u) / 2u; j += 32u) {
+            let pair = src[first + j];
+            dst[base + 2u*j] = min(last, origin + (pair & 65535u));
+            if (2u*j + 1u < n) { dst[base + 2u*j + 1u] = min(last, origin + (pair >> 16u)); }
+        }
+    } else if (PACKED && kind == 2u) {
+        for (var j = lane; j < count; j += 32u) {
+            let a = src[first + 2u*j];
+            let b = src[first + 2u*j + 1u];
+            dst[base + 3u*j] = min(last, origin + (a & 0x1fffffu));
+            dst[base + 3u*j + 1u] = min(last, origin + ((a >> 21u) | ((b & 1023u) << 11u)));
+            dst[base + 3u*j + 2u] = min(last, origin + ((b >> 10u) & 0x1fffffu));
+        }
+    } else {
+        for (var j = lane; j < count * 3u; j += 32u) {
+            dst[base + j] = min(last, src[first + j]);
+        }
     }
 }
 
 @compute @workgroup_size(128)
 fn lod_copy(@builtin(workgroup_id) group: vec3<u32>,
+            @builtin(num_workgroups) groups: vec3<u32>,
             @builtin(local_invocation_index) lane: u32) {
-    // Four 32-lane teams per workgroup, up to four workgroups per block.
-    // A partial tail has exactly 4, 8, 12 or 16 teams. Each live slot maps
-    // to one team irrespective of execution order or the culling pattern.
+    if (command.args.index_count == 0u) { return; }
+    let n = arrayLength(&clusters);
+    let local = lane % 32u;
+    let squad = group.x * 4u + lane / 32u;
+    if (command.status != 0u) {
+        // No live records, stale offsets, per-block map or culling result is
+        // used to reconstruct a damaged cut. Works for interleaved batches.
+        for (var i = squad; i < n; i += 4u * groups.x) {
+            let r = receipts[i];
+            if (r.own == 0u) { emit(r.first, r.count, r.leaf, local); }
+        }
+        return;
+    }
+    if (!COMPACT) {
+        if (squad < n) {
+            let relative = offsets[squad];
+            if (relative != SKIP) {
+                let q = clusters[squad];
+                emit(q.first, q.count, blocks[squad / 128u] + relative, local);
+            }
+        }
+        return;
+    }
     let block = group.x / 4u;
     let head = block * 128u;
-    let n = arrayLength(&clusters);
-    if (head >= n || draw.index_count == 0u) { return; }
+    if (head >= n) { return; }
     let active_count = offsets[head] >> 24u;
     let team = (group.x % 4u) * 4u + lane / 32u;
     if (team >= active_count) { return; }
@@ -175,12 +311,7 @@ fn lod_copy(@builtin(workgroup_id) group: vec3<u32>,
     let block_base = blocks[block];
     for (var slot = team; slot < active_count; slot += teams) {
         let word = offsets[head + slot];
-        let i = head + ((word >> 16u) & 127u);
-        let base = block_base + (word & LOW);
-        let first = clusters[i].first * 3u;
-        let count = clusters[i].count * 3u;
-        for (var j = lane % 32u; j < count; j += 32u) {
-            dst[base + j] = src[first + j];
-        }
+        let q = clusters[head + ((word >> 16u) & 127u)];
+        emit(q.first, q.count, block_base + (word & LOW), local);
     }
 }
