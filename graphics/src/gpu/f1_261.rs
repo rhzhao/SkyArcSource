@@ -1,0 +1,447 @@
+//! Mac Dev, view-dependent scheduling for isolated window emitters.
+//! The main draw and all intersection and receiver shaders remain in place.
+use crate::world::Mesh;
+use std::borrow::Cow;
+#[path = "f1_panes.rs"]
+mod panes;
+
+const LIB: &str = include_str!("f1_261.wgsl");
+const PENDING: &str = "const F1_PHYSICAL:bool=false;";
+const ENABLED: &str = "const F1_PHYSICAL:bool=true;";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Mode {
+    Exact,
+    Procedural,
+    Filtered,
+    Early,
+    Shade,
+}
+fn mode(value: Option<&str>) -> Option<Mode> {
+    match value {
+        Some("1") => Some(Mode::Filtered),
+        Some("exact") => Some(Mode::Exact),
+        Some("proc") => Some(Mode::Procedural),
+        Some("early") => Some(Mode::Early),
+        Some("shade") => Some(Mode::Shade),
+        _ => None,
+    }
+}
+fn active(name: &str) -> bool {
+    !matches!(
+        std::env::var(name).ok().as_deref(),
+        None | Some("") | Some("0") | Some("off") | Some("base")
+    )
+}
+pub(super) fn source(scene: Cow<'static, str>) -> Cow<'static, str> {
+    let Some(mode) = mode(std::env::var("SKY261_F").ok().as_deref()) else {
+        return scene;
+    };
+    if active("SKY261_A2") && !scene.contains("const A2_FILM:bool=") {
+        eprintln!(
+            "SKY261_F: A2 requested but inactive or wired too late, preserving incoming scene"
+        );
+        return scene;
+    }
+    match generate(&scene, mode) {
+        Some(active) => {
+            eprintln!("SKY261_F: R2 {mode:?} (Arc07 isolated window emitters)");
+            active.into()
+        }
+        None => {
+            eprintln!("SKY261_F: unexpected shader source, preserving incoming scene");
+            scene
+        }
+    }
+}
+
+// Derive and commit the labels on the same upload, after the reflection
+// grid and the vehicle ray trees were built. No cache or frame state.
+pub(super) fn prepare(scene: Cow<'static, str>, city: &mut Mesh, map: bool) -> Cow<'static, str> {
+    if !scene.contains("const F1_CAN_PANES:bool=true;") || scene.matches(PENDING).count() != 1 {
+        return scene;
+    }
+    if map
+        || cfg!(feature = "survey143")
+        || active("SKY261_A")
+        || active("SKY261_A6")
+        || cfg!(test) && (active("ATLAS_REFERENCE") || active("ATLAS_DISTRICTS"))
+    {
+        eprintln!(
+            "SKY261_F: preserving original physical panes for this data source or tag reader"
+        );
+        return scene;
+    }
+    stamp(scene, city)
+}
+fn stamp(scene: Cow<'static, str>, city: &mut Mesh) -> Cow<'static, str> {
+    let Some(plan) = panes::plan(city) else {
+        eprintln!("SKY261_F: unsupported geometry or tags, preserving physical panes");
+        return scene;
+    };
+    eprintln!(
+        "SKY261_F: isolated {}/{} rectangles (32 {}, 37 {})",
+        plan.stamps.len(),
+        plan.candidates,
+        plan.clear,
+        plan.stamps.len() - plan.clear
+    );
+    if plan.stamps.is_empty() {
+        return scene;
+    }
+    let output = scene.replacen(PENDING, ENABLED, 1);
+    for (ids, w) in plan.stamps {
+        for j in ids {
+            city.vertices[j as usize].paint[3] = w;
+        }
+    }
+    output.into()
+}
+fn edit(src: &mut String, old: &str, new: &str) -> Option<()> {
+    let at = src.find(old)?;
+    if src.rfind(old)? != at {
+        return None;
+    }
+    src.replace_range(at..at + old.len(), new);
+    Some(())
+}
+
+// The referenced functions have unindented closing braces. Fail closed if
+// this layout or any of the surgical anchors changes.
+fn function(scene: &str, signature: &str) -> Option<String> {
+    let i = scene.find(signature)?;
+    if scene.rfind(signature)? != i {
+        return None;
+    }
+    let j = i + scene[i..].find("\n}")? + 2;
+    let f = &scene[i..j];
+    (f.matches('{').count() == f.matches('}').count()).then(|| f.to_string())
+}
+
+const GLASS: &str =
+    "fn facade_glass(p:vec3f,n:vec3f,tint:vec3f,light:f32,fp:f32,framed:bool)->vec3f{";
+const FILM: &str = "let film=facade_glass(p,n,coating,light,fp,false);";
+const GENERIC: &str = "let reflectedSky=city_reflection(p,n,paneRay,footprint,window_sky(p,paneRay,light*vis*sat(dot(n,g.sun.xyz))));";
+const FACE: &str = "let faceWeight=select(.15+.18*clear,.25+.39*clear,g.optics.x>.5);";
+const RELIEF: &str = "fn relief_hit(p:vec3f,r:vec3f,best:Bounce,water:bool)->Bounce{";
+const BUILDING: &str = "fn building_light(o:vec3f,ray:vec3f,hit:CityHit,fp:f32,dist:f32)->vec3f{";
+
+fn generate(scene: &str, mode: Mode) -> Option<String> {
+    // Preserve the installed renderer if an unrelated mode replaces the
+    // reflection path. A changed city traversal must still go through city_ray.
+    if scene.contains("fn f1_")
+        || !scene.contains("let hit=scene_ray(o,ray,fp,dist,false);")
+        || !scene.contains("let reach=mix(500.,1100.,1.-smoothstep(650.,2450.,dist));")
+        || !scene.contains("hit=relief_hit(p,r,hit,water);")
+        || !scene.contains("let b=city_ray(p,r,limit);")
+    {
+        return None;
+    }
+    let mut out = scene.to_owned();
+    let _ = function(scene, BUILDING)?;
+    let jac = "let footprint=max(.01,length(fwidth(s.local)));";
+    edit(&mut out,jac,&format!("{jac}\n let f1_cross=cross(dpdy(s.local),dpdx(s.local));\n let f1_j=dot(f1_cross,f1_cross);"))?;
+    edit(
+        &mut out,
+        "fn district_paving(a:vec4f,p:",
+        "fn district_paving(f1_j:f32,a:vec4f,p:",
+    )?;
+    edit(
+        &mut out,
+        "district_paving(s.paint,p,footprint,n,light",
+        "district_paving(f1_j,s.paint,p,footprint,n,light",
+    )?;
+    let film="f1_glass(p,n,coating,light,fp,false,vec4f(f1_coverage*pitch.x*pitch.y,f1_coverage,mask*select(.42,.69,k==1.||k==5.),f1_j),k,sky)";
+    let route = if scene.contains("const A2_FILM:bool=") {
+        if !scene.contains("let filmWeight=select(0.,cover,A2_FILM && a2.pane.w>0.);") {
+            return None;
+        }
+        format!(
+            r#"var film=vec3f(0.);
+      if filmWeight>0. || k==3. {{
+         /*F261_COUNT(15)*/
+         film=facade_glass(p,n,coating,light,fp,false);
+      }} else {{
+         film={film};
+      }}"#
+        )
+    } else {
+        format!("let film={film};")
+    };
+    edit(
+        &mut out,
+        FILM,
+        &format!("let f1_coverage=4.*w.x*w.y;\n      {route}"),
+    )?;
+    edit(
+        &mut out,
+        GENERIC,
+        r#"let f1_fill=mix(.832*.64,glazing,blur);
+   let f1_window=vec4f((.832*.64)/((.254+.09*k)*.292),f1_fill,window*(.086+.11*k),f1_j);
+   let reflectedSky=f1_reflection(p,n,paneRay,footprint,window_sky(p,paneRay,light*vis*sat(dot(n,g.sun.xyz))),f1_window,-1.);"#,
+    )?;
+    let physical = "    if material==32. || material==37. || material==63.{";
+    edit(
+        &mut out,
+        physical,
+        &format!(
+            "{physical}{}",
+            r#"
+       if F1_PHYSICAL && f1_main() && (material==32. || material==37.) && s.paint.w-material>.26 {
+          let stamp=round((s.paint.w-material-.25)*4096.);
+          let fill=floor(stamp/64.);
+          let area=stamp-64.*fill;
+          if fill>=1. && fill<=8. && area>=1. && area<=44. {
+             /*F261_COUNT(12)*/
+             let pane=vec4f(area*.125,fill*.0625,1.,f1_j);
+             return tonemap(fog(f1_glass(p,n,c,light*vis,footprint,material==37.,pane,material,vec3f(0.)),s.p));
+          }
+       }"#
+        ),
+    )?;
+    let mut glass = function(scene, GLASS)?;
+    edit(&mut glass,GLASS,"fn f1_glass(p:vec3f,n:vec3f,tint:vec3f,light:f32,fp:f32,framed:bool,pane:vec4f,kind:f32,known_sky:vec3f)->vec3f{")?;
+    edit(
+        &mut glass,
+        "var environment=window_sky(p,ray,exposure);",
+        "var environment=known_sky;\n if kind>30. {environment=f1_sky(p,ray,exposure);}",
+    )?;
+    edit(
+        &mut glass,
+        "let env=city_reflection(p,n,ray,fp,environment);",
+        "",
+    )?;
+    edit(
+        &mut glass,
+        FACE,
+        &format!(
+            "{FACE}{}",
+            r#"
+ let f1_weight=mix(faceWeight,.965,fresnel);
+ let f1_twilight=1.-twilight()*(.43-.52*smoothstep(0.,.46,exposure));
+ let f1_share=pane.z*f1_weight*f1_twilight;
+ let env=f1_reflection(p,n,ray,fp,environment,vec4f(pane.xy,f1_share,pane.w),kind);"#
+        ),
+    )?;
+    edit(
+        &mut glass,
+        "env*(1.-twilight()*(.43-.52*smoothstep(0.,.46,exposure))),mix(faceWeight,.965,fresnel)",
+        "env*f1_twilight,f1_weight",
+    )?;
+    // Retain the complete march, depth refinement, shadow, terrain normal,
+    // snow field and low-frequency variation. Reorder only overwritten work.
+    let mut relief = function(scene, RELIEF)?;
+    edit(
+        &mut relief,
+        RELIEF,
+        "fn f1_relief(p:vec3f,r:vec3f,best:Bounce,water:bool,coarse:f32)->Bounce{",
+    )?;
+    let sea =
+        "       if level<.2 {shade=mix(vec3f(.015,.079,.109),horizon(),.29*pow(1.-sat(-r.y),3.));}";
+    let urban = "       let urban=1.-smoothstep(.71,1.22,length((h.xz-vec2f(2160.,-2430.))/vec2f(1730.,3370.)));";
+    let level = "       let level=bed(h.xz);";
+    edit(&mut relief, sea, "")?;
+    edit(&mut relief, urban, "")?;
+    edit(
+        &mut relief,
+        level,
+        &format!(
+            r#"{level}
+       if level<.2 {{
+          /*F261_COUNT(6)*/
+          return f1_ground(hi,mix(vec3f(.015,.079,.109),horizon(),.29*pow(1.-sat(-r.y),3.)));
+       }}
+{urban}
+       let paved=level>.2 && level<90. && urban>0.;
+       if paved && urban>=1. && no_direct_sun() {{
+          /*F261_COUNT(6)*/
+          return f1_ground(hi,f1_paving(h,0.,coarse));
+       }}"#
+        ),
+    )?;
+    let sun = "       if sun>0. {sun*=1.-.97*horizon_shadow(vec3f(h.x,level,h.z));}";
+    let i = relief.find("       // No direct sun in twilight:")?;
+    let j = relief.find(sun)? + sun.len();
+    let lighting = relief.get(i..j)?.to_owned();
+    relief.replace_range(i..j, "");
+    let rock = "       let rock=smoothstep(.10,.58,1.-n.y);";
+    edit(
+        &mut relief,
+        rock,
+        &format!(
+            r#"{lighting}
+       if paved && urban>=1. {{
+          /*F261_COUNT(6)*/
+          return f1_ground(hi,f1_paving(h,sun,coarse));
+       }}
+{rock}"#
+        ),
+    )?;
+    edit(
+        &mut relief,
+        "let variation=noise(h.xz*.0059)+.46*noise(h.xz*.023);",
+        r#"var detail=.5;
+       if coarse<1. {detail=mix(noise(h.xz*.023),.5,coarse);}
+       let variation=noise(h.xz*.0059)+.46*detail;"#,
+    )?;
+    edit(
+        &mut relief,
+        r#"       if level>.2 && level<90. && urban>0. {
+          let block=noise(h.xz*.013)+.38*noise(h.xz*.09);
+          let paving=mix(vec3f(.071,.117,.104),vec3f(.262,.269,.271),smoothstep(.24,.66,block));
+          shade=mix(shade,paving*(.31+.61*sun),urban);
+       }"#,
+        "       if paved {shade=mix(shade,f1_paving(h,sun,coarse),urban);}",
+    )?;
+    edit(
+        &mut relief,
+        "water:bool,coarse:f32)",
+        "water:bool,sender:f32,fp:f32,dist:f32)",
+    )?;
+    edit(
+        &mut relief,
+        level,
+        r#"       var surface=vec4f(0.);
+       if F1_SHADE && sender>0. {surface=f1_level(h.xz);} else {surface.x=bed(h.xz);}
+       let level=surface.x;
+       let coarse=sender*smoothstep(32.,96.,hi)*smoothstep(1.25,2.05,fp*(1.+hi/max(12.,dist)));
+       if coarse>=1. && level>=.2 { /*F261_COUNT(10)*/ }"#,
+    )?;
+    edit(
+        &mut relief,
+        r#"       let step=vec2f(16.,0.);
+       let dx=bed(h.xz+step)-bed(h.xz-step);
+       let dz=bed(h.xz+step.yx)-bed(h.xz-step.yx);
+       let n=normalize(vec3f(-dx,32.,-dz));"#,
+        r#"       var approx=0.;
+       if F1_SHADE && paved {
+          approx=coarse*surface.w*smoothstep(.85,1.,urban)*smoothstep(.2,6.,level)*(1.-smoothstep(75.,90.,level));
+       }
+       var n=vec3f(0.,1.,0.);
+       if approx<1. {
+          let step=vec2f(16.,0.);
+          let dx=bed(h.xz+step)-bed(h.xz-step);
+          let dz=bed(h.xz+step.yx)-bed(h.xz-step.yx);
+          n=normalize(vec3f(-dx,32.,-dz));
+       }else{ /*F261_COUNT(14)*/ }
+       if approx>0. {n=normalize(mix(n,normalize(vec3f(-surface.y,1.,-surface.z)),approx));}"#,
+    )?;
+    // E2 verifies a fixed set of texture references including comment text.
+    let relief = relief
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let filtering = mode != Mode::Exact;
+    let physical = mode != Mode::Procedural;
+    let defer = mode != Mode::Early;
+    let shade = mode == Mode::Shade;
+    out.push_str(&format!(
+        "\nconst F1_FILTER:bool={filtering};\nconst F1_DEFER:bool={defer};\nconst F1_CAN_PANES:bool={physical};\nconst F1_SHADE:bool={shade};\n{PENDING}\n{LIB}\n{relief}\n{glass}\n"
+    ));
+    if scene.matches("reflected").count() != out.matches("reflected").count() {
+        return None;
+    }
+    Some(out)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::{pages, SCENE};
+
+    #[test]
+    fn f1_switch_and_drift() {
+        assert_eq!(mode(Some("1")), Some(Mode::Filtered));
+        assert_eq!(mode(Some("exact")), Some(Mode::Exact));
+        for value in [None, Some(""), Some("0"), Some("garbage")] {
+            assert_eq!(mode(value), None);
+        }
+        for token in [
+            FILM,
+            GENERIC,
+            FACE,
+            RELIEF,
+            BUILDING,
+            "let b=city_ray(p,r,limit);",
+        ] {
+            assert!(
+                generate(&SCENE.replacen(token, "", 1), Mode::Filtered).is_none(),
+                "{token}"
+            );
+        }
+        let applied = generate(SCENE, Mode::Filtered).unwrap();
+        assert!(generate(&applied, Mode::Filtered).is_none());
+    }
+
+    #[test]
+    fn f1_naga_and_routing() {
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+        for bounds in [false, true] {
+            let key = format!("const CITY_BOUNDS:bool={bounds};");
+            let src = SCENE.replace("const CITY_BOUNDS:bool=false;", &key);
+            for mode in [
+                Mode::Exact,
+                Mode::Filtered,
+                Mode::Early,
+                Mode::Procedural,
+                Mode::Shade,
+            ] {
+                let scene = generate(&src, mode).expect("F1 failed to install");
+                assert_eq!(scene.matches(&key).count(), 1);
+                assert_eq!(scene.matches("let film=f1_glass(").count(), 1);
+                assert_eq!(scene.matches("let reflectedSky=f1_reflection(").count(), 1);
+                assert_eq!(scene.matches("reflected").count(), 31);
+                assert_eq!(scene.matches("textureSampleLevel(reflected,").count(), 4);
+                assert_eq!(
+                    scene
+                        .matches("if hit.color.w>=1. && hit.color.w<=5. {")
+                        .count(),
+                    1
+                );
+                assert_eq!(scene.matches("hit.color.w==3.);").count(), 1);
+                assert!(!scene.contains("fn f1_building("));
+                for rule in [
+                    "g.optics.x==1.",
+                    "g.origin.w==0.",
+                    "g.canopy_origin.z==0.",
+                    "g.flap.w==0.",
+                    "g.seat.z>= -5.",
+                    "!at_night()",
+                    "let f1_fill=mix(.832*.64,glazing,blur);",
+                    "sender*smoothstep(32.,96.,hi)",
+                    "return city_reflection(p,n,ray,fp,background);",
+                ] {
+                    assert!(scene.contains(rule), "{rule}");
+                }
+                for original in [
+                    GLASS,
+                    BUILDING,
+                    RELIEF,
+                    "fn city_query(",
+                    "fn scene_ray(",
+                    "fn water_radiance(",
+                ] {
+                    assert!(
+                        scene.contains(&function(&src, original).unwrap()),
+                        "{original}"
+                    );
+                }
+                for original in [
+                    "facade_glass(p,n,c,light*vis,footprint,material==37.)",
+                    "facade_glass(p,n,albedo,sun,fp,true)",
+                    "facade_glass(p,n,c,light*vis,footprint,false)",
+                ] {
+                    assert!(scene.contains(original));
+                }
+                assert!(scene.contains("if hi>=best.d {break;}"));
+                for shader in [pages::source(&scene), scene] {
+                    let module = naga::front::wgsl::parse_str(&shader)
+                        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&shader)));
+                    Validator::new(ValidationFlags::all(), Capabilities::empty())
+                        .validate(&module)
+                        .unwrap_or_else(|e| panic!("{e:?}"));
+                }
+            }
+        }
+    }
+}
