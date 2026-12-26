@@ -96,7 +96,12 @@ fn flight() {
         )
         .unwrap();
     };
-    let positions: Vec<Vec<f32>> = if !fixed {
+    let d3_mode = d3_views::Mode::from_env();
+    let ids: Vec<usize> = arg("S259_IDS", "7,5")
+        .split(',')
+        .map(|v| v.parse().unwrap())
+        .collect();
+    let positions: Vec<Vec<f32>> = if !fixed || !d3_views::needs_path_file(d3_mode, &ids) {
         Vec::new()
     } else {
         fs::read_to_string(env::var_os("S259_PATH").unwrap())
@@ -105,10 +110,6 @@ fn flight() {
             .map(|s| s.split_whitespace().map(|v| v.parse().unwrap()).collect())
             .collect()
     };
-    let ids: Vec<usize> = arg("S259_IDS", "7,5")
-        .split(',')
-        .map(|v| v.parse().unwrap())
-        .collect();
     let gpu = pollster::block_on(Gpu::open(None, size));
     assert_eq!(gpu.format, OUTPUT);
     let target = attachment(&gpu.device, size, gpu.format, 1, w::TextureUsages::COPY_SRC);
@@ -147,7 +148,13 @@ fn flight() {
 
     let periods = arg("S259_PERIODS", if fixed { "1,2" } else { "1" });
     assert!(!capture || fixed || !periods.contains(','));
-    for period_id in periods.split(',').map(|v| v.parse::<usize>().unwrap()) {
+    let period_list: Vec<usize> = periods
+        .split(',')
+        .map(|v| v.parse::<usize>().unwrap())
+        .collect();
+    d3_views::validate_fixed_plan(d3_mode, fixed, &period_list, &ids)
+        .unwrap_or_else(|e| panic!("D3 fixed plan error: {e}"));
+    for period_id in period_list {
         let period = [
             TimeOfDay::Day,
             TimeOfDay::Dusk,
@@ -161,7 +168,15 @@ fn flight() {
         // Reuse immutable pipelines and scene resources only when requested.
         // Start each fixed view with a new terrain stream. Compare with isolated
         // runs before using for timing; never reuse between periods.
-        for &id in if fixed { &ids[..] } else { &[0usize][..] } {
+        let run_ids: Vec<usize> = if fixed {
+            d3_views::ids_for_period(d3_mode, period_id, &ids)
+        } else {
+            vec![0usize]
+        };
+        if run_ids.is_empty() {
+            continue;
+        }
+        for &id in &run_ids {
             let started = Instant::now();
             let render = FlightRenderer::new(&gpu, size, 1, period, false);
             eprintln!("Arc07 Dev {} period={} build_s={:.4} size={:?} RT=Dev balanced", crate::dev_build_label(),period_id,started.elapsed().as_secs_f64(),size);
@@ -169,7 +184,13 @@ fn flight() {
             let mut s = Session::new(10, true);
             s.rays = true;
             assert!(s.live && !s.is_quad() && !s.is_arc49());
-            let fix = if fixed && id >= 10000 {
+            let fix = if fixed && d3_views::handles_id(d3_mode, id) {
+                let (spec, p, c) =
+                    d3_views::reconstruct_for_period(&mut s, d3_mode, period_id, id, aspect)
+                        .unwrap_or_else(|e| panic!("D3 reconstruct error: {e}"));
+                assert_eq!(spec.period, period_id, "D3 period mismatch for id {id}");
+                Some((p, c))
+            } else if fixed && id >= 10000 {
                 tour258::fly(&mut s, (id - 10000) as f32 / 10.);
                 let p = s.sample();
                 Some((p, tour258::camera(&p, aspect)))
@@ -335,7 +356,9 @@ fn flight() {
                         None
                     };
                     if let Some(name) = name {
-                        let path = out.join(format!("{name}.png"));
+                        let movie = env::var_os("S259_MOVIE").is_some();
+                        if movie && !name.starts_with('F') {continue;}
+                        let path = out.join(format!("{name}.{}", if movie {"flight"} else {"png"}));
                         assert!(!path.exists());
                         let reads = flight_time::track_submission(|| {
                             benchmark::save(&gpu, &target, &path);
@@ -349,6 +372,18 @@ fn flight() {
                 }
             }
             CAMERA.with(|slot| slot.set(None));
+            if env::var_os("S259_MOVIE").is_some(){
+                assert!(capture && !fixed && stride==1 && extra.len()==1 && burst==0);
+                VIDEO_STREAM.with(|slot| {
+                    let mut stream=slot.borrow_mut().take().expect("no frames recorded");
+                    let last = *extra[0].end();
+                    assert_eq!(stream.end, last);
+                    assert_eq!(stream.first, *extra[0].start());
+                    drop(stream.child.stdin.take());
+                    assert!(stream.child.wait().unwrap().success());
+                    eprintln!("MOVIE {}..={} at {} fps",stream.first,last,stream.rate);
+                });
+            }
             if let Some(pipe) = &mut pipe {
                 pipe.drain(&gpu, &mut rows);
             }
@@ -362,4 +397,26 @@ fn flight() {
         pipe.finish();
     }
 
+}
+
+struct VideoPipe {child:std::process::Child,first:usize,end:usize,rate:usize}
+thread_local! { static VIDEO_STREAM:std::cell::RefCell<Option<VideoPipe>>=const{std::cell::RefCell::new(None)}; }
+pub(super) fn video_output(bytes:&[u8],w:u32,h:u32,path:&std::path::Path){
+    use std::process::{Command,Stdio};
+    let number:usize=path.file_stem().unwrap().to_str().unwrap().strip_prefix('F').unwrap().parse().unwrap();
+    let rate=if arg("S259_ROUTE","").starts_with("tree"){45}else{30};
+    VIDEO_STREAM.with(|slot|{
+        let mut active=slot.borrow_mut();
+        let pipe=active.get_or_insert_with(||{
+            let file=path.with_file_name("flight.mp4");
+            assert!(!file.exists());
+            let child=Command::new("/Volumes/SkyArcStorage/Library/Arc07-261/video/imageio_ffmpeg/binaries/ffmpeg-macos-aarch64-v7.1")
+              .args(["-loglevel","error","-hide_banner","-f","rawvideo","-video_size",&format!("{w}x{h}"),"-pix_fmt","rgba","-framerate",&rate.to_string(),"-i","pipe:0","-an","-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0","-c:v","libx264","-preset","veryfast","-crf","12","-threads","4","-pix_fmt","yuv420p","-movflags","+faststart","-n"])
+              .arg(&file).stdin(Stdio::piped()).spawn().unwrap();
+            VideoPipe{child,first:number,end:number.wrapping_sub(1),rate}
+        });
+        assert_eq!(pipe.end.wrapping_add(1),number);
+        pipe.child.stdin.as_mut().unwrap().write_all(bytes).unwrap();
+        pipe.end=number;
+    });
 }

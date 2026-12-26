@@ -4,16 +4,12 @@ mod benchmark;
 mod duo259;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
+#[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
+mod d3_views;
 mod city_bounds;
-#[cfg(all(test, target_os = "macos"))]
-mod f261_counts;
-#[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-mod f261_shadow;
-#[cfg(target_os = "macos")]
-mod f1_261;
+mod d2_shell;
 mod crowns;
 mod flight_rays;
-mod a2_exterior;
 mod mixsets;
 mod pages;
 mod stream;
@@ -446,6 +442,7 @@ fn mist_crop(clip: Mat4, dim: [u32; 2], wing_only: bool) -> Option<[u32; 4]> {
 }
 
 struct Geometry {
+    d2_shell: Option<d2_shell::Guard>,
     facade: bool,
     pure35: Box<[bool]>,
     above_water: MirrorFlags,
@@ -503,6 +500,7 @@ impl Geometry {
             i,
             index_format,
             above_water,
+            d2_shell: None,
             facade,
             pure35,
             stems,
@@ -590,8 +588,6 @@ struct Vehicle {
 // Terrain, lighting and the reflection grid are shared. Binding 7 contains
 // the same static scene prefix plus the selected vehicle's local trees.
 struct SceneBindings {
-    #[cfg(all(test, target_os = "macos"))]
-    f261_words:w::Buffer,
     base: w::BindGroupLayout,
     map: w::TextureView,
     sampler: w::Sampler,
@@ -626,15 +622,11 @@ impl SceneBindings {
                 crowns.as_entire_binding(),
                 TextureView(&self.ridge_mask),
                 TextureView(&self.twilight),
-                #[cfg(all(test, target_os = "macos"))]
-                self.f261_words.as_entire_binding(),
             ],
         )
     }
 }
 pub struct Renderer {
-    #[cfg(all(test, target_os = "macos"))]
-    f261_counts:f261_counts::Probe,
     pub(crate) post: crate::post::Post,
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     pub(crate) world_triangles: std::cell::Cell<u64>,
@@ -780,11 +772,7 @@ pub fn group_layout(d: &w::Device, types: &[w::BindingType]) -> w::BindGroupLayo
         .enumerate()
         .map(|(i, ty)| w::BindGroupLayoutEntry {
             binding: i as u32,
-            visibility: if matches!(ty,w::BindingType::Buffer{ty:w::BufferBindingType::Storage{read_only:false},..}) {
-                w::ShaderStages::FRAGMENT
-            }else{
-                w::ShaderStages::VERTEX_FRAGMENT
-            },
+            visibility: w::ShaderStages::VERTEX_FRAGMENT,
             ty: *ty,
             count: None,
         })
@@ -997,42 +985,30 @@ impl Renderer {
         let mut places = Vec::new();
         #[cfg(not(feature = "survey143"))]
         if districts.is_some() {
-            world::kovik::districts(&mut city, |page| places.push(Geometry::district(d, page)));
+            world::kovik::districts(&mut city, |mut page| {
+                let guard = if atlas.is_none() { d2_shell::Guard::prepare(&mut page, true) } else { None };
+                let mut uploaded = Geometry::district(d, page);
+                uploaded.d2_shell = guard;
+                places.push(uploaded);
+            });
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
         let (terrain, heights) = world::terrain_for(bake);
         // Freeze both visibility data and height texture from these same posts.
-        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-        let mut f261_plan = f261_shadow::Plan::new(
-            bake == world::lighting::Bake::Sun(true),
-            bake == world::lighting::Bake::Sun(false),
-            matches!(twilight_policy, TwilightPolicy::DevFlight(TimeOfDay::Dusk)),
-            atlas.is_some(),
-        );
         let ridge_mask = {
             let data = world::lighting::horizon::build(heights, bake);
-            #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-            let data = f261_plan.certify(data, world::NODES as usize);
             let side = if data.len() == 1 {1} else {world::NODES as u32};
             bytes_map(gpu, side, w::TextureFormat::Rgba8Unorm, bytemuck::cast_slice(&data))
         };
         let land = Geometry::upload(d, terrain);
         let vessels = city.vessels.clone();
+        // D2 R2 page. Keep the visibility table with its exact immutable buffer.
+        let d2_base = if atlas.is_none() { d2_shell::Guard::prepare(&mut city, false) } else { None };
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
-        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-        let scene = f261_plan.apply(scene);
-        let (a2_profiles, scene) = a2_exterior::prepare(&mut city, scene, atlas.is_some());
-        #[cfg(target_os = "macos")]
-        let scene = f1_261::source(scene);
-        #[cfg(target_os = "macos")]
-        let scene = f1_261::prepare(scene, &mut city, atlas.is_some());
         let (blocks,street,avenues,base)=Self::upload_city(d,city,grid);
-        #[cfg(all(test, target_os = "macos"))]
-        let f261_counts=f261_counts::Probe::new(d,&gpu.queue,format!("{twilight_policy:?}"),&scene);
-        #[cfg(all(test, target_os = "macos"))]
-        let scene=f261_counts::source(scene,f261_counts.active);
         places.insert(0, base);
+        places[0].d2_shell = d2_base;
         // Both variants use the same scene text and validated grid. Night
         // shares twilight's renderer and needs no page variant.
         let city_pages = (!night_only).then(|| {
@@ -1119,12 +1095,6 @@ impl Renderer {
                 },
                 tex(w::TextureSampleType::Float { filterable: true }),
                 tex(w::TextureSampleType::Float { filterable: true }),
-                #[cfg(all(test, target_os = "macos"))]
-                w::BindingType::Buffer {
-                    ty:w::BufferBindingType::Storage{ read_only:false },
-                    has_dynamic_offset:false,
-                    min_binding_size:None,
-                },
             ],
         );
         let omit_twilight = twilight_policy.omit_twilight();
@@ -1139,8 +1109,6 @@ impl Renderer {
             )
         };
         let shared = SceneBindings {
-            #[cfg(all(test, target_os = "macos"))]
-            f261_words:f261_counts.words.clone(),
             base,
             map,
             sampler,
@@ -1179,7 +1147,7 @@ impl Renderer {
                 let flight_bvh = array(
                     d,
                     "Aircraft reflection trees",
-                    &a2_profiles.append(scene_trees.with_vehicle(model, &proxy), matches!(model, Model::Jet { arc49: false })),
+                    &scene_trees.with_vehicle(model, &proxy),
                     w::BufferUsages::STORAGE,
                 );
                 let group = |frame| shared.group(d, frame, &blocks, &crowns, &flight_bvh);
@@ -1436,8 +1404,6 @@ impl Renderer {
         let plume_pipe = pipe("plume_vs", "plume_fs", &[], true);
         Self {
             post: crate::post::Post::new(gpu, size),
-            #[cfg(all(test, target_os = "macos"))]
-            f261_counts,
                     #[cfg(all(target_os = "ios", target_abi = "sim"))]
             world_triangles: std::cell::Cell::new(0),
             mirror,
@@ -1670,8 +1636,6 @@ impl Renderer {
     fn draw_scene(&self,gpu:&Gpu,encoder:&mut w::CommandEncoder,
         targets:(&w::TextureView,Option<&w::TextureView>,bool),session:Option<&Session>,s:Sample,
         settings:Settings,overlay:Option<(&crate::hud::Hud,u32)>) {
-        #[cfg(all(test, target_os = "macos"))]
-        self.f261_counts.before();
         let (output, spatial_depth, advance_terrain) = targets;
         let target = &self.post.target;
 
@@ -1757,6 +1721,11 @@ impl Renderer {
             (t.center - s.p - eye).length_squared() <= (t.reach * ratio + t.radius).powi(2)
         };
         let main_planes = planes(vp);
+        let d2_active = matches!(model, Model::Jet { arc49: false }) && quality != SceneQuality::Economy;
+        let d2_projected = |sides: &[glam::Vec4; 4], tile: &Tile| {
+            let center = (tile.center - s.p).extend(1.);
+            sides.iter().all(|plane| plane.dot(center) >= -tile.radius)
+        };
         // The normal non-RT fallback draws a second scene out to 1.9 km.
         // Economy uses the analytic water shading without a mirror pass.
         let mirror_mix = quality.mirror(settings.time_of_day, s.p.y + eye.y);
@@ -2083,6 +2052,24 @@ impl Renderer {
                 } else {
                     None
                 };
+                // D2 R2 mirror. Same shell membership, independent reflected visibility.
+                if let Some(cmds) = page.d2_shell.as_ref().filter(|_| d2_active).and_then(|guard|
+                    guard.plan(&page.scenery, &page.casters, page.len, &page.pure35, pure.is_some(),
+                        Some(&page.above_water.scenery), |t| d2_projected(&reflection_planes, t),
+                        |t| in_view(&reflection_planes, t), |t| near_enough(t, 0.18))
+                ) {
+                    let mut bound = None;
+                    for cmd in cmds {
+                        let key = (cmd.dry, cmd.pure);
+                        if bound != Some(key) {
+                            let pipes = if cmd.pure { pure.unwrap() } else { &self.city[page.facade as usize].mirror };
+                            r.set_pipeline(if cmd.dry { &pipes.opaque } else { &pipes.clipped });
+                            bound = Some(key);
+                        }
+                        r.draw_indexed(cmd.ix, 0, 0..1);
+                    }
+                    continue;
+                }
                 self.city[page.facade as usize].mirror.draw_with(
                     pure,
                     &mut r,
@@ -2162,6 +2149,25 @@ impl Renderer {
         for page in &self.places {
             p.set_pipeline(&self.city[page.facade as usize].main);
             page.bind(&mut p);
+            // D2 R2 main. Supplementary runs choose their own pipeline.
+            if let Some(cmds) = page.d2_shell.as_ref().filter(|_| d2_active).and_then(|guard|
+                guard.plan(&page.scenery, &page.casters, page.len, &page.pure35,
+                    !page.facade && self.city_pure35.is_some(), None,
+                    |t| d2_projected(&main_planes, t), |t| in_view(&main_planes, t),
+                    |t| near_enough(t, detail_range))
+            ) {
+                let mut bound = false;
+                for cmd in cmds {
+                    if bound != cmd.pure {
+                        p.set_pipeline(if cmd.pure { &self.city_pure35.as_ref().unwrap().main }
+                                       else { &self.city[page.facade as usize].main });
+                        bound = cmd.pure;
+                    }
+                    submitted += cmd.ix.len() as u64;
+                    p.draw_indexed(cmd.ix, 0, 0..1);
+                }
+                continue;
+            }
             if let Some(pure) = if !page.facade {
                 self.city_pure35.as_ref()
             } else {
