@@ -234,3 +234,123 @@ impl Source {
         Some(active)
     }
 }
+
+// B1/r16 test-only extension for the real sky_arc lib on an isolated r17gate copy.
+#[cfg(all(test, target_os="macos", feature="dev",
+          not(any(feature="survey143", feature="apple-native"))))]
+#[test]
+#[ignore = "Requires an exclusive Mac Dev GPU slot"]
+fn b261_metal_finite_reach() {
+    use super::{Batch, Compute, Cut, U, buffer, read_u32, pack};
+    const LEAVES: usize = 140;
+    const MAX: usize = 3*LEAVES;
+    const ALT: usize = 4;
+    const N: usize = LEAVES+ALT;
+    const LEN: u64 = (MAX*4) as u64;
+    let inst=w::Instance::new(&w::InstanceDescriptor{
+        backends:w::Backends::METAL,..Default::default()
+    });
+    let adapter=pollster::block_on(inst.request_adapter(&Default::default())).unwrap();
+    let (d,q)=pollster::block_on(adapter.request_device(&Default::default(),None)).unwrap();
+    let mut data=Data{vertices:vec![],indices:vec![],clusters:vec![]};
+    let parent=[0.,0.,0.,2.];
+    for i in 0..N {
+        let j=(i%LEAVES) as u32*3;
+        let alt=i>=LEAVES;
+        data.indices.extend(j..j+3);
+        data.clusters.push(Cluster{bounds:[if i%2==0{1.}else{-1.},0.,0.,0.],
+            own:parent,parent,error:if alt{3.}else{0.},parent_error:if alt{ROOT}else{3.},
+            first:i as u32,count:1});
+    }
+    let packed=pack::encode(&data).unwrap();
+    // Each variant gets an independent command buffer and counters.
+    // Short scratch is rejected even when the current frustum would emit nothing.
+    for (fault,trim,bad_receipt) in [
+        (0i32,[0,0],false),(-1,[0,0],false),(1,[0,0],false),
+        (0,[1,0],false),(0,[0,1],false),(0,[0,0],true)
+    ] {
+        let unsafe_cut=bad_receipt || trim != [0,0];
+        let status=if unsafe_cut {4u32} else {u32::from(fault!=0)};
+        let mut comp=Compute::new(&d).unwrap();
+        assert!(comp.packed);
+        let program=Program {
+            parents:vec![Parent{center:Vec3::ZERO,radius:2.,reach:2500.,rows:0..LEAVES,
+                                 alternatives:0..1}],
+            alternatives:vec![Extended{slot:0,rows:LEAVES..N}],
+            gates:vec![[0.,0.,0.,4000.*4000.]],
+            n:N,rules:3
+        };
+        let mut plan=rescue::Plan::build(&packed.clusters,packed.words.len(),true,MAX as u32);
+        assert!(plan.certified);
+        assert_eq!(plan.receipts[N].leaf,MAX as u32);
+        assert_eq!(plan.rules.len(),3);
+        // The real arm() checks the entire city. A 144-packet probe cannot
+        // pass that check. Write only the two normally stamped tail fields.
+        plan.receipts[N].own=TAG;
+        plan.receipts[N].parent=(program.words() as i32+fault) as u32;
+        if bad_receipt {plan.receipts[0].first+=1;}
+        comp.reach=Some(Source{plan:program,control:OnceLock::new()});
+        let out=buffer(&d,"reach test output",LEN,U::INDEX|U::STORAGE|U::COPY_SRC|U::COPY_DST);
+        let stage=buffer(&d,"reach test readback",40+LEN,U::MAP_READ|U::COPY_DST);
+        let (Batch::Gpu{group,args,dispatch},_)=comp.upload_for_shape(&d,&plan,&packed.words,&out,trim);
+        assert_eq!(dispatch[..3],[1,2,1]);
+        let mut recovered=0u32;
+        let mut rejected=0u32;
+        let mut issued=0;
+        let live=comp.reach.as_ref().unwrap();
+        let mut temporary=vec![0u32;live.plan.words()];
+        assert_eq!(live.ready(),trim==[0,0]);
+        for (dist,clip) in [(0.,0),(2502.,0),(2502.25,0),(4000.,1),(4000.25,0),
+                             (3500.,0),(1.,1),(1.,2),(1.,0)]{
+            let origin=Vec3::ZERO;
+            let eye=Vec3::Z*dist;
+            let side=[match clip{1=>Vec4::X,2=>Vec4::new(0.,1.,0.,-1.),_=>Vec4::W};4];
+            // upload_for_shape deliberately omits the optional control suffix
+            // when trimming the mandatory scratch. Do not write into it.
+            let valid=if trim==[0,0] {
+                live.update(&q,side,origin,eye,f32::INFINITY).unwrap()
+            } else {
+                assert!(live.update(&q,side,origin,eye,f32::INFINITY).is_none());
+                live.plan.evaluate(&mut temporary,side,origin,eye,f32::INFINITY)
+            };
+            assert_eq!(valid,dist<=4000.);
+            if !valid{continue}
+            let cut=Cut{side:side.map(|p|p.to_array()),eye:eye.extend(1.).to_array(),
+                        origin:origin.extend(0.55).to_array(),extra:[ROOT,0.,0.,0.]};
+            q.write_buffer(&out,0,bytemuck::cast_slice(&[u32::MAX;MAX]));
+            q.write_buffer(&comp.params,0,bytemuck::bytes_of(&cut));
+            let mut enc=d.create_command_encoder(&Default::default());
+            {
+                let mut pass=enc.begin_compute_pass(&Default::default());
+                for (step,groups) in comp.steps.iter().zip(dispatch) {
+                    pass.set_pipeline(step);
+                    pass.set_bind_group(0,&group,&[]);
+                    pass.dispatch_workgroups(groups,1,1);
+                }
+            }
+            enc.copy_buffer_to_buffer(&args,0,&stage,0,40);
+            enc.copy_buffer_to_buffer(&out,0,&stage,40,LEN);
+            q.submit(Some(enc.finish()));
+            let actual=read_u32(&d,&stage);
+            issued+=1;
+            if unsafe_cut {
+                rejected+=1;
+                assert_eq!(actual[..10],[0,0,0,0,0,4,0,rejected,4,4],
+                    "UNSAFE status, trim={trim:?} receipt={bad_receipt} clip={clip}");
+                assert!(actual[10..].iter().all(|&x|x==u32::MAX),"illegal write after rejection");
+                continue;
+            }
+            recovered+=status;
+            let triangles=if status!=0 || dist<=2502. {LEAVES}else{ALT};
+            let expect:Vec<u32>=(0..(triangles*3) as u32)
+                .filter(|j|status!=0 || clip==0 || (clip==1 && (j/3)%2==0)).collect();
+            assert_eq!(actual[..10],[expect.len() as u32,1,0,0,0,status,recovered,0,status,status],
+                       "command dist={dist} clip={clip} fault={fault}");
+            assert_eq!(actual[10..10+expect.len()],expect,"indices dist={dist} clip={clip} fault={fault}");
+            assert!(actual[10+expect.len()..].iter().all(|&x|x==u32::MAX));
+        }
+        assert_eq!(issued,8);
+        assert_eq!((recovered,rejected),match status{0=>(0,0),1=>(8,0),4=>(0,8),_=>unreachable!()});
+        eprintln!("[B1 finite] trim={trim:?} tail_delta={fault} bad_receipt={bad_receipt} status={status} recovered={recovered} rejected={rejected} issued={issued}");
+    }
+}
