@@ -208,8 +208,7 @@ impl Scene {
         let bounds=data.checked_upload(&l,true,packed_leaf,FACADE_STRIDE)?;
         loader::strict_spheres(&data.clusters)?;
         capacity::capacity(&data.clusters)?;
-        let before = self.batches.as_ref().map_or(0, |b| b.data.vertices.len() / FACADE_STRIDE as usize); // C6
-        let bounds = super::c6::page(id, &mut data, remap.as_mut(), false, before, |c| -> Result<Bounds, String> { let b = c.checked_upload(&l, true, packed_leaf, FACADE_STRIDE)?; loader::strict_spheres(&c.clusters)?; capacity::capacity(&c.clusters)?; Ok(b) }).unwrap_or(bounds); // C6
+        super::c6safe::before_batch(&mut data,id,remap.as_deref(),self.memory.share,&l,super::c6safe::LATE_A3T)?;
         // Original indices are separate, still starting at zero for each
         // district. Only the vertex addresses become relative to the group.
         let b=self.batches.as_mut().unwrap();

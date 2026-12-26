@@ -7,7 +7,6 @@ use glam::{Mat4, Vec3, Vec4};
 use std::cell::RefCell;
 use wgpu::{self as w, BufferUsages as U};
 
-mod c6;
 mod base;
 mod base_loader;
 mod cpu;
@@ -19,6 +18,9 @@ use startup::{timed,Phase};
 mod pack;
 const PACKED:&str=include_str!("b261/packed.wgsl");
 mod batches;
+mod c6;
+mod c6_cluster_order;
+mod c6safe;
 mod share;
 mod capacity;
 mod rescue;
@@ -442,11 +444,9 @@ impl Page {
         if !FacadeVertex::supports(mesh) {
             return Err("mixed page".into());
         }
-        let (data,original)=timed(Phase::Source,||archive.load(id,mesh,memory.share,d.limits().max_buffer_size))?;
-        let (mut data, mut original) = (data, original); // C6
-        let packed_leaf = memory.leaf && compute.is_some_and(|v| v.packed); // C6
-        let check = |c: &mut Data| -> Result<Bounds, String> { let b = c.checked_upload(&d.limits(), compute.is_some(), packed_leaf, FACADE_STRIDE)?; loader::strict_spheres(&c.clusters)?; capacity::capacity(&c.clusters)?; Ok(b) }; // C6
-        if c6::wanted(id).is_some() && check(&mut data).is_ok() { c6::page(id, &mut data, original.as_mut(), false, 0, check); } // C6
+        let (mut data,original)=timed(Phase::Source,||archive.load(id,mesh,memory.share,d.limits().max_buffer_size))?;
+        let packed_leaf=memory.leaf && compute.is_some_and(|v|v.packed);
+        c6safe::before(&mut data,id,original.as_deref(),memory.share,&d.limits(),compute.is_some(),packed_leaf)?;
         Self::upload(d,compute,data,false,original,memory,id)
     }
     #[allow(clippy::too_many_arguments)]
