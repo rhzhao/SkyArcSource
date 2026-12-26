@@ -240,9 +240,7 @@ struct Compute {
 impl Compute {
     #[cfg(test)]
     fn new(d: &w::Device) -> Option<Self> {
-        let packed=std::env::var("SKY261_B_PACK").as_deref()==Ok("1");
-        let classic=std::env::var("SKY261_B_COPY").as_deref()==Ok("classic");
-        let slim=std::env::var("SKY261_B_SLIM").as_deref()==Ok("1");
+        let (packed,classic,slim)=gate::probe_kernel()?;
         Self::configured(d,packed,classic,slim)
     }
     fn configured(d: &w::Device,packed:bool,classic:bool,slim:bool) -> Option<Self> {
@@ -543,6 +541,7 @@ impl Page {
 }
 
 pub(super) struct Scene {
+    pub(super) a3t: Option<super::a3t::Tracker>,
     gauge: watch::Gauge,
     stage:bool,
     archive: loader::Archive,
@@ -575,6 +574,7 @@ impl Scene {
         Some(Self {
             gauge: watch::Gauge::default(),
             archive,
+            a3t: None,
             stage,
             config,
             direct,
@@ -693,6 +693,7 @@ pub(super) struct Frame<'a> {
     draws: Vec<Draw<'a>>,
 }
 impl Scene {
+    pub(super) fn owns_mixed_page(&self)->bool {self.base_span.is_some()}
     pub(super) fn batched(&self)->bool {self.batches.is_some()}
 }
 impl Frame<'_> {
@@ -1002,3 +1003,16 @@ mod fault_tests;
 
 #[cfg(all(test,target_os="macos"))]
 mod packed_tests;
+
+impl Scene {
+    pub(super) fn a3t_track(&mut self,precise:bool) {
+        if self.batches.is_some() && self.memory.share && self.config.gpu {
+            self.a3t=Some(super::a3t::Tracker::with_ancestry(precise));
+        }
+    }
+}
+impl Frame<'_> {
+    pub(super) fn a3t_districts(&self)->bool{
+        matches!(self.draws.get(1),Some(Draw::Page(..)|Draw::Empty))
+    }
+}
