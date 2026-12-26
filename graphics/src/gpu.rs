@@ -974,14 +974,6 @@ impl FlightRenderer {
         self.renderer.b261.as_ref().map_or((0,0,0,0),b261::Scene::health)
     }
 }
-#[cfg(not(all(test, target_os = "macos", feature = "dev", not(any(feature = "apple-native", feature = "survey143")))))]
-compile_error!("isolated K22 fault injection requires Mac Dev test");
-fn k22_fault(name: &str) -> bool {
-    let fire = std::env::var("SKY261_C1_R22_FAULT").ok().as_deref() == Some(name);
-    if fire { eprintln!("[K22-TEST] injected={name}"); }
-    fire
-}
-
 impl FlightRenderer {
     pub fn new(gpu: &Gpu, size: [u32; 2], samples: u32, period: TimeOfDay, drone: bool) -> Self {
         #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
@@ -1111,7 +1103,7 @@ impl Renderer {
             candidate.k14.is_some() && (!candidate.a3t_owns_districts()
                 || !b261::staged::requested(candidate)
                 || (k19_hot && !a3t.as_ref().is_some_and(|p| p.solid()))
-                || !b261::key14::baseline(&SCENE.replacen("fn landscape(", "fn landscape (", usize::from(k22_fault("head"))), night_only))
+                || !b261::key14::baseline(SCENE, night_only))
         }) {
             // This is a single generation. Do not enter a split or weld
             // experiment whose original-stream owner has just been rejected.
@@ -1199,7 +1191,7 @@ impl Renderer {
         // ledger here: an unsuccessful publication still needs a full replay.
         #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
         let e2_owners = if e2_build.enabled() || k19_requested {
-            b261.as_ref().and_then(|s| s.e2_owner(&land, if k22_fault("binding") { &places[1..] } else { &places[..] }))
+            b261.as_ref().and_then(|s| s.e2_owner(&land, &places))
         } else { None };
         #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
         let k21_current = district_direct && !base_direct
@@ -1219,9 +1211,6 @@ impl Renderer {
                     || (k19_hot && b261.as_ref().and_then(|s| s.a3t.as_ref()).is_none()) {
                     return None;
                 }
-                let text = if k22_fault("mask") {
-                    std::borrow::Cow::Owned(text.replacen("let first=a3t_mask[0];", "let first=0u;", 1))
-                } else { text };
                 let (mut text, owner_proof) = b261::key14::candidate(text, night_only, k19_hot)?;
                 let page_source = if night_only {
                     None
@@ -1231,31 +1220,16 @@ impl Renderer {
                     let src = if e2_build.enabled() {
                         e2_mirror::checked_pages(src, &mut allowed)
                     } else { src };
-                    let src = if k22_fault("clip") {
-                        src.replacen("if s.p.y+g.origin.y<0. {discard;}\n return k14_shade(s);", "if false {discard;}\n return k14_shade(s);", 1)
-                    } else { src };
                     if !allowed || !b261::key14::mirror_contract(&src, Some(false)) {
                         return None;
                     }
                     Some(src)
                 };
                 let d1 = d1_trees::prepare(&mut text, samples, atlas.is_none(), twilight_policy);
-                if k22_fault("d1") {
-                    text = std::borrow::Cow::Owned(text.replacen("fn k14_owner(", "fn missing_owner(", 1));
-                }
                 if !b261::key14::mirror_contract(&text, night_only.then_some(true)) ||
                     !b261::key14::owner_after_d1(&text, &owner_proof) {
                     return None;
                 }
-                if k22_fault("module") {
-                    text.to_mut().push_str("\nfn k22_fault_type(){ let f:f32=vec2f(1.); }");
-                }
-                let page_source = if k22_fault("page_module") {
-                    page_source.map(|mut src| {
-                        src.push_str("\nfn k23_bad_page_type(){let value:f32=vec2f(1.);}");
-                        src
-                    })
-                } else { page_source };
                 let (module, pages) = b261::key14::checked_modules(
                     d, &text, page_source.as_deref(),
                 )?;
@@ -1269,9 +1243,7 @@ impl Renderer {
             drop(b261);
             None
         } else { b261 };
-        let b261=b261.and_then(|scene|timed(Phase::Publication,|| {
-            if k22_fault("publish") { scene.publish(&mut places[1..]) } else { scene.publish(&mut places) }
-        }));
+        let b261=b261.and_then(|scene|timed(Phase::Publication,||scene.publish(&mut places)));
         // Publication itself can still fail. Never keep masks tied to rejected
         // vertex IDs. Collect the original plan as each district replays.
         #[cfg(not(feature = "survey143"))]

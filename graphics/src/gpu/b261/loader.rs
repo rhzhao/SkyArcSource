@@ -58,7 +58,6 @@ pub(super) fn source(id:usize,m:&Mesh)->Checked<Digest>{
     let mut words=vec![id as u32,n(m.vertices.len())?,n(m.indices.len())?,
         n(m.tiles.len())?,n(m.scenery.len())?,m.cut,m.glass_start,m.casters.start,m.casters.end,
         m.atlas.map_or(u32::MAX,u32::from),n(m.vessels.len())?,n(m.street_trees.len())?,n(m.lights.len())?];
-    if id == 12 && super::super::k22_fault("source") { words[5] ^= 1; }
     for t in m.tiles.iter().chain(&m.scenery) {
         words.extend(t.center.to_array().map(f32::to_bits));
         words.extend([t.radius.to_bits(),t.reach.to_bits(),n(t.id)?,t.far.start,t.far.end]);

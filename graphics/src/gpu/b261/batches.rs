@@ -209,11 +209,6 @@ impl Scene {
             // checks below verify the final streams before any publication.
             data.checked_upload(&l,true,packed_leaf,FACADE_STRIDE)?;
             super::key14::transform(mode, id, &mut data, remap.as_deref_mut(), k14_shared_rows)?;
-            if id == 12 && super::super::k22_fault("private") {
-                let ix = *remap.as_deref().and_then(|v| v.first()).ok_or("no fault corner")?;
-                let channel = data.vertices.get_mut(ix as usize * 24 + 12).ok_or("no fault record")?;
-                *channel = 0x80;
-            }
             super::key14::verify_shared_indices(mesh, remap.as_deref(), &data.vertices, FACADE_STRIDE)?;
         }
         #[cfg(all(target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]

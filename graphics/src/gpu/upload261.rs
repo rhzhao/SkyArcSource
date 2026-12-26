@@ -89,10 +89,7 @@ impl Build {
         Self { generation, previous, local: PhantomData }
     }
     pub(super) fn finish(self, renderer: &mut super::Renderer, requested: bool) {
-        let mut current = ACTIVE.with(|slot| slot.take());
-        if super::k22_fault("seal") {
-            if let Some((_, _, ledger)) = current.as_mut() { ledger.generation = Arc::new(()); }
-        }
+        let current = ACTIVE.with(|slot| slot.take());
         let generation_ok = match (&self.generation, &current) {
             (Some(id), Some((_, _, ledger))) => Arc::ptr_eq(id, &ledger.generation),
             (None, None) => true,
