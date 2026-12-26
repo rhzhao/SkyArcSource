@@ -1,11 +1,11 @@
 [package]
 name = "sky-arc"
-version = "0.10.80"
+version = "0.10.81"
 edition = "2021"
 publish = false
 
 [package.metadata.skyarc]
-dev_build = 288
+dev_build = 289
 apple_build = 258
 
 [dependencies]
