@@ -19,56 +19,22 @@ enum Mode {
     Tight,
     TightSky,
     TightGeo,
-    Ridge,
-    R3,
-    R3Sky,
-    R3Geo,
-    Mask,
-    R3Mask,
 }
 impl Mode {
-    fn mask(self) -> bool {
-        matches!(self, Self::Mask | Self::R3Mask)
-    }
-    fn ridge(self) -> bool {
-        matches!(
-            self,
-            Self::Ridge | Self::R3 | Self::R3Sky | Self::R3Geo | Self::R3Mask
-        )
-    }
-    fn fine(self) -> bool {
-        matches!(self, Self::R3 | Self::R3Geo | Self::R3Sky | Self::R3Mask)
-    }
     fn bands(self) -> bool {
-        self.mask()
-            || matches!(
-                self,
-                Self::Bands | Self::Tight | Self::TightSky | Self::Ridge | Self::R3 | Self::R3Sky
-            )
+        matches!(self, Self::Bands | Self::Tight | Self::TightSky)
     }
     fn sectors(self) -> bool {
-        self.mask()
-            || matches!(
-                self,
-                Self::Sectors | Self::Tight | Self::TightGeo | Self::Ridge | Self::R3 | Self::R3Geo
-            )
+        matches!(self, Self::Sectors | Self::Tight | Self::TightGeo)
     }
     fn graded(self) -> bool {
-        self.mask()
-            || matches!(
-                self,
-                Self::Graded
-                    | Self::Tight
-                    | Self::TightSky
-                    | Self::TightGeo
-                    | Self::Ridge
-                    | Self::R3
-                    | Self::R3Sky
-                    | Self::R3Geo
-            )
+        matches!(
+            self,
+            Self::Graded | Self::Tight | Self::TightSky | Self::TightGeo
+        )
     }
     fn sky_only(self) -> bool {
-        matches!(self, Self::Sky | Self::TightSky | Self::R3Sky)
+        matches!(self, Self::Sky | Self::TightSky)
     }
 }
 fn parse(v: &str) -> Option<Mode> {
@@ -83,12 +49,6 @@ fn parse(v: &str) -> Option<Mode> {
         "r2" => Mode::Tight,
         "r2sky" => Mode::TightSky,
         "r2geo" => Mode::TightGeo,
-        "ridge" => Mode::Ridge,
-        "r3" => Mode::R3,
-        "mask" => Mode::Mask,
-        "r3mask" => Mode::R3Mask,
-        "r3sky" => Mode::R3Sky,
-        "r3geo" => Mode::R3Geo,
         #[cfg(all(test, target_os = "macos"))]
         "audit" => Mode::Audit,
         _ => return None,
@@ -97,50 +57,11 @@ fn parse(v: &str) -> Option<Mode> {
 fn mode() -> Option<Mode> {
     static MODE: OnceLock<Option<Mode>> = OnceLock::new();
     *MODE.get_or_init(|| {
-        if !cfg!(all(
-            target_os = "macos",
-            feature = "dev",
-            not(any(feature = "apple-native", feature = "survey143"))
-        )) {
+        if !cfg!(target_os = "macos") {
             return None;
         }
         parse(&std::env::var("SKY261_E2").ok()?)
     })
-}
-
-// Geometry::page is shared with maps, aircraft and page cache restores.
-// Narrow capture to the current synchronous flight build. A worker thread
-// that cannot prove its origin simply returns unknown bounds.
-std::thread_local! {
-    static CAPTURE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
-}
-pub(super) struct Build {
-    previous: bool,
-    allowed: bool,
-    // Prevent moving the drop guard off the creating thread.
-    _local: std::marker::PhantomData<std::rc::Rc<()>>,
-}
-impl Build {
-    pub(super) fn enter(atlas: bool, samples: u32) -> Self {
-        Self::scope(
-            !atlas && samples == 1 && mode().is_some() && !sky_world::plan::studio_attached(),
-        )
-    }
-    fn scope(allowed: bool) -> Self {
-        Self {
-            previous: CAPTURE.with(|v| v.replace(allowed)),
-            allowed,
-            _local: std::marker::PhantomData,
-        }
-    }
-    pub(super) fn enabled(&self) -> bool {
-        self.allowed
-    }
-}
-impl Drop for Build {
-    fn drop(&mut self) {
-        CAPTURE.with(|v| v.set(self.previous));
-    }
 }
 
 const WAVE: f32 = 3.5; // 0.97 * 2.49 * 1.38 = 3.3332 m, plus margin.
@@ -153,10 +74,7 @@ const CELL: f32 = 32.;
 // use this lattice, the streamer's transition fans share its 16 m boundary.
 // Unknown 2 m refinements keep water. R2 also recognizes fully graded banks.
 // The peak test keeps the eye and near clipping plane out of the terrain.
-include!("e2_ridge.rs");
-include!("e2_depth.rs");
 struct Banks {
-    ridge: Option<Ridge>,
     unknown: Vec<u32>,
     peak: Vec<f32>,
 }
@@ -190,9 +108,6 @@ impl Banks {
         Some((low, high))
     }
     fn new(h: &[f32], graded: bool) -> Option<Self> {
-        Self::build(h, graded, false)
-    }
-    fn build(h: &[f32], graded: bool, ridge: bool) -> Option<Self> {
         use crate::world::{NODES, SPAN};
         if SPAN != 24576.
             || NODES != 3073
@@ -204,7 +119,6 @@ impl Banks {
         let offset = ((SPAN - HALF) / 16.) as usize;
         let mut unknown = vec![0; P * P];
         let mut peak = vec![f32::INFINITY; S * S];
-        let mut floors = ridge.then(|| vec![i16::MIN; S * S]);
         for z in 0..S {
             let mut sum = 0;
             for x in 0..S {
@@ -245,20 +159,11 @@ impl Banks {
                 if !unknown_relief {
                     peak[z * S + x] = high + if graded { 0.25 } else { 0. };
                 }
-                if low > 6.25 && !unknown_relief {
-                    if let Some(ref mut floors) = floors {
-                        floors[z * S + x] = (low - 0.5).floor() as i16;
-                    }
-                }
                 sum += u32::from(low <= 6.25 || unknown_relief);
                 unknown[(z + 1) * P + x + 1] = unknown[z * P + x + 1] + sum;
             }
         }
-        Some(Self {
-            unknown,
-            peak,
-            ridge: floors.map(Ridge::build),
-        })
+        Some(Self { unknown, peak })
     }
     fn above(&self, eye: Vec3) -> bool {
         if eye.x.abs().max(eye.z.abs()) > HALF - 68. {
@@ -316,14 +221,6 @@ pub(super) struct Bounds {
     ranges: Vec<Option<(u32, u32, Box3)>>,
 }
 impl Bounds {
-    pub(super) fn capture(m: &Mesh, facade: bool) -> Self {
-        if CAPTURE.with(|v| v.get()) {
-            Self::new(m, facade)
-        } else {
-            Self::default()
-        }
-    }
-
     pub(super) fn new(m: &Mesh, facade: bool) -> Self {
         if mode().is_none_or(Mode::sky_only) {
             return Self::default();
@@ -446,11 +343,6 @@ impl Filter {
         places: &[super::Geometry],
     ) -> Option<Self> {
         let mode = mode()?;
-        if sky_world::plan::studio_attached() {
-            return None;
-        }
-        #[cfg(all(test, target_os = "macos"))]
-        let start = std::time::Instant::now();
         let reason = if samples != 1 || cfg!(feature = "survey143") {
             Some("unsupported sample count or survey")
         } else if !buffers(land, places).all(|(v, i)| immutable(v.usage(), i.usage())) {
@@ -465,25 +357,14 @@ impl Filter {
             eprintln!("SKY261_E2 fallback: {_why}");
             return None;
         }
-        #[cfg(all(test, target_os = "macos"))]
-        let table = std::time::Instant::now();
         let banks = if mode == Mode::OpenWater {
             None
         } else {
-            Some(if mode.ridge() {
-                Banks::build(heights, true, true)?
-            } else {
-                Banks::new(heights, mode.graded())?
-            })
+            Some(Banks::new(heights, mode.graded())?)
         };
         let uploads = Uploads::capture(buffers(land, places));
         #[cfg(all(test, target_os = "macos"))]
-        eprintln!(
-            "SKY261_E2 ready mode={mode:?} pages={} contract_us={} bank_us={}",
-            places.len(),
-            table.duration_since(start).as_micros(),
-            table.elapsed().as_micros()
-        );
+        eprintln!("SKY261_E2 ready mode={mode:?} pages={}", places.len());
         Some(Self {
             mode,
             banks,
@@ -496,7 +377,7 @@ impl Filter {
         land: &super::Geometry,
         places: &[super::Geometry],
     ) -> Option<Pass> {
-        if sky_world::plan::studio_attached() || !self.uploads.current(buffers(land, places)) {
+        if !self.uploads.current(buffers(land, places)) {
             return None;
         }
         Pass::make(self.mode, &view, self.banks.as_ref())
@@ -754,7 +635,7 @@ pub(super) struct Pass {
     clip: Mat4,
     origin: Vec3,
     #[cfg(all(test, target_os = "macos"))]
-    counts: std::cell::Cell<[u32; 9]>,
+    counts: std::cell::Cell<[u32; 6]>,
 }
 impl Pass {
     fn make(mode: Mode, v: &View, banks: Option<&Banks>) -> Option<Self> {
@@ -766,15 +647,11 @@ impl Pass {
             .map(|n| n.div_ceil(if v.size[0] > 2000 { 3 } else { 2 }));
         let size = Vec2::from_array(dim.map(|n| n as f32));
         let mut region = Coverage::default();
-        #[cfg(all(test, target_os = "macos"))]
-        let mut blocked = 0;
         // A source cell is a continuous rectangle in UV. Its ray directions
         // are affine; component extrema are at the four corners. Intersect
         // this interval cone with every height in the wave band. Positive
         // descent over the whole cell is required to certify dry ground.
-        let subdivide = if mode.fine() { 2 } else { 1 };
-        let (cols, rows) = (SOURCE_X * subdivide, SOURCE_Y * subdivide);
-        let step = Vec2::new(1. / cols as f32, 1. / rows as f32);
+        let step = Vec2::new(1. / SOURCE_X as f32, 1. / SOURCE_Y as f32);
         let delta = inv.x_axis.abs() * step.x + inv.y_axis.abs() * step.y + 0.0001;
         let offsets = if v.night {
             Vec2::ZERO
@@ -782,8 +659,8 @@ impl Pass {
             Vec2::new(0.00051, 0.0036)
         };
         let margin = offsets + 1.25 / size;
-        for j in 0..rows {
-            for i in 0..cols {
+        for j in 0..SOURCE_Y {
+            for i in 0..SOURCE_X {
                 let uv = (Vec2::new(i as f32, j as f32) + 0.5) * step;
                 let d = inv * ((uv * 2. - 1.) * Vec2::new(1., -1.)).extend(1.);
                 let down = -d.y + delta.y;
@@ -805,17 +682,6 @@ impl Pass {
                         }
                     }
                 }
-                if mode.ridge()
-                    && banks
-                        .and_then(|g| g.ridge.as_ref())
-                        .is_some_and(|r| r.hides(eye, d, delta, near))
-                {
-                    #[cfg(all(test, target_os = "macos"))]
-                    {
-                        blocked += 1;
-                    }
-                    continue;
-                }
                 let width = step * 0.5 + reach(v, (near * 0.998 - 0.02).max(0.), size);
                 region.mark(uv - width, uv + width, margin);
             }
@@ -827,11 +693,7 @@ impl Pass {
             clip: v.reflection,
             origin: v.origin,
             #[cfg(all(test, target_os = "macos"))]
-            counts: std::cell::Cell::new({
-                let mut c = [0; 9];
-                c[8] = blocked;
-                c
-            }),
+            counts: std::cell::Cell::new([0; 6]),
         })
     }
     fn visible(&self, b: Box3) -> bool {
@@ -895,10 +757,7 @@ impl Pass {
         }
     }
     pub(super) fn sky(&self, mut draw: impl FnMut([u32; 4])) -> bool {
-        let crop = !matches!(
-            self.mode,
-            Mode::Geometry | Mode::TightGeo | Mode::R3Geo | Mode::Audit
-        );
+        let crop = !matches!(self.mode, Mode::Geometry | Mode::TightGeo | Mode::Audit);
         if crop {
             self.scissors(&mut draw);
         }
@@ -908,16 +767,14 @@ impl Pass {
             if self.mode == Mode::Audit
                 || *LOG.get_or_init(|| std::env::var("SKY261_E2_LOG").as_deref() == Ok("1"))
             {
-                let [pages, unused, tiles, culled, sectors, dropped, masks, covered, blocked] =
-                    self.counts.get();
-                let clear_only = self.clear_only();
+                let [pages, unused, tiles, culled, sectors, dropped] = self.counts.get();
                 let mut rects = 0;
                 let mut units = 0;
                 self.scissors(|r| {
                     rects += 1;
                     units += r[2] * r[3];
                 });
-                eprintln!("SKY261_E2 active mode={:?} pages={pages} outside={unused} terrain={tiles} omitted={culled} facade_sectors={sectors} facade_sector_omit={dropped} sky_rects={rects} sky_area={units} ridge_cells={blocked} clear_only={clear_only} depth_rects={masks} depth_cells={covered} full_area={}", self.mode, self.dim[0]*self.dim[1]);
+                eprintln!("SKY261_E2 active mode={:?} pages={pages} outside={unused} terrain={tiles} omitted={culled} facade_sectors={sectors} facade_sector_omit={dropped} sky_rects={rects} sky_area={units} full_area={}", self.mode, self.dim[0]*self.dim[1]);
             }
         }
         crop

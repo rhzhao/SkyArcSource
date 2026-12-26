@@ -138,9 +138,6 @@ pub(super) struct Prepared {
 }
 
 impl Prepared {
-    #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-    pub(super) fn f261_records(&mut self) -> &mut [[f32;4]] { &mut self.records }
-
     pub(super) fn records(&self) -> &[[f32; 4]] {
         &self.records
     }
