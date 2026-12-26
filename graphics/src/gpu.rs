@@ -7,13 +7,10 @@ mod cloud_bench;
 mod b261;
 mod a3t;
 mod city_bounds;
-#[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-mod f1_dusk;
 mod crowns;
 mod d1_trees;
 mod flight_rays;
 mod mixsets;
-mod e2_mirror;
 mod house261;
 mod pages;
 mod stream;
@@ -449,7 +446,6 @@ struct Geometry {
     facade: bool,
     pure35: Box<[bool]>,
     above_water: MirrorFlags,
-    e2_bounds: e2_mirror::Bounds,
     stems: crowns::Stems,
     v: w::Buffer,
     i: w::Buffer,
@@ -481,7 +477,6 @@ impl Geometry {
         } else {
             Box::new([])
         };
-        let e2_bounds = e2_mirror::Bounds::capture(&m, facade);
         let v = if let Some((v,_))=&stream {v.clone()} else if facade {
             packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode)
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
@@ -508,7 +503,6 @@ impl Geometry {
             i,
             index_format,
             above_water,
-            e2_bounds,
             facade,
             pure35,
             stems,
@@ -695,8 +689,6 @@ pub struct Renderer {
     city_pure35: Option<MixedPure35Pipelines>,
     ridge_pipe: w::RenderPipeline,
     mirror_ridge: MirrorPipelines,
-    e2_filter: Option<e2_mirror::Filter>,
-    e2_depth: Option<w::RenderPipeline>,
     trees: w::RenderPipeline,
     d1_trees: Option<d1_trees::Cards>,
     sea_pipe: w::RenderPipeline,
@@ -987,14 +979,6 @@ impl FlightRenderer {
     }
 }
 impl Renderer {
-    // Call before publishing a height, shoreline, water-level or topology
-    // edit. Only a full synchronized renderer rebuild may restore this.
-    #[allow(dead_code)]
-    pub(crate) fn invalidate_e2_world(&mut self) {
-        self.e2_filter = None;
-        self.e2_depth = None;
-    }
-
     pub fn new(gpu: &Gpu, size: [u32; 2], samples: u32) -> Self {
         Self::build(gpu, size, samples, world::lighting::Bake::Survey, false,None)
     }
@@ -1051,7 +1035,6 @@ impl Renderer {
         #[cfg(not(feature = "survey143"))]
         let districts = Some(127);
         let mut city = world::map_settlements(true,bake,districts);
-        let e2_build = e2_mirror::Build::enter(atlas.is_some() || !matches!(twilight_policy, TwilightPolicy::DevFlight(_)), samples);
         let mut places = Vec::new();
         let mut b261 = b261::Scene::new(d, atlas.is_none() &&
             matches!(twilight_policy,TwilightPolicy::DevFlight(_)));
@@ -1137,42 +1120,17 @@ impl Renderer {
         // shares twilight's renderer and needs no page variant.
         a3t::Plan::settle(&mut a3t,b261.as_ref().is_some_and(b261::Scene::a3t_owns_districts));
         let (a3t,scene)=a3t::Plan::shader(a3t,scene,&d.limits(),b261.as_ref().and_then(|b|b.a3t.as_ref()));
-        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
-        let scene = if atlas.is_none() && !_drone && matches!(samples, 1 | 4)
-            && matches!(twilight_policy, TwilightPolicy::DevFlight(TimeOfDay::Dusk))
-            && !sky_world::plan::studio_attached()
-        {
-            f1_dusk::source(scene)
-        } else { scene };
-        let mut e2_pages_ok = true;
         let city_pages = (!night_only).then(|| {
             d.create_shader_module(w::ShaderModuleDescriptor {
                 label: Some("City pages"),
-                source: w::ShaderSource::Wgsl({
-                    let source = pages::source(&scene);
-                    if atlas.is_none() && e2_build.enabled() {
-                        e2_mirror::checked_pages(source, &mut e2_pages_ok)
-                    } else { source }
-                }.into()),
+                source: w::ShaderSource::Wgsl(pages::source(&scene).into()),
             })
         });
-        let e2_filter;
         let mut scene = scene;
         let d1_prepared = d1_trees::prepare(&mut scene, samples, atlas.is_none(), twilight_policy);
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Arc daylight"),
-            source: w::ShaderSource::Wgsl({
-                e2_filter = if atlas.is_some() || !e2_build.permits(b261.is_some())
-                    || sky_world::plan::studio_attached() || !e2_pages_ok {
-                    None
-                } else {
-                    e2_mirror::Filter::new(&scene, heights, samples, &land, &places)
-                };
-                #[cfg(all(test, target_os = "macos"))]
-                e2_build.report(b261.is_some(), e2_filter.is_some());
-                drop(e2_build);
-                scene
-            }),
+            source: w::ShaderSource::Wgsl(scene),
         });
         let (indices, patches) = world::water::grid();
         let grid = array(d, "water rings", &indices, w::BufferUsages::INDEX);
@@ -1347,7 +1305,6 @@ impl Renderer {
             bind_group_layouts: &[base, &sh],
             push_constant_ranges: &[],
         });
-        let e2_depth = e2_filter.as_ref().and_then(|f| f.depth_pipeline(d, &general, gpu.format, DEPTH));
         let light = d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[&base],
@@ -1626,8 +1583,6 @@ impl Renderer {
             city_pure35,
             ridge_pipe,
             mirror_ridge,
-            e2_filter,
-            e2_depth,
             trees: pipe("grove_vs", "tree_fs", &stems, false),
             d1_trees: d1_prepared.map(|plan| plan.build(d, || pipe("grove_vs", "d1_ambient", &stems, false))),
             sea_pipe,
@@ -2215,29 +2170,10 @@ impl Renderer {
             r.set_bind_group(1, &self.shadow_group, &[]);
             r.set_pipeline(&self.reflected[0]);
             let reflection_planes = planes(vp * reflect);
-            let e2_pass = self.e2_filter.as_ref().and_then(|f| {
-                if !rays || map || quad || s.arc49 || settings.camera != 0 || visibility != 0. || sky_world::plan::studio_attached() {
-                    return None;
-                }
-                f.begin(e2_mirror::View {
-                    vp, reflection: Mat4::from_cols_array(&rev.vp),
-                    origin: s.p, local: eye, size: self.dim,
-                    strong: look.strong_waves, night,
-                }, &self.land, &self.places)
-            });
-            if let (Some(f), Some(pipe)) = (e2_pass.as_ref(), self.e2_depth.as_ref()) {
-                if f.prefill(&mut r, pipe) {
-                    r.set_pipeline(&self.reflected[0]);
-                }
-            }
-            if !e2_pass.as_ref().is_some_and(|f| f.clear_only()) {
             if !rays && reflection_planes.iter().all(|a| a.w >= -15.) {
                 if proxy_end > 0 { proxy.draw(&mut r, 0..proxy_end); }
             }
             for page in &self.places {
-                if e2_pass.as_ref().is_some_and(|f| !f.city(&page.e2_bounds)) {
-                    continue;
-                }
                 page.bind(&mut r);
                 let pure = if !page.facade {
                     self.city_pure35.as_ref().map(|c| &c.mirror)
@@ -2250,8 +2186,7 @@ impl Renderer {
                     &page.scenery,
                     &page.above_water.scenery,
                     &page.pure35,
-                    |t| in_view(&reflection_planes, t) && near_enough(t, 0.18)
-                        && (!page.facade || e2_pass.as_ref().is_none_or(|f| f.sector(&page.e2_bounds, t))),
+                    |t| in_view(&reflection_planes, t) && near_enough(t, 0.18),
                 );
             }
             self.land.bind(&mut r);
@@ -2259,20 +2194,10 @@ impl Renderer {
                 (&self.land.scenery, &self.land.above_water.scenery),
                 (&self.land.tiles, &self.land.above_water.tiles),
             ] {
-                let e2_land = std::ptr::eq(tiles, &self.land.tiles);
-                self.mirror_ridge.draw(&mut r, tiles, flags, |t| {
-                    in_view(&reflection_planes, t)
-                        && (!e2_land || e2_pass.as_ref().is_none_or(|f| f.land(&self.land.e2_bounds, t)))
-                });
-            }
+                self.mirror_ridge.draw(&mut r, tiles, flags, |t| in_view(&reflection_planes, t));
             }
             r.set_pipeline(&self.reflected[1]);
-            if !e2_pass.as_ref().is_some_and(|f| f.sky(|[x,y,w,h]| {
-                r.set_scissor_rect(x, y, w, h);
-                r.draw(0..3, 0..1);
-            })) {
-                r.draw(0..3, 0..1);
-            }
+            r.draw(0..3, 0..1);
         }
         let mut p = encoder.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("coast"),
