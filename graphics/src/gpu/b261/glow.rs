@@ -1,13 +1,20 @@
-//! Lit windows across a cluster switch (B6/r17). No geometry moves and no cut
-//! changes. When a group is replaced, the windows on its richer side shine with
-//! what the poorer side has in the same place, and return to the authored light
-//! within REACH of the switch distance. At Night the lamp of a room is hashed from
-//! the world normal, and simplifying turns it by a hair: both sides then also go
-//! over to the rooms of one direction they share.
-//! Needs the K14 stream (attributes of the first corner). At Dusk and Sunset the table lies behind the A3T ownership
-//! mask. At Night A3T stays off and every window is in the clusters, so the
-//! table has a buffer and a vertex entry of its own. Without a kind nothing here
-//! runs. No dependencies, so check/ can test this very file alone.
+//! Lit windows across a cluster switch (B6/r18). No geometry moves and no cut
+//! changes. When a group is replaced:
+//! 1. A face that is on both sides, corner for corner and with the same
+//!    attributes, is locked: it keeps its light and its rooms and takes no part
+//!    in the rest.
+//! 2. At Night the lamp of a room is hashed from the world normal, and simplifying
+//!    turns it by a hair. A face that goes is given the direction of the face
+//!    that comes and lies over it, and goes over to its rooms before the switch.
+//!    The one that comes never leaves its own rooms.
+//! 3. What is not locked shines on the richer side with what the poorer side has
+//!    in the same place, and returns to the authored light within REACH of the
+//!    switch distance.
+//! Needs the K14 stream (attributes of the first corner). At Dusk and Sunset the
+//! table lies behind the A3T ownership mask. At Night A3T stays off and every
+//! window is in the clusters, so the table has a buffer and a vertex entry of its
+//! own. Without a kind nothing here runs. No dependencies, so check/ can test this
+//! very file alone.
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -19,7 +26,15 @@ const CELL: f64 = 0.8;
 /// Directions of the plane of a pane, to the half turn. The winding is kept apart:
 /// the city is drawn from both sides, and simplifying can turn a pane round.
 const AXES: i64 = 8;
-const SPLIT: f64 = 8.;
+/// Rows, and points in a row, that one face can have. No face of the city needs as
+/// many for points half a cell apart, so none has gaps.
+const MOST: f64 = 256.;
+/// The same for the points that look for the face above.
+const FEW: f64 = 24.;
+/// Window grids that differ by less, in metres, are left as they are.
+const SLACK: f64 = 0.05;
+/// Steps of the direction a face turns to. 0: it stays.
+const TURNS: u32 = 1 << 21;
 /// Six bits for each of the two shares, above the ten bits of green and blue.
 const LEVELS: f64 = 63.;
 const COLOUR: u16 = 1023;
@@ -68,7 +83,7 @@ impl Hasher for Mix {
 }
 type Map<K, V> = HashMap<K, V, BuildHasherDefault<Mix>>;
 
-/// own | parent << 14 | axis << 28 per record, and sphere and error of each group.
+/// own | parent << 14 per record, and sphere and error of each group.
 /// Slot 0 of the groups is "none": leaves have no own group, roots no parent.
 #[derive(Clone, Debug)]
 pub(crate) struct Table {
@@ -91,9 +106,8 @@ impl Table {
             return None;
         }
         let slot = |g: u32| if g == 0 { 0 } else { g + shift };
-        self.records.extend(page.records.iter().map(|r| {
-            slot(r & 16383) | slot(r >> 14 & 16383) << 14 | (r >> 28) << 28
-        }));
+        self.records
+            .extend(page.records.iter().map(|r| slot(r & 16383) | slot(r >> 14) << 14));
         self.groups.extend_from_slice(&page.groups[1..]);
         Some(at)
     }
@@ -148,7 +162,8 @@ fn light(row: &[u8], kind: Kind, owned: bool) -> f64 {
     let (k, red) = (row[15], word(row, 16) as f64);
     let plain = row[12..15] == [0; 3]
         && (0..=COLOUR as i16).contains(&colour(row, 20))
-        && (0..=COLOUR as i16).contains(&colour(row, 22));
+        && (0..=COLOUR as i16).contains(&colour(row, 22))
+        && (0. ..1.).contains(&red);
     if !plain || (owned && k == 37 && red > 0.103) {
         return 0.;
     }
@@ -164,35 +179,222 @@ fn light(row: &[u8], kind: Kind, owned: bool) -> f64 {
 struct Face {
     slot: usize,
     side: [u32; 2], // replaced with this group (parent), made by this group (own)
-    light: f64,
-    axis: u8,
-    wind: usize,
+    lock: [bool; 2],
+    light: f64, // per square metre
+    area: f64,
+    n: [f64; 3], // unit
+    angle: f64,  // of the plane, in the half turn
+    /// Axis and winding, per side: one that goes has those of its partner.
+    bin: [(u8, usize); 2],
     q: [[f64; 3]; 3],
+    turn: u32,
 }
 type Cell = (u32, u8, [i32; 3]);
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+fn apart(a: f64, b: f64) -> f64 {
+    let d = (a - b).abs();
+    d.min(std::f64::consts::PI - d)
+}
+/// Points at most a step apart, in rows along the longest edge, with the part of
+/// the face that each stands for.
+fn points(q: &[[f64; 3]; 3], step: f64, most: f64, mut each: impl FnMut([f64; 3], f64)) {
+    let edge: [f64; 3] = std::array::from_fn(|k| length(sub(q[(k + 1) % 3], q[k])));
+    let mut j = 0;
+    for k in 1..3 {
+        if edge[k] > edge[j] {
+            j = k;
+        }
+    }
+    let (a, along, up) = (q[j], sub(q[(j + 1) % 3], q[j]), sub(q[(j + 2) % 3], q[j]));
+    let high = length(cross(along, up)) / edge[j];
+    let rows = (high / step).ceil().clamp(1., most);
+    for i in 0..rows as u32 {
+        // Distance to the tip, of the two ends of the row and of its centre.
+        let (u, v) = (1. - i as f64 / rows, 1. - (i + 1) as f64 / rows);
+        let s = 2. / 3. * (u * u + u * v + v * v) / (u + v);
+        let count = (edge[j] * s / step).ceil().clamp(1., most);
+        for h in 0..count as u32 {
+            let t = s * (h as f64 + 0.5) / count;
+            let at = std::array::from_fn(|k| a[k] + up[k] * (1. - s) + along[k] * t);
+            each(at, (u * u - v * v) / count);
+        }
+    }
+}
 impl Face {
-    /// Points of equal weight, about half a cell apart.
-    fn cells(&self, group: u32, size: f64, mut each: impl FnMut(Cell, f64)) {
-        let [a, b, c] = self.q;
-        let (u, v) = (sub(b, a), sub(c, a));
-        let edge = length(u).max(length(v)).max(length(sub(c, b)));
-        let m = (edge / (size * 0.5)).ceil().clamp(1., SPLIT) as i32;
-        let (share, s) = (self.light / (m * m) as f64, 1. / m as f64);
-        for i in 0..m {
-            for j in 0..m - i {
-                for (extra, off) in [(0, 1. / 3.), (1, 2. / 3.)] {
-                    if i + j + extra >= m {
-                        continue;
-                    }
-                    let (x, y) = ((i as f64 + off) * s, (j as f64 + off) * s);
-                    let at = std::array::from_fn(|k| {
-                        ((a[k] + x * u[k] + y * v[k]) / size).floor() as i32
-                    });
-                    each((group, self.axis, at), share);
-                }
+    /// Points of its light on one side, at most half a cell apart.
+    fn cells(&self, side: usize, error: f32, mut each: impl FnMut(Cell, f64)) {
+        let size = CELL * error as f64;
+        points(&self.q, size * 0.5, MOST, |at, part| {
+            let at = at.map(|x| (x / size).floor() as i32);
+            let cell = (self.side[side], self.bin[side].0, at);
+            each(cell, part * self.light * self.area);
+        });
+    }
+}
+
+/// Along a wall of this direction, as room_light() has it.
+fn tangent(angle: f64) -> [f64; 2] {
+    let t = [angle.sin() + 1e-4, -angle.cos() + 1e-4];
+    let l = t[0].hypot(t[1]);
+    [t[0] / l, t[1] / l]
+}
+/// The end of b that looks the way of a.
+fn beside(a: f64, b: f64) -> f64 {
+    b + std::f64::consts::PI * ((a - b) / std::f64::consts::PI).round()
+}
+/// The two keys of room_light().
+fn room(p: [f64; 3], angle: f64) -> [f64; 4] {
+    let t = tangent(angle);
+    let (u, v) = ((p[0] * t[0] + p[2] * t[1]) / 3.04, p[1] / 3.48);
+    let block = |x: f64| (x * 0.012).floor();
+    [u.floor(), v.floor(), (u * 0.333).floor() + block(p[0]), v.floor() + block(p[2])]
+}
+
+/// The same triangle with the same look, once for each time it is there on both
+/// sides of a group. The winding does not count: the city is drawn from both.
+fn lock(faces: &mut [Face], heads: &[[u8; 12]]) {
+    type Same = (u32, [[u32; 3]; 3], [u8; 12]);
+    let key = |f: &Face, head: &[u8; 12], g: u32| -> Same {
+        // + 0. makes one zero of the two.
+        let mut q = f.q.map(|p| p.map(|x| (x as f32 + 0.).to_bits()));
+        q.sort_unstable();
+        (g, q, *head)
+    };
+    let mut have = Map::<Same, [u32; 2]>::default();
+    for (f, head) in faces.iter().zip(heads) {
+        for k in (0..2usize).filter(|k| f.side[*k] != 0) {
+            have.entry(key(f, head, f.side[k])).or_default()[k] += 1;
+        }
+    }
+    let mut left = Map::<Same, [u32; 2]>::default();
+    for (same, n) in have {
+        let both = n[0].min(n[1]);
+        if both > 0 {
+            left.insert(same, [both; 2]);
+        }
+    }
+    for (f, head) in faces.iter_mut().zip(heads) {
+        for k in 0..2usize {
+            let same = key(f, head, f.side[k]);
+            if let Some(n) = left.get_mut(&same).filter(|_| f.side[k] != 0) {
+                f.lock[k] = n[k] > 0;
+                n[k] = n[k].saturating_sub(1);
             }
         }
     }
+}
+
+/// A face of the coming side, ready to be looked at from many points.
+struct Over {
+    face: usize,
+    n: [f64; 3],
+    angle: f64,
+    base: f64,
+    edge: [[f64; 3]; 3],
+    off: [f64; 3],
+}
+/// Finds for every face that goes the face that comes over most of it, takes its
+/// axis, and at Night its direction.
+fn partners(faces: &mut [Face], groups: &[[f32; 5]], kind: Kind) {
+    let mut sides = vec![[Vec::<usize>::new(), Vec::new()]; groups.len()];
+    for (i, f) in faces.iter().enumerate() {
+        for k in (0..2usize).filter(|k| f.side[*k] != 0 && !f.lock[*k]) {
+            sides[f.side[k] as usize][k].push(i);
+        }
+    }
+    let mut found = Vec::<(usize, usize, u32)>::new();
+    let mut seen = Vec::<([f64; 3], usize, f64)>::new();
+    let mut votes = Vec::<(usize, f64)>::new();
+    for ([going, coming], law) in sides.iter().zip(groups) {
+        if going.is_empty() || coming.is_empty() {
+            continue;
+        }
+        let error = law[4] as f64;
+        let over: Vec<Over> = coming
+            .iter()
+            .map(|&face| {
+                let c = &faces[face];
+                let edge: [[f64; 3]; 3] =
+                    std::array::from_fn(|k| cross(c.n, sub(c.q[(k + 1) % 3], c.q[k])));
+                let off = std::array::from_fn(|k| dot(edge[k], c.q[k]) - 2e-3 * c.area);
+                Over { face, n: c.n, angle: c.angle, base: dot(c.n, c.q[0]), edge, off }
+            })
+            .collect();
+        for &i in going {
+            let f = &faces[i];
+            seen.clear();
+            votes.clear();
+            points(&f.q, error * 0.25, FEW, |p, part| {
+                let mut best = (1.5 * error, usize::MAX);
+                for c in &over {
+                    let away = (dot(c.n, p) - c.base).abs();
+                    if away < best.0
+                        && apart(c.angle, f.angle) <= std::f64::consts::PI / AXES as f64
+                        && (0..3).all(|k| dot(c.edge[k], p) >= c.off[k])
+                    {
+                        best = (away, c.face);
+                    }
+                }
+                if best.1 != usize::MAX {
+                    seen.push((p, best.1, part));
+                    match votes.iter_mut().find(|v| v.0 == best.1) {
+                        Some(v) => v.1 += part,
+                        None => votes.push((best.1, part)),
+                    }
+                }
+            });
+            votes.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            let Some(&(to, _)) = votes.first() else {
+                continue;
+            };
+            let mut turn = 0;
+            if kind == Kind::Night {
+                let goal = faces[to].angle;
+                // The new rooms must fit at least as well as those it has.
+                let mut fits = [0.; 2];
+                for &(p, c, part) in &seen {
+                    let c = faces[c].angle;
+                    let new = room(p, c);
+                    for (fit, angle) in fits.iter_mut().zip([f.angle, goal]) {
+                        if room(p, beside(c, angle)) == new {
+                            *fit += part;
+                        }
+                    }
+                }
+                let (from, to) = (tangent(f.angle), tangent(beside(f.angle, goal)));
+                let shift = |p: &[f64; 3]| (p[0] * (to[0] - from[0]) + p[2] * (to[1] - from[1])).abs();
+                if fits[0] <= fits[1] && f.q.iter().any(|p| shift(p) >= SLACK) {
+                    turn = bend(goal);
+                }
+            }
+            found.push((i, to, turn));
+        }
+    }
+    for (i, to, turn) in found {
+        let facing = faces[i].n[0] * faces[to].n[0] + faces[i].n[2] * faces[to].n[2] >= 0.;
+        let (axis, wind) = faces[to].bin[1];
+        faces[i].turn = turn;
+        faces[i].bin[0] = (axis, if facing { wind } else { 1 - wind });
+    }
+}
+/// A direction of the half turn as the tangent of half its angle from +z, so that
+/// the shader needs no sine: Metal may be off by 1e-4 there, half a metre in u.
+fn bend(angle: f64) -> u32 {
+    let m = ((angle - std::f64::consts::FRAC_PI_2) * 0.5).tan();
+    let steps = (TURNS - 1) as f64;
+    1 + ((m + 1.) * 0.5 * steps).floor().clamp(0., steps - 1.) as u32
+}
+/// Red as fine as green and blue, and the turn, in the bits of an ordinary f32: the
+/// exponent stays off both ends, so no vertex fetch can change it.
+fn tint(red: f32, turn: u32) -> f32 {
+    let red = (red * 1024.).round().clamp(0., COLOUR as f32) as u32;
+    let v = red | turn << 10;
+    f32::from_bits(v & 0x7f_ffff | (64 + (v >> 23 & 127)) << 23 | (v >> 30) << 31)
 }
 
 /// Share of the light of this side and winding that the other side has too. The
@@ -215,16 +417,6 @@ pub(crate) fn split(
     kind: Kind,
     owned: bool,
 ) -> Result<Option<Page>, &'static str> {
-    split_bound(vertices,indices,spans,kind,owned,None)
-}
-pub(crate) mod common { include!("glow_common.rs"); }
-
-pub(crate) fn split_bound(
-    vertices: &mut Vec<u8>, indices: &mut [u32], spans: &[Span],
-    kind: Kind, owned: bool, bound: Option<(usize,&[u32])>,
-) -> Result<Option<Page>, &'static str> {
-    let started=bound.map(|_|std::time::Instant::now());
-    if bound.is_some_and(|(_,g)|g.len()!=spans.len()) {return Err("B6 common span extent");}
     if vertices.len() % STRIDE != 0 || indices.len() % 3 != 0 {
         return Err("B6 invalid page");
     }
@@ -234,33 +426,17 @@ pub(crate) fn split_bound(
     }
     let mut table = Table::default();
     let mut slots = Map::<[u32; 5], u32>::default();
-    let mut faces = Vec::<Face>::new();
+    let (mut faces, mut heads) = (Vec::<Face>::new(), Vec::<[u8; 12]>::new());
     let mut end = 0usize;
-    for (span,&(start, count, own, error, up, parent)) in spans.iter().enumerate() {
-        let pair=bound.map_or(0,|(_,g)|g[span]);
-        if bound.is_some() && ((pair&65535!=0)!=(parent<1e29) || (pair>>16!=0)!=(error>0.)
-            || !(error>=0. && error<parent) || count==0 || count>128) {
-            return Err("B6 common group role");
-        }
+    for &(start, count, own, error, up, parent) in spans {
         if start as usize != end {
             return Err("B6 cluster extent");
         }
         end += count as usize;
-        let mut slot = |s: [f32; 4], e: f32, group: u32| -> Result<u32, &'static str> {
+        let mut slot = |s: [f32; 4], e: f32| -> Result<u32, &'static str> {
             let law = [s[0], s[1], s[2], s[3], e];
             if !law.iter().all(|x| x.is_finite()) || e <= 0. {
                 return Err("B6 invalid group");
-            }
-            if bound.is_some() {
-                let i=group as usize;
-                if !(1..SLOTS).contains(&i) {return Err("B6 common slot range");}
-                if table.groups.len()<=i {table.groups.resize(i+1,[0.;5]);}
-                let old=table.groups[i];
-                if old[4]!=0. && old.map(f32::to_bits)!=law.map(f32::to_bits) {
-                    return Err("B6 common changed law");
-                }
-                table.groups[i]=law;
-                return Ok(group);
             }
             Ok(*slots.entry(law.map(f32::to_bits)).or_insert_with(|| {
                 table.groups.push(law);
@@ -268,8 +444,8 @@ pub(crate) fn split_bound(
             }))
         };
         let side = [
-            if parent < 1e29 { slot(up, parent,pair&65535)? } else { 0 },
-            if error > 0. { slot(own, error,pair>>16)? } else { 0 },
+            if parent < 1e29 { slot(up, parent)? } else { 0 },
+            if error > 0. { slot(own, error)? } else { 0 },
         ];
         if side == [0; 2] {
             continue;
@@ -286,67 +462,60 @@ pub(crate) fn split_bound(
                 continue;
             }
             let q = [point(head), point(row(ids[1])?), point(row(ids[2])?)];
-            let (u, v) = (sub(q[1], q[0]), sub(q[2], q[0]));
-            let n = [
-                u[1] * v[2] - u[2] * v[1],
-                u[2] * v[0] - u[0] * v[2],
-                u[0] * v[1] - u[1] * v[0],
-            ];
+            let n = cross(sub(q[1], q[0]), sub(q[2], q[0]));
             let area = length(n) * 0.5;
             // night_scene() lights upright faces only.
-            if !(area > 0.) || (kind == Kind::Night && n[1].abs() >= 1.34 * area) {
+            if !(area > 0. && area.is_finite()) || (kind == Kind::Night && n[1].abs() >= 1.34 * area) {
                 continue;
             }
-            if bound.is_some() {
-                faces.push(Face { slot: t, side, light: shine * area, axis: 0, wind: 0, q });
-                continue;
-            }
-            let turn = n[2].atan2(n[0]) / std::f64::consts::PI * AXES as f64 + 0.5;
-            let bin = (turn.floor() as i64).rem_euclid(2 * AXES);
-            let (axis, wind) = ((bin % AXES) as u8, (bin / AXES) as usize);
-            faces.push(Face { slot: t, side, light: shine * area, axis, wind, q });
+            let angle = n[2].atan2(n[0]);
+            let bin = (angle / std::f64::consts::PI * AXES as f64 + 0.5).floor() as i64;
+            let bin = bin.rem_euclid(2 * AXES);
+            heads.push(head[12..].try_into().unwrap());
+            faces.push(Face {
+                slot: t,
+                side,
+                lock: [false; 2],
+                light: shine,
+                area,
+                n: n.map(|x| x / (2. * area)),
+                angle: angle.rem_euclid(std::f64::consts::PI),
+                bin: [((bin % AXES) as u8, (bin / AXES) as usize); 2],
+                q,
+                turn: 0,
+            });
         }
     }
     if end * 3 != indices.len() || table.groups.len() > SLOTS {
         return Err("B6 incomplete page");
     }
-    let common=if bound.is_some() {
-        Some(common::resolve(&faces,vertices,indices,&table)?)
-    } else {None};
+    lock(&mut faces, &heads);
+    partners(&mut faces, &table.groups, kind);
     // [side][winding]
     let mut sums = Map::<Cell, [[f64; 2]; 2]>::default();
-    if common.is_none() {
     for f in &faces {
-        for (k, &g) in f.side.iter().enumerate().filter(|(_, g)| **g != 0) {
-            let size = CELL * table.groups[g as usize][4] as f64;
-            f.cells(g, size, |c, w| sums.entry(c).or_default()[k][f.wind] += w);
+        for k in (0..2usize).filter(|k| f.side[*k] != 0 && !f.lock[*k]) {
+            let error = table.groups[f.side[k] as usize][4];
+            f.cells(k, error, |c, w| sums.entry(c).or_default()[k][f.bin[k].1] += w);
         }
     }
-    }
     let mut records = Map::<u32, u32>::default();
-    let mut rows = Map::<(u32, u32, [u8; 2]), u32>::default();
-    for (i,f) in faces.iter().enumerate() {
-        let (side,share) = if let Some((v,_))=&common {
-            (v[i].side,v[i].share)
-        } else {
+    let mut rows = Map::<(u32, u32, [u8; 2], u32), u32>::default();
+    for f in &faces {
         let share: [u8; 2] = std::array::from_fn(|k| {
-            let g = f.side[k];
-            if g == 0 {
+            if f.side[k] == 0 || f.lock[k] {
                 return LEVELS as u8;
             }
             let mut kept = 0.;
-            f.cells(g, CELL * table.groups[g as usize][4] as f64, |c, w| {
-                kept += w * keep(&sums[&c], k, f.wind);
+            f.cells(k, table.groups[f.side[k] as usize][4], |c, w| {
+                kept += w * keep(&sums[&c], k, f.bin[k].1);
             });
-            (kept / f.light * LEVELS).round().clamp(0., LEVELS) as u8
+            (kept / (f.light * f.area) * LEVELS).round().clamp(0., LEVELS) as u8
         });
-            (f.side,share)
-        };
-        if share == [LEVELS as u8; 2] && (kind == Kind::Dusk || common.is_some()) {
+        if share == [LEVELS as u8; 2] && f.turn == 0 {
             continue;
         }
-        let axis = if kind == Kind::Night { f.axis as u32 } else { 0 };
-        let pair = side[1] | side[0] << 14 | axis << 28;
+        let pair = f.side[1] | f.side[0] << 14;
         let next = records.len() as u32;
         let record = *records.entry(pair).or_insert_with(|| {
             table.records.push(pair);
@@ -356,11 +525,15 @@ pub(crate) fn split_bound(
             return Err("B6 record range");
         }
         let old = indices[3 * f.slot];
-        let id = *rows.entry((old, record, share)).or_insert_with(|| {
+        let id = *rows.entry((old, record, share, f.turn)).or_insert_with(|| {
             let at = old as usize * STRIDE;
             let mut row: [u8; STRIDE] = vertices[at..at + STRIDE].try_into().unwrap();
             [row[12], row[14]] = (record as u16).to_le_bytes();
             row[13] = MARK;
+            if kind == Kind::Night {
+                let v = tint(word(&row, 16), f.turn);
+                row[16..20].copy_from_slice(&v.to_le_bytes());
+            }
             for (k, at) in [20usize, 22].into_iter().enumerate() {
                 let v = colour(&row, at) as u16 | (share[k] as u16) << 10;
                 row[at..at + 2].copy_from_slice(&v.to_le_bytes());
@@ -372,10 +545,6 @@ pub(crate) fn split_bound(
     }
     if vertices.len() / STRIDE > 1 << 21 {
         return Err("B6 page vertex range");
-    }
-    if let (Some((id,_)),Some((_,stats)),Some(clock))=(bound,&common,started) {
-        eprintln!("[B6A] page={id:02} kind={kind:?} owned={owned} lit={} rows={} records={} groups={} us={} {stats:?}",
-            faces.len(),vertices.len()/STRIDE-first,table.records.len(),table.groups.len()-1,clock.elapsed().as_micros());
     }
     Ok((!table.records.is_empty()).then_some(Page { table, first }))
 }
@@ -401,7 +570,12 @@ const NIGHT_TEXT: &str = "
 @vertex fn b6_vs(a:Facade)->K14Out{
  let packed=Survey(a.p,vec4i(a.normal_material.xyz,127),a.u,a.vw,f32(a.normal_material.w));
  var s=place(unpack_survey(packed));
- if a.normal_material.y==-128 {s.n=vec3f(.6,-.8,0.);s.paint=b6_paint(a,s.paint);}
+ if a.normal_material.y==-128 {
+  let bits=bitcast<u32>(a.u);
+  let word=(bits&0x7fffffu)|((((bits>>23u)&255u)-64u)<<23u)|((bits>>31u)<<30u);
+  s.paint=b6_paint(a,s.paint);s.paint.x=f32(word&1023u)/1024.;
+  s.n=vec3f(.6,-.8,f32(word>>10u)/34359738368.);
+ }
  return k14_pack(s);
 }
 ";
@@ -416,34 +590,36 @@ const EDITS: [(&str, &str); 3] = [
     ),
     (
         "return room_light(p,n,fp,glass||terminal,terminal,ordinary)*select(1.,.39,airport)+c*lit*.64;",
-        "return b6_rooms(p,n,fp,glass||terminal,terminal,ordinary,s.paint.w)*select(1.,.39,airport)+c*lit*.64;",
+        "return b6_rooms(p,n,fp,glass||terminal,terminal,ordinary,s.paint.w,s.n.z)*select(1.,.39,airport)+c*lit*.64;",
     ),
 ];
 /// The material number carries the state: k less code / 2^18, at most an eighth,
-/// exact in f32 below 64. Bits 0..7 light taken away, 7..12 how far the rooms have
-/// gone over to the shared direction, 12..15 that direction. All readers of k32
-/// and k37 round it. Page 00 adds fractions, never takes them away.
+/// exact in f32 below 64. Bits 0..7 light taken away, 7..15 how far the rooms have
+/// gone over. All readers of k32 and k37 round it. Page 00 adds fractions, never
+/// takes them away. The direction rides in z of the stand-in normal (.6,-.8,0), at
+/// most 2^-14: district_normal() takes anything below 1e-4 for zero.
+/// Near two switches at once a face follows one only as far as the other is not
+/// switching itself. So a locked pair is untouched by any other group just then.
 const TEXT: &str = "
 var<private> b6_room:f32=1.;
 fn b6_code(k:f32)->u32{return u32(clamp(round((round(k)-k)*262144.),0.,32767.));}
 fn b6_weight(k:f32)->f32{return 1.-f32(b6_code(k)&127u)/127.;}
-fn b6_rooms(p:vec3f,n:vec3f,fp:f32,glass:bool,terminal:bool,ordinary:bool,k:f32)->vec3f{
- let code=b6_code(k);
- let part=f32((code>>7u)&31u)/31.;
+fn b6_rooms(p:vec3f,n:vec3f,fp:f32,glass:bool,terminal:bool,ordinary:bool,k:f32,goal:f32)->vec3f{
+ let part=f32(b6_code(k)>>7u)/255.;
  let own=room_light(p,n,fp,glass,terminal,ordinary);
- if part==0. {return own*b6_weight(k);}
- let a=f32(code>>12u)*B6_TURN;
- let shared=room_light(p,vec3f(cos(a),0.,sin(a)),fp,glass,terminal,ordinary);
- return mix(own,shared,part)*b6_weight(k);
+ if part==0.||goal==0. {return own*b6_weight(k);}
+ let m=(goal*34359738368.-.5)*B6_STEP-1.;
+ var to=vec2f(-2.*m,1.-m*m)/(1.+m*m);
+ to*=select(-1.,1.,dot(to,n.xz)>=0.)*sqrt(max(0.,1.-n.y*n.y));
+ return mix(own,room_light(p,vec3f(to.x,n.y,to.y),fp,glass,terminal,ordinary),part)*b6_weight(k);
 }
-fn b6_near(slot:u32,replaced:bool,gain:f32,near:f32)->f32{
+fn b6_near(slot:u32,gain:f32,near:f32)->f32{
  if slot==0u {return 0.;}
  let n=arrayLength(&B6_TABLE);
  let at=B6_TABLE[n-2u]+5u*slot;
  let c=vec3f(bitcast<f32>(B6_TABLE[at]),bitcast<f32>(B6_TABLE[at+1u]),bitcast<f32>(B6_TABLE[at+2u]));
  let away=max(length(c-(g.origin.xyz+g.eye.xyz))-bitcast<f32>(B6_TABLE[at+3u]),near);
- let part=away/(bitcast<f32>(B6_TABLE[at+4u])*gain);
- return 1.-smoothstep(0.,B6_REACH,select(part-1.,1.-part,replaced));
+ return 1.-smoothstep(0.,B6_REACH,abs(away/(bitcast<f32>(B6_TABLE[at+4u])*gain)-1.));
 }
 fn b6_paint(a:Facade,paint:vec4f)->vec4f{
  let id=(u32(a.normal_material.x)&255u)|((u32(a.normal_material.z)&255u)<<8u);
@@ -453,11 +629,11 @@ fn b6_paint(a:Facade,paint:vec4f)->vec4f{
  let unit=1./length(vec3f(g.vp[0].w,g.vp[1].w,g.vp[2].w));
  let gain=.5*g.size.y*length(vec3f(g.vp[0].y,g.vp[1].y,g.vp[2].y))*unit/B6_TAU;
  let near=g.vp[3].z*unit;
- let up=b6_near((pair>>14u)&16383u,true,gain,near);
- let own=b6_near(pair&16383u,false,gain,near);
- let light=(1.-(1.-share.x)*up)*(1.-(1.-share.y)*own);
- let turn=B6_KEYS*(1.-(1.-up)*(1.-own));
- let code=u32(round((1.-light)*127.))|(u32(round(turn*31.))<<7u)|((pair>>28u)<<12u);
+ let at=vec2f(b6_near((pair>>14u)&16383u,gain,near),b6_near(pair&16383u,gain,near));
+ let rest=1.-at.x*at.y;
+ let part=select(vec2f(0.),at*(1.-at.yx)/max(rest,1e-4),rest>1e-4);
+ let light=(1.-(1.-share.x)*part.x)*(1.-(1.-share.y)*part.y);
+ let code=u32(round((1.-light)*127.))|(u32(round(part.x*255.*B6_KEYS))<<7u);
  return vec4f(paint.x,vec2f(raw&vec2u(1023u))/1024.,paint.w-f32(code)/262144.);
 }
 ";
@@ -479,7 +655,7 @@ pub(crate) fn shade(source: &str, kind: Kind, tau: f32) -> Option<String> {
     let text = TEXT
         .replace("B6_TABLE", table)
         .replace("B6_KEYS", if kind == Kind::Night { "1." } else { "0." })
-        .replace("B6_TURN", &format!("{:?}", (std::f64::consts::PI / AXES as f64) as f32))
+        .replace("B6_STEP", &format!("{:?}", (2. / (TURNS - 1) as f64) as f32))
         .replace("B6_REACH", &format!("{REACH:?}"))
         .replace("B6_TAU", &format!("{tau:?}"));
     out.push_str(&text);
@@ -487,26 +663,4 @@ pub(crate) fn shade(source: &str, kind: Kind, tau: f32) -> Option<String> {
         out.push_str(NIGHT_TEXT);
     }
     Some(out)
-}
-
-// Preserve the authored room exactly. No second room lookup, no axis bits,
-// no interpolated blend direction. Use the original private weight encoding.
-pub(crate) fn shade_common(source: &str, kind: Kind, tau: f32) -> Option<String> {
-    let mut text=shade(source,kind,tau)?;
-    let body=text.find("fn b6_rooms(")?;
-    let next=text.find("fn b6_near(")?;
-    if body>=next { return None; }
-    text.replace_range(body..next,"");
-    let call="b6_rooms(p,n,fp,glass||terminal,terminal,ordinary,s.paint.w)";
-    if text.matches(call).count()!=1 { return None; }
-    text=text.replacen(call,"room_light(p,n,fp,glass||terminal,terminal,ordinary)*b6_weight(s.paint.w)",1);
-    let paint=text.find("fn b6_paint(")?;
-    let start=paint+text[paint..].find(" let turn=")?;
-    let end=paint+text[paint..].find(" return vec4f(paint.x,")?;
-    if start>=end || !text[start..end].contains("let code=u32(round((1.-light)*127.))") {
-        return None;
-    }
-    text.replace_range(start..end," let code=u32(round((1.-light)*127.));\n");
-    if text.contains("b6_rooms(") || text.contains("((pair>>28u)<<12u)") {return None;}
-    Some(text)
 }

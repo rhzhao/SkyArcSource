@@ -222,20 +222,12 @@ impl Scene {
             super::key14::transform(mode, id, &mut data, remap.as_deref_mut(), k14_shared_rows)?;
             super::key14::verify_shared_indices(mesh, remap.as_deref(), &data.vertices, FACADE_STRIDE)?;
         }
-        // Read one signed group word per loaded span, before D2 can split it.
-        #[allow(unused_mut)]
-        let mut membership = if self.glow_common {
-            if super::daily::MEND != Some(false) || super::daily::FACADE != Some(0) || self.k14.is_none() {
-                return Err("B6 common requires pinned K14 and MEND".into());
-            }
-            Some(super::glow::common::membership(loader::TABLE,id,data.clusters.len())?)
-        } else { None };
         #[cfg(all(test, target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
         if matches!(id, 1 | 11) {
             if !packed_leaf || self.k14.is_none() {
                 return Err("D2/r10 requires packed shared K17".into());
             }
-            d2r10_split(id, &mut data, remap.as_deref().ok_or("D2/r10 missing original")?, membership.as_mut())?;
+            d2r10_split(id, &mut data, remap.as_deref().ok_or("D2/r10 missing original")?)?;
         }
         // B6/r17. Last change of the page. New rows only, at its end, and only
         // the first corner of a lit face of the cluster stream may move there.
@@ -243,11 +235,7 @@ impl Scene {
             let spans: Vec<super::glow::Span> = data.clusters.iter()
                 .map(|q| (q.first, q.count, q.own, q.error, q.parent, q.parent_error)).collect();
             let owned = kind == super::glow::Kind::Dusk && a3t_takes(mesh);
-            if let Some(words)=membership.as_deref() {
-                super::glow::split_bound(&mut data.vertices,&mut data.indices,&spans,kind,owned,Some((id,words)))?
-            } else {
-                super::glow::split(&mut data.vertices, &mut data.indices, &spans, kind, owned)?
-            }
+            super::glow::split(&mut data.vertices, &mut data.indices, &spans, kind, owned)?
         } else { None };
         let bounds=data.checked_upload(&l,true,packed_leaf,FACADE_STRIDE)?;
         loader::strict_spheres(&data.clusters)?;
@@ -429,7 +417,7 @@ mod budget_tests {
 // replacement. Reuse the existing unmodified K17 vertex and original streams.
 // This private, unpublished candidate is discarded in full on any failure.
 #[cfg(all(test, target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
-fn d2r10_split(id: usize, data: &mut Data, original: &[u32], groups: Option<&mut Vec<u32>>) -> Result<(), String> {
+fn d2r10_split(id: usize, data: &mut Data, original: &[u32]) -> Result<(), String> {
     const BANK: &[u8; 28858] = include_bytes!("d2r10.bin");
     fn crc(bytes: &[u8]) -> u32 {
         let mut c = flate2::Crc::new();
@@ -475,11 +463,7 @@ fn d2r10_split(id: usize, data: &mut Data, original: &[u32], groups: Option<&mut
     let mut result: Vec<super::Cluster> = Vec::new();
     result.try_reserve_exact(r[5]).map_err(|_| "D2/r10 cluster allocation")?;
     let (mut src, mut dst, mut pinned) = (0usize, 0usize, 0usize);
-    let mut next_groups=Vec::<u32>::new();
-    if groups.is_some() {
-        next_groups.try_reserve_exact(r[5]).map_err(|_|"B6 common D2 allocation")?;
-    }
-    for (old_slot,&c) in data.clusters.iter().enumerate() {
+    for &c in &data.clusters {
         if c.first as usize != src || !(1..=128).contains(&c.count) {
             return Err("D2/r10 untrusted source cluster".into());
         }
@@ -511,11 +495,6 @@ fn d2r10_split(id: usize, data: &mut Data, original: &[u32], groups: Option<&mut
                     if action == 1 {
                         new.parent_error = 1.0e30;
                     }
-                    if let Some(src_groups)=groups.as_deref() {
-                        let pair=*src_groups.get(old_slot).ok_or("B6 common D2 span")?;
-                        // A pinned root can still have its own child replacement.
-                        next_groups.push(if action==1 {pair & 0xffff_0000} else {pair});
-                    }
                     result.push(new);
                     previous = action;
                 }
@@ -536,10 +515,6 @@ fn d2r10_split(id: usize, data: &mut Data, original: &[u32], groups: Option<&mut
         || capacity::capacity(&result)? as usize != original.len()
     {
         return Err(format!("D2/r10 uncertified geometry page {id:02}"));
-    }
-    if let Some(dst_groups)=groups {
-        if next_groups.len()!=result.len() {return Err("B6 common D2 output".into());}
-        *dst_groups=next_groups;
     }
     data.clusters = result;
     loader::strict_spheres(&data.clusters)?;

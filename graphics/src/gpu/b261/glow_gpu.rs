@@ -1,4 +1,4 @@
-//! B6/r17 at Night. A3T is off then, so the cluster draws get a pipeline and a
+//! B6/r18 at Night. A3T is off then, so the cluster draws get a pipeline and a
 //! small read-only table of their own. Same fragment entry as k14_vs. No pass,
 //! no draw and no per-frame write is added.
 use super::super::array;
