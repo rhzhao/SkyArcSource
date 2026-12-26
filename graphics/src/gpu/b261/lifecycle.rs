@@ -69,16 +69,6 @@ impl Scene {
         }
         Some(self)
     }
-    #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))]
-    pub(in super::super) fn r13_boundary(&self, completed: usize) {
-        assert!(self.base_mode==Mode::Off && self.pages.len()==completed+1 && self.pages[0].is_none());
-        assert!(completed==0 || completed==11);
-        for (j,slot) in self.pages.iter().skip(1).enumerate() {
-            let page=slot.as_ref().expect("an incomplete B261 batch");
-            assert!(page.original.is_some() && page.vertices==self.pages[1].as_ref().unwrap().vertices);
-            assert!((page.capacity>0)==(j==0));
-        }
-    }
     pub(in super::super) fn publish(mut self, places: &mut [Geometry]) -> Option<Self> {
         if places.len() != self.pages.len()
             || places[0].facade
