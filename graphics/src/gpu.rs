@@ -5,14 +5,16 @@ mod duo259;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
 mod city_bounds;
-mod city261;
+#[cfg(all(test, target_os = "macos"))]
+mod f261_counts;
+#[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+mod f261_shadow;
+#[cfg(target_os = "macos")]
+mod f1_261;
 mod crowns;
-mod d1_trees;
 mod flight_rays;
-#[cfg(all(target_os = "macos", feature = "dev", not(any(feature = "apple-native", feature = "survey143"))))]
-mod c4261;
+mod a2_exterior;
 mod mixsets;
-mod c5_local_index;
 mod pages;
 mod stream;
 mod surf;
@@ -364,18 +366,16 @@ impl MirrorPipelines {
     fn draw(
         &self,
         pass: &mut w::RenderPass,
-        partitions: &[c5_local_index::IndexPartition],
         tiles: &[Tile],
         flags: &[bool],
         visible: impl FnMut(&Tile) -> bool,
     ) {
-        self.draw_with(None, pass, partitions, tiles, flags, &[], visible);
+        self.draw_with(None, pass, tiles, flags, &[], visible);
     }
     fn draw_with(
         &self,
         pure35_pipe: Option<&Self>,
         pass: &mut w::RenderPass,
-        partitions: &[c5_local_index::IndexPartition],
         tiles: &[Tile],
         flags: &[bool],
         pure35: &[bool],
@@ -389,9 +389,7 @@ impl MirrorPipelines {
                 pass.set_pipeline(if dry { &pipes.opaque } else { &pipes.clipped });
                 mode = Some(key);
             }
-            c5_local_index::emit_draws(partitions, ix, |sub, base_vertex| {
-                pass.draw_indexed(sub, base_vertex, 0..1);
-            });
+            pass.draw_indexed(ix, 0, 0..1);
         });
     }
 }
@@ -455,7 +453,6 @@ struct Geometry {
     v: w::Buffer,
     i: w::Buffer,
     index_format: w::IndexFormat,
-    partitions: Box<[c5_local_index::IndexPartition]>,
     len: u32,
     cut: u32,
     glass_start: u32,
@@ -480,47 +477,38 @@ impl Geometry {
         } else {
             Box::new([])
         };
-        let mut c1_draw = None;
-        #[cfg(all(target_os = "macos", feature = "dev", not(any(feature = "apple-native", feature = "survey143"))))]
-        let m = if facade { c4261::page(m) } else { m };
         let v = if facade {
-            city261::facade(d, &m, &mut c1_draw).unwrap_or_else(||
-                packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode))
+            packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode)
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
-            city261::survey(d, &m, &mut c1_draw).unwrap_or_else(||
-                packed_buffer(d, "World survey", w::BufferUsages::VERTEX, &m.vertices, SurveyVertex::quantize))
+            packed_buffer(d, "World survey", w::BufferUsages::VERTEX, &m.vertices, SurveyVertex::quantize)
         } else {
             array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
         };
         let stems = crowns::stems(&m);
-        let c5_upload = c5_local_index::try_upload(d, &m, facade, c1_draw.as_deref(), c5_local_index::WiringFlags { c1_wired: true, c4_gpu_wired: true, c4_lean_wired: true, c4_r2_wired: true, d2_wired: false, a6_wired: false });
         let small = world::stream::small_indices(&m);
         drop(m.vertices);
-        let c1_ix = c1_draw.as_deref().unwrap_or(&m.indices);
         let (i, index_format) = if small {
             (
-                packed_buffer(d, "local indices", w::BufferUsages::INDEX, c1_ix, |&i| i as u16),
+                packed_buffer(d, "local indices", w::BufferUsages::INDEX, &m.indices, |&i| i as u16),
                 w::IndexFormat::Uint16,
             )
         } else {
             (
-                array(d, "indices", c1_ix, w::BufferUsages::INDEX),
+                array(d, "indices", &m.indices, w::BufferUsages::INDEX),
                 w::IndexFormat::Uint32,
             )
         };
-        let (v, i, index_format, partitions, glass_start) = c5_local_index::select(c5_upload, v, i, index_format, m.glass_start);
         Self {
             v,
             i,
             index_format,
-            partitions,
             above_water,
             facade,
             pure35,
             stems,
             len: m.indices.len() as u32,
             cut: m.cut,
-            glass_start,
+            glass_start: m.glass_start,
             casters: m.casters,
 
             tiles: m.tiles,
@@ -531,17 +519,11 @@ impl Geometry {
         p.set_vertex_buffer(0, self.v.slice(..));
         p.set_index_buffer(self.i.slice(..), self.index_format);
     }
-    fn draw_indexed(&self, p: &mut w::RenderPass, ix: Range<u32>, instances: Range<u32>) {
-        if ix.is_empty() || instances.is_empty() {
-            return;
-        }
-        c5_local_index::emit_draws(&self.partitions, ix, |sub, base_vertex| {
-            p.draw_indexed(sub, base_vertex, instances.clone());
-        });
-    }
     fn draw(&self, p: &mut w::RenderPass, ix: Range<u32>) {
         self.bind(p);
-        self.draw_indexed(p, ix, 0..1);
+        if !ix.is_empty() {
+            p.draw_indexed(ix, 0, 0..1);
+        }
     }
 }
 // A world build publishes every supported vehicle together. A switch only
@@ -608,6 +590,8 @@ struct Vehicle {
 // Terrain, lighting and the reflection grid are shared. Binding 7 contains
 // the same static scene prefix plus the selected vehicle's local trees.
 struct SceneBindings {
+    #[cfg(all(test, target_os = "macos"))]
+    f261_words:w::Buffer,
     base: w::BindGroupLayout,
     map: w::TextureView,
     sampler: w::Sampler,
@@ -642,11 +626,15 @@ impl SceneBindings {
                 crowns.as_entire_binding(),
                 TextureView(&self.ridge_mask),
                 TextureView(&self.twilight),
+                #[cfg(all(test, target_os = "macos"))]
+                self.f261_words.as_entire_binding(),
             ],
         )
     }
 }
 pub struct Renderer {
+    #[cfg(all(test, target_os = "macos"))]
+    f261_counts:f261_counts::Probe,
     pub(crate) post: crate::post::Post,
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     pub(crate) world_triangles: std::cell::Cell<u64>,
@@ -705,7 +693,6 @@ pub struct Renderer {
     ridge_pipe: w::RenderPipeline,
     mirror_ridge: MirrorPipelines,
     trees: w::RenderPipeline,
-    d1_trees: Option<d1_trees::Experiment>,
     sea_pipe: w::RenderPipeline,
     shade_pipe: w::RenderPipeline,
     plume_pipe: w::RenderPipeline,
@@ -793,7 +780,11 @@ pub fn group_layout(d: &w::Device, types: &[w::BindingType]) -> w::BindGroupLayo
         .enumerate()
         .map(|(i, ty)| w::BindGroupLayoutEntry {
             binding: i as u32,
-            visibility: w::ShaderStages::VERTEX_FRAGMENT,
+            visibility: if matches!(ty,w::BindingType::Buffer{ty:w::BufferBindingType::Storage{read_only:false},..}) {
+                w::ShaderStages::FRAGMENT
+            }else{
+                w::ShaderStages::VERTEX_FRAGMENT
+            },
             ty: *ty,
             count: None,
         })
@@ -1012,15 +1003,35 @@ impl Renderer {
         let scene_trees = flight_rays::SceneTrees::new(&city);
         let (terrain, heights) = world::terrain_for(bake);
         // Freeze both visibility data and height texture from these same posts.
+        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+        let mut f261_plan = f261_shadow::Plan::new(
+            bake == world::lighting::Bake::Sun(true),
+            bake == world::lighting::Bake::Sun(false),
+            matches!(twilight_policy, TwilightPolicy::DevFlight(TimeOfDay::Dusk)),
+            atlas.is_some(),
+        );
         let ridge_mask = {
             let data = world::lighting::horizon::build(heights, bake);
+            #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+            let data = f261_plan.certify(data, world::NODES as usize);
             let side = if data.len() == 1 {1} else {world::NODES as u32};
             bytes_map(gpu, side, w::TextureFormat::Rgba8Unorm, bytemuck::cast_slice(&data))
         };
         let land = Geometry::upload(d, terrain);
         let vessels = city.vessels.clone();
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
+        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+        let scene = f261_plan.apply(scene);
+        let (a2_profiles, scene) = a2_exterior::prepare(&mut city, scene, atlas.is_some());
+        #[cfg(target_os = "macos")]
+        let scene = f1_261::source(scene);
+        #[cfg(target_os = "macos")]
+        let scene = f1_261::prepare(scene, &mut city, atlas.is_some());
         let (blocks,street,avenues,base)=Self::upload_city(d,city,grid);
+        #[cfg(all(test, target_os = "macos"))]
+        let f261_counts=f261_counts::Probe::new(d,&gpu.queue,format!("{twilight_policy:?}"),&scene);
+        #[cfg(all(test, target_os = "macos"))]
+        let scene=f261_counts::source(scene,f261_counts.active);
         places.insert(0, base);
         // Both variants use the same scene text and validated grid. Night
         // shares twilight's renderer and needs no page variant.
@@ -1030,7 +1041,6 @@ impl Renderer {
                 source: w::ShaderSource::Wgsl(pages::source(&scene).into()),
             })
         });
-        let d1_prepared = d1_trees::prepare(&scene, samples, atlas.is_none());
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Arc daylight"),
             source: w::ShaderSource::Wgsl(scene),
@@ -1109,6 +1119,12 @@ impl Renderer {
                 },
                 tex(w::TextureSampleType::Float { filterable: true }),
                 tex(w::TextureSampleType::Float { filterable: true }),
+                #[cfg(all(test, target_os = "macos"))]
+                w::BindingType::Buffer {
+                    ty:w::BufferBindingType::Storage{ read_only:false },
+                    has_dynamic_offset:false,
+                    min_binding_size:None,
+                },
             ],
         );
         let omit_twilight = twilight_policy.omit_twilight();
@@ -1123,6 +1139,8 @@ impl Renderer {
             )
         };
         let shared = SceneBindings {
+            #[cfg(all(test, target_os = "macos"))]
+            f261_words:f261_counts.words.clone(),
             base,
             map,
             sampler,
@@ -1161,7 +1179,7 @@ impl Renderer {
                 let flight_bvh = array(
                     d,
                     "Aircraft reflection trees",
-                    &scene_trees.with_vehicle(model, &proxy),
+                    &a2_profiles.append(scene_trees.with_vehicle(model, &proxy), matches!(model, Model::Jet { arc49: false })),
                     w::BufferUsages::STORAGE,
                 );
                 let group = |frame| shared.group(d, frame, &blocks, &crowns, &flight_bvh);
@@ -1418,6 +1436,8 @@ impl Renderer {
         let plume_pipe = pipe("plume_vs", "plume_fs", &[], true);
         Self {
             post: crate::post::Post::new(gpu, size),
+            #[cfg(all(test, target_os = "macos"))]
+            f261_counts,
                     #[cfg(all(target_os = "ios", target_abi = "sim"))]
             world_triangles: std::cell::Cell::new(0),
             mirror,
@@ -1472,7 +1492,6 @@ impl Renderer {
             ridge_pipe,
             mirror_ridge,
             trees: pipe("grove_vs", "tree_fs", &stems, false),
-            d1_trees: d1_prepared.map(|plan| plan.build(d, &general, &stems, gpu.format)),
             sea_pipe,
             shade_pipe,
             district,
@@ -1651,6 +1670,8 @@ impl Renderer {
     fn draw_scene(&self,gpu:&Gpu,encoder:&mut w::CommandEncoder,
         targets:(&w::TextureView,Option<&w::TextureView>,bool),session:Option<&Session>,s:Sample,
         settings:Settings,overlay:Option<(&crate::hud::Hud,u32)>) {
+        #[cfg(all(test, target_os = "macos"))]
+        self.f261_counts.before();
         let (output, spatial_depth, advance_terrain) = targets;
         let target = &self.post.target;
 
@@ -1972,7 +1993,7 @@ impl Renderer {
                 let [x, y, w] = world::vessels::tile(i, self.vessels.len());
                 pass.set_scissor_rect(x, y, w, w);
                 let slot = i as u32;
-                self.places[0].draw_indexed(&mut pass, boat.indices.clone(), slot..slot+1);
+                pass.draw_indexed(boat.indices.clone(), 0, slot..slot+1);
             }
         }
         for (is_scene, target, pipe) in [
@@ -2010,7 +2031,7 @@ impl Renderer {
                         &page.scenery,
                         |t| page.casters.contains(&t.far.start) && light_planes.iter().all(|plane|
                             plane.dot((t.center - s.p).extend(1.)) >= -t.radius),
-                        |ix| page.draw_indexed(&mut p, ix, 0..1),
+                        |ix| p.draw_indexed(ix, 0, 0..1),
                     );
                 }
             } else {
@@ -2065,7 +2086,6 @@ impl Renderer {
                 self.city[page.facade as usize].mirror.draw_with(
                     pure,
                     &mut r,
-                    &page.partitions,
                     &page.scenery,
                     &page.above_water.scenery,
                     &page.pure35,
@@ -2077,7 +2097,7 @@ impl Renderer {
                 (&self.land.scenery, &self.land.above_water.scenery),
                 (&self.land.tiles, &self.land.above_water.tiles),
             ] {
-                self.mirror_ridge.draw(&mut r, &self.land.partitions, tiles, flags, |t| in_view(&reflection_planes, t));
+                self.mirror_ridge.draw(&mut r, tiles, flags, |t| in_view(&reflection_planes, t));
             }
             r.set_pipeline(&self.reflected[1]);
             r.draw(0..3, 0..1);
@@ -2127,7 +2147,7 @@ impl Renderer {
         } else if air_visible {
             plane.draw(&mut p, 0..plane.glass_start);
             if end > plane.cut {
-                plane.draw_indexed(&mut p, plane.cut..end, 0..1);
+                p.draw_indexed(plane.cut..end, 0, 0..1);
             }
             if let Some(jet) = &vehicle.jet {
                 jet.outfit.draw(&mut p, 0..jet.outfit.len);
@@ -2162,7 +2182,7 @@ impl Renderer {
                             bound_pure = is_pure;
                         }
                         submitted += ix.len() as u64;
-                        page.draw_indexed(&mut p, ix, 0..1)
+                        p.draw_indexed(ix, 0, 0..1)
                     },
                 );
             } else {
@@ -2171,7 +2191,7 @@ impl Renderer {
                     |t| in_view(&main_planes, t) && near_enough(t, detail_range),
                     |ix| {
                         submitted += ix.len() as u64;
-                        page.draw_indexed(&mut p, ix, 0..1)
+                        p.draw_indexed(ix, 0, 0..1)
                     },
                 );
             }
@@ -2192,7 +2212,7 @@ impl Renderer {
         runs(
             &self.land.scenery,
             |t| in_view(&main_planes, t),
-            |ix| { submitted += ix.len() as u64; self.land.draw_indexed(&mut p, ix, 0..1) },
+            |ix| { submitted += ix.len() as u64; p.draw_indexed(ix, 0, 0..1) },
         );
         runs(
             &self.land.tiles,
@@ -2212,7 +2232,7 @@ impl Renderer {
             },
             |ix| {
                 submitted += ix.len() as u64;
-                self.land.draw_indexed(&mut p, ix, 0..1)
+                p.draw_indexed(ix, 0, 0..1)
             },
         );
         p.set_pipeline(&self.land_pipe);
@@ -2235,47 +2255,27 @@ impl Renderer {
         let _ = submitted;
         // Keep cutout foliage separate from opaque terrain so the GPU can
         // reject covered fragments before they sample shadows or clouds.
-        let d1_drawn = self.d1_trees.as_ref().is_some_and(|experiment| {
-            if !matches!(model, Model::Jet { arc49: false }) || quality == SceneQuality::Economy {
-                return false;
-            }
-            if experiment.audit() {
-                let missing: Vec<_> = self.land.tiles.iter()
-                    .filter(|t| visible(t) && fine(t) && !terrain.active.contains_key(&t.id))
-                    .map(|t| t.id).collect();
-                eprintln!("D1 stream t={:.6} resident={} fine_visible={} no_active={missing:?}",
-                    s.time, terrain.active.len(), active_count);
-            }
-            let drawn = experiment.draw(&mut p, &self.trees, self.street, self.avenues.as_ref(),
-                &near[..active_count], s.p, eye, s.time, u.sun[3]);
-            if !drawn && experiment.audit() && !experiment.observe_only() {
-                eprintln!("D1 fallback t={:.6} invalid instance list", s.time);
-            }
-            drawn
-        });
-        if !d1_drawn {
-            p.set_pipeline(&self.trees);
-            if let Some(avenues) = &self.avenues {
-                p.set_vertex_buffer(0, avenues.slice(..));
-                p.draw(0..24, 0..self.street);
-            }
-            for (tile, m) in near[..active_count].iter().flatten() {
-                let stride = std::mem::size_of::<Vertex>() as u64;
-                let start = u64::from(m.glass_start) * stride;
-                if m.v.size() > start {
-                    let count = ((m.v.size() - start) / stride) as u32;
-                    let (vertices, instances) = world::grove::ranges(
-                        count,
-                        m.casters.clone(),
-                        tile.center - s.p - eye,
-                        tile.radius,
-                    );
-                    if instances.is_empty() {
-                        continue;
-                    }
-                    p.set_vertex_buffer(0, m.v.slice(start..));
-                    p.draw(vertices, instances);
+        p.set_pipeline(&self.trees);
+        if let Some(avenues) = &self.avenues {
+            p.set_vertex_buffer(0, avenues.slice(..));
+            p.draw(0..24, 0..self.street);
+        }
+        for (tile, m) in near[..active_count].iter().flatten() {
+            let stride = std::mem::size_of::<Vertex>() as u64;
+            let start = u64::from(m.glass_start) * stride;
+            if m.v.size() > start {
+                let count = ((m.v.size() - start) / stride) as u32;
+                let (vertices, instances) = world::grove::ranges(
+                    count,
+                    m.casters.clone(),
+                    tile.center - s.p - eye,
+                    tile.radius,
+                );
+                if instances.is_empty() {
+                    continue;
                 }
+                p.set_vertex_buffer(0, m.v.slice(start..));
+                p.draw(vertices, instances);
             }
         }
         p.set_pipeline(&self.sky_pipe);
