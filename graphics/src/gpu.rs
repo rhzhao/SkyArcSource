@@ -1116,10 +1116,6 @@ impl Renderer {
         if districts.is_some() {
             timed(Phase::Districts,||world::kovik::districts(&mut city, |page| {
                 a3t::Plan::take(&mut a3t,&page);
-                if b261.is_some() && places.len()==10 {
-                    eprintln!("[F34] throw at district 11 direct={}",district_direct);
-                    b261=None;
-                }
                 if b261.as_mut().is_some_and(|scene| !scene.add(d, places.len() + 1, &page)) {
                     b261=None;
                 }
