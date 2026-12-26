@@ -9,6 +9,8 @@ mod b261;
 mod upload261;
 mod a3t;
 mod city_bounds;
+#[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+mod f1_project;
 #[cfg(all(feature = "dev", target_os = "macos", not(feature = "apple-native")))]
 mod d7_wake;
 mod crowns;
@@ -703,7 +705,6 @@ pub struct Renderer {
     places: Vec<Geometry>,
     house261: Option<house261::Plan>,
     b261: Option<b261::Scene>,
-    c6_lod: Option<b261::c6_lod::Pipes>,  // C6L
     a3t: Option<a3t::Overlay>,
     terrain: std::cell::RefCell<stream::Stream>,
     vehicles: Vec<Vehicle>,
@@ -1201,6 +1202,13 @@ impl Renderer {
         // shares twilight's renderer and needs no page variant.
         a3t::Plan::settle(&mut a3t,b261.as_ref().is_some_and(b261::Scene::a3t_owns_districts));
         let (a3t,scene)=a3t::Plan::shader(a3t,scene,&d.limits(),b261.as_ref().and_then(|b|b.a3t.as_ref()));
+        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+        let scene = if atlas.is_none() && !_drone && matches!(samples, 1 | 4)
+            && matches!(twilight_policy, TwilightPolicy::DevFlight(TimeOfDay::Dusk | TimeOfDay::Sunset))
+            && !sky_world::plan::studio_attached()
+        {
+            f1_project::source(scene, matches!(twilight_policy, TwilightPolicy::DevFlight(TimeOfDay::Sunset)))
+        } else { scene };
         let mut e2_pages_ok = true;
         let city_pages = (!night_only).then(|| {
             d.create_shader_module(w::ShaderModuleDescriptor {
@@ -1213,11 +1221,6 @@ impl Renderer {
                 }.into()),
             })
         });
-        let c6_lod_masked = scene.contains("var<storage, read> a3t_mask:array<u32>;");  // C6L
-        let c6_lod_shader = b261.as_ref().is_some_and(b261::Scene::c6_lod).then(|| d.create_shader_module(w::ShaderModuleDescriptor {  // C6L
-            label: Some("City clusters, first corner"),  // C6L
-            source: w::ShaderSource::Wgsl(b261::c6_lod::source(&scene, night_only, c6_lod_masked).into()),  // C6L
-        }));  // C6L
         let e2_filter;
         let mut scene = scene;
         let d1_prepared = d1_trees::prepare(&mut scene, samples, atlas.is_none(), twilight_policy);
@@ -1488,7 +1491,7 @@ impl Renderer {
                     label: Some(vs),
                     layout: Some(if shade || sky_volume {
                         &light
-                    } else if vs == "a3t_owner_vs" || vs == b261::c6_lod::MASKED {  // C6L
+                    } else if vs == "a3t_owner_vs" {
                         &a3t_space.as_ref().expect("paired source ownership").pipeline
                     } else if vs == "sea_vs" {
                         &water
@@ -1496,14 +1499,13 @@ impl Renderer {
                         &general
                     }),
                     vertex: w::VertexState {
-                        module: c6_lod_shader.as_ref().filter(|_| b261::c6_lod::owns(vs)).unwrap_or(&shader),  // C6L
+                        module: &shader,
                         entry_point: Some(vs),
                         buffers,
                         compilation_options: Default::default(),
                     },
                     fragment: (!fs.is_empty()).then_some(w::FragmentState {
                         module: match &city_pages {
-                            _ if fs == b261::c6_lod::FS => c6_lod_shader.as_ref().expect("C6L"),  // C6L
                             Some(module) if pages::ENTRIES.contains(&fs) => module,
                             _ => &shader,
                         },
@@ -1574,7 +1576,6 @@ impl Renderer {
             && places
                 .iter()
                 .any(|p| !p.facade && p.pure35.iter().any(|&v| v));
-        let mut c6_lod = None;  // C6L
         // Construct the independent, expensive terrain and water pipelines
         // concurrently on first open. Leave the frame loop single-threaded.
         let (clouds, reflected, land_pipe, city_pipelines, city_pure35, deck_pipe, sea_pipe) =
@@ -1582,7 +1583,6 @@ impl Renderer {
                 let land = scope.spawn(|| pipe("land_vs", "land_fs", &packed, false));
                 let town = scope.spawn(|| city_pipes("settlement_vs", "district_vs", &survey));
                 let facades = scope.spawn(|| city_pipes("facade_vs", "facade_depth_vs", &facade));
-                scope.spawn(|| c6_lod = c6_lod_shader.is_some().then(|| b261::c6_lod::Pipes::new(a3t_space.is_some() && c6_lod_masked, |vs| pipe(vs, b261::c6_lod::FS, &facade, false))));  // C6L
                 let mixed_pure35 = scope.spawn(|| {
                     has_mixed_pure35.then(|| {
                         let [plain, clipped] = pages::ENTRIES;
@@ -1676,7 +1676,6 @@ impl Renderer {
             places,
             house261,
             b261,
-            c6_lod,  // C6L
             a3t,
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
             vehicles,
@@ -2418,9 +2417,6 @@ impl Renderer {
             if b261_id!=0 && page.facade {
                 if let Some(window)=a3t { window.district(b261_id,a3t_pooled,&mut p); }
             }
-            if let Some(pipes) = self.c6_lod.as_ref().filter(|_| b261_frame.as_ref().is_some_and(|f| f.c6_lod(self.b261.as_ref(), b261_id))) {  // C6L
-                pipes.set(a3t.is_some_and(|window| a3t_pooled && window.c6_lod(b261_id)), &mut p);  // C6L
-            }  // C6L
             if b261_frame.as_ref().is_some_and(|frame| frame.draw_page(b261_id,&mut p,&mut submitted)) {
                 continue;
             }

@@ -249,8 +249,7 @@ impl Scene {
             return Ok(());
         }
         let start = self.pages.len() - count;
-        let mut data = std::mem::replace(&mut b.data, empty());  // C6L
-        self.c6_lod.assemble(start, &mut data);  // C6L
+        let data = std::mem::replace(&mut b.data, empty());
         b.budget=Budget::default();
         if b.pending.len()!=count { return Err("district bounds count changed".into()) }
         b.members.push((start,std::mem::take(&mut b.pending)));
