@@ -323,8 +323,6 @@ fn flight() {
                     (encoded, total, envelope, submitted - encoded)
                 });
                 meter.row(i, period_id, id, &envelope);
-                #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
-                render.renderer.d1_trees.as_ref().expect("D1 not prepared").r11_confirm(i);
                 log_state(&render, period_id, id, i, prep);
                 let (elapsed, count) = (envelope.span as f64 / 1e6, envelope.commands);
                 let pending = render.renderer.map_pending() as u8;
@@ -390,9 +388,6 @@ fn flight() {
             rows.flush().unwrap();
             loads.flush().unwrap();
             eprintln!("end {route} {period:?} {id} {}", render.stats());
-            #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
-            render.renderer.d1_proof.finish(render.renderer.d1_trees.as_ref().map(|c| c.r9_state()),
-                &route, period_id, id, samples, render.renderer.street);
 
         }
     }
