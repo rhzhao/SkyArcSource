@@ -78,7 +78,6 @@ fn flight() {
     .unwrap();
     let settled = num("S259_SETTLE", 1) > 0;
     let mut keys = Vec::with_capacity(256);
-    let mut lens = BufWriter::new(fs::File::create(out.join("camera.tsv")).unwrap());
     let mut log_state = |r: &FlightRenderer, per: usize, id: usize, i: usize, prep: f64| {
         use std::hash::{Hash, Hasher};
         keys.clear();
@@ -97,12 +96,7 @@ fn flight() {
         )
         .unwrap();
     };
-    let d3_mode = d3_views::Mode::from_env();
-    let ids: Vec<usize> = arg("S259_IDS", "7,5")
-        .split(',')
-        .map(|v| v.parse().unwrap())
-        .collect();
-    let positions: Vec<Vec<f32>> = if !fixed || !d3_views::needs_path_file(d3_mode, &ids) {
+    let positions: Vec<Vec<f32>> = if !fixed {
         Vec::new()
     } else {
         fs::read_to_string(env::var_os("S259_PATH").unwrap())
@@ -111,6 +105,10 @@ fn flight() {
             .map(|s| s.split_whitespace().map(|v| v.parse().unwrap()).collect())
             .collect()
     };
+    let ids: Vec<usize> = arg("S259_IDS", "7,5")
+        .split(',')
+        .map(|v| v.parse().unwrap())
+        .collect();
     let gpu = pollster::block_on(Gpu::open(None, size));
     assert_eq!(gpu.format, OUTPUT);
     let target = attachment(&gpu.device, size, gpu.format, 1, w::TextureUsages::COPY_SRC);
@@ -149,13 +147,7 @@ fn flight() {
 
     let periods = arg("S259_PERIODS", if fixed { "1,2" } else { "1" });
     assert!(!capture || fixed || !periods.contains(','));
-    let period_list: Vec<usize> = periods
-        .split(',')
-        .map(|v| v.parse::<usize>().unwrap())
-        .collect();
-    d3_views::validate_fixed_plan(d3_mode, fixed, &period_list, &ids)
-        .unwrap_or_else(|e| panic!("D3 fixed plan error: {e}"));
-    for period_id in period_list {
+    for period_id in periods.split(',').map(|v| v.parse::<usize>().unwrap()) {
         let period = [
             TimeOfDay::Day,
             TimeOfDay::Dusk,
@@ -169,15 +161,7 @@ fn flight() {
         // Reuse immutable pipelines and scene resources only when requested.
         // Start each fixed view with a new terrain stream. Compare with isolated
         // runs before using for timing; never reuse between periods.
-        let run_ids: Vec<usize> = if fixed {
-            d3_views::ids_for_period(d3_mode, period_id, &ids)
-        } else {
-            vec![0usize]
-        };
-        if run_ids.is_empty() {
-            continue;
-        }
-        for &id in &run_ids {
+        for &id in if fixed { &ids[..] } else { &[0usize][..] } {
             let started = Instant::now();
             let samples = num("S259_SAMPLES",1) as u32;
             assert!(matches!(samples,1|4));
@@ -191,13 +175,7 @@ fn flight() {
             s.rays = true;
             s.visibility = vis as u8;
             assert!(s.live && !s.is_quad() && !s.is_arc49());
-            let fix = if fixed && d3_views::handles_id(d3_mode, id) {
-                let (spec, p, c) =
-                    d3_views::reconstruct_for_period(&mut s, d3_mode, period_id, id, aspect)
-                        .unwrap_or_else(|e| panic!("D3 reconstruct error: {e}"));
-                assert_eq!(spec.period, period_id, "D3 period mismatch for id {id}");
-                Some((p, c))
-            } else if fixed && id >= 10000 {
+            let fix = if fixed && id >= 10000 {
                 tour258::fly(&mut s, (id - 10000) as f32 / 10.);
                 let p = s.sample();
                 Some((p, tour258::camera(&p, aspect)))
@@ -245,9 +223,6 @@ fn flight() {
                 let delta = live_cam.1.to_cols_array().into_iter().zip(cam.1.to_cols_array()).map(|(a,b)|(a-b).abs()).fold(0f32,f32::max);
                 assert!((cam.0-live_cam.0).length() < 0.001 && delta < 0.001,"camera mismatch frame={i} diff={delta}");
                 let eye = sample.p + live_cam.0;
-                writeln!(lens,"{period_id}\t{id}\t{i}\t{leg}\t{:?}\t{:?}\t{:?}\t{:?}\t{:?}",
-                    live_cam.0.to_array().map(f32::to_bits), live_cam.1.to_cols_array().map(f32::to_bits),
-                    sample.p.to_array().map(f32::to_bits),s.visibility, size).unwrap();
                 let prep_start = Instant::now();
                 if !primed || settled {
                     let (focus, vel) = sample.streaming_focus(0, cam.0);
