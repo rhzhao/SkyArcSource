@@ -101,7 +101,7 @@ fn parse(v: &str) -> Option<Mode> {
 fn mode() -> Option<Mode> {
     #[cfg(all(target_os = "macos", feature = "dev",
               not(any(feature = "apple-native", feature = "survey143"))))]
-    { Some(Mode::R3) }
+    { Some(Mode::R3Mask) }
     #[cfg(not(all(target_os = "macos", feature = "dev",
               not(any(feature = "apple-native", feature = "survey143")))))]
     { None }
