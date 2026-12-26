@@ -19,6 +19,7 @@ pub(super) mod staged;
 use startup::{timed,Phase};
 mod pack;
 const PACKED:&str=include_str!("b261/packed.wgsl");
+pub(super) mod c6_lod;  // C6L
 mod batches;
 mod share;
 mod capacity;
@@ -577,6 +578,7 @@ impl Scene {
 }
 
 pub(super) struct Scene {
+    c6_lod: c6_lod::Owners,  // C6L
     pub(super) a3t: Option<super::a3t::Tracker>,
     gauge: watch::Gauge,
     observation: std::cell::Cell<FlightObservation>,
@@ -617,6 +619,7 @@ impl Scene {
         let compute=Some(Compute::new(d)?);
         Some(Self {
             gauge: watch::Gauge::default(),
+            c6_lod: Default::default(),  // C6L
             observation: std::cell::Cell::default(),
             archive,
             a3t: None,

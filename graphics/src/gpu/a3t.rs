@@ -1000,6 +1000,12 @@ fn local(mode: Mode, t: &Tile, pooled: bool, close: impl Fn(&Tile, f32) -> bool)
         mode == Mode::Depth && pooled
     }
 }
+impl Overlay {  // C6L
+    /// Has `district` just bound a mask for this place?  // C6L
+    pub(super) fn c6_lod(&self, page: usize) -> bool {  // C6L
+        self.district.is_some() && self.groups.iter().any(|(id, _)| *id == page)  // C6L
+    }  // C6L
+}  // C6L
 impl Overlay {
     pub(super) fn solid(&self) -> bool {
         self.mode.solid()
