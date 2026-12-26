@@ -7,6 +7,7 @@ mod cloud_bench;
 mod b261;
 mod city_bounds;
 mod crowns;
+mod d1_trees;
 mod flight_rays;
 mod mixsets;
 mod pages;
@@ -685,6 +686,7 @@ pub struct Renderer {
     ridge_pipe: w::RenderPipeline,
     mirror_ridge: MirrorPipelines,
     trees: w::RenderPipeline,
+    d1_trees: Option<d1_trees::Experiment>,
     sea_pipe: w::RenderPipeline,
     shade_pipe: w::RenderPipeline,
     plume_pipe: w::RenderPipeline,
@@ -984,6 +986,8 @@ impl Renderer {
         #[cfg(not(feature = "survey143"))]
         let districts = Some(127);
         let mut city = world::map_settlements(true,bake,districts);
+        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+        let e1_fused_range = city.e1_base_range();
         let mut places = Vec::new();
         let mut b261 = b261::Scene::new(d, atlas.is_none() && !_drone);
         let prepare_ground = |check:Option<&b261::Scene>| {
@@ -1021,6 +1025,14 @@ impl Renderer {
         let (land,ridge_mask,_,heights)=prepared_ground.unwrap_or_else(||prepare_ground(None));
         let b261 = b261.and_then(|scene| scene.finish(d, &city));
         let vessels = city.vessels.clone();
+        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+        let (grid, scene) = if atlas.is_none() && !sky_world::plan::studio_attached() {
+            city_bounds::prepare_e1(&city, e1_fused_range, scene_source())
+        } else {
+            use city_bounds::prepare as unmodified_city;
+            unmodified_city(city.reflection_grid(), scene_source())
+        };
+        #[cfg(not(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143")))))]
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
         let stream=b261.as_ref().and_then(|s|s.stream(0,&city));
         #[cfg(not(feature = "survey143"))]
@@ -1050,6 +1062,8 @@ impl Renderer {
                 source: w::ShaderSource::Wgsl(pages::source(&scene).into()),
             })
         });
+        let mut scene = scene;
+        let d1_prepared = d1_trees::prepare(&mut scene, samples, atlas.is_none(), twilight_policy);
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Arc daylight"),
             source: w::ShaderSource::Wgsl(scene),
@@ -1492,6 +1506,7 @@ impl Renderer {
             ridge_pipe,
             mirror_ridge,
             trees: pipe("grove_vs", "tree_fs", &stems, false),
+            d1_trees: d1_prepared.map(|plan| plan.build(d, || pipe("grove_vs", "d1_ambient", &stems, false))),
             sea_pipe,
             shade_pipe,
             district,
@@ -2268,27 +2283,49 @@ impl Renderer {
         let _ = submitted;
         // Keep cutout foliage separate from opaque terrain so the GPU can
         // reject covered fragments before they sample shadows or clouds.
-        p.set_pipeline(&self.trees);
-        if let Some(avenues) = &self.avenues {
-            p.set_vertex_buffer(0, avenues.slice(..));
-            p.draw(0..24, 0..self.street);
-        }
-        for (tile, m) in near[..active_count].iter().flatten() {
-            let stride = std::mem::size_of::<Vertex>() as u64;
-            let start = u64::from(m.glass_start) * stride;
-            if m.v.size() > start {
-                let count = ((m.v.size() - start) / stride) as u32;
-                let (vertices, instances) = world::grove::ranges(
-                    count,
-                    m.casters.clone(),
-                    tile.center - s.p - eye,
-                    tile.radius,
-                );
-                if instances.is_empty() {
-                    continue;
+        let d1_drawn = self.d1_trees.as_ref().is_some_and(|experiment| {
+            if !matches!(model, Model::Jet { arc49: false }) || quality == SceneQuality::Economy || map {
+                return false;
+            }
+            #[cfg(all(test, target_os = "macos"))]
+            if experiment.audit() {
+                let missing: Vec<_> = self.land.tiles.iter()
+                    .filter(|t| visible(t) && fine(t) && !terrain.active.contains_key(&t.id))
+                    .map(|t| t.id).collect();
+                eprintln!("D1 stream t={:.6} resident={} fine_visible={} no_active={missing:?}",
+                    s.time, terrain.active.len(), active_count);
+            }
+            let drawn = experiment.draw(&mut p, &self.trees, self.street, self.avenues.as_ref(),
+                &near[..active_count], s.p, eye, s.time, u.sun[3], u.canopy_origin[3]);
+            #[cfg(all(test, target_os = "macos"))]
+            if !drawn && experiment.audit() && !experiment.observe_only() {
+                eprintln!("D1 fallback t={:.6} period or instance mismatch, using regular draw", s.time);
+            }
+            drawn
+        });
+        if !d1_drawn {
+            p.set_pipeline(&self.trees);
+            if let Some(avenues) = &self.avenues {
+                p.set_vertex_buffer(0, avenues.slice(..));
+                p.draw(0..24, 0..self.street);
+            }
+            for (tile, m) in near[..active_count].iter().flatten() {
+                let stride = std::mem::size_of::<Vertex>() as u64;
+                let start = u64::from(m.glass_start) * stride;
+                if m.v.size() > start {
+                    let count = ((m.v.size() - start) / stride) as u32;
+                    let (vertices, instances) = world::grove::ranges(
+                        count,
+                        m.casters.clone(),
+                        tile.center - s.p - eye,
+                        tile.radius,
+                    );
+                    if instances.is_empty() {
+                        continue;
+                    }
+                    p.set_vertex_buffer(0, m.v.slice(start..));
+                    p.draw(vertices, instances);
                 }
-                p.set_vertex_buffer(0, m.v.slice(start..));
-                p.draw(vertices, instances);
             }
         }
         p.set_pipeline(&self.sky_pipe);

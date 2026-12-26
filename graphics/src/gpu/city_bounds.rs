@@ -27,6 +27,11 @@
 //! populates .xy keeps those values and gets the original shader for that
 //! renderer. A malformed box or header also disables the optimization.
 use std::{borrow::Cow, sync::OnceLock};
+#[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+#[path = "e1_upload.rs"]
+mod e1_upload;
+#[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+pub(super) use e1_upload::prepare_e1;
 
 /// Mac Dev only. SKY_CITY_BOUNDS=0 restores the original walk.
 const DEFAULT: bool = true;
