@@ -26,7 +26,7 @@ const PAGES: &str = "
 
 pub(super) fn source(scene: &str) -> String {
     assert_eq!(scene.matches(HEAD).count(), 1, "city pages: the start of landscape() changed");
-    scene.replacen(HEAD, TAGGED, 1) + PAGES
+    scene.replacen(HEAD, TAGGED, 1) + PAGES + &crate::world::a6r3_mesh::page_entries(scene)
 }
 
 #[test]
