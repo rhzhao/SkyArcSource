@@ -5,10 +5,6 @@
 use super::Cluster;
 use std::io::Read;
 include!("facade.rs");
-// B2Light/r2 fixes the r1 "both" schedule at install time, only for Mac Dev.
-const LIGHTS: bool = cfg!(all(
-    feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))
-));
 const TABLE: &[u8] = include_bytes!("facade.z");
 pub(super) struct Profile {
     words: Box<[u32]>,
@@ -74,11 +70,7 @@ impl Profile {
     }
 
     pub(super) fn read(tau: f32, mend: Option<bool>) -> Result<Option<Self>, String> {
-        let policy = choice()?;
-        if LIGHTS && (policy != Some(0) || tau != 10.0) {
-            return Err("B2 light bounds require the standard g10 profile".into());
-        }
-        let Some(mode) = policy else {
+        let Some(mode) = choice()? else {
             return Ok(None);
         };
         if mend != Some(false) || !(0.0..=20.).contains(&tau) || mode > 2 {
@@ -120,7 +112,6 @@ impl Profile {
             return Err(format!("stale facade assignments for page {id:02}"));
         }
         let (pairs, scores) = row[4..].split_at(clusters.len());
-        let target = LIGHTS && matches!(id, 3 | 19);
         let refine = |index: usize, error: &mut f32, absent: bool| -> Result<(), String> {
             if index >= groups || (index == 0) != absent {
                 return Err("facade group membership".into());
@@ -129,13 +120,6 @@ impl Profile {
                 let weight = f32::from_bits(scores[3 * index + self.mode]);
                 if !(0.0..=5.0e6).contains(&weight) || weight * 2.0 > *error {
                     return Err("invalid facade projection bound".into());
-                }
-                if target {
-                    if let Some([old_e, old_w, _, _]) = light_record(id, index) {
-                        if error.to_bits() != old_e || weight.to_bits() != old_w {
-                            return Err("stale B2 light membership".into());
-                        }
-                    }
                 }
                 // The renderer uses focal_length / tau. A floor tau * weight
                 // caps the projected change for this group at any tolerance.
@@ -149,116 +133,6 @@ impl Profile {
             refine((pair & 65535) as usize, &mut cluster.error, leaf)?;
             refine((pair >> 16) as usize, &mut cluster.parent_error, root)?;
         }
-        if target {
-            // Both revisions are over the complete cluster table. Bind the
-            // normal profile first. Raise only errors on the same signed groups.
-            let (before, after) = light_revision(id).ok_or("unknown B2 light page")?;
-            if checksum(bytemuck::cast_slice(clusters)) != before {
-                return Err("stale B2 light source cut".into());
-            }
-            let raise = |index: usize, error: &mut f32| -> Result<(), String> {
-                let Some([old_e, old_w, e, w]) = light_record(id, index) else {
-                    return Ok(());
-                };
-                let (e, w) = (f32::from_bits(e), f32::from_bits(w));
-                if !(f32::from_bits(old_e)..=1.0e8).contains(&e)
-                    || !(f32::from_bits(old_w)..=5.0e6).contains(&w)
-                    || w * 2.0 > e
-                {
-                    return Err("invalid B2 light projection bound".into());
-                }
-                *error = error.max(e).max(self.tau * w);
-                Ok(())
-            };
-            for (cluster, &pair) in clusters.iter_mut().zip(pairs) {
-                raise((pair & 65535) as usize, &mut cluster.error)?;
-                raise((pair >> 16) as usize, &mut cluster.parent_error)?;
-            }
-            if checksum(bytemuck::cast_slice(clusters)) != after {
-                return Err("invalid B2 light target cut".into());
-            }
-        }
-        #[cfg(all(target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
-        if id != 0 { steady33(id, groups, pairs, clusters)?; }
         Ok(())
     }
-}
-
-// Pinned r1 semantic floors. No camera, time or visibility data.
-fn light_record(page:usize,index:usize)->Option<[u32;4]> {
-    Some(match (page,index) {
-        (3, 1) => [0x3ed13787,0x00000000,0x400c0000,0x3f8c0000],
-        (3, 2) => [0x3ecd4131,0x00000000,0x400c0000,0x3f8c0000],
-        (3, 3) => [0x3fc97c6e,0x00000000,0x400c23d7,0x3f8c23d7],
-        (3, 4) => [0x4271356e,0x00000000,0x4271356e,0x3f8c47b7],
-        (19, 199) => [0x3f75ec8d,0x3eb43933,0x3fe80000,0x3f680000],
-        (19, 204) => [0x3f75edb3,0x3e8c87d4,0x3fe80000,0x3f680000],
-        (19, 206) => [0x49742400,0x485dff79,0x49742400,0x48769b50],
-        (19, 207) => [0x3fca831e,0x3e91d179,0x3fe80000,0x3f680000],
-        (19, 209) => [0x3f75eda0,0x3e0df32d,0x3fe80000,0x3f680000],
-        (19, 332) => [0x4000274e,0x3ecd0bb0,0x4000274e,0x3eed832c],
-        (19, 333) => [0x4015cef5,0x3f2b35aa,0x4015cef5,0x3f683b64],
-        (19, 339) => [0x49989680,0x4876da72,0x49989680,0x488d6619],
-        (19, 340) => [0x3ffd23e6,0x3f10a6cd,0x3ffd23e6,0x3f683b64],
-        (19, 341) => [0x49989680,0x4876da72,0x49989680,0x488d6619],
-        (19, 405) => [0x49bebc20,0x487719a5,0x49bebc20,0x488d8a4c],
-        (19, 406) => [0x49bebc20,0x487719a5,0x49bebc20,0x488d8a4c],
-        (19, 416) => [0x4341cf8a,0x41c5beef,0x4341cf8a,0x41c5bef0],
-        (19, 438) => [0x49ee6b28,0x487758e8,0x49ee6b28,0x488dae88],
-        (19, 454) => [0x4a1502f9,0x4877983b,0x4a1502f9,0x488dd2cd],
-        (19, 462) => [0x4a3a43b7,0x4877d79e,0x4a3a43b7,0x488df71c],
-        _ => return None,
-    })
-}
-fn light_revision(page:usize)->Option<(u32,u32)> {
-    Some(match page {
-        3 => (0x42830f22, 0x440f0164),
-        19 => (0xb5229f67, 0x88018d10),
-        _ => return None,
-    })
-}
-
-// B1/r33. A single additional lower bound for each existing rule. The owner
-// and every parent reference read the same slot. No per-frame data travels
-// through this table. The regular loader still validates the final spheres,
-// coverage, packed source and leaf capacity after this change.
-#[cfg(all(target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
-#[inline(never)]
-fn steady33(id: usize, groups: usize, pairs: &[u32], clusters: &mut [Cluster]) -> Result<(), String> {
-    const BYTES: &[u8; 32032] = include_bytes!("steady33.bin");
-    static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !(1..=22).contains(&id) || groups < 2 || pairs.len() != clusters.len()
-        || !*READY.get_or_init(|| &BYTES[..8] == b"ARC07T33" && checksum(BYTES) == 0x26cb46db)
-    {
-        return Err("B33 invalid structure generation".into());
-    }
-    let word = |at: usize| u32::from_le_bytes(BYTES[at..at+4].try_into().unwrap());
-    let row = 8 + (id - 1) * 24;
-    let start = word(row + 12) as usize;
-    let end = if id == 22 { BYTES.len() } else { word(row + 24 + 12) as usize };
-    if word(row) as usize != id || word(row + 4) as usize != clusters.len()
-        || word(row + 8) as usize != groups || start < 536 || start % 4 != 0
-        || end > BYTES.len() || start.checked_add(groups * 4) != Some(end)
-        || word(start) != 0 || checksum(bytemuck::cast_slice(clusters)) != word(row + 16)
-    {
-        return Err(format!("B33 stale structure source page {id:02}"));
-    }
-    let raise = |slot: usize, value: &mut f32| -> Result<(), String> {
-        if slot == 0 { return Ok(()); }
-        if slot >= groups { return Err("B33 invalid structure slot".into()); }
-        let floor = f32::from_bits(word(start + 4 * slot));
-        if !(*value > 0. && *value <= floor && floor <= 1.0e8) {
-            return Err("B33 invalid structure threshold".into());
-        }
-        *value = floor;
-        Ok(())
-    };
-    for (c, &pair) in clusters.iter_mut().zip(pairs) {
-        raise((pair & 65535) as usize, &mut c.error)?;
-        raise((pair >> 16) as usize, &mut c.parent_error)?;
-    }
-    if checksum(bytemuck::cast_slice(clusters)) != word(row + 20) {
-        return Err(format!("B33 structure result disagrees on page {id:02}"));
-    }
-    Ok(())
 }

@@ -107,10 +107,6 @@ fn surface_animation_has_full_authority_and_bounded_mix() {
 pub struct Session {
     quad: Option<quad::Quad>,
     visual_stick: [[f32; 2]; 2],
-    /// A recorded Dev test route owns every visible channel. The hidden
-    /// aircraft would fly on unattended and end the run in the terrain.
-    #[cfg(all(test, feature = "dev", target_os = "macos"))]
-    puppet: bool,
     chase: [Quat; 2],
     tracking: [Quat; 2],
     pulse: crate::vapour::Pulse,
@@ -198,8 +194,6 @@ impl Session {
             throttle_target: None,
             flight,
             visual_stick: [[0.; 2]; 2],
-            #[cfg(all(test, feature = "dev", target_os = "macos"))]
-            puppet: false,
             chase: [Quat::IDENTITY; 2],
             tracking: [Quat::from_rotation_y(-scenario.start.launch.heading_deg.to_radians()); 2],
             scenario,
@@ -312,20 +306,10 @@ impl Session {
     pub fn tick(&mut self, input: PilotInput) {
         self.step_frame(input, |_| {});
     }
-    /// Hold the hidden flight for the rest of this session. Test routes only.
-    #[cfg(all(test, feature = "dev", target_os = "macos"))]
-    pub(crate) fn puppet(&mut self) {
-        self.puppet = true;
-    }
-    /// Shown control surfaces of a recorded flight. Never enters the physics.
-    #[cfg(all(test, feature = "dev", target_os = "macos"))]
-    pub(crate) fn show_stick(&mut self, stick: [f32; 2]) {
-        self.visual_stick = [stick; 2];
-    }
     // Only the opt-in flight survey overrides the rendered trajectory. Run
     // the normal fixed-step integrator, and apply the pose before recording
     // chase, vapour and frame history. No changes to the simulation state.
-    #[cfg(any(feature = "apple-native", all(test, feature = "dev", target_os = "macos")))]
+    #[cfg(feature = "apple-native")]
     pub(crate) fn scripted(&mut self, ticks: u32, mut pose: impl FnMut(&mut Frame)) {
         while self.cur().tick < ticks && !self.finished() {
             self.step_frame(Default::default(), &mut pose);
@@ -358,15 +342,6 @@ impl Session {
             let goal = (input.axes[axis] as f32 + input.keys[axis] as f32).clamp(-1.,1.);
             *value += (goal - *value).clamp(-0.085,0.085);
         }
-        #[cfg(all(test, feature = "dev", target_os = "macos"))]
-        let mut f = if self.puppet {
-            let mut f = *self.cur();
-            f.tick += 1;
-            f
-        } else {
-            self.flight.step(input).expect("flight integration")
-        };
-        #[cfg(not(all(test, feature = "dev", target_os = "macos")))]
         let mut f = self.flight.step(input).expect("flight integration");
         render_pose(&mut f);
         if f.state[27] > 0.5 && !self.flight.parked() {

@@ -12,9 +12,6 @@ mod trim {
 use super::{array, w, FacadeVertex, Mesh, Tile, Vec3, MAX_VERTICES};
 use std::ops::Range;
 const MARGIN: f32 = 0.105;
-// A broad phase only. Keep original positions, material and depth.
-// The larger band is reserved for projecting k48 ledges.
-const FRONT: f32 = 0.375;
 const X: usize = 48;
 const Y: usize = 24;
 const MAX_LINKS: usize = 1 << 20;
@@ -30,12 +27,12 @@ impl Bounds {
             hi: a.max(b).max(c),
         }
     }
-    fn close(self, b: Self, margin: f32) -> bool {
+    fn close(self, b: Self) -> bool {
         (self.lo - b.hi)
             .max(b.lo - self.hi)
             .max(Vec3::ZERO)
             .length_squared()
-            <= margin * margin
+            <= MARGIN * MARGIN
     }
 }
 struct Grid {
@@ -56,10 +53,7 @@ impl Grid {
             (hi.y as usize).min(Y - 1),
         )
     }
-    fn new(panes: &[FacadeVertex], distance: f32) -> Option<Self> {
-        if panes.is_empty() || panes.len() % 3 != 0 {
-            return None;
-        }
+    fn new(panes: &[FacadeVertex]) -> Option<Self> {
         let p = panes.iter().map(|v| Vec3::from(v.xyz));
         let lo = p.clone().fold(Vec3::splat(f32::INFINITY), Vec3::min);
         let hi = p.fold(Vec3::splat(f32::NEG_INFINITY), Vec3::max);
@@ -74,7 +68,7 @@ impl Grid {
             bins: vec![vec![]; X * Y],
         };
         let mut links = 0;
-        let margin = Vec3::splat(distance + 0.002);
+        let margin = Vec3::splat(MARGIN + 0.002);
         for t in panes.chunks_exact(3) {
             let b = Bounds::points([t[0], t[1], t[2]].map(|x| Vec3::from(x.xyz)));
             let (l, r, d, u) = grid.span(Bounds {
@@ -93,12 +87,12 @@ impl Grid {
         }
         Some(grid)
     }
-    fn near(&self, b: Bounds, margin: f32) -> bool {
-        if !self.whole.close(b, margin) {
+    fn near(&self, b: Bounds) -> bool {
+        if !self.whole.close(b) {
             return false;
         }
         let (l, r, d, u) = self.span(b);
-        (d..=u).any(|y| (l..=r).any(|x| self.bins[y * X + x].iter().any(|&a| a.close(b, margin))))
+        (d..=u).any(|y| (l..=r).any(|x| self.bins[y * X + x].iter().any(|&a| a.close(b))))
     }
 }
 #[derive(Default)]
@@ -114,18 +108,16 @@ impl Source {
         t: &Tile,
         panes: &[FacadeVertex],
         map: &mut Vec<u32>,
-        used: &mut Vec<bool>,
     ) -> Option<()> {
         let begin = self.i.len();
-        let grid = Grid::new(panes, MARGIN)?;
+        let grid = Grid::new(panes)?;
         if map.is_empty() {
             map.resize(m.vertices.len(), u32::MAX);
         }
-        for (i, ids) in m
+        for ids in m
             .indices
             .get(t.far.start as usize..t.far.end as usize)?
             .chunks_exact(3)
-            .enumerate()
         {
             let a = m.vertices.get(ids[0] as usize)?;
             if !matches!(a.paint[3], 0. | 33.) {
@@ -140,13 +132,9 @@ impl Source {
             if !pos.iter().all(|p| p.is_finite()) {
                 return None;
             }
-            if !grid.near(Bounds::points(pos), MARGIN) {
+            if !grid.near(Bounds::points(pos)) {
                 continue;
             }
-            if used.is_empty() {
-                used.resize(m.indices.len() / 3, false);
-            }
-            *used.get_mut(t.far.start as usize / 3 + i)? = true;
             if self.i.len() + 3 > MAX_VERTICES {
                 return None;
             }
@@ -168,112 +156,6 @@ impl Source {
         self.ranges.push(begin as u32..self.i.len() as u32);
         Some(())
     }
-    // A pane selects nearby original geometry, never its lifetime. Publish each
-    // source slot once under its own validated bounds. This includes the k33
-    // faces adjacent to several pane tiles without choosing a first owner.
-    pub(super) fn neighbors(
-        &mut self,
-        sources: &mut Vec<Tile>,
-        m: &Mesh,
-        target: &[FacadeVertex],
-        exterior: &[FacadeVertex],
-        used: &[bool],
-        mode: super::Mode,
-    ) -> Option<()> {
-        let compact = mode == super::Mode::Cross;
-        let target_grid = Grid::new(target, MARGIN)?;
-        let outside = if exterior.is_empty() {
-            None
-        } else {
-            Some(Grid::new(exterior, FRONT)?)
-        };
-        let mut map = Vec::new();
-        for t in &m.scenery {
-            let start = self.i.len();
-            for (j, ids) in m
-                .indices
-                .get(t.far.start as usize..t.far.end as usize)?
-                .chunks_exact(3)
-                .enumerate()
-            {
-                let slot = t.far.start as usize / 3 + j;
-                if !used.is_empty() && *used.get(slot)? {
-                    continue;
-                }
-                let a = m.vertices.get(ids[0] as usize)?;
-                let k = a.paint[3];
-                let frame = matches!(k, 0. | 33.);
-                let occluder = matches!(k, 40. | 42. | 43. | 48. | 60.);
-                if !frame && !occluder {
-                    continue;
-                }
-                let raw = [
-                    a,
-                    m.vertices.get(ids[1] as usize)?,
-                    m.vertices.get(ids[2] as usize)?,
-                ];
-                let pos = raw.map(|v| Vec3::from(v.p));
-                if !pos.iter().all(|p| p.is_finite()) {
-                    return None;
-                }
-                let bounds = Bounds::points(pos);
-                // Tight exterior bands exclude unrelated facade fittings. The broad
-                // distance test (camera to glass) never chooses support material.
-                let outer_gap = match k {
-                    33. if t.reach == super::REACH => if compact {0.20} else {2. * MARGIN},
-                    48. if !compact => FRONT,
-                    _ => 0.04,
-                };
-                let inside = if t.reach > super::REACH {
-                    (k == 33. && target_grid.near(bounds, MARGIN))
-                        || (!compact && matches!(k, 43. | 48.) && target_grid.near(bounds, 0.02))
-                } else {
-                    false
-                };
-                if !inside && !outside.as_ref().is_some_and(|q| q.near(bounds, outer_gap)) {
-                    continue;
-                }
-                if !(t.reach > 0.)
-                    || !t.center.is_finite()
-                    || !t.radius.is_finite()
-                    || t.radius <= 0.
-                    || self.i.len() + 3 > MAX_VERTICES
-                {
-                    return None;
-                }
-                if map.is_empty() {
-                    map.resize(m.vertices.len(), u32::MAX);
-                }
-                for (&index, v) in ids.iter().zip(raw) {
-                    if v.paint[3] != k
-                        || !v.n.iter().chain(v.paint.iter()).all(|f| f.is_finite())
-                        || Vec3::from(v.p).distance(t.center) > t.radius
-                    {
-                        return None;
-                    }
-                    let key = map.get_mut(index as usize)?;
-                    if *key == u32::MAX {
-                        *key = u32::try_from(self.v.len()).ok()?;
-                        self.v.push(FacadeVertex::encode(v));
-                    }
-                    self.i.push(*key);
-                }
-            }
-            if start < self.i.len() {
-                let far = start as u32..self.i.len() as u32;
-                self.ranges.push(far.clone());
-                sources.push(Tile {
-                    center: t.center,
-                    radius: t.radius,
-                    reach: t.reach,
-                    id: t.id,
-                    far,
-                });
-            }
-        }
-        Some(())
-    }
-
     pub(super) fn fits(&self, count: usize, limit: u64) -> bool {
         self.ranges.len() == count
             && std::mem::size_of_val(&self.v[..]) as u64 <= limit
@@ -345,7 +227,6 @@ const MAX_VERTICES: usize = 1 << 19;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
     Solid,
-    Cross,
     Extend,
     Rise,
     Depth,
@@ -355,18 +236,11 @@ impl Mode {
     fn parse(v: &str) -> Option<Self> {
         match v {
             "solid" => Some(Self::Solid),
-            "cross" => Some(Self::Cross),
             "extend" => Some(Self::Extend),
             "rise" => Some(Self::Rise),
             "depth" => Some(Self::Depth),
             _ => None,
         }
-    }
-    fn solid(self) -> bool {
-        matches!(self, Self::Solid | Self::Cross)
-    }
-    fn support(self) -> bool {
-        self.solid() || self == Self::Depth
     }
     fn extent(self) -> f32 {
         RAMP + if self == Self::Depth { DELAY } else { 0. }
@@ -465,23 +339,13 @@ fn a3t_stable(s:Surface)->A3tStable{{
 }}
 "#
     ));
-    if mode.support() {
-        // All producers of the same source vertices have invariant position.
-        // A distinct entry selects strict reversed-Z for opaque support only.
-        common.push_str(&format!(
-            r#"
-@vertex fn a3t_trim_vs(a:Facade)->A3tStable{{
-{pack}
-    var s=place(unpack_survey(packed));
-    return a3t_stable(s);
-}}
-"#
-        ));
+    if mode == Mode::Solid {
+        // Mark both writers invariant. Identical B and support corners agree
+        // even when compiled to different vertex entry points.
         common = common
+            .replacen("a3t_stable_vs", "a3t_trim_vs", 1)
             .replacen("i:u32)->Surface{", "i:u32)->A3tStable{", 1)
             .replacen("    return s;", "    return a3t_stable(s);", 1);
-    }
-    if mode.solid() {
         // Keep the original opaque pane. Fade only the authored emission
         // before the original Fresnel term, atmospheric transport and tone map.
         common.push_str(&format!(
@@ -551,8 +415,6 @@ pub(super) struct Plan {
     external: Vec<FacadeVertex>,
     other: Vec<Tile>,
     trim: trim::Source,
-    neighbors: trim::Source,
-    sources: Vec<Tile>,
     pages: usize,
     masks: Vec<Mask>,
     mode: Mode,
@@ -561,7 +423,7 @@ pub(super) struct Plan {
 }
 impl Plan {
     pub(super) fn solid(&self) -> bool {
-        self.mode.solid()
+        self.mode == Mode::Solid
     }
     pub(super) fn start(flight: bool) -> Option<Self> {
         if !cfg!(all(target_os = "macos", not(feature = "survey143"))) || !flight {
@@ -576,8 +438,6 @@ impl Plan {
             other: Vec::new(),
             pages: 0,
             trim: trim::Source::default(),
-            neighbors: trim::Source::default(),
-            sources: Vec::new(),
             masks: Vec::new(),
             mode,
             v: Vec::new(),
@@ -611,11 +471,6 @@ impl Plan {
             p.owns = false;
             p.external = Vec::new();
             p.other = Vec::new();
-            p.sources = Vec::new();
-            p.neighbors = trim::Source::default();
-            if !p.solid() {
-                p.trim = trim::Source::default();
-            }
             eprintln!("[A3T] B districts unpublished, using original tile path");
         }
     }
@@ -634,9 +489,7 @@ impl Plan {
         self.pages += 1;
         let mut remap = Vec::new();
         let first = self.v.len();
-        let exterior = self.external.len();
-        let mut used = Vec::new();
-        let retain = self.solid() || (self.owns && self.mode == Mode::Depth);
+        let solid = self.solid();
         for target in [true, false] {
             if !target && (!self.owns || self.v.len() == first) {
                 break;
@@ -693,7 +546,7 @@ impl Plan {
                         if !d.is_finite()
                             || d > t.radius
                             || (target
-                                && matches!(self.mode, Mode::Extend | Mode::Solid | Mode::Cross)
+                                && matches!(self.mode, Mode::Extend | Mode::Solid)
                                 && REACH + t.radius + d + 1. > FULL)
                             || !v.paint.iter().chain(v.n.iter()).all(|f| f.is_finite())
                         {
@@ -703,9 +556,8 @@ impl Plan {
                     }
                 }
                 if begin != output.len() {
-                    if target && retain {
-                        self.trim
-                            .add(m, t, &output[begin..], &mut remap, &mut used)?;
+                    if target && solid {
+                        self.trim.add(m, t, &output[begin..], &mut remap)?;
                     }
                     spans.push(Tile {
                         center: t.center,
@@ -716,16 +568,6 @@ impl Plan {
                     });
                 }
             }
-        }
-        if self.owns && self.mode.support() && first != self.v.len() {
-            self.neighbors.neighbors(
-                &mut self.sources,
-                m,
-                &self.v[first..],
-                &self.external[exterior..],
-                &used,
-                self.mode,
-            )?;
         }
         if self.v.len() + self.external.len() > MAX_VERTICES {
             return None;
@@ -745,9 +587,7 @@ impl Plan {
             std::mem::size_of_val(&p.v[..]) as u64 + std::mem::size_of_val(&p.external[..]) as u64;
         if p.pages != 22
             || p.spans.is_empty()
-            || ((p.solid() || p.owns && p.mode == Mode::Depth)
-                && !p.trim.fits(p.spans.len(), limits.max_buffer_size))
-            || !p.neighbors.fits(p.sources.len(), limits.max_buffer_size)
+            || (p.solid() && !p.trim.fits(p.spans.len(), limits.max_buffer_size))
             || bytes > limits.max_buffer_size
             || p.spans.len() as u64 * 16 > limits.max_buffer_size
         {
@@ -854,11 +694,7 @@ impl Plan {
             );
         }
         let (outer, inner, parents) = if self.solid() {
-            (
-                pipe("a3t_stable_vs", "a3t_solid_fs", facade, false),
-                None,
-                None,
-            )
+            (pipe("facade_vs", "a3t_solid_fs", facade, false), None, None)
         } else if self.mode == Mode::Extend {
             (pipe("facade_vs", "a3t_far_fs", facade, true), None, None)
         } else {
@@ -897,22 +733,17 @@ impl Plan {
         }
         self.v.append(&mut self.external);
         Overlay {
-            support: (district.is_some()
-                && self.mode.support()
-                && (!self.trim.i.is_empty() || !self.neighbors.i.is_empty()))
-            .then(|| pipe("a3t_trim_vs", plain, facade, false)),
-            neighbors: self.neighbors.upload(d),
-            sources: self.sources,
+            support: (district.is_some() && self.solid() && !self.trim.i.is_empty())
+                .then(|| pipe("a3t_trim_vs", plain, facade, false)),
             other: self.other,
             mode: self.mode,
             trim: self.trim.upload(d),
             v: array(d, "A3T source glazing", &self.v, w::BufferUsages::VERTEX),
             spans: self.spans,
             groups,
-            stable: (matches!(self.mode, Mode::Depth | Mode::Rise)
-                || self.mode.solid() && district.is_some())
-            .then(|| pipe("a3t_stable_vs", plain, facade, false)),
             district,
+            stable: matches!(self.mode, Mode::Depth | Mode::Rise)
+                .then(|| pipe("a3t_stable_vs", plain, facade, false)),
             outer,
             inner,
             parents,
@@ -927,8 +758,6 @@ pub(super) struct Overlay {
     support: Option<w::RenderPipeline>,
     other: Vec<Tile>,
     trim: Option<trim::Resident>,
-    neighbors: Option<trim::Resident>,
-    sources: Vec<Tile>,
     mode: Mode,
     v: w::Buffer,
     spans: Vec<Tile>,
@@ -948,7 +777,7 @@ enum Route {
     Retained,
 }
 fn route(mode: Mode, pooled: bool, t: &Tile, close: impl Fn(&Tile, f32) -> bool) -> Route {
-    if mode.solid() {
+    if mode == Mode::Solid {
         // B loses all its warm proxies. Preserve the unlit skin there;
         // the original tile path needs neither glass nor frames past OUTER.
         return if !close(t, 1.) {
@@ -964,12 +793,6 @@ fn route(mode: Mode, pooled: bool, t: &Tile, close: impl Fn(&Tile, f32) -> bool)
         };
     }
     if !close(t, 1.) {
-        // Depth retires emission, not the authored glazing. B has already
-        // surrendered every proxy of these panes. The same gain shader
-        // clamps to zero for a non-positive distance inside the boundary.
-        if pooled && mode == Mode::Depth {
-            return Route::Inside;
-        }
         return if mode == Mode::Extend && close(t, (OUTER + 1.) / REACH) {
             Route::Outside
         } else {
@@ -989,29 +812,17 @@ fn route(mode: Mode, pooled: bool, t: &Tile, close: impl Fn(&Tile, f32) -> bool)
     }
 }
 fn support(t: &Tile, pooled: bool, close: impl Fn(&Tile, f32) -> bool) -> bool {
-    // The pooled glass shell already survives its emission. Keep only its
-    // adjacent original frames as long as that same shell is visible.
-    pooled || (close(t, OUTER / REACH) && !close(t, 1.))
-}
-fn local(mode: Mode, t: &Tile, pooled: bool, close: impl Fn(&Tile, f32) -> bool) -> bool {
-    if mode.solid() {
-        support(t, pooled, close)
-    } else {
-        mode == Mode::Depth && pooled
-    }
+    close(t, OUTER / REACH) && (pooled || !close(t, 1.))
 }
 impl Overlay {
     pub(super) fn solid(&self) -> bool {
-        self.mode.solid()
+        self.mode == Mode::Solid
     }
     pub(super) fn supported(&self, pooled: bool) -> bool {
         !pooled || self.district.is_some()
     }
     pub(super) fn district(&self, page: usize, pooled: bool, p: &mut w::RenderPass) {
         if !pooled {
-            if self.solid() {
-                return;
-            }
             if let Some(stable) = &self.stable {
                 p.set_pipeline(stable);
             }
@@ -1033,41 +844,28 @@ impl Overlay {
         visible: impl Fn(&Tile) -> bool,
         close: impl Fn(&Tile, f32) -> bool,
     ) {
-        if !self.supported(pooled)
-            || (self.solid() && opaque.is_none())
-            || (!self.solid() && opaque.is_some() && !pooled)
+        if self.solid() {
+            let Some(plain) = opaque.filter(|_| self.supported(pooled)) else {
+                return;
+            };
+            if let Some(trim) = &self.trim {
+                // Equal-depth hits keep the B result. The unpooled near
+                // tile is complete; beyond OUTER there is no emission.
+                let pipe = if pooled {
+                    self.support.as_ref().expect("paired support")
+                } else {
+                    plain
+                };
+                trim.draw(p, pipe, &self.spans, |t| {
+                    visible(t) && support(t, pooled, &close)
+                });
+            }
+        } else if !self.supported(pooled)
+            || (opaque.is_some() && !pooled)
             || (opaque.is_none() && pooled && self.mode != Mode::Extend)
         {
             return;
         }
-        if let Some(plain) = opaque.filter(|_| self.mode.support()) {
-            // A present B surface wins equal depth. Ordinary tile fallback
-            // never publishes the supplementary material or outside stream.
-            let pipe = if pooled {
-                self.support.as_ref()
-            } else {
-                Some(plain)
-            };
-            if let Some(trim) = &self.trim {
-                trim.draw(p, pipe.expect("paired support"), &self.spans, |t| {
-                    visible(t) && local(self.mode, t, pooled, &close)
-                });
-            }
-            if pooled {
-                if let Some(casing) = &self.neighbors {
-                    casing.draw(p, pipe.expect("paired neighbors"), &self.sources, |t| {
-                        visible(t) && close(t, 1.)
-                    });
-                }
-            }
-        }
-        let opaque = opaque.map(|plain| {
-            if pooled && self.mode.support() {
-                self.stable.as_ref().expect("paired invariant panes")
-            } else {
-                plain
-            }
-        });
         if let Some(plain) = opaque.filter(|_| pooled && !self.other.is_empty()) {
             let mut run = 0..0;
             let mut bound = false;

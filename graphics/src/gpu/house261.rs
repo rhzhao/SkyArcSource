@@ -8,9 +8,8 @@ use std::{collections::HashMap, ops::Range};
 enum Kind {
     Bounded,
     Anchored,
-    Clipped,
 }
-fn selected()->Option<Kind>{Some(Kind::Clipped)}
+fn selected()->Option<Kind>{Some(Kind::Bounded)}
 fn logging()->bool{false}
 const MAX: usize = 8192;
 const SHORT: f32 = 2500.;
@@ -468,7 +467,7 @@ struct Schedule {
     revised: bool,
 }
 impl Schedule {
-    fn build(m: &Mesh, kind: Kind, _limit: u64) -> Option<Self> {
+    fn build(m: &Mesh, kind: Kind) -> Option<Self> {
         let revised = kind == Kind::Anchored;
         if !m.tiles.is_empty()
             || m.atlas.is_none()
@@ -577,14 +576,6 @@ impl Schedule {
             &extents,
             revised,
         )?;
-        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
-        if kind == Kind::Clipped && _limit > 0 {
-            match paired_liners(m, &town, &gates, &mut pieces, &mut offsets, _limit) {
-                Some(n) if cfg!(test) => eprintln!("[WINDOW] edge liners rim, additional triangles={n}"),
-                None if cfg!(test) => eprintln!("[WINDOW] rejected edge supplement, keeping original schedule"),
-                _ => {}
-            }
-        }
         Some(Self {
             pieces,
             offsets,
@@ -688,7 +679,6 @@ impl Schedule {
 // Keep the compact CPU stream private until B has published or replayed.
 // A rejected mixed-page candidate must not invalidate the fallback windows.
 pub(super) struct Pending {
-    clip: Option<ClipList>,
     kind: Kind,
     schedule: Schedule,
     indices: Vec<u32>,
@@ -706,22 +696,20 @@ fn stamp(t: &Tile) -> Stamp {
     )
 }
 pub(super) struct Plan {
-    clip: Option<ClipList>,
     schedule: Schedule,
     packed: w::Buffer,
     log: bool,
 }
 impl Pending {
     fn build(m: &Mesh, kind: Kind, limit: u64, log: bool) -> Option<Self> {
-        let Some(mut schedule) = Schedule::build(m, kind, limit) else {
+        let Some(mut schedule) = Schedule::build(m, kind) else {
             eprintln!("[WINDOW] rejected {kind:?} source");
             return None;
         };
-        let Some(indices) = schedule.pack_for_publish(m, kind, limit) else {
+        let Some(indices) = schedule.pack(&m.indices, limit) else {
             eprintln!("[WINDOW] rejected {kind:?} index extent");
             return None;
         };
-        let clip = if kind == Kind::Clipped { ClipList::build(m, &indices) } else { None };
         let n = u32::try_from(m.indices.len()).ok()?;
         let layout = (
             u64::try_from(m.vertices.len())
@@ -738,7 +726,6 @@ impl Pending {
             );
         }
         Some(Self {
-            clip,
             kind,
             schedule,
             indices,
@@ -808,7 +795,6 @@ impl Pending {
             eprintln!("[WINDOW] mixed page published");
         }
         Some(Plan {
-            clip: self.clip,
             schedule: self.schedule,
             packed,
             log: self.log,
@@ -855,40 +841,29 @@ impl Plan {
         let mask = self.schedule.mask(origin, offset);
         let mut packed = false;
         let mut fast = false;
-        let (mut n, mut add) = (0u64, 0u64);
-        let view = self.clip.as_ref().and_then(|_| ClipView::new(vp, origin));
-        self.schedule.runs(
+        let (n, add) = self.schedule.runs(
             &page.scenery,
             &page.pure35,
             &mask,
             visible,
             near,
             |extra, pure, ix| {
-                let mut emit = |ix: Range<u32>| {
-                    n += ix.len() as u64;
-                    if extra { add += ix.len() as u64; }
-                    if extra != packed {
-                        let buffer = if extra { &self.packed } else { &page.i };
-                        p.set_index_buffer(buffer.slice(..), w::IndexFormat::Uint32);
-                        packed = extra;
-                    }
-                    if let Some(special) = &renderer.city_pure35 {
-                        if pure != fast {
-                            p.set_pipeline(if pure {
-                                &special.main
-                            } else {
-                                &renderer.city[0].main
-                            });
-                            fast = pure;
-                        }
-                    }
-                    p.draw_indexed(ix, 0, 0..1);
-                };
-                if let (Some(list), Some(view)) = (&self.clip, &view) {
-                    list.submit(extra, ix, view, &mut emit);
-                } else {
-                    emit(ix);
+                if extra != packed {
+                    let buffer = if extra { &self.packed } else { &page.i };
+                    p.set_index_buffer(buffer.slice(..), w::IndexFormat::Uint32);
+                    packed = extra;
                 }
+                if let Some(special) = &renderer.city_pure35 {
+                    if pure != fast {
+                        p.set_pipeline(if pure {
+                            &special.main
+                        } else {
+                            &renderer.city[0].main
+                        });
+                        fast = pure;
+                    }
+                }
+                p.draw_indexed(ix, 0, 0..1);
             },
         );
         if self.log {
@@ -959,273 +934,4 @@ fn separate_invalid(
         }
     }
     Some(())
-}
-
-// A main-view refinement of the original ordered draw list. No occlusion,
-// temporal state, mesh substitution, vertex remapping or added GPU buffers.
-const CLIP_INDICES: usize = 384 * 3;
-const CLIP_MIN_SPLIT: usize = 6144 * 3;
-
-struct ClipBlock {
-    ix: Range<u32>,
-    center: Vec3,
-    half: Vec3,
-}
-struct ClipView {
-    origin: Vec3,
-    sides: [(Vec3, Vec3, f32); 4],
-}
-impl ClipView {
-    fn new(vp: Mat4, origin: Vec3) -> Option<Self> {
-        if !vp.is_finite() || !finite(origin) {
-            return None;
-        }
-        let r = vp.transpose();
-        let mut sides = [(Vec3::ZERO, Vec3::ZERO, 0.); 4];
-        for (side, axis) in sides.iter_mut().zip([r.x_axis, -r.x_axis, r.y_axis, -r.y_axis]) {
-            // The shader evaluates w and x/y separately. Allow for their
-            // individual rounding, even for a highly asymmetric projection.
-            let plane = r.w_axis + axis;
-            let normal = plane.truncate();
-            let len = normal.length();
-            if !plane.is_finite() || !len.is_finite() || len < 1e-5 {
-                return None;
-            }
-            let bound = (r.w_axis.abs() + axis.abs()).dot(Vec3::splat(131072.).extend(1.));
-            let guard = len + 64. * f32::EPSILON * bound;
-            if !guard.is_finite() || !(plane.w + guard).is_finite() {
-                return None;
-            }
-            *side = (normal, normal.abs(), plane.w + guard);
-        }
-        Some(Self { origin, sides })
-    }
-    #[inline]
-    fn outside(&self, b: &ClipBlock) -> bool {
-        let delta = b.center - self.origin;
-        self.sides.iter().any(|&(n, an, w)| n.dot(delta) + an.dot(b.half) + w < 0.)
-    }
-}
-struct ClipList {
-    ordinary: Vec<ClipBlock>,
-    extra: Vec<ClipBlock>,
-}
-impl ClipList {
-    fn build(m: &Mesh, packed: &[u32]) -> Option<Self> {
-        // Schedule::build already checked lengths, alignment and disjoint
-        // ranges. A missing/animated corner leaves the entire chunk intact.
-        let mut ordinary = Vec::new();
-        let mut extra = Vec::new();
-        let eligible = || m.scenery.iter().filter(|t| t.reach == SHORT && bounded(t, m));
-        ordinary.try_reserve_exact(eligible().map(|t| t.far.len().div_ceil(CLIP_INDICES)).sum()).ok()?;
-        extra.try_reserve_exact(packed.len().div_ceil(CLIP_INDICES)).ok()?;
-        let collect = |dst: &mut Vec<ClipBlock>, ix: &[u32], start: u32| {
-            'block: for (i, chunk) in ix.chunks(CLIP_INDICES).enumerate() {
-                let mut lo = Vec3::splat(f32::INFINITY);
-                let mut hi = Vec3::splat(f32::NEG_INFINITY);
-                for &id in chunk {
-                    let Some(v) = m.vertices.get(id as usize) else { continue 'block };
-                    let p = Vec3::from(v.p);
-                    if v.part != 3.5 || !finite(p) { continue 'block; }
-                    lo = lo.min(p);
-                    hi = hi.max(p);
-                }
-                let first = start + (i * CLIP_INDICES) as u32;
-                dst.push(ClipBlock {
-                    ix: first..first + chunk.len() as u32,
-                    center: (lo + hi) * 0.5,
-                    half: (hi - lo) * 0.5,
-                });
-            }
-        };
-        for t in eligible() {
-            collect(&mut ordinary, &m.indices[t.far.start as usize..t.far.end as usize], t.far.start);
-        }
-        collect(&mut extra, packed, 0);
-        Some(Self { ordinary, extra })
-    }
-    #[inline]
-    fn submit(&self, extra: bool, mut ix: Range<u32>, view: &ClipView, mut emit: impl FnMut(Range<u32>)) {
-        let blocks = if extra { &self.extra } else { &self.ordinary };
-        let start = blocks.partition_point(|v| v.ix.end <= ix.start);
-        let mut best = 0..0;
-        let mut gap = 0..0;
-        for b in &blocks[start..] {
-            if b.ix.start >= ix.end { break; }
-            if !view.outside(b) { continue; }
-            let first = b.ix.start.max(ix.start);
-            let end = b.ix.end.min(ix.end);
-            if first == ix.start {
-                ix.start = end;
-            } else if first == gap.end {
-                gap.end = end;
-            } else {
-                if gap.len() > best.len() { best = gap; }
-                gap = first..end;
-            }
-        }
-        // Prefix and suffix cost no additional submission. Pay for a single
-        // interior split only when a sufficiently large contiguous span goes.
-        if gap.end == ix.end { ix.end = gap.start; }
-        else if gap.len() > best.len() { best = gap; }
-        if best.len() >= CLIP_MIN_SPLIT {
-            emit(ix.start..best.start);
-            ix.start = best.end;
-        }
-        if !ix.is_empty() { emit(ix); }
-    }
-}
-
-// Whole authored quads only. Match one complete perimeter edge against a
-// real window in the same source tile and use that window's original gate.
-#[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
-fn paired_liners(
-    m: &Mesh, town: &Footprints, gates: &[Gate], pieces: &mut Vec<Piece>,
-    offsets: &mut Vec<usize>, limit: u64,
-) -> Option<usize> {
-    // Maximum added source triangles for a page. A rejection drops the
-    // supplement as one unit, never preferentially shortening later tiles.
-    const MAX_EXTRA: usize = 98_304;
-    const MIN_BODY: f32 = 6.0;
-    const MIN_METAL: f32 = 4.0;
-
-    // Both authored triangles must share their source diagonal by index.
-    // No recomposition, winding change or test against the flight direction.
-    fn face(m: &Mesh, j: usize, window: bool) -> Option<(f32, [Vec3; 4])> {
-        let ix = m.indices.get(j..j + 6)?;
-        if ix[0] != ix[3] || ix[2] != ix[4] || ix[1] == ix[5] { return None; }
-        let (k, p) = material(m, j)?;
-        if window {
-            if !matches!(k, 32. | 32.25 | 37. | 37.25) { return None; }
-        } else if !matches!(k, 0. | 33. | 34.) { return None; }
-        let (other, q) = material(m, j + 3)?;
-        if other != k { return None; }
-        let a = (p[1] - p[0]).cross(p[2] - p[0]);
-        let b = (q[1] - q[0]).cross(q[2] - q[0]);
-        let (u, v) = (a.length(), b.length());
-        let tilt = if window { 0.35 } else { 0.25 };
-        if !(a.y.abs() < tilt * u && b.y.abs() < tilt * v) { return None; }
-        if !window {
-            let min_area = if k == 0. { MIN_BODY } else if k == 33. { MIN_METAL } else { 1.2 };
-            if !((u + v) * 0.5 >= min_area && a.dot(b) >= 0.995 * u * v) { return None; }
-        }
-        Some((k, [p[0], p[1], p[2], q[2]]))
-    }
-    fn building(town: &Footprints, v: [Vec3; 4]) -> Option<usize> {
-        let who = town.owner([v[0], v[1], v[2]])?;
-        if town.owner([v[0], v[2], v[3]]) != Some(who) { return None; }
-        let shell = town.bounds[who];
-        (shell.size().y - 2. * PAD.y <= 36.).then_some(who)
-    }
-    fn touches(q: [Vec3; 4], window: [Vec3; 4], max2: f32) -> bool {
-        for i in 0..4 {
-            for j in 0..4 {
-                if q[i].distance_squared(window[j]) > max2 { continue; }
-                let next = q[(i + 1) % 4];
-                if next.distance_squared(window[(j + 1) % 4]) <= max2
-                    || next.distance_squared(window[(j + 3) % 4]) <= max2 {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-    let mut links = Vec::new();
-    links.try_reserve_exact(town.bounds.len()).ok()?;
-    links.resize(town.bounds.len(), None::<(usize, usize, usize)>);
-    let mut windows = Vec::<([Vec3; 4], Option<usize>)>::new();
-    let mut merged = Vec::new();
-    merged.try_reserve_exact(pieces.len()).ok()?;
-    let mut next = Vec::new();
-    next.try_reserve_exact(offsets.len()).ok()?;
-    let mut added = 0usize;
-    for (ti, pair) in offsets.windows(2).enumerate() {
-        let base = merged.len();
-        next.push(base);
-        let old = &pieces[pair[0]..pair[1]];
-        if old.is_empty() { continue; }
-        let tile = &m.scenery[ti];
-        windows.clear();
-        for item in old {
-            for j in (item.ix.start..item.ix.end.saturating_sub(3)).step_by(3) {
-                let Some((_, q)) = face(m, j as usize, true) else { continue };
-                let Some(owner) = building(town, q) else { continue };
-                let previous = links[owner].filter(|s| s.0 == ti);
-                if previous.is_some_and(|s| s.1 != item.id) { return None; }
-                windows.try_reserve(1).ok()?;
-                links[owner] = Some((ti, item.id, windows.len()));
-                windows.push((q, previous.map(|s| s.2)));
-            }
-        }
-        let mut at = tile.far.start;
-        for item in old.iter().map(Some).chain(std::iter::once(None)) {
-            let stop = item.map_or(tile.far.end, |p| p.ix.start);
-            if !windows.is_empty() {
-                let mut consumed = at;
-                for j in (at..stop.saturating_sub(3)).step_by(3) {
-                    if j < consumed { continue; }
-                    let Some((k, q)) = face(m, j as usize, false) else { continue };
-                    let Some(owner) = building(town, q) else { continue };
-                    let Some((stamp, id, start)) = links[owner] else { continue };
-                    if stamp != ti { continue; }
-                    // The original ownership search allows a 2.4 m pad.
-                    // A supplemental face must hug the unpadded shell.
-                    let b = town.bounds[owner];
-                    let inset = PAD - Vec3::splat(0.26);
-                    let tight = Bounds { lo: b.lo + inset, hi: b.hi - inset };
-                    if !q.iter().all(|&v| tight.contains(v)) { continue; }
-                    let g = gates[id];
-                    let r = g.r2.sqrt();
-                    let budget = 5000.0 - r - 0.25;
-                    if !(budget > 0.0 && SHORT + tile.radius + tile.center.distance(g.c) + 0.1 < r
-                        && q.iter().all(|v| v.distance_squared(g.c) <= budget*budget)) { continue; }
-                    let gap = if k == 34. { 0.03 } else { 0.24 };
-                    let mut link = Some(start);
-                    while let Some(i) = link {
-                        let (window, tail) = windows[i];
-                        if touches(q, window, gap * gap) {
-                            if added + 2 > MAX_EXTRA { return None; }
-                            merged.try_reserve(1).ok()?;
-                            append(&mut merged, base, id, j..j+6);
-                            consumed = j + 6;
-                            added += 2;
-                            break;
-                        }
-                        link = tail;
-                    }
-                }
-            }
-            if let Some(item) = item {
-                merged.try_reserve(1).ok()?;
-                append(&mut merged, base, item.id, item.ix.clone());
-                at = item.ix.end;
-            }
-        }
-    }
-    next.push(merged.len());
-    let count = merged.iter().map(|p| p.ix.len() as u64).sum::<u64>();
-    if count > u32::MAX as u64 || count * 4 > limit { return None; }
-    if added > 0 {
-        *pieces = merged;
-        *offsets = next;
-    }
-    Some(added)
-}
-
-impl Schedule {
-    fn pack_for_publish(&mut self, m: &Mesh, _kind: Kind, limit: u64) -> Option<Vec<u32>> {
-        if let Some(indices) = self.pack(&m.indices, limit) {
-            return Some(indices);
-        }
-        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
-        if _kind == Kind::Clipped {
-            if cfg!(test) { eprintln!("[WINDOW] retry original schedule after index packing failure"); }
-            self.pieces = Vec::new();
-            self.offsets = Vec::new();
-            self.gates = Vec::new();
-            *self = Self::build(m, _kind, 0)?;
-            return self.pack(&m.indices, limit);
-        }
-        None
-    }
 }

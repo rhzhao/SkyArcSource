@@ -93,30 +93,3 @@ impl Scene {
     }
 }
 
-
-// E2_SEALED_R11. Read-only ownership proof before publish takes the original indices.
-// The compacted main-pass output must never stand in for the original indices.
-#[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
-impl Scene {
-    pub(in super::super) fn e2_owner(&self, land: &super::super::Geometry, places: &[super::super::Geometry]) -> Option<super::super::upload261::Owners> {
-        if !self.stage || self.direct || !self.memory.share || self.batches.is_none()
-            || self.pages.len() != 23 || places.len() != self.pages.len() {
-            return None;
-        }
-        let mixed = self.base_span.is_some();
-        for (id, (bound, g)) in self.pages.iter().zip(places).enumerate() {
-            if g.facade != (id != 0) { return None; }
-            if id == 0 && !mixed {
-                if bound.is_some() { return None; }
-                continue;
-            }
-            let page = bound.as_ref()?;
-            if page.vertices != g.v || page.original.as_ref()? != &g.i
-                || page.output == g.i || g.index_format != w::IndexFormat::Uint32 {
-                return None;
-            }
-        }
-        Some((mixed, std::iter::once(land).chain(places.iter())
-            .map(|g| (g.v.clone(), g.i.clone())).collect()))
-    }
-}

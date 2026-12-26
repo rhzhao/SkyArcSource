@@ -53,6 +53,3 @@ mod atlas;
 
 #[cfg(all(feature="apple-native", any(target_os="macos",target_os="ios"),not(feature="survey143")))]
 pub mod apple;
-
-#[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
-pub mod devroute;

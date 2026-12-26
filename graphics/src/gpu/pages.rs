@@ -24,19 +24,9 @@ const PAGES: &str = "
 }
 ";
 
-// The same HEAD is used by readiness and conversion. The renderer only
-// consumes checked_source, even on the unmodified fallback path.
-pub(super) fn specializable(scene: &str) -> bool {
-    scene.matches(HEAD).count() == 1
-}
-
-pub(super) fn checked_source(scene: &str) -> Option<String> {
-    specializable(scene).then(|| scene.replacen(HEAD, TAGGED, 1) + PAGES)
-}
-
-#[cfg(test)]
 pub(super) fn source(scene: &str) -> String {
-    checked_source(scene).expect("test scene must support City pages")
+    assert_eq!(scene.matches(HEAD).count(), 1, "city pages: the start of landscape() changed");
+    scene.replacen(HEAD, TAGGED, 1) + PAGES
 }
 
 #[test]
