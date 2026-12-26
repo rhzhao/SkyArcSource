@@ -9,7 +9,7 @@ use super::{
     pipeline::{Programs, CLOUD, COLOR, DEPTH},
     ray,
     render::{buffer, texture, Gate, View},
-    trace::{Trace, TraceBuilder},
+    trace::Trace,
 };
 use crate::{
     period::TimeOfDay,
@@ -183,10 +183,12 @@ pub(super) struct Scene {
     inputs: Inputs,
     block_count: usize,
     city: Vec<Geometry>,
+    pub(super) flight294: Option<super::city294::City>,
     land: Geometry,
     stream: Stream,
     settle_at: Option<(Vec3, Vec3)>,
     avenues: Option<Buffer>,
+    trees294:super::trees294::Trees,
     beacons: Option<Buffer>,
     // JET03: Arc07 at 0, Arc49 at 1 (feature builds only). Each frame
     // selects one set for shadow, mirror, RT, main image and cockpit.
@@ -489,7 +491,7 @@ impl Scene {
         self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));
         for m in &self.city {
-            let which = if m.facade { &pipes.facade } else { &pipes.town };
+            let which = if m.facade && self.flight294.is_some() { &pipes.k14 } else if m.facade { &pipes.facade } else { &pipes.town };
             e.set_render_pipeline_state(which);
 
             for tile in &m.scenery {
@@ -551,19 +553,8 @@ impl Scene {
         let start = Instant::now();
         let bake = Bake::Survey;
         let can_trace = ray::supported(d);
-        let mut builder = can_trace.then(|| TraceBuilder::new(d));
-        let mut city = world::map_settlements(true, bake, Some(127));
-        let mut pages = vec![];
-        world::kovik::districts(&mut city, |m| {
-            if let Some(b) = builder.as_mut() {
-                b.add(&m, false)
-            }
-            pages.push(Geometry::district(d, m));
-        });
-        let mut pages = pages.into_iter().collect::<Result<Vec<_>, _>>()?;
-        if let Some(b) = builder.as_mut() {
-            b.add(&city, false)
-        }
+        let super::city294::Prepared{flight:flight294,base:mut city,mut pages,mut builder,terrain,heights} =
+            super::city294::Prepared::load(d,can_trace)?;
         let beacons = buffer(d, bytemuck::cast_slice(&city.lights));
         let avenues = buffer(d, bytemuck::cast_slice(&city.street_trees));
         let mut blocks = city.reflection_grid();
@@ -571,7 +562,6 @@ impl Scene {
         let vessels = std::mem::take(&mut city.vessels);
         let vessel_side = world::vessels::side(vessels.len());
         pages.insert(0, Geometry::city_base(d, city)?);
-        let (terrain, heights) = world::terrain_for(bake);
         if let Some(b) = builder.as_mut() {
             b.add(&terrain, true);
             b.sun_bounds(&mut blocks);
@@ -706,7 +696,9 @@ impl Scene {
             night_town,
             inputs,
             block_count,
+            trees294:super::trees294::Trees::new(d)?,
             city: pages,
+            flight294,
             land,
             stream: geometry::stream(d, bake),
             settle_at: None,
@@ -1209,7 +1201,9 @@ impl Scene {
             }
 
             for m in &self.city {
-                let (opaque, clipped) = if m.facade {
+                let (opaque, clipped) = if m.facade && self.flight294.is_some() {
+                    (&pipes.k14, &pipes.k14_clip)
+                } else if m.facade {
                     (&pipes.facade, &pipes.facade_mirror)
                 } else {
                     (&pipes.town, &pipes.mirror_land)
@@ -1249,6 +1243,13 @@ impl Scene {
             triangle(e, &pipes.sky, 3);
             e.end_encoding();
         }
+        // The native View has no externally tracked eye. Only ordinary
+        // Arc07 flight views qualify. Other views draw the full source mesh.
+        let flight = self.flight294.as_ref().filter(|_| {
+            !map && !v.map && !v.preview && !quad && !arc49 && v.quality != 0
+        });
+        let selected = flight.filter(|c| c.prepare(cmd, v.vp, t.size, clip, s.p, absolute, cutoff));
+        let window = flight.filter(|_| matches!(time, TimeOfDay::Dusk | TimeOfDay::Sunset)).map(|c|&c.glass);
         let e = pass("Survey and flight", Some(&t.image), Some(&t.depth));
         self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));
@@ -1320,14 +1321,31 @@ impl Scene {
                 }
             }
         }
-        for m in &self.city {
+        for (id,m) in self.city.iter().enumerate() {
+            if id==0 {
+                if flight.is_some_and(|c| c.rim.draw(
+                    e,m,town,pipes.pure35.as_ref().map(|p| &*p.main),v.vp,t.size,s.p,eye,
+                    |t| visible(&clip,t),|t|range(t,detail),
+                )) {continue}
+            } else if let Some(selected)=selected {
+                if matches!(id,1|12) {
+                    e.set_render_pipeline_state(&pipes.k14);
+                    if let Some(window)=window {window.district(e,&pipes.a3t,id)}
+                    selected.draw(e,id);
+                }
+                continue
+            }
             let shown = |t: &Tile| visible(&clip, t) && range(t, detail);
             if let Some(p) = pipes.pure35.as_ref().filter(|_| !m.facade) {
                 mixed_subset(m, e, town, &p.main, shown);
                 continue;
             }
-            e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
+            e.set_render_pipeline_state(if m.facade && self.flight294.is_some() { &pipes.k14 }
+                else if m.facade { &pipes.facade } else { town });
             subset(m, e, &m.scenery, shown);
+        }
+        if let Some(window) = window {
+            window.draw(e,&pipes.a3t,&pipes.facade,&self.opaque,selected.is_some(),|t| visible(&clip,t),range);
         }
         let traffic = if map {
             None
@@ -1382,13 +1400,15 @@ impl Scene {
             e.draw_primitives_instanced(TRI, 0, 30, n);
             e.set_depth_stencil_state(&self.opaque);
         }
+        let trees294=flight.map(|_|&self.trees294);
         e.set_render_pipeline_state(&pipes.grove);
         if let Some(a) = &self.avenues {
             e.set_vertex_buffer(0, Some(a), 0);
-            e.draw_primitives_instanced(TRI, 0, 24, a.length() / 44);
+            if let Some(trees)=trees294 {trees.draw(e,0..24,a.length()/44)}
+            else {e.draw_primitives_instanced(TRI, 0, 24, a.length() / 44)}
         }
         for (tile, m) in fine {
-            m.grove(e, tile, absolute);
+            m.grove(e, tile, absolute,trees294);
         }
         e.set_depth_stencil_state(&self.alpha);
         triangle(e, &pipes.sky, 3);

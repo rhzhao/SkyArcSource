@@ -6,7 +6,7 @@ use super::Cluster;
 use std::io::Read;
 include!("facade.rs");
 // B2Light/r2 fixes the r1 "both" schedule at install time, only for Mac Dev.
-const LIGHTS: bool = cfg!(all(
+const LIGHTS: bool = cfg!(all(feature="a1-bake", target_os="macos")) || cfg!(all(
     feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))
 ));
 const TABLE: &[u8] = include_bytes!("facade.z");

@@ -107,7 +107,7 @@ impl Source {
         }
     }
 }
-#[cfg(test)]
+#[cfg(any(test,feature="a1-bake"))]
 pub(super) fn check(data: &Data, source: &Source) -> [u64; 3] {
     assert_eq!(data.clusters.len(), source.clusters.len());
     let mut kinds = [0u64; 3];

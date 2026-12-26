@@ -1,6 +1,12 @@
 //! Apple client. The host only forwards events and lends its Metal layer.
 #![allow(unexpected_cfgs)]
 mod camera;
+mod city294;
+mod rim294;
+mod trees294;
+mod glass294;
+#[cfg(all(feature="a1-bake",target_os="macos"))]
+pub fn bake294(dst: &std::path::Path) -> Result<(),String> { city294::bake(dst) }
 mod effects;
 mod frame;
 mod fx;
@@ -25,6 +31,8 @@ mod proxy_metal_check;
 pub(crate) mod render;
 #[cfg(all(test, target_os = "macos"))]
 mod review;
+#[cfg(all(test,target_os="macos",not(feature="a1-bake")))]
+mod review294;
 mod route;
 mod scene;
 mod stages;

@@ -5,7 +5,7 @@ use metal::*;
 pub(super) const COLOR: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm_sRGB;
 pub(super) const DEPTH: MTLPixelFormat = MTLPixelFormat::Depth32Float;
 pub(super) const CLOUD: MTLPixelFormat = MTLPixelFormat::RGBA16Float;
-type Pipe = RenderPipelineState;
+pub(super) type Pipe = RenderPipelineState;
 fn descriptors(vs: &str) -> Option<&VertexDescriptorRef> {
     use MTLVertexFormat::*;
     let desc = VertexDescriptor::new();
@@ -35,7 +35,7 @@ fn descriptors(vs: &str) -> Option<&VertexDescriptorRef> {
             44,
             &[(Float3, 0), (Float3, 12), (Float4, 24), (Float, 40)],
         ),
-        "facade_vs" | "facade_depth_vs" => stream(
+        "facade_vs" | "facade_depth_vs" | "k14_vs" | "a3t_owner_vs" | "a3t_stable_vs" => stream(
             0,
             false,
             super::geometry::FACADE_STRIDE,
@@ -161,6 +161,10 @@ pub(super) struct Programs {
     pub facade: Pipe,
     pub facade_depth: Pipe,
     pub facade_mirror: Pipe,
+    /// Dev 294 K14 shared-vertex facades; never fall back to `facade`/`facade_mirror`.
+    pub k14: Pipe,
+    pub k14_clip: Pipe,
+    pub a3t: super::glass294::Pipes,
     pub ridge: Pipe,
     pub sea: Pipe,
     pub grove: Pipe,
@@ -228,8 +232,8 @@ impl Programs {
 
     fn from_library(d: &DeviceRef, rt: bool, shader: Library) -> Result<Self, String> {
         let post = library!(d, "post")?;
-        let pipe = |vs, fs| make(d, &shader, vs, fs, false);
-        let alpha = |vs, fs| make(d, &shader, vs, fs, true);
+        let pipe = |vs: &str, fs: &str| make(d, &shader, vs, fs, false);
+        let alpha = |vs: &str, fs: &str| make(d, &shader, vs, fs, true);
         Ok(Self {
             pure35: None,
             air: pipe("air_vs", "air_fs")?,
@@ -248,6 +252,8 @@ impl Programs {
             facade: pipe("facade_vs", "facade_fs")?,
             facade_depth: pipe("facade_depth_vs", "")?,
             facade_mirror: pipe("facade_vs", "facade_clip_fs")?,
+            k14: pipe("k14_vs", "k14_fs")?,
+            k14_clip: pipe("k14_vs", "k14_clip_fs")?,
             town: pipe("settlement_vs", "land_fs")?,
             ridge: pipe("ridge_vs", "ridge_fs")?,
             sea: pipe("sea_vs", "sea_fs")?,
@@ -265,6 +271,7 @@ impl Programs {
             crest: alpha("crest_vs", "crest_fs")?,
             mist: alpha("sky_vs", "mist_fs")?,
             traffic: pipe("traffic_vs", "traffic_fs")?,
+            a3t: super::glass294::Pipes::new(pipe)?,
             headlights: alpha("headlights_vs", "headlights_fs")?,
             post: make(d, &post, "vs", "fs", false)?,
         })
@@ -356,5 +363,19 @@ fn native_programs_never_trace_in_software() {
         assert!(signature.contains("device const metal::float4* blocks [[buffer(4)]]"));
         assert!(signature.contains("_buffer_sizes [[buffer(20)]]"));
         assert!(source.contains("vessel_depth [[texture(13)]]"));
+    }
+    // Only the five main libraries carry Dev 294 K14 and A3T entries; the
+    // legacy `night` town fallback library does not go through `from_library`.
+    for source in [hardware, daylight, clear, nocturnal, raster] {
+        for entry in [
+            "k14_vs",
+            "k14_fs",
+            "k14_clip_fs",
+            "a3t_owner_vs",
+            "a3t_stable_vs",
+            "a3t_solid_fs",
+        ] {
+            assert!(source.contains(&format!(" {entry}(")), "missing {entry}");
+        }
     }
 }
