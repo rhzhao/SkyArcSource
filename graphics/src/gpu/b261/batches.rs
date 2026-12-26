@@ -180,7 +180,7 @@ impl Page {
             batch: Batch::Gpu {
                 group: group.clone(),
                 args: args.clone(),
-                dispatch: [0; 4],
+                dispatch: [0; 3],
             },
             bounds: Bounds {
                 center: self.bounds.center,

@@ -60,7 +60,7 @@ fn b261_metal_compact_fault_and_legal_empty() {
             unreachable!()
         };
         let classic = std::env::var("SKY261_B_COPY").is_ok_and(|x| x == "classic");
-        assert_eq!(dispatch, [1, 2, 1, if classic { 33 } else { 5 }]);
+        assert_eq!(dispatch, [2, 1, if classic { 33 } else { 5 }]);
         let fresh = vec![u32::MAX; capacity as usize];
         for (gain, lambda, far) in [
             (1e30, 0., 1e30),
