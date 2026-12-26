@@ -685,6 +685,19 @@ impl Scene {
             }
         } else if let Some(compute) = &self.compute {
             compute.select(encoder, &gpu.queue, &cut, &draws);
+            #[cfg(all(test, target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
+            {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                if !FIRST.is_completed() {
+                    let active = draws.iter().filter(|d| matches!(d, Draw::Page(_, _))).count();
+                    if active > 0 {
+                        FIRST.call_once(|| eprintln!(
+                            "[B32] encoded mode=edge slots={} draws={active} leaf={}",
+                            draws.len(), cut.eye[3] > 1e29
+                        ));
+                    }
+                }
+            }
             self.observation.set(self.observation.get().recorded());
         }
         Some(Frame {
