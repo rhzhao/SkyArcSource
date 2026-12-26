@@ -64,12 +64,6 @@ pub(super) fn save(gpu: &Gpu, target: &w::Texture, path: &Path) {
     slice.map_async(w::MapMode::Read, move |x| tx.send(x).unwrap());
     gpu.device.poll(w::Maintain::Wait);
     rx.recv().unwrap().unwrap();
-    #[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
-    if path.extension().is_some_and(|x|x=="flight") {
-        { let bytes=slice.get_mapped_range(); super::duo259::video_output(&bytes, size.width, size.height, path); }
-        buf.unmap();
-        return;
-    }
     let mut enc = png::Encoder::new(fs::File::create(path).unwrap(), size.width, size.height);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
