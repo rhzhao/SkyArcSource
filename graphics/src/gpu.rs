@@ -1147,6 +1147,294 @@ impl Renderer {
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
         #[cfg(all(feature = "dev", target_os = "macos", not(feature = "apple-native")))]
         let scene = d7_wake::derived(scene);
+        #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
+        let (scene,f2r25_height): (std::borrow::Cow<'static, str>, Option<w::TextureView>) = {
+            const BEFORE: &str = r###"fn water_radiance(p:vec3f,r:vec3f,dist:f32)->vec3f{
+ let sky=sky_from(p,vec3f(r.x,max(.018,r.y),r.z));
+ if g.optics.x<.5 || g.origin.w>.5 || dist>=3900. || r.y<=0. {return sky;}
+ let hit=scene_ray(p+vec3f(0.,.04,0.),r,dist*.001,dist,true);
+ return mix(sky,hit.rgb,hit.weight*(1.-smoothstep(2350.,3900.,dist)));
+}
+"###;
+            const AFTER: &str = r###"// F2R25_ORDERED_BED
+// Base level is the original 3073 x 3073 survey. Higher levels are maxima
+// over 32, 64, 128, 256 and 512 m blocks of the *same* two-triangle bed.
+// The main renderer, its streamed shore meshes and all actors are untouched.
+fn f2r25_times(p:vec2f,r:vec2f,face:vec2f)->vec2f{
+ let moving=abs(r)>vec2f(0.);
+ return select(vec2f(1.e15),(face-p)/select(vec2f(1.),r,moving),moving);
+}
+
+fn f2r25_gap(o:vec3f,r:vec3f,t:f32,h:vec4f)->f32{
+ let d=clamp((o.xz+t*r.xz)*.0625,vec2f(0.),vec2f(1.));
+ let a=h.x+(h.y-h.x)*d.x+(h.z-h.x)*d.y;
+ let b=h.w+(h.z-h.w)*(1.-d.x)+(h.y-h.w)*(1.-d.y);
+ return max(o.y+.26,o.y+t*r.y)-select(a,b,d.x+d.y>1.);
+}
+
+// Split on the common.wgsl diagonal and the water self-intersection guard.
+// Between adjacent breakpoints both the surface and the threshold are affine.
+// A nonnegative endpoint pair excludes an interior crossing on that piece.
+fn f2r25_leaf(o:vec3f,r:vec3f,k:vec2i,a:f32,b:f32)->vec2f{
+ let h=vec4f(textureLoad(height_tex,k,0).r,
+             textureLoad(height_tex,k+vec2i(1,0),0).r,
+             textureLoad(height_tex,k+vec2i(0,1),0).r,
+             textureLoad(height_tex,k+vec2i(1),0).r);
+ let slope=r.x+r.z;
+ var diagonal=b;
+ if slope!=0. {diagonal=clamp((16.-o.x-o.z)/slope,a,b);}
+ let guardAt=clamp(((o.y+.26)-o.y)/r.y,a,b);
+ let lo=min(diagonal,guardAt);
+ let hi=max(diagonal,guardAt);
+ var t0=a;
+ var g0=f2r25_gap(o,r,a,h);
+ if g0<0. {return vec2f(a);}
+ for(var j=0;j<3;j++){
+    let t1=select(select(lo,hi,j==1),b,j==2);
+    if t1>t0 {
+       let g1=f2r25_gap(o,r,t1,h);
+       if g1<0. {
+          let root=clamp(t0+(t1-t0)*(g0/(g0-g1)),t0,t1);
+          return vec2f(root,t1);
+       }
+       t0=t1;
+       g0=g1;
+    }
+ }
+ return vec2f(-1.);
+}
+
+// A positive return is a verified bed hit, zero is the surveyed sky,
+// negative requests the original relief_hit. Never classify budget exhaustion
+// or a questionable real-height witness as a sky result.
+fn f2r25_first(p:vec3f,r:vec3f,dist:f32)->f32{
+ if p.y<0. || p.y>=4200. || any(abs(p.xz)>=vec2f(24574.)) ||
+    r.y<.000001 || r.y>.78 || g.canopy_origin.z>.5 ||
+    textureNumLevels(height_tex)!=6u || any(textureDimensions(height_tex,0)!=vec2u(3073u)) {
+    return -1.;
+ }
+ let a=abs(vec3f(r.x,r.z,r.x+r.z));
+ if any((a>vec3f(0.)) & (a<vec3f(.000001))) {return -1.;}
+ let forward=r.xz>=vec2f(0.);
+ let stepAxis=select(vec2i(-1),vec2i(1),forward);
+ let border=select(vec2f(-24574.),vec2f(24574.),forward);
+ let rim=f2r25_times(p.xz,r.xz,border);
+ let stop=min(min(12600.,(4200.-p.y)/r.y),min(rim.x,rim.y));
+ var cell=vec2i(floor(p.xz/512.))+vec2i(48);
+ var level=5u;
+ var t=0.;
+ for(var hop=0u;hop<192u;hop++){
+    let side=3072i>>level;
+    if any(cell<vec2i(0)) || any(cell>=vec2i(side)) {return -1.;}
+    let span=16i<<level;
+    let corner=vec2f(cell*span-vec2i(24576));
+    let face=corner+select(vec2f(0.),vec2f(f32(span)),forward);
+    let tc=f2r25_times(p.xz,r.xz,face);
+    let end=min(stop,min(tc.x,tc.y));
+    if end<t {return -1.;}
+    if end>t {
+       if level>0u {
+          let ceiling=textureLoad(height_tex,cell,i32(level)).r;
+          if ceiling>=max(p.y+.26,p.y+t*r.y) {
+             let mid=corner+vec2f(.5*f32(span));
+             let splitTime=f2r25_times(p.xz,r.xz,mid);
+             let high=select((splitTime<=vec2f(t))==forward,p.xz>=mid,r.xz==vec2f(0.));
+             cell=cell*2+select(vec2i(0),vec2i(1),high);
+             level-=1u;
+             continue;
+          }
+       }else{
+          let o=p-vec3f(corner.x,0.,corner.y);
+          let found=f2r25_leaf(o,r,cell,t,end);
+          if found.x>=0. {
+             if found.x<=0. || found.x>=stop {return -1.;}
+             // Verify a point strictly inside that same piece. The footprint
+             // changes only this witness distance, never the search order.
+             let rowX=vec3f(g.vp[0].x,g.vp[1].x,g.vp[2].x);
+             let rowY=vec3f(g.vp[0].y,g.vp[1].y,g.vp[2].y);
+             let focal=.5*max(g.size.x*length(rowX),g.size.y*length(rowY));
+             let inset=clamp(.125*(dist+found.x)/max(1.,focal),.016,.5);
+             let sampleT=min(found.y,found.x+inset);
+             let q=p+r*sampleT;
+             if sampleT>=stop || !(bed(q.xz)>max(p.y+.26,q.y)) {return -1.;}
+             return sampleT;
+          }
+       }
+    }
+    if end>=stop {return 0.;}
+    // Move to the tile on the far side of each crossed face. The number
+    // of low zero bits in its grid-line index is the safe ascent distance.
+    let crossed=tc<=vec2f(end);
+    let edge=cell+select(vec2i(0),vec2i(1),forward);
+    if any(((edge<=vec2i(0)) | (edge>=vec2i(side))) & crossed) {return -1.;}
+    let lift=select(vec2u(0u),countTrailingZeros(vec2u(edge)),crossed);
+    let up=min(5u-level,max(lift.x,lift.y));
+    cell=(cell+select(vec2i(0),stepAxis,crossed))>>vec2u(up);
+    level+=up;
+    t=end;
+ }
+ return -1.;
+}
+
+fn f2r25_relief(p:vec3f,r:vec3f,best:Bounce,water:bool,dist:f32)->Bounce{
+ // Preserve every original actor cap including a zero-weight city return.
+ if !water || best.d!=12600. || best.weight!=0. {return relief_hit(p,r,best,water);}
+ let hi=f2r25_first(p,r,dist);
+ if hi<0. {return relief_hit(p,r,best,water);}
+ if hi==0. {return best;}
+       let h=p+hi*r;
+       let level=bed(h.xz);
+       let step=vec2f(16.,0.);
+       let dx=bed(h.xz+step)-bed(h.xz-step);
+       let dz=bed(h.xz+step.yx)-bed(h.xz-step.yx);
+       let n=normalize(vec3f(-dx,32.,-dz));
+       let rock=smoothstep(.10,.58,1.-n.y);
+       let variation=noise(h.xz*.0059)+.46*noise(h.xz*.023);
+       let snow=snow_coverage(h.xz,level);
+       let albedo=mix(mix(slope_albedo(h.xz,min(970.,level)),vec3f(.173,.162,.161),rock),vec3f(.73,.81,.87),snow);
+       // No direct sun in twilight: skip the solar ridge mask as well.
+       var sun=select(sat(dot(n,g.sun.xyz)),0.,no_direct_sun());
+       // Evaluate the actual reflected slope, not the water hit point.
+       if sun>0. {sun*=1.-.97*horizon_shadow(vec3f(h.x,level,h.z));}
+       var shade=albedo*(vec3f(.145,.194,.25)+sunColor()*sun)*(.73+.39*variation);
+       if level<.2 {shade=mix(vec3f(.015,.079,.109),horizon(),.29*pow(1.-sat(-r.y),3.));}
+       let urban=1.-smoothstep(.71,1.22,length((h.xz-vec2f(2160.,-2430.))/vec2f(1730.,3370.)));
+       if level>.2 && level<90. && urban>0. {
+          let block=noise(h.xz*.013)+.38*noise(h.xz*.09);
+          let paving=mix(vec3f(.071,.117,.104),vec3f(.262,.269,.271),smoothstep(.24,.66,block));
+          shade=mix(shade,paving*(.31+.61*sun),urban);
+       }
+       let haze=exp(-hi*(.000092+.00024*g.climate.x));
+       return Bounce(hi,mix(horizon(),shade,haze),1.-smoothstep(8200.,12600.,hi));
+}
+
+fn f2r25_ray(p:vec3f,r:vec3f,fp:f32,dist:f32,water:bool)->Bounce{
+ var hit=Bounce(12600.,vec3f(0.),0.);
+ let reach=mix(500.,1100.,1.-smoothstep(650.,2450.,dist));
+ // Clip to the nearest dynamic object before traversing the city and terrain.
+ hit=flying(p,r,hit);
+ if !water || abs(p.z)<7750. {
+    let limit=min(reach,hit.d);
+    let b=city_ray(p,r,limit);
+    if b.d<limit {
+       hit=Bounce(b.d,building_light(p,r,b,fp,dist),1.-smoothstep(.80*reach,reach,b.d));
+    }
+ }
+ hit=f2r25_relief(p,r,hit,water,dist);
+ let extinction=select(.000035,3.912/max(1.,g.atmosphere.x),g.atmosphere.x>0.);
+ hit.weight*=exp(-hit.d*extinction);
+ return hit;
+}
+
+fn water_radiance(p:vec3f,r:vec3f,dist:f32)->vec3f{
+ let sky=sky_from(p,vec3f(r.x,max(.018,r.y),r.z));
+ if g.optics.x<.5 || g.origin.w>.5 || dist>=3900. || r.y<=0. {return sky;}
+ let hit=f2r25_ray(p+vec3f(0.,.04,0.),r,dist*.001,dist,true);
+ return mix(sky,hit.rgb,hit.weight*(1.-smoothstep(2350.,3900.,dist)));
+}
+"###;
+            // Flight-only experiment. All mips and the initial unmodified
+            // surface come from the same committed, immutable field.
+            fn f2r25_view(gpu: &Gpu, field: &'static [f32]) -> Option<w::TextureView> {
+                const DIMS: [usize;6] = [3073,1536,768,384,192,96];
+                const UPPER: usize = 3142656;
+                if world::NODES!=DIMS[0] || world::SPAN!=24576. || field.len()!=DIMS[0]*DIMS[0]
+                    || !std::ptr::eq(field,sky_world::relief::grid())
+                    || sky_world::plan::studio_attached()
+                    || gpu.device.limits().max_texture_dimension_2d<3073
+                    || field.iter().any(|h| !h.is_finite() || h.abs()>8192.)
+                {
+                    return None;
+                }
+                let mut high = Vec::<f32>::new();
+                high.try_reserve_exact(UPPER).ok()?;
+                // A 2x2 leaf owns four grid cells including their positive edges.
+                // Reuse each boundary column. Pad once, propagate maxima exactly.
+                for z in 0..DIMS[1] {
+                    let row=&field[(2*z)*3073..];
+                    let col=|x:usize| row[x].max(row[3073+x]).max(row[6146+x]);
+                    let mut left=col(0);
+                    for x in 0..DIMS[1] {
+                        let right=col(2*x+2);
+                        high.push(left.max(col(2*x+1)).max(right)+0.125);
+                        left=right;
+                    }
+                }
+                let mut start=0;
+                for level in 2..DIMS.len() {
+                    let stride=DIMS[level-1];
+                    let side=DIMS[level];
+                    if stride!=2*side || start+stride*stride!=high.len() {return None;}
+                    for z in 0..side {
+                        let row=start+2*z*stride;
+                        for x in 0..side {
+                            let k=row+2*x;
+                            let top=high[k].max(high[k+1]);
+                            let bottom=high[k+stride].max(high[k+stride+1]);
+                            high.push(top.max(bottom));
+                        }
+                    }
+                    start+=stride*stride;
+                }
+                if high.len()!=UPPER || DIMS[1..].iter().map(|v|v*v).sum::<usize>()!=UPPER {
+                    return None;
+                }
+                let tex=gpu.device.create_texture(&w::TextureDescriptor {
+                    label:Some("F2R25 current survey plus conservative water bounds"),
+                    size:w::Extent3d {width:3073,height:3073,depth_or_array_layers:1},
+                    mip_level_count:6,
+                    sample_count:1,
+                    dimension:w::TextureDimension::D2,
+                    format:w::TextureFormat::R32Float,
+                    usage:w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
+                    view_formats:&[],
+                });
+                let mut offset=0;
+                for (level,&side) in DIMS.iter().enumerate() {
+                    let src=if level==0 {field} else {
+                        let begin=offset;
+                        offset+=side*side;
+                        &high[begin..offset]
+                    };
+                    let mut dst=tex.as_image_copy();
+                    dst.mip_level=level as u32;
+                    gpu.queue.write_texture(dst,bytemuck::cast_slice(src),w::TexelCopyBufferLayout {
+                        offset:0,bytes_per_row:Some((side*4) as u32),rows_per_image:None,
+                    },w::Extent3d {width:side as u32,height:side as u32,depth_or_array_layers:1});
+                }
+                if offset!=UPPER {return None;}
+                Some(view(&tex))
+            }
+            let request=std::env::var_os("SKY261_F2_FIRST");
+            if request.is_none() {
+                eprintln!("[F2R25] off mode=first");
+                (scene,None)
+            } else if request.as_deref()!=Some(std::ffi::OsStr::new("1"))
+                || std::env::var_os("SKY_CITY_BOUNDS").as_deref()!=Some(std::ffi::OsStr::new("1"))
+                || atlas.is_some() || samples!=1 || b261.is_none() || sky_world::plan::studio_attached()
+                || !matches!(twilight_policy,TwilightPolicy::DevFlight(_))
+                || scene.matches("const CITY_BOUNDS:bool=true;\n").count()!=1
+                || scene.matches("// D7_TRAIL_7\n").count()!=1
+                || scene.matches(BEFORE).count()!=1 || scene.matches("fn water_radiance(").count()!=1
+                || scene.contains("r47_lake_") || scene.contains("// R47 ")
+                || scene.contains("r48_flanks_") || scene.contains("// R48_FLANKS_23")
+                || scene.contains("f2r25_") || scene.contains("F2R25_ORDERED_BED")
+            {
+                eprintln!("[F2R25] inactive reason=scope_or_scene");
+                (scene,None)
+            } else if matches!(twilight_policy,TwilightPolicy::DevFlight(TimeOfDay::Night)) {
+                eprintln!("[F2R25] night mode=first");
+                (scene,None)
+            } else if let Some(texture)=f2r25_view(gpu,heights) {
+                let result=scene.replacen(BEFORE,AFTER,1);
+                eprintln!("[F2R25] active mode=first after city bounds and trail");
+                eprintln!("[F2R25] height levels=6 dimensions=3073,1536,768,384,192,96 extra_bytes=12570624");
+                (std::borrow::Cow::Owned(result),Some(texture))
+            } else {
+                eprintln!("[F2R25] inactive reason=height_unavailable");
+                (scene,None)
+            }
+        };
         let stream=b261.as_ref().and_then(|s|s.stream(0,&city));
         #[cfg(not(feature = "survey143"))]
         let stream=stream.or_else(|| {
@@ -1235,6 +1523,14 @@ impl Renderer {
         });
         let (indices, patches) = world::water::grid();
         let grid = array(d, "water rings", &indices, w::BufferUsages::INDEX);
+        #[cfg(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native"))))]
+        let height = f2r25_height.unwrap_or_else(|| bytes_map(
+            gpu,
+            world::NODES as u32,
+            w::TextureFormat::R32Float,
+            bytemuck::cast_slice(heights),
+        ));
+        #[cfg(not(all(test, feature = "dev", target_os = "macos", not(any(feature = "survey143", feature = "apple-native")))))]
         let height = bytes_map(
             gpu,
             world::NODES as u32,
