@@ -96,7 +96,7 @@ fn check(t: &[u32], v: &[V]) -> Result<(bool, bool), &'static str> {
 // stream, reusing that representative cannot widen a packed DAG cluster.
 fn group(
     v: &[V], ids: &mut [u32], prior: &mut [u32],
-    original: bool, change: bool, totals: &mut Count,
+    original: bool, change: bool, totals: &mut Count, shared_rows: usize,
 ) -> Result<(), &'static str> {
     if ids.is_empty() || ids.len() > GROUP || ids.len() % 3 != 0 {
         return Err("invalid group length");
@@ -104,6 +104,9 @@ fn group(
     let stream = original as usize;
     let mut table = Table([EMPTY; SLOTS]);
     for tri in ids.chunks_exact(3) {
+        if original && tri.iter().any(|&id| id as usize >= shared_rows) {
+            return Err("private DAG vertex in original input");
+        }
         let (r, g) = check(tri, v)?;
         totals.roads[stream] += r as usize;
         totals.glass[stream] += g as usize;
@@ -122,7 +125,9 @@ fn group(
             let old = *slot;
             if k != 0 && !locked {
                 let known = prior[old as usize];
-                let target = if original && known != EMPTY {
+                // Rows appended by glass::remap belong only to the DAG.
+                // Even a coincident position cannot loan one to the mirror.
+                let target = if original && (known as usize) < shared_rows {
                     known
                 } else {
                     table.insert(v, old)
@@ -148,7 +153,7 @@ fn group(
 
 pub(crate) fn rewrite(
     vertices: &mut Vec<u8>, dag: &mut [u32], original: &mut [u32],
-    ranges: impl Iterator<Item = (u32, u32)>, mode: Mode,
+    ranges: impl Iterator<Item = (u32, u32)>, mode: Mode, shared_rows: usize,
 ) -> Result<Count, &'static str> {
     if !cfg!(target_endian = "little") || vertices.is_empty() || vertices.len() % STRIDE != 0
         || dag.is_empty() || dag.len() % 3 != 0 || original.is_empty() || original.len() % 3 != 0
@@ -156,7 +161,7 @@ pub(crate) fn rewrite(
         return Err("invalid facade inputs");
     }
     let n = vertices.len() / STRIDE;
-    if n > 1 << 21 {
+    if n > 1 << 21 || shared_rows == 0 || shared_rows > n {
         return Err("per-page scratch limit exceeded");
     }
     let mut rank = Vec::<u32>::new();
@@ -171,14 +176,14 @@ pub(crate) fn rewrite(
         }
         let end = next + count as usize * 3;
         let part = dag.get_mut(next..end).ok_or("cluster overrun")?;
-        group(v, part, &mut rank, false, mode != Mode::Same, &mut totals)?;
+        group(v, part, &mut rank, false, mode != Mode::Same, &mut totals, shared_rows)?;
         next = end;
     }
     if next != dag.len() {
         return Err("incomplete DAG");
     }
     for part in original.chunks_mut(GROUP) {
-        group(v, part, &mut rank, true, mode.shared(), &mut totals)?;
+        group(v, part, &mut rank, true, mode.shared(), &mut totals, shared_rows)?;
     }
     if !mode.dense() {
         return Ok(totals);
@@ -193,6 +198,9 @@ pub(crate) fn rewrite(
         }
         if old != kept {
             vertices.copy_within(old*STRIDE..(old+1)*STRIDE, kept*STRIDE);
+            if vertices[old*STRIDE..(old+1)*STRIDE] != vertices[kept*STRIDE..(kept+1)*STRIDE] {
+                return Err("unstable dense row");
+            }
         }
         *entry = kept as u32;
         kept += 1;
@@ -200,7 +208,7 @@ pub(crate) fn rewrite(
     vertices.truncate(kept * STRIDE);
     for id in dag.iter_mut().chain(original.iter_mut()) {
         let next = rank[*id as usize];
-        if next == EMPTY {
+        if next as usize >= kept {
             return Err("lost reference during compaction");
         }
         *id = next;

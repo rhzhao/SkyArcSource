@@ -1205,14 +1205,14 @@ impl Renderer {
         let k14_mode = b261.as_ref().and_then(|s| s.k14);
         let k14 = k14_mode.is_some();
         let k14_guard = k14_mode == Some(b261::key14::Mode::Guard);
-        let scene = b261::key14::source(scene, k14, night_only);
-        let k14_owner = scene.contains("@vertex fn a3t_owner_vs(");
+        let scene = b261::key14::source(scene, k14, night_only, a3t.is_some());
         let mut e2_pages_ok = true;
         let city_pages = (!night_only).then(|| {
             d.create_shader_module(w::ShaderModuleDescriptor {
                 label: Some("City pages"),
                 source: w::ShaderSource::Wgsl({
                     let source = b261::key14::pages(pages::source(&scene), k14);
+                    if k14 { assert!(b261::key14::mirror_contract(&source, Some(false)), "K14 City pages contract"); }
                     if atlas.is_none() && e2_build.enabled() {
                         e2_mirror::checked_pages(source, &mut e2_pages_ok)
                     } else { source }
@@ -1222,6 +1222,8 @@ impl Renderer {
         let e2_filter;
         let mut scene = scene;
         let d1_prepared = d1_trees::prepare(&mut scene, samples, atlas.is_none(), twilight_policy);
+        if k14 { assert!(b261::key14::mirror_contract(&scene, night_only.then_some(true)), "K14 main shader contract"); }
+        let k14_owner = b261::key14::owner(&scene, k14);
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Arc daylight"),
             source: w::ShaderSource::Wgsl({
@@ -1240,11 +1242,6 @@ impl Renderer {
                 scene
             }),
         });
-        if cfg!(all(test, feature="dev", target_os="macos")) {
-            eprintln!("[K14] published={k14_mode:?} pages={} owner={} night={} glass_overlay={} e2={}",
-                places.len(), k14_owner, night_only,
-                a3t.is_some(), e2_filter.is_some());
-        }
         let (indices, patches) = world::water::grid();
         let grid = array(d, "water rings", &indices, w::BufferUsages::INDEX);
         let height = bytes_map(
@@ -1590,6 +1587,11 @@ impl Renderer {
         };
         let a3t=a3t.map(|a|a.upload(d,a3t_space.as_ref(),&facade,
             if night_only {"land_fs"} else {pages::ENTRIES[0]},&pipe));
+        if cfg!(all(test, feature="dev", target_os="macos")) {
+            eprintln!("[K14] published={k14_mode:?} pages={} owner={} night={} glass_overlay={} e2={}",
+                places.len(), k14_owner && a3t_space.is_some(), night_only,
+                a3t.is_some(), e2_filter.is_some());
+        }
         let has_mixed_pure35 = !night_only
             && places
                 .iter()
