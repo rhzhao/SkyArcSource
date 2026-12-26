@@ -65,17 +65,7 @@ pub(super) fn source(id:usize,m:&Mesh)->Checked<Digest>{
     for v in &m.vessels {words.extend([v.indices.start,v.indices.end]);}
     let mut bytes=b"SkyArc/Arc07/Dev/Kovik/source-v4\0".to_vec();
     bytes.extend_from_slice(bytemuck::cast_slice(&words));
-    // kovik::tree stores Bake::mask(day,dusk) in paint.w for instanced
-    // part-2 trees. These are never part of the DAG. Keep the live instance
-    // untouched, and canonicalize only this lighting channel to Bake::Night.
-    let mut trees=m.street_trees.clone();
-    for tree in &mut trees{
-        if tree.part==2.{
-            if !tree.paint[3].is_finite(){return Err("invalid tree lighting".into())}
-            tree.paint[3]=0.;
-        }
-    }
-    for block in [bytemuck::cast_slice(&m.indices),bytemuck::cast_slice(&trees),bytemuck::cast_slice(&m.lights)]{
+    for block in [bytemuck::cast_slice(&m.indices),bytemuck::cast_slice(&m.street_trees),bytemuck::cast_slice(&m.lights)]{
         bytes.extend_from_slice(&digest(block)?);
     }
     if id==99 {

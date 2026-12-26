@@ -996,7 +996,7 @@ impl Renderer {
                 bytes_map(gpu, side, w::TextureFormat::Rgba8Unorm, bytemuck::cast_slice(&data))
             };
             let land = Geometry::upload(d, terrain);
-            (land,ridge_mask,valid,heights)
+            (land,ridge_mask,valid)
         };
         let prepared_ground=b261.as_ref().map(|scene|prepare_ground(Some(scene)));
         if prepared_ground.as_ref().is_some_and(|p| !p.2) { b261=None }
@@ -1018,7 +1018,7 @@ impl Renderer {
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
-        let (land,ridge_mask,_,heights)=prepared_ground.unwrap_or_else(||prepare_ground(None));
+        let (land,ridge_mask,_)=prepared_ground.unwrap_or_else(||prepare_ground(None));
         let b261 = b261.and_then(|scene| scene.finish(d, &city));
         let vessels = city.vessels.clone();
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());

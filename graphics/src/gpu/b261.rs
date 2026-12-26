@@ -551,7 +551,7 @@ impl Scene {
                 draws.push(Draw::Original);
                 continue;
             };
-            if (page.capacity==0 && matches!(&page.batch, Batch::Gpu { .. })) || !page.bounds.visible(&cut)
+            if page.capacity==0 || !page.bounds.visible(&cut)
                 || self.batches.as_ref().is_some_and(|b|b.hidden(draws.len(),&cut)) {
                 draws.push(Draw::Empty);
                 continue;
@@ -559,11 +559,24 @@ impl Scene {
             let count = match &page.batch {
                 Batch::Gpu { .. } => 0,
                 Batch::Cpu { retained } => {
+                    let mut scratch = self.scratch.borrow_mut();
                     let mut retained = retained.borrow_mut();
-                    let count = retained.prepare(&cut, page.capacity, draws.len())?;
                     #[cfg(all(test, target_os = "macos"))]
-                    if count == 0 && self.traces.get() > 0 {
-                        eprintln!("[B3 trace] page={} mode={} first=0 indices=0 capacity={} uploaded_bytes=0 writes=0", draws.len(), retained.mode(), page.capacity);
+                    let mut uploads = (0u64, 0u32);
+                    let count = retained.update(&cut, page.capacity, &mut scratch, |first, part| {
+                        gpu.queue.write_buffer(&page.output, u64::from(first) * 4, bytemuck::cast_slice(part));
+                        #[cfg(all(test, target_os = "macos"))]
+                        if self.traces.get() > 0 {
+                            uploads.0 += part.len() as u64 * 4;
+                            uploads.1 += 1;
+                        }
+                    }).or_else(|| {
+                        eprintln!("[B261] CPU index update failed on page {}, capacity {}, using Dev259 for this frame", draws.len(), page.capacity);
+                        None
+                    })?;
+                    #[cfg(all(test, target_os = "macos"))]
+                    if self.traces.get() > 0 {
+                        eprintln!("[B3 trace] page={} mode={} first={} indices={count} capacity={} uploaded_bytes={} writes={}", draws.len(), retained.mode(), retained.range(count).start, page.capacity, uploads.0, uploads.1);
                     }
                     if count == 0 {
                         draws.push(Draw::Empty);
@@ -573,29 +586,6 @@ impl Scene {
                 }
             };
             draws.push(Draw::Page(page, count));
-        }
-        // B3/R3 preflight passed for every active page.
-        if self.compute.is_none() {
-            let mut scratch = self.scratch.borrow_mut();
-            for (_id, draw) in draws.iter().enumerate() {
-                let Draw::Page(page, _count) = draw else { continue };
-                let Batch::Cpu { retained } = &page.batch else { continue };
-                let mut retained = retained.borrow_mut();
-                #[cfg(all(test, target_os = "macos"))]
-                let mut uploads = (0u64, 0u32);
-                retained.commit(&mut scratch, |first, part| {
-                    gpu.queue.write_buffer(&page.output, u64::from(first) * 4, bytemuck::cast_slice(part));
-                    #[cfg(all(test, target_os = "macos"))]
-                    if self.traces.get() > 0 {
-                        uploads.0 += part.len() as u64 * 4;
-                        uploads.1 += 1;
-                    }
-                });
-                #[cfg(all(test, target_os = "macos"))]
-                if self.traces.get() > 0 {
-                    eprintln!("[B3 trace] page={} mode={} first={} indices={} capacity={} uploaded_bytes={} writes={}", _id, retained.mode(), retained.range(*_count).start, _count, page.capacity, uploads.0, uploads.1);
-                }
-            }
         }
         #[cfg(all(test, target_os = "macos"))]
         let tracing = self.traces.get() > 0;
