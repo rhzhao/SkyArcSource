@@ -96,8 +96,29 @@ const REPLACEMENT: &str = r#" if k>=1.&&k<=5.&&abs(n.y)<.58{
    }
    let f1_shared=f37_would;
    let f1_many=f1_shared;
+   // Probe-only observables. The radial split is measured, never used for selection.
+   if f37_regular { /*F37_COUNT(0)*/ }
+   if f37_primary && !f37_ordinary { /*F37_COUNT(13)*/ }
+   if f37_saturated {
+      /*F37_COUNT(1)*/
+      if !f37_would { /*F37_COUNT(5)*/ }
+      if length(p-g.origin.xyz-g.eye.xyz)<=480. {
+         /*F37_COUNT(6)*/
+         if f37_would { /*F37_COUNT(7)*/ }
+      }
+   }
+   if f37_would {
+      /*F37_COUNT(2)*/
+      if k==1. { /*F37_COUNT(8)*/ }
+      if k==2. { /*F37_COUNT(9)*/ }
+      if k==4. { /*F37_COUNT(10)*/ }
+      if !f1_shared { /*F37_COUNT(15)*/ }
+   }
+   if f1_shared && !f37_would { /*F37_COUNT(14)*/ }
    var mask=w.x*w.y*4.;
+   if f1_many { /*F37_COUNT(3)*/ }
    if !f1_many {
+      if f37_regular { /*F37_COUNT(12)*/ }
       let band=1.-smoothstep(w-aa,w+aa,panes);
       mask=mix(band.x*band.y,mask,fade);
    }
@@ -121,6 +142,7 @@ const REPLACEMENT: &str = r#" if k>=1.&&k<=5.&&abs(n.y)<.58{
       // Low-glare tower at distances where the Blender veneer is culled.
       glass=(coating+c*.083)*(.52+.53*exposure)+sky*.072+shade*lit*1.41;
    }else if g.optics.x>.5 && mask>.025 && k!=3. {
+      if f37_would { /*F37_COUNT(11)*/ }
       let film=facade_glass(p,n,coating,light,fp,false);
       glass=mix(glass,film,select(.42,.69,k==1.||k==5.))+shade*lit*.54;
    }
@@ -133,6 +155,7 @@ const REPLACEMENT: &str = r#" if k>=1.&&k<=5.&&abs(n.y)<.58{
    var wall=f1_lit;
    var frameLit=vec3f(0.);
    if f1_shared {
+      /*F37_COUNT(4)*/
       wall=c*f1_lit;
       frameLit=frame*f1_lit;
    }else{frameLit=land_radiance(frame,p,n,d,light,3.5,vec3f(0.));}
@@ -224,8 +247,11 @@ const GRADIENT: &str = r#"fn landscape(s:Surface)->vec4f{
 
 pub(super) fn source<'a>(scene: Cow<'a, str>, sunset: bool) -> Cow<'a, str> {
     let period = if sunset { "Sunset" } else { "Dusk" };
-    let mode = "project";
-    let replacement: Cow<'static,str> = Cow::Borrowed(REPLACEMENT);
+    let (mode, replacement): (&str, Cow<'static,str>) = match std::env::var("SKY261_F37").as_deref() {
+        Ok("control") => ("control-probe", Cow::Owned(REPLACEMENT.replacen("let f1_shared=f37_would;", "let f1_shared=false;", 1))),
+        Ok("project") => ("project-probe", Cow::Borrowed(REPLACEMENT)),
+        _ => { eprintln!("F1 R15 declined {period} unknown probe"); return scene; }
+    };
     if ![ORIGINAL, LIGHT, HEAD, CALL, FP].iter().all(|s| scene.matches(*s).count() == 1)
         || scene.matches("district_paving(").count() != 2
         || !scene.contains("// D7_TRAIL_7")
