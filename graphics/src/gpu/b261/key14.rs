@@ -43,31 +43,11 @@ struct K14Owner {
  return K14Owner(s.clip,s.p,s.n,s.paint,s.local,s.part,s.paint.xy);
 }
 ";
-// B6/r17. Private rows carry a window record instead of a normal.
-const ENTRY_GLOW: &str = "
-struct K14Owner {
- @invariant @builtin(position) clip:vec4f,
- @location(0) p:vec3f,
- @location(1) @interpolate(flat) n:vec3f,
- @location(2) @interpolate(flat) paint:vec4f,
- @location(3) local:vec3f,
- @location(4) @interpolate(flat) part:f32,
- @location(5) road:vec2f,
-}
-@vertex fn a3t_owner_vs(a:Facade,@builtin(vertex_index) i:u32)->K14Owner{
- var s=k14_owner(a,i);
- if a.normal_material.y==-128 {s.n=vec3f(.6,-.8,0.);s.paint=b6_paint(a,s.paint);}
- return K14Owner(s.clip,s.p,s.n,s.paint,s.local,s.part,s.paint.xy);
-}
-";
-fn entry(scene: &str) -> &'static str {
-    if scene.contains(super::glow::NEEDLE) { ENTRY_GLOW } else { ENTRY }
-}
 
 pub(in crate::gpu) fn owner(scene: &str, enabled: bool) -> bool {
     scene.matches(OWNER_PREFIX).count() == 1
         && scene.matches(if enabled { OUTPUT } else { OWNER }).count() == 1
-        && (!enabled || (scene.matches(HELPER).count() == 1 && scene.contains(entry(scene))))
+        && (!enabled || (scene.matches(HELPER).count() == 1 && scene.contains(ENTRY)))
 }
 
 // The source of truth for a Solid owner is independent of the live A3T module.
@@ -128,7 +108,7 @@ pub(in crate::gpu) fn candidate<'a>(
         out.replace_range(at..at + OWNER.len(), HELPER);
     }
     out.push_str(COMMON);
-    if overlay { let entry = entry(&out); out.push_str(entry); }
+    if overlay { out.push_str(ENTRY); }
     if night {
         out.push_str(NIGHT);
         out.push_str(FRAGMENTS);
@@ -148,7 +128,7 @@ pub(in crate::gpu) fn owner_after_d1(scene: &str, proof: &SolidProof) -> bool {
         return false;
     }
     if !proof.0 { return true; }
-    let Some(entry) = code(entry(scene)) else { return false; };
+    let Some(entry) = code(ENTRY) else { return false; };
     let Some(decls) = declarations(&entry) else { return false; };
     owner(scene, true) && solid_contract(&items, true) && decls.len() == 2 &&
         decls.iter().copied()

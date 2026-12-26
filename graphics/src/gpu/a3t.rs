@@ -783,21 +783,6 @@ impl Plan {
         };
         (Some(p), Cow::Owned(shader))
     }
-    // B6/r17. The window groups follow the ownership mask of the same owner.
-    pub(super) fn glow(&mut self, pools: &[super::b261::glow::Pool], limit: u64) -> Option<()> {
-        for pool in pools {
-            let mask = self.masks.iter_mut().find(|m| m.owner == pool.owner)?;
-            pool.table.seal(&mut mask.bits, pool.vertices)?;
-            if mask.bits.len() as u64 * 4 > limit {
-                return None;
-            }
-        }
-        Some(())
-    }
-    #[cfg(test)]
-    pub(super) fn glow_scene(source: &str) -> Option<String> {
-        composed(source, Mode::Solid)
-    }
     pub(super) fn space(
         &self,
         d: &w::Device,

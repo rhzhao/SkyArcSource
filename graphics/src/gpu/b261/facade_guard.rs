@@ -178,7 +178,7 @@ impl Profile {
                 return Err("invalid B2 light target cut".into());
             }
         }
-        #[cfg(all(test, target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
+        #[cfg(all(target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
         if id != 0 { steady33(id, groups, pairs, clusters)?; }
         Ok(())
     }
@@ -222,7 +222,7 @@ fn light_revision(page:usize)->Option<(u32,u32)> {
 // and every parent reference read the same slot. No per-frame data travels
 // through this table. The regular loader still validates the final spheres,
 // coverage, packed source and leaf capacity after this change.
-#[cfg(all(test, target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
+#[cfg(all(target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
 #[inline(never)]
 fn steady33(id: usize, groups: usize, pairs: &[u32], clusters: &mut [Cluster]) -> Result<(), String> {
     const BYTES: &[u8; 32032] = include_bytes!("steady33.bin");
@@ -259,10 +259,6 @@ fn steady33(id: usize, groups: usize, pairs: &[u32], clusters: &mut [Cluster]) -
     }
     if checksum(bytemuck::cast_slice(clusters)) != word(row + 20) {
         return Err(format!("B33 structure result disagrees on page {id:02}"));
-    }
-    if id == 22 {
-        eprintln!("[STEADY33] verified page={id} groups={groups} before={:08x} after={:08x}",
-                  word(row + 16), word(row + 20));
     }
     Ok(())
 }
