@@ -512,7 +512,7 @@ fn d2r10_split(id: usize, data: &mut Data, original: &[u32]) -> Result<(), Strin
     Ok(())
 }
 
-// A3/R16: static welded subtree extraction. Mac diagnostic only.
+// A3/R18 post + R16. Keep complete ring-side lamp islands on Mac Dev.
 // The existing archive has verified the original vertices, indices, cluster
 // records and world source before this point. The independent original
 // remap remains unchanged for mirror, light and fallback views.
@@ -528,9 +528,9 @@ fn weld16(d: &mut Data, original: &[u32]) -> Result<(), String> {
     {
         return Err("weld16 requires the R51 Pack shared stream".into());
     }
-    const BANK: &[u8; 36716] = include_bytes!("weld16.bin");
-    const NC: usize = 7929;
-    if revision(BANK) != 0xd1ce271d || d.indices.len() != 904711 * 3
+    const BANK: &[u8; 36816] = include_bytes!("weld16.bin");
+    const NC: usize = 7934;
+    if revision(BANK) != 0x690d2a45 || d.indices.len() != 904711 * 3
         || revision(bytemuck::cast_slice(&d.indices)) != 0xebc0ae2e
         || revision(bytemuck::cast_slice(&d.clusters)) != 0x5d0ccb56
     {
@@ -557,7 +557,7 @@ fn weld16(d: &mut Data, original: &[u32]) -> Result<(), String> {
         next = next.checked_add(count).ok_or("weld16 output extent")?;
         clusters.push(c);
     }
-    if revision(bytemuck::cast_slice(&clusters)) != 0xf0079464 || next != 894350 {
+    if revision(bytemuck::cast_slice(&clusters)) != 0x11f3e123 || next != 894261 {
         return Err("weld16 reconstructed cluster mismatch".into());
     }
     loader::strict_spheres(&clusters)?;
@@ -568,7 +568,7 @@ fn weld16(d: &mut Data, original: &[u32]) -> Result<(), String> {
     // particular, fully refined cameras see the original source order.
     let mut filled = 0;
     let mut previous = 0;
-    for j in 0..625 {
+    for j in 0..635 {
         let start = word(NC+2*j) as usize * 3;
         let end = word(NC+2*j+1) as usize * 3;
         if !(filled <= previous && previous <= start && start < end && end <= d.indices.len()) {
@@ -579,7 +579,7 @@ fn weld16(d: &mut Data, original: &[u32]) -> Result<(), String> {
         previous = end;
     }
     d.indices.truncate(filled);
-    if filled != next as usize * 3 || revision(bytemuck::cast_slice(&d.indices)) != 0x1854f599 {
+    if filled != next as usize * 3 || revision(bytemuck::cast_slice(&d.indices)) != 0xda75f032 {
         return Err("weld16 reordered triangle".into());
     }
     d.clusters = clusters;
@@ -592,14 +592,14 @@ fn weld16(d: &mut Data, original: &[u32]) -> Result<(), String> {
 // This private, unpublished candidate is discarded in full on any failure.
 #[cfg(all(target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
 fn a1r18_split(id: usize, data: &mut Data, original: &[u32]) -> Result<(), String> {
-    const BANK: &[u8; 138470] = include_bytes!("a1r18.bin");
+    const BANK: &[u8; 135470] = include_bytes!("a1r18.bin");
     fn crc(bytes: &[u8]) -> u32 {
         let mut c = flate2::Crc::new();
         c.update(bytes);
         c.sum()
     }
     static VALID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*VALID.get_or_init(|| &BANK[..8] == b"A1ROOT18" && crc(BANK) == 0xdd5c2dca) {
+    if !*VALID.get_or_init(|| &BANK[..8] == b"A1ROOT18" && crc(BANK) == 0xb87fbd4e) {
         return Err("A1/r18 unknown ownership table".into());
     }
     let word = |at: usize| u32::from_le_bytes(BANK[at..at + 4].try_into().unwrap()) as usize;
