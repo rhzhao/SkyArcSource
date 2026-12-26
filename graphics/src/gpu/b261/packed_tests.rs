@@ -2,7 +2,7 @@
 use super::*;
 
 #[test]
-#[ignore = "requires the Mac Dev Metal test slot"]
+#[ignore = "requires SKY261_B_PACK=1 and the Mac Dev Metal test slot"]
 fn b261_packed_metal_formats() {
     let instance = w::Instance::new(&w::InstanceDescriptor {
         backends: w::Backends::METAL,
@@ -11,7 +11,7 @@ fn b261_packed_metal_formats() {
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
     let (d, queue) = pollster::block_on(adapter.request_device(&Default::default(), None)).unwrap();
     let compute = Compute::new(&d).unwrap();
-    assert!(compute.packed, "Expected packed sources in daily flight");
+    assert!(compute.packed, "Use SKY261_B_PACK=1 and the compact kernel");
     let mut data = Data {
         vertices: vec![],
         indices: vec![],
@@ -64,7 +64,10 @@ fn b261_packed_metal_formats() {
         args,
         dispatch,
         ..
-    } = compute.upload(&d, &data, &output);
+    } = compute.upload(&d, &data, &output)
+    else {
+        unreachable!()
+    };
     let fresh = vec![u32::MAX; data.indices.len()];
     for clip in [10., 0.5, -1.5, -4., 10.] {
         let cut = Cut {
