@@ -5,6 +5,9 @@ use super::a6r10::{self as far, Class, Config, Face};
 pub(crate) use super::a6r10_switch::{Plan, Shape};
 use super::{Mesh, Tile, Vec3, Vertex};
 
+#[path = "a6r11_cross.rs"]
+mod cross;
+
 pub(crate) const START: f32 = 2500.;
 pub(crate) const NEXT: f32 = 5000.;
 pub(crate) const LAST: f32 = 10000.;
@@ -380,12 +383,16 @@ pub(crate) fn twin(city: &Mesh, plan: Plan, workers: usize) -> Option<Twin> {
     needed.sort_unstable();
     needed.dedup();
     let mut parts: Vec<Part> = parts.into_iter().map(|p| p.1).collect();
-    if plan.panes {
-        restore(city, &mut parts, &needed, false);
-    }
-    // Last: it looks after those panes too.
-    if plan.guard {
-        restore(city, &mut parts, &needed, true);
+    if plan.cross {
+        cross::restore(city, &mut parts, &mut needed);
+    } else {
+        if plan.panes {
+            restore(city, &mut parts, &needed, false);
+        }
+        // Last: it looks after those panes too.
+        if plan.guard {
+            restore(city, &mut parts, &needed, true);
+        }
     }
     let stays = drawn(city, &parts);
     let next = next_layer(city, &sources[first..], stays, &needed, plan.full);

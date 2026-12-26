@@ -43,6 +43,8 @@ pub(crate) struct Plan {
     /// Also the glass of those ranges that is left out as too small, or for
     /// not being upright.
     pub panes: bool,
+    /// Two-sided source and twin guards, including the 5000 m glass.
+    pub cross: bool,
 }
 /// `group+far+soft+mirror+full`; the first word is required, the rest free.
 pub(crate) fn parse(text: &str) -> Result<(Plan, bool), String> {
@@ -59,9 +61,9 @@ pub(crate) fn parse(text: &str) -> Result<(Plan, bool), String> {
         _ => return Err(format!("unknown first word {first:?}")),
     };
     let words: Vec<&str> = words.collect();
-    const KNOWN: [&str; 13] = [
+    const KNOWN: [&str; 14] = [
         "far", "soft", "mirror", "full", "noglass", "nofinish", "nomain", "join", "unjoined",
-        "unmerged", "fabric", "guard", "panes",
+        "unmerged", "fabric", "guard", "panes", "cross",
     ];
     for (i, w) in words.iter().enumerate() {
         if !KNOWN.contains(w) {
@@ -90,6 +92,7 @@ pub(crate) fn parse(text: &str) -> Result<(Plan, bool), String> {
         fabric: has("fabric"),
         guard: has("guard"),
         panes: has("panes"),
+        cross: has("cross"),
     };
     // Words that would do nothing are refused: a test must not look switched
     // on when it is not.
@@ -111,6 +114,9 @@ pub(crate) fn parse(text: &str) -> Result<(Plan, bool), String> {
     }
     if plan.guard && !(plan.glass && plan.finish) {
         return Err("guard is for windows and what stands before them, it needs both".into());
+    }
+    if plan.cross && !(plan.guard && plan.panes && plan.far) {
+        return Err("cross needs guard+panes+far".into());
     }
     if !plan.main && (plan.soft || !plan.mirror) {
         return Err("nomain is for the reflection: it needs mirror and excludes soft".into());

@@ -914,7 +914,7 @@ fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 /// Faces are looked up in cubes of 4 m, a metre wider than any may stand off.
-fn cubes(f: &Face) -> impl Iterator<Item = [i32; 3]> + use<> {
+pub(crate) fn cubes(f: &Face) -> impl Iterator<Item = [i32; 3]> + use<> {
     let [x, y, z] = [0, 1, 2].map(|a| {
         let v = f.p.map(|p| p[a]);
         let place = |v: f32| (v / 4.).floor() as i32;
