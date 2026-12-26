@@ -273,6 +273,10 @@ struct Overlay {
     cleared: std::collections::HashSet<(i32, i32)>,
 }
 static STUDIO: std::sync::OnceLock<Overlay> = std::sync::OnceLock::new();
+/// A live Studio overlay is distinct from the packaged survey patches.
+pub fn studio_attached() -> bool {
+    STUDIO.get().is_some()
+}
 pub fn attach_studio(
     nodes: std::collections::HashMap<usize, f32>,
     lakes: std::collections::HashMap<usize, f32>,
