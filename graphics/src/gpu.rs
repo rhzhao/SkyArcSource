@@ -1116,6 +1116,20 @@ impl Renderer {
         if districts.is_some() {
             timed(Phase::Districts,||world::kovik::districts(&mut city, |page| {
                 a3t::Plan::take(&mut a3t,&page);
+                #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))]
+                if b261.is_some() && (places.is_empty() || places.len()==11) {
+                    let early=match std::env::var("SKY261_E2_EARLY") {
+                        Ok(v) if v=="1" => true,
+                        Err(std::env::VarError::NotPresent) => false,
+                        _ => panic!("unexpected E2 early selector"),
+                    };
+                    if early==places.is_empty() {
+                        assert!(delayed && e2_build.enabled() && district_direct!=early);
+                        b261.as_ref().unwrap().r13_boundary(places.len());
+                        eprintln!("[F39] after before district={} direct={}", places.len()+1, district_direct);
+                        b261=None;
+                    }
+                }
                 if b261.as_mut().is_some_and(|scene| !scene.add(d, places.len() + 1, &page)) {
                     b261=None;
                 }
@@ -1173,6 +1187,11 @@ impl Renderer {
         };
         #[cfg(not(feature = "survey143"))]
         b261::startup::settle(&mut places,district_direct,base_direct,b261.is_some(),|base,places|{
+            #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))]
+            {
+                assert!(places.is_empty() && base.is_some()==true);
+                eprintln!("[F39] after replay kept_base={}",base.is_some());
+            }
             // Embedded district draw streams are generated independently of
             // the destination mesh. Do not append metadata twice to the city.
             let mut source=if base.is_some(){Mesh::default()}else{
@@ -1196,6 +1215,12 @@ impl Renderer {
                 geometry
             }));
         });
+        #[cfg(all(test,feature="dev",target_os="macos",not(any(feature="survey143",feature="apple-native"))))]
+        {
+            assert!(b261.is_none() && e2_owners.is_none() && places.len()==23);
+            assert!(!places[0].facade && places[1..].iter().all(|p|p.facade));
+            eprintln!("[F39] after original slots={}",places.len());
+        }
         // Both variants use the same scene text and validated grid. Night
         // shares twilight's renderer and needs no page variant.
         a3t::Plan::settle(&mut a3t,b261.as_ref().is_some_and(b261::Scene::a3t_owns_districts));
