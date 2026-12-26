@@ -103,6 +103,16 @@ fn root()->Checked<PathBuf>{
     }
     // A bundle never consults the build machine. Cargo run, a workspace
     // checkout or a local target/release executable can find the crate data.
+    // A standalone executable owns its namespace. A present but unusable
+    // namespace must fail closed, even if another checkout has valid files.
+    let mut name=exe.as_os_str().to_os_string();
+    name.push(".resources");
+    let standalone=PathBuf::from(name);
+    match std::fs::symlink_metadata(&standalone) {
+        Ok(_) => return Ok(standalone.join("Arc07Clusters")),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
     if let Some(dir)=env::var_os("CARGO_MANIFEST_DIR"){
         return Ok(PathBuf::from(dir).join("Arc07Clusters"))
     }
@@ -129,15 +139,24 @@ fn read(file:&Path,bytes:usize,expected:&Digest)->Checked<Vec<u8>>{
     Ok(data)
 }
 pub(super) struct Archive{
+    facade:Option<super::facade_guard::Profile>,
     dir:PathBuf, rows:[Row;24],mend:Option<bool>,
 }
 impl Archive{
+ pub(super) fn with_facade(mut self,tau:f32)->Checked<Self>{
+    self.facade=super::facade_guard::Profile::read(tau,self.mend)?;
+    if let Some(profile)=&self.facade {profile.verify_all(&self.rows)?;}
+    Ok(self)
+ }
  pub(super) fn open()->Checked<Self>{
     let mend=match env::var("SKY261_B_MEND").as_deref(){
         Ok("1")=>Some(false), Ok("light")=>Some(true),
         Ok("0"|"")|Err(&env::VarError::NotPresent)=>None,
         _=>return Err("unknown SKY261_B_MEND".into()),
     };
+    if !matches!(env::var("SKY261_B5").as_deref(),Ok(""|"0"|"off")|Err(&env::VarError::NotPresent)){
+        return Err("fixed facade constraints cannot be combined with dynamic B5".into())
+    }
     if !matches!(env::var("SKY261_B6").as_deref(),Ok(""|"0")|Err(&env::VarError::NotPresent)){
         return Err("Arc07 resource does not contain B6 motion".into())
     }
@@ -170,7 +189,7 @@ impl Archive{
         let m=f.metadata().map_err(|e|format!("{} {e}",f.display()))?;
         if !m.is_file() || m.len()!=r.bytes as u64{return Err(format!("incomplete cluster page {i}"))}
     }
-    Ok(Self{dir,rows,mend})
+    Ok(Self{dir,rows,mend,facade:None})
  }
  pub(super) fn verify(&self,id:usize,m:&Mesh)->Checked<()>{
     let r=self.rows.get(if id==99{NPAGES}else{id}).filter(|v|v.id as usize==id).ok_or("invalid page")?;
@@ -199,6 +218,10 @@ impl Archive{
             amend(id,&mut d.clusters,light)?;
             strict_spheres(&d.clusters)?;
         }
+    }
+    if let Some(profile)=&self.facade{
+        profile.adjust(id,&mut d.clusters)?;
+        strict_spheres(&d.clusters)?;
     }
     Ok((d,original))
  }
@@ -374,7 +397,7 @@ fn revision(bytes: &[u8]) -> u32 {
 }
 
 const TABLE: &[u8] = include_bytes!("mend.bin");
-const TABLE_CRC: u32 = 0xdafaf963;
+const TABLE_CRC: u32 = 0xe0ba940a;
 fn amend(id: usize, clusters: &mut [Cluster], light: bool) -> Checked<()> {
     let bytes=TABLE;
     static VERIFIED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();

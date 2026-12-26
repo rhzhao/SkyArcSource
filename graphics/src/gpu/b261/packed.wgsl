@@ -33,7 +33,7 @@ struct Draw {
     base_vertex: i32,
     first_instance: u32,
 }
-struct Commands { args: Draw, status: u32 }
+struct Commands { args: Draw, status: u32, recovered: u32, rejected: u32, flags: u32, first: u32 }
 
 @group(0) @binding(0) var<storage, read> clusters: array<Cluster>;
 @group(0) @binding(1) var<uniform> cut: Cut;
@@ -241,7 +241,19 @@ fn lod_scan(@builtin(local_invocation_index) lane: u32) {
         offsets[n] = total;
         // Zero visible triangles on a valid page keeps one instance. Faults
         // with an intact certified route also draw one instance, all leaves.
-        command = Commands(Draw(total, select(0u, 1u, valid), 0u, 0, 0u), status);
+        command.args = Draw(total, select(0u, 1u, valid), 0u, 0, 0u);
+        command.status = status;
+        // Only lane 127 of the single scan workgroup mutates these fields.
+        // Counters survive later valid frames and saturate per owner.
+        if (status != 0u) {
+            if (command.first == 0u) { command.first = status; }
+            command.flags |= status;
+            if (valid) {
+                if (command.recovered != 0xffffffffu) { command.recovered += 1u; }
+            } else {
+                if (command.rejected != 0xffffffffu) { command.rejected += 1u; }
+            }
+        }
     }
 }
 

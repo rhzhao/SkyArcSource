@@ -167,7 +167,7 @@ fn b261_metal_recovery_guarded_batches() {
     let stage = buffer(
         &d,
         "B261 R4 diagnostic",
-        bytes + 24,
+        bytes + 40,
         U::MAP_READ | U::COPY_DST,
     );
     let leaves = expected(&data, &cut(SENTINEL, 10., 0.));
@@ -185,6 +185,7 @@ fn b261_metal_recovery_guarded_batches() {
             unreachable!()
         };
         assert_eq!(dispatch, [1, 2, 1, 143u32.div_ceil(compute.copy_width)]);
+        let mut cumulative = [0u32;4];
         for &(view, status) in cases {
             queue.write_buffer(&output, 0, bytemuck::cast_slice(&fresh));
             queue.write_buffer(&compute.params, 0, bytemuck::bytes_of(&view));
@@ -197,11 +198,17 @@ fn b261_metal_recovery_guarded_batches() {
                     p.dispatch_workgroups(groups, 1, 1);
                 }
             }
-            encoder.copy_buffer_to_buffer(&args, 0, &stage, 0, 24);
-            encoder.copy_buffer_to_buffer(&output, 0, &stage, 24, bytes);
+            encoder.copy_buffer_to_buffer(&args, 0, &stage, 0, 40);
+            encoder.copy_buffer_to_buffer(&output, 0, &stage, 40, bytes);
             queue.submit(Some(encoder.finish()));
             let actual = read_u32(&d, &stage);
             let valid = (status & 4) == 0;
+            if status != 0 {
+                cumulative[usize::from(!valid)] += 1;
+                cumulative[2] |= status;
+                if cumulative[3] == 0 { cumulative[3] = status; }
+            }
+            assert_eq!(actual[6..10], cumulative, "cumulative fault counts");
             let answer = if !valid {
                 vec![]
             } else if status != 0 {
@@ -215,11 +222,11 @@ fn b261_metal_recovery_guarded_batches() {
                 "R4 command {view:?}"
             );
             assert!(
-                actual[6..6 + answer.len()] == answer,
+                actual[10..10 + answer.len()] == answer,
                 "R4 leaf ordering or decode, status={status}"
             );
             assert!(
-                actual[6 + answer.len()..].iter().all(|&v| v == u32::MAX),
+                actual[10 + answer.len()..].iter().all(|&v| v == u32::MAX),
                 "R4 stray index write, status={status}"
             );
         }
