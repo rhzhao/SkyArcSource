@@ -118,7 +118,10 @@ pub fn range(place: &(impl Fn(u32) -> Option<Hull> + ?Sized), ix: &mut [u32], op
         return Err("impossible options".into());
     }
     sound(opt.gap)?;
-    if ix.iter().any(|&i|place(i).is_none()){return Err("an index outside the page".into());}
+    // Before any early way out: "nothing to do" is no answer to a bad index.
+    if ix.iter().any(|&i| place(i).is_none()) {
+        return Err("an index outside the page".into());
+    }
     let n = ix.len() / 3;
     // Dense local numbers, in the order of the page numbers.
     s.keys.clear();
@@ -286,17 +289,20 @@ pub fn whole(ranges: &[Range<u32>], corners: usize) -> Result<Vec<Range<u32>>, S
 /// All ranges of one stream. On any error the caller keeps its own copy.
 pub fn reorder(place: &(impl Fn(u32) -> Option<Hull> + Sync + ?Sized), ix: &mut [u32], ranges: &[Range<u32>], opt: Opt, threads: usize) -> Result<Tally, String> {
     sound(opt.gap)?;
-    if ix.iter().any(|&i|place(i).is_none()){return Err("an index outside the page".into());}
     let mut parts: Vec<&mut [u32]> = Vec::with_capacity(ranges.len());
     let order = whole(ranges, ix.len())?;
+    let beyond = |ix: &[u32]| if ix.iter().any(|&i| place(i).is_none()) { Err("an index outside the page") } else { Ok(()) };
     let (mut rest, mut at) = (ix, 0u32);
     for r in order {
-        let (_, tail) = rest.split_at_mut((r.start - at) as usize);
+        let (gap, tail) = rest.split_at_mut((r.start - at) as usize);
+        beyond(gap)?;
         let (mine, tail) = tail.split_at_mut((r.end - r.start) as usize);
         parts.push(mine);
         rest = tail;
         at = r.end;
     }
+    // Also what no range covers. `range` looks at the rest.
+    beyond(rest)?;
     let jobs = std::sync::Mutex::new(parts.into_iter());
     let work = || -> Result<Tally, String> {
         let (mut s, mut sum) = (Scratch::default(), Tally::default());
@@ -325,7 +331,10 @@ pub fn verify(place: &(impl Fn(u32) -> Option<Hull> + ?Sized), old: &[u32], new:
     // Nothing is `near` with a gap that is no number: every swap would pass.
     sound(gap)?;
     let ranges = whole(ranges, old.len())?;
-    if old.iter().chain(new).any(|&i|place(i).is_none()){return Err("an index outside the page".into());}
+    // All of it, also what no range covers and what did not change.
+    if old.iter().chain(new).any(|&i| place(i).is_none()) {
+        return Err("an index outside the page".into());
+    }
     let mut covered = vec![false; old.len()];
     let mut swapped = 0;
     for r in ranges {
@@ -558,4 +567,40 @@ impl<'a, P: Fn(u32) -> Option<Hull> + ?Sized> Around<'a, P> {
         let Some(Some(first)) = self.facets(a).next() else { return false };
         [i, a].iter().all(|&v| self.facets(v).all(|f| f.is_some_and(|f| first.holds(&f, together))))
     }
+}
+
+/// Mac test build with SKY261_C6_TRACE=1: every page. Otherwise only what is off,
+/// and that once for each reason: with another mode in the same process the log
+/// speaks again.
+#[allow(dead_code)]
+pub fn say(on: bool, reason: &str, text: impl FnOnce() -> String) {
+    #[cfg(all(test, target_os = "macos"))]
+    if std::env::var("SKY261_C6_TRACE").as_deref() == Ok("1") {
+        eprintln!("{}", text());
+        return;
+    }
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !on && said.len() < 32 && !said.iter().any(|s| s == reason) {
+        said.push(reason.into());
+        eprintln!("{} (further pages are not listed)", text());
+    }
+}
+/// The six ways to say no, those of C1/r4, C4/r4 and C5/r4.
+fn no(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "base" | "false" | "none")
+}
+/// The value of a switch as it was written, None if it is off. Blanks count for
+/// nothing in a no only: C1, C2, C4 and C5 take a mode by its exact name. If we
+/// were kinder, `" d04 "` would be C1's for us and nobody's for C1 (CE-CN9-3).
+#[allow(dead_code)]
+pub fn asked(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !no(v))
+}
+/// The same in a tree with C1, C4 or C5 of round three. They take `false` and
+/// `none` for a mode of ours and stand back. If it was off for us, nobody would
+/// have the page and nobody would say so. So it becomes an unknown mode.
+#[allow(dead_code)]
+pub fn asked_among_old(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !matches!(v.trim(), "" | "0" | "off" | "OFF" | "base"))
 }
