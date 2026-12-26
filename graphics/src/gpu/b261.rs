@@ -22,7 +22,6 @@ const PACKED:&str=include_str!("b261/packed.wgsl");
 mod k14_algorithm;
 pub(super) mod key14;
 mod batches;
-pub(super) mod glass;
 mod share;
 mod capacity;
 mod rescue;

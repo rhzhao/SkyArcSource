@@ -202,7 +202,6 @@ impl Scene {
         }
         let (mut data,mut remap) = super::timed(super::Phase::Source,||self.archive.load(id,mesh,self.memory.share,d.limits().max_buffer_size))?;
         let k14_shared_rows = data.vertices.len() / 24;
-        super::glass::remap(id, &mut data, d.limits().max_buffer_size)?;
         let l = d.limits();
         let packed_leaf=self.memory.leaf && self.compute.as_ref().is_some_and(|c|c.packed);
         if let Some(mode) = self.k14 {

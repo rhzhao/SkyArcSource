@@ -1148,7 +1148,6 @@ impl Renderer {
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
         #[cfg(all(feature = "dev", target_os = "macos", not(feature = "apple-native")))]
         let scene = d7_wake::derived(scene);
-        let scene = b261::glass::shader(scene);
         let stream=b261.as_ref().and_then(|s|s.stream(0,&city));
         #[cfg(not(feature = "survey143"))]
         let stream=stream.or_else(|| {
@@ -1223,7 +1222,6 @@ impl Renderer {
         let mut scene = scene;
         let d1_prepared = d1_trees::prepare(&mut scene, samples, atlas.is_none(), twilight_policy);
         if k14 { assert!(b261::key14::mirror_contract(&scene, night_only.then_some(true)), "K14 main shader contract"); }
-        let k14_owner = b261::key14::owner(&scene, k14);
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Arc daylight"),
             source: w::ShaderSource::Wgsl({
@@ -1587,11 +1585,9 @@ impl Renderer {
         };
         let a3t=a3t.map(|a|a.upload(d,a3t_space.as_ref(),&facade,
             if night_only {"land_fs"} else {pages::ENTRIES[0]},&pipe));
-        if cfg!(all(test, feature="dev", target_os="macos")) {
-            eprintln!("[K14] published={k14_mode:?} pages={} owner={} night={} glass_overlay={} e2={}",
-                places.len(), k14_owner && a3t_space.is_some(), night_only,
-                a3t.is_some(), e2_filter.is_some());
-        }
+        eprintln!("[K17] fixed=guard active={} pages={} owner={} night={} glass_overlay={} e2_candidate={}",
+            k14_mode == Some(b261::key14::Mode::Guard), places.len(), a3t_space.is_some(),
+            night_only, a3t.is_some(), e2_filter.is_some());
         let has_mixed_pure35 = !night_only
             && places
                 .iter()
