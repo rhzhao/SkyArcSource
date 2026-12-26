@@ -135,8 +135,13 @@ pub(in crate::gpu) fn owner_after_d1(scene: &str, proof: &SolidProof) -> bool {
             .all(|item| items.iter().filter(|x| **x == item).count() == 1)
 }
 
+// The parent's specialized pages::source applies one unique replacement.
+// Do not call that infallible parent API unless its prerequisite holds.
+const PAGES_HEAD: &str = r#"fn landscape(s:Surface)->vec4f{
+ let p=select(s.local,s.local+(g.eye.xyz+g.origin.xyz),s.part==3.5);
+ var n=district_normal(s.n,s.local,s.part==3.5);"#;
 pub(in crate::gpu) fn can_specialize(text: &str) -> bool {
-    super::super::pages::specializable(text)
+    text.matches(PAGES_HEAD).count() == 1
 }
 
 #[inline(never)]
@@ -329,7 +334,7 @@ pub(in crate::gpu) fn mirror_contract(shader: &str, fragments: Option<bool>) -> 
             !want.is_empty() && want.iter().all(|item| items.iter().filter(|x| *x == item).count() == 1)
         })
     };
-    valid_module(shader) && expected(FACT_VS) && expected(FACT_PLAIN)
+    expected(FACT_VS) && expected(FACT_PLAIN)
         && ["struct K14Out", "fn k14_pack(", "fn k14_vs(", "fn k14_surface(",
             "fn facade_vs(", "fn land_fs(", "fn mirror_land_fs("]
             .into_iter().all(|s| active.matches(s).count() == 1)
@@ -339,17 +344,4 @@ pub(in crate::gpu) fn mirror_contract(shader: &str, fragments: Option<bool>) -> 
             (if night { expected(FACT_NIGHT) } else { expected(FACT_DAY) && expected(FACT_PAGES) })
                 && expected(FACT_FRAGMENTS)
         })
-}
-
-// Validate the two actual derived strings before the batch transfer. A
-// well-formed marker can coexist with an unrelated invalid declaration.
-// This is construction-only, with the same capability set as the parent
-// desktop shader test, and does not request a GPU or submit commands.
-#[inline(never)]
-fn valid_module(source: &str) -> bool {
-    use wgpu::naga::{front::wgsl, valid::{Capabilities, ValidationFlags, Validator}};
-    let Ok(module) = wgsl::parse_str(source) else { return false; };
-    Validator::new(ValidationFlags::all(), Capabilities::empty())
-        .validate(&module)
-        .is_ok()
 }

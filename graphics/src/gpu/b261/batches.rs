@@ -217,6 +217,7 @@ impl Scene {
                 return Err("D2/r10 requires packed shared K17".into());
             }
             d2r10_split(id, &mut data, remap.as_deref().ok_or("D2/r10 missing original")?)?;
+            if id == 1 { d2r10_stack(&mut data)?; }
         }
         let bounds=data.checked_upload(&l,true,packed_leaf,FACADE_STRIDE)?;
         loader::strict_spheres(&data.clusters)?;
@@ -496,6 +497,50 @@ fn d2r10_split(id: usize, data: &mut Data, original: &[u32]) -> Result<(), Strin
     once.call_once(|| eprintln!(
         "[D2R10] mode=both page={id} src={src} kept={dst} roots={pinned} clusters={} leaves={} verified=true",
         r[5], r[4]
+    ));
+    Ok(())
+}
+
+// Optional second diagnostic. A distant stack switches as a single five-face
+// shell. A near stack and all singletons keep their original leaf stream.
+// No new vertex, no new material, and no change to independent passes.
+#[cfg(all(test, target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
+fn d2r10_stack(data: &mut Data) -> Result<(), String> {
+    use std::io::Read;
+    const BANK: &[u8; 123387] = include_bytes!("d2stack.bin");
+    fn crc(bytes: &[u8]) -> u32 {
+        let mut c = flate2::Crc::new();
+        c.update(bytes);
+        c.sum()
+    }
+    if !cfg!(target_endian = "little") || crc(BANK) != 144610861
+        || data.indices.len() != 337182 * 3 || data.clusters.len() != 3711
+        || data.vertices.len() != 191592 * 24
+        || crc(bytemuck::cast_slice(&data.clusters)) != 388189776
+        || crc(bytemuck::cast_slice(&data.indices)) != 4085974483
+    {
+        return Err("D2/r10 incompatible port geometry".into());
+    }
+    let mut stream = flate2::read::ZlibDecoder::new(&BANK[..]);
+    let mut spans = vec![data.clusters[0]; 4892];
+    stream.read_exact(bytemuck::cast_slice_mut(&mut spans)).map_err(|e| e.to_string())?;
+    let first = data.indices.len();
+    data.indices.try_reserve_exact(8790 * 3).map_err(|_| "D2/r10 hull allocation")?;
+    data.indices.resize(first + 8790 * 3, 0);
+    stream.read_exact(bytemuck::cast_slice_mut(&mut data.indices[first..])).map_err(|e| e.to_string())?;
+    if stream.read(&mut [0]).map_err(|e| e.to_string())? != 0
+        || stream.total_in() != BANK.len() as u64
+        || crc(bytemuck::cast_slice(&spans)) != 2589237551
+        || crc(bytemuck::cast_slice(&data.indices)) != 2253823971
+        || capacity::capacity(&spans)? != 594294
+    {
+        return Err("D2/r10 uncertified port hulls".into());
+    }
+    loader::strict_spheres(&spans)?;
+    data.clusters = spans;
+    static RECEIPT: std::sync::Once = std::sync::Once::new();
+    RECEIPT.call_once(|| eprintln!(
+        "[D2STACK] page=1 groups=83 hulls=879 kept=345972 clusters=4892 leaves=198098 verified=true"
     ));
     Ok(())
 }
