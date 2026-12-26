@@ -6,9 +6,9 @@ mod duo259;
 mod cloud_bench;
 mod city_bounds;
 mod crowns;
+mod d1_trees;
 mod flight_rays;
 mod mixsets;
-mod house261;
 mod pages;
 mod stream;
 mod surf;
@@ -657,7 +657,6 @@ pub struct Renderer {
     mist_pipe: w::RenderPipeline,
     land: Geometry,
     places: Vec<Geometry>,
-    house261: Option<house261::Plan>,
     terrain: std::cell::RefCell<stream::Stream>,
     vehicles: Vec<Vehicle>,
     canopy: w::RenderPipeline,
@@ -682,6 +681,7 @@ pub struct Renderer {
     ridge_pipe: w::RenderPipeline,
     mirror_ridge: MirrorPipelines,
     trees: w::RenderPipeline,
+    d1_trees: Option<d1_trees::Experiment>,
     sea_pipe: w::RenderPipeline,
     shade_pipe: w::RenderPipeline,
     plume_pipe: w::RenderPipeline,
@@ -995,7 +995,6 @@ impl Renderer {
         };
         let land = Geometry::upload(d, terrain);
         let vessels = city.vessels.clone();
-        let house261 = house261::Plan::new(d, &city, atlas.is_none());
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
         let (blocks,street,avenues,base)=Self::upload_city(d,city,grid);
         places.insert(0, base);
@@ -1007,6 +1006,8 @@ impl Renderer {
                 source: w::ShaderSource::Wgsl(pages::source(&scene).into()),
             })
         });
+        let mut scene = scene;
+        let d1_prepared = d1_trees::prepare(&mut scene, samples, atlas.is_none(), twilight_policy);
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Arc daylight"),
             source: w::ShaderSource::Wgsl(scene),
@@ -1392,7 +1393,6 @@ impl Renderer {
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
         let plume_pipe = pipe("plume_vs", "plume_fs", &[], true);
-        let house261 = house261.and_then(|plan| plan.publish(&places));
         Self {
             post: crate::post::Post::new(gpu, size),
                     #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -1431,7 +1431,6 @@ impl Renderer {
             mist_pipe: pipe("sky_vs", "mist_fs", &[], true),
             land,
             places,
-            house261,
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
             vehicles,
             canopy,
@@ -1450,6 +1449,7 @@ impl Renderer {
             ridge_pipe,
             mirror_ridge,
             trees: pipe("grove_vs", "tree_fs", &stems, false),
+            d1_trees: d1_prepared.map(|plan| plan.build(d, || pipe("grove_vs", "d1_ambient", &stems, false))),
             sea_pipe,
             shade_pipe,
             district,
@@ -2118,20 +2118,6 @@ impl Renderer {
         for page in &self.places {
             p.set_pipeline(&self.city[page.facade as usize].main);
             page.bind(&mut p);
-            if let Some(houses) = self.house261.as_ref().filter(|_| {
-                !map && matches!(model, Model::Jet { arc49: false })
-                    && quality != SceneQuality::Economy && settings.tracked.is_none()
-            }) {
-                if let Some(n) = houses.draw(
-                    self, page, &mut p, vp, s.p, eye,
-                    |t| in_view(&main_planes, t),
-                    |t| near_enough(t, detail_range),
-                    s.time,
-                ) {
-                    submitted += n;
-                    continue;
-                }
-            }
             if let Some(pure) = if !page.facade {
                 self.city_pure35.as_ref()
             } else {
@@ -2225,27 +2211,49 @@ impl Renderer {
         let _ = submitted;
         // Keep cutout foliage separate from opaque terrain so the GPU can
         // reject covered fragments before they sample shadows or clouds.
-        p.set_pipeline(&self.trees);
-        if let Some(avenues) = &self.avenues {
-            p.set_vertex_buffer(0, avenues.slice(..));
-            p.draw(0..24, 0..self.street);
-        }
-        for (tile, m) in near[..active_count].iter().flatten() {
-            let stride = std::mem::size_of::<Vertex>() as u64;
-            let start = u64::from(m.glass_start) * stride;
-            if m.v.size() > start {
-                let count = ((m.v.size() - start) / stride) as u32;
-                let (vertices, instances) = world::grove::ranges(
-                    count,
-                    m.casters.clone(),
-                    tile.center - s.p - eye,
-                    tile.radius,
-                );
-                if instances.is_empty() {
-                    continue;
+        let d1_drawn = self.d1_trees.as_ref().is_some_and(|experiment| {
+            if !matches!(model, Model::Jet { arc49: false }) || quality == SceneQuality::Economy || map {
+                return false;
+            }
+            #[cfg(all(test, target_os = "macos"))]
+            if experiment.audit() {
+                let missing: Vec<_> = self.land.tiles.iter()
+                    .filter(|t| visible(t) && fine(t) && !terrain.active.contains_key(&t.id))
+                    .map(|t| t.id).collect();
+                eprintln!("D1 stream t={:.6} resident={} fine_visible={} no_active={missing:?}",
+                    s.time, terrain.active.len(), active_count);
+            }
+            let drawn = experiment.draw(&mut p, &self.trees, self.street, self.avenues.as_ref(),
+                &near[..active_count], s.p, eye, s.time, u.sun[3], u.canopy_origin[3]);
+            #[cfg(all(test, target_os = "macos"))]
+            if !drawn && experiment.audit() && !experiment.observe_only() {
+                eprintln!("D1 fallback t={:.6} period or instance mismatch, using regular draw", s.time);
+            }
+            drawn
+        });
+        if !d1_drawn {
+            p.set_pipeline(&self.trees);
+            if let Some(avenues) = &self.avenues {
+                p.set_vertex_buffer(0, avenues.slice(..));
+                p.draw(0..24, 0..self.street);
+            }
+            for (tile, m) in near[..active_count].iter().flatten() {
+                let stride = std::mem::size_of::<Vertex>() as u64;
+                let start = u64::from(m.glass_start) * stride;
+                if m.v.size() > start {
+                    let count = ((m.v.size() - start) / stride) as u32;
+                    let (vertices, instances) = world::grove::ranges(
+                        count,
+                        m.casters.clone(),
+                        tile.center - s.p - eye,
+                        tile.radius,
+                    );
+                    if instances.is_empty() {
+                        continue;
+                    }
+                    p.set_vertex_buffer(0, m.v.slice(start..));
+                    p.draw(vertices, instances);
                 }
-                p.set_vertex_buffer(0, m.v.slice(start..));
-                p.draw(vertices, instances);
             }
         }
         p.set_pipeline(&self.sky_pipe);
