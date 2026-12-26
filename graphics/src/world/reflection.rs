@@ -3,6 +3,9 @@
 //! A building spanning several cells is indexed in all of them.
 use glam::{Vec2, Vec3};
 #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+#[path = "e1_shell.rs"]
+mod e1_shell;
+#[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
 #[path = "e1_sun.rs"]
 mod e1_sun;
 

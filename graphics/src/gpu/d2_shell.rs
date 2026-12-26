@@ -30,7 +30,61 @@ struct Triangle {
 }
 struct Shell {
     bounds: Tile,
-    parts: [(usize, u32); 12],
+    parts: Box<[(usize, u32)]>,
+}
+// The fused packet stores a separate k6 membrane above some k1..5
+// buildings. Validate the footprint, material, height and one-to-one
+// assignment. A nearby rooftop by itself is never ownership evidence.
+struct Cap {
+    top: [Vec3; 4],
+    parts: [(usize, u32); 2],
+    claimed: bool,
+}
+impl Cap {
+    fn read(m: &Mesh, pair: &[Triangle]) -> Option<Self> {
+        let b = pair[0].vertex[0];
+        if b > u32::MAX - 3
+            || pair[0].vertex != [b, b + 1, b + 2]
+            || pair[1].vertex != [b + 1, b + 3, b + 2]
+        {
+            return None;
+        }
+        let vv = m.vertices.get(b as usize..b as usize + 4)?;
+        if vv.iter().any(|v| v.part != 3.5 || v.paint[3] != 6.) {
+            return None;
+        }
+        Some(Self {
+            top: [2, 3, 1, 0].map(|i| Vec3::from(vv[i].p)),
+            parts: std::array::from_fn(|j| (pair[j].tile, pair[j].offset)),
+            claimed: false,
+        })
+    }
+    fn attach(caps: &mut [Self], p: [Vec3; 4]) -> Result<Option<&Self>, ()> {
+        let u = (p[1] - p[0]).normalize();
+        let v = (p[3] - p[0]).normalize();
+        if u.y.abs() > 0.001 || v.y.abs() > 0.001 || u.dot(v).abs() > 0.001 {
+            return Ok(None);
+        }
+        let (x, z) = (u * 0.44, v * 0.33);
+        let hood = [-x - z, x - z, x + z, -x + z];
+        let expect: [Vec3; 4] = std::array::from_fn(|i| p[i] + hood[i] + Vec3::Y * 0.21);
+        let mut found = None;
+        for cap in caps {
+            if cap
+                .top
+                .iter()
+                .zip(expect)
+                .all(|(a, b)| a.distance_squared(b) < 0.01 * 0.01)
+            {
+                if cap.claimed || found.is_some() {
+                    return Err(());
+                }
+                cap.claimed = true;
+                found = Some(&*cap);
+            }
+        }
+        Ok(found)
+    }
 }
 pub(super) struct Guard {
     shells: Vec<Shell>,
@@ -43,16 +97,17 @@ impl Guard {
         if !cfg!(all(target_os = "macos", not(feature = "survey143"))) {
             return None;
         }
-        let min_corner = match std::env::var("SKY261_D2").as_deref() {
-            Ok("1") => 3.,
+        let (min_corner, roofs) = match std::env::var("SKY261_D2").as_deref() {
+            Ok("1") => (3., false),
+            Ok("roof") => (3., true),
             // Separate experiment for narrow columns and small brickwork.
-            Ok("small") => 1.,
+            Ok("small") => (1., false),
             _ => return None,
         };
-        Self::build(m, min_corner)
+        Self::build(m, min_corner, roofs)
     }
 
-    fn build(m: &Mesh, min_corner: f32) -> Option<Self> {
+    fn build(m: &Mesh, min_corner: f32, roofs: bool) -> Option<Self> {
         // This data lives inside one renderer, alongside the immutable index
         // buffer it describes. Never reuse it for a different scene or page.
         let mut tri = Vec::new();
@@ -84,6 +139,13 @@ impl Guard {
             return None;
         }
         tri.sort_unstable_by_key(|t| t.vertex);
+        let mut caps: Vec<_> = if roofs {
+            tri.windows(2)
+                .filter_map(|pair| Cap::read(m, pair))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut shells = Vec::new();
         let mut i = 0;
         while let Some(window) = tri.get(i..i + 12) {
@@ -99,7 +161,7 @@ impl Guard {
             }
             let vv = m.vertices.get(base as usize..base as usize + 8)?;
             i += 11;
-            if window.iter().all(|t| t.tile == window[0].tile)
+            if (!roofs && window.iter().all(|t| t.tile == window[0].tile))
                 || vv.iter().any(|v| {
                     v.part != 3.5 || v.paint[3] != vv[0].paint[3] || !Vec3::from(v.p).is_finite()
                 })
@@ -126,6 +188,24 @@ impl Guard {
             if !valid {
                 continue;
             }
+            let cap = if roofs && (1.0..=5.0).contains(&vv[0].paint[3]) {
+                Cap::attach(&mut caps, p).ok()?
+            } else {
+                None
+            };
+            if window.iter().all(|t| t.tile == window[0].tile)
+                && cap.is_none_or(|c| c.parts.iter().all(|&(t, _)| t == window[0].tile))
+            {
+                continue;
+            }
+            let mut parts: Vec<_> = window.iter().map(|t| (t.tile, t.offset)).collect();
+            if let Some(c) = cap {
+                for corner in c.top {
+                    lo = lo.min(corner);
+                    hi = hi.max(corner);
+                }
+                parts.extend(c.parts);
+            }
             let bounds = Tile {
                 center: (lo + hi) * 0.5,
                 radius: (hi - lo).length() * 0.5 + 0.05,
@@ -138,7 +218,7 @@ impl Guard {
             }
             shells.push(Shell {
                 bounds,
-                parts: std::array::from_fn(|j| (window[j].tile, window[j].offset)),
+                parts: parts.into_boxed_slice(),
             });
         }
         if shells.is_empty() {

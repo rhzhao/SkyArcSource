@@ -31,6 +31,9 @@ fn directory_for(
 }
 
 pub(super) fn directory(request: &str, mode: &str) -> Option<PathBuf> {
+    if cfg!(feature = "apple-native") {
+        return None;
+    }
     let value = std::env::var("SKY261_C2").ok()?;
     directory_for(
         Some(&value),
@@ -251,3 +254,6 @@ pub(super) fn indices(
     );
     Some(ix)
 }
+
+#[path = "cache261_full.rs"]
+pub(super) mod full;

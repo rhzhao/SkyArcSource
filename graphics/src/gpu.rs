@@ -4,7 +4,6 @@ mod benchmark;
 mod duo259;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
-mod b261;
 mod city_bounds;
 mod f261_shadow;
 #[cfg(target_os = "macos")]
@@ -688,7 +687,6 @@ pub struct Renderer {
     land: Geometry,
     places: Vec<Geometry>,
     d2_shell: Option<d2_shell::Guard>,
-    b261: Option<b261::Scene>,
     terrain: std::cell::RefCell<stream::Stream>,
     vehicles: Vec<Vehicle>,
     canopy: w::RenderPipeline,
@@ -1013,20 +1011,13 @@ impl Renderer {
         let districts = Some(127);
         let mut city = world::map_settlements(true,bake,districts);
         let mut places = Vec::new();
-        let mut b261 = b261::Scene::new(d, atlas.is_none());
         #[cfg(not(feature = "survey143"))]
-        if districts.is_some() {
-            world::kovik::districts(&mut city, |page| {
-                if let Some(scene) = &mut b261 {
-                    scene.add(d, places.len() + 1, &page);
-                }
-                places.push(Geometry::district(d, page));
-            });
+        if districts.is_some() && !cache261::load(d, &mut city, &mut places) {
+            world::kovik::districts(&mut city, |page| places.push(Geometry::district(d, page)));
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
         let (terrain, heights) = world::terrain_for(bake);
-        let b261 = b261.and_then(|scene| scene.finish(&terrain));
         // Freeze both visibility data and height texture from these same posts.
         let ridge_mask = {
             let data = world::lighting::horizon::build(heights, bake);
@@ -1035,9 +1026,13 @@ impl Renderer {
         };
         let land = Geometry::upload(d, terrain);
         let vessels = city.vessels.clone();
+        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+        let e1_material = city.e1_install(SCENE);
         let d2_shell = d2_shell::Guard::prepare(&city);
         let (grid, scene) = city_bounds::prepare(city.reflection_grid(), scene_source());
         let scene = f261_shadow::apply(scene, twilight_policy.omit_twilight() && !night_only);
+        #[cfg(all(feature = "dev", target_os = "macos", not(any(feature = "apple-native", feature = "survey143"))))]
+        let scene = Mesh::e1_scene(scene, e1_material);
         #[cfg(all(target_os = "macos", not(feature = "survey143")))]
         let scene = a3_261::for_scene(scene, atlas.is_some());
         let (a2_profiles, scene) = a2_exterior::prepare(&mut city, scene);
@@ -1479,7 +1474,6 @@ impl Renderer {
             land,
             places,
             d2_shell,
-            b261,
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
             vehicles,
             canopy,
@@ -1763,9 +1757,6 @@ impl Renderer {
             (t.center - s.p - eye).length_squared() <= (t.reach * ratio + t.radius).powi(2)
         };
         let main_planes = planes(vp);
-        let mut b261_frame = self.b261.as_ref()
-            .filter(|_| !map && matches!(model, Model::Jet { arc49: false }) && quality != SceneQuality::Economy && settings.tracked.is_none())
-            .and_then(|scene| scene.prepare(gpu, encoder, vp, self.dim[1], main_planes, s.p, s.p + eye, cutoff));
         // The normal non-RT fallback draws a second scene out to 1.9 km.
         // Economy uses the analytic water shading without a mirror pass.
         let mirror_mix = quality.mirror(settings.time_of_day, s.p.y + eye.y);
@@ -2192,9 +2183,6 @@ impl Renderer {
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
         for page in &self.places {
             p.set_pipeline(&self.city[page.facade as usize].main);
-            if b261_frame.as_mut().is_some_and(|frame| frame.draw_next(&mut p)) {
-                continue;
-            }
             page.bind(&mut p);
             // D2 only supplies original part=3.5 triangles from missing tiles.
             // Both the mixed and pure35 pipelines accept those triangles.

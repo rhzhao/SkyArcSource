@@ -45,7 +45,7 @@ fn f1_paving(h:vec3f,sun:f32,coarse:f32)->vec3f{
 fn f1_reflection(p:vec3f,n:vec3f,ray:vec3f,fp:f32,background:vec3f,pane:vec4f)->vec3f{
  let dist=length(p-g.origin.xyz-g.eye.xyz);
  if g.optics.x<.5 || g.origin.w>.5 || dist>=3200. {return background;}
- if g.canopy_origin.z>.5 || g.seat.z< -5. || !(pane.x>0. && pane.y>0. && pane.y<.56 && pane.z>=0. && pane.w>=0.) {
+ if g.canopy_origin.z>.5 || g.flap.w>.5 || g.seat.z< -5. || !(pane.x>0. && pane.y>0. && pane.y<.56 && pane.z>=0. && pane.w>=0.) {
     return city_reflection(p,n,ray,fp,background);
  }
  /*F261_COUNT(0)*/

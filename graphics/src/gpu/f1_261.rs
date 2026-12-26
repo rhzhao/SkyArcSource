@@ -92,6 +92,19 @@ fn generate(scene: &str, mode: Mode) -> Option<String> {
    let reflectedSky=f1_reflection(p,n,paneRay,footprint,window_sky(p,paneRay,light*vis*sat(dot(n,g.sun.xyz))),f1_window);"#,
     )?;
 
+    // An optional exterior profile can restore *real* glazing at a
+    // different share. Exclude that glass instead of assuming the stock mix.
+    if scene.contains("const A2_FILM:bool=") {
+        if !scene.contains("let filmWeight=select(0.,cover,A2_FILM && a2.pane.w>0.);") {
+            return None;
+        }
+        edit(
+            &mut out,
+            "let f1_coverage=4.*w.x*w.y;",
+            "let f1_coverage=select(4.*w.x*w.y,1.,filmWeight>0. || k==3.);",
+        )?;
+    }
+
     // Specialize the actual incoming glass code. All uninterrupted glass,
     // framed or otherwise, still calls the original facade_glass.
     let mut glass = function(scene, GLASS)?;
