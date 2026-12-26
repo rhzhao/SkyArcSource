@@ -13,6 +13,7 @@ use w::hal::metal::flight_time;
 
 mod envelope259;
 mod pipe259;
+mod d1_replay;
 thread_local! { static CAMERA:Cell<Option<(Vec3,Mat4)>>=const{Cell::new(None)}; }
 pub(super) fn override_camera() -> Option<(Vec3, Mat4)> {
     CAMERA.with(|slot| slot.get())
@@ -59,12 +60,23 @@ fn flight() {
     let route = arg("S259_ROUTE", "fixed");
     let fixed = route == "fixed";
     let nora_mode = route == "nora";
-    assert!(fixed || nora_mode || route == "tour");
+    let d1_leg = match route.as_str() {
+        "tree06" => Some(5usize),
+        "tree07" => Some(6usize),
+        "tree08" => Some(7usize),
+        _ => None,
+    };
+    assert!(fixed || nora_mode || route == "tour" || d1_leg.is_some());
     let capture = num("S259_CAPTURE", 0) > 0;
     let inflight = pipe259::depth(capture);
     let size = [num("ARC_WIDTH",1536) as u32,num("ARC_HEIGHT",1081) as u32];
     assert!(size[0] % 64 == 0 && size[1] > 0);
-    let aspect = size[0] as f32 / size[1] as f32;
+    let aspect = if d1_leg.is_some() {
+        assert_eq!(size, [1536, 1081], "old tree shot input size");
+        2853f32 / 2007.
+    } else {
+        size[0] as f32 / size[1] as f32
+    };
     let mut rows = BufWriter::new(fs::File::create(out.join("frames.csv")).unwrap());
     let mut loads = BufWriter::new(fs::File::create(out.join("stream.csv")).unwrap());
     writeln!(rows,"frame,t,leg,period,encode_ms,total_ms,gpu_ms,eye_x,eye_y,eye_z,submit_ms,pending,commands,source_id{}",if inflight.is_some(){pipe259::COLUMNS}else{""}).unwrap();
@@ -97,31 +109,19 @@ fn flight() {
         )
         .unwrap();
     };
-    let d3_mode = d3_views::Mode::parse_env()
-        .unwrap_or_else(|e| panic!("D3 mode error: {e}"));
-    let ids_env = env::var("S259_IDS").ok();
-    let ids: Vec<usize> = d3_views::parse_ids_env(fixed, ids_env.as_deref())
-        .unwrap_or_else(|e| panic!("D3 ids error: {e}"));
-    let periods = arg("S259_PERIODS", if fixed { "1,2" } else { "1" });
-    assert!(!capture || fixed || !periods.contains(','));
-    let period_list: Vec<usize> = d3_views::parse_periods(&periods)
-        .unwrap_or_else(|e| panic!("D3 periods error: {e}"));
-    let path_env = env::var_os("S259_PATH");
-    let positions: Vec<Vec<f32>> =
-        d3_views::resolve_fixed_inputs(d3_mode, fixed, &period_list, &ids, path_env.as_deref())
-            .unwrap_or_else(|e| panic!("D3 fixed plan error: {e}"));
-    d3_views::validate_pinned_camera_rows(&positions, aspect)
-        .unwrap_or_else(|e| panic!("D3 camera row error: {e}"));
-    d3_views::validate_fixed_capture_schedule(
-        fixed,
-        capture,
-        num("S259_WARM", 8),
-        num("S259_N", if fixed { if capture { 1 } else { 40 } } else { 1 }),
-        num("S259_STRIDE", 1),
-    )
-    .unwrap_or_else(|e| panic!("D3 capture schedule error: {e}"));
-    d3_views::validate_viewport_aspect(d3_mode, aspect)
-        .unwrap_or_else(|e| panic!("D3 viewport error: {e}"));
+    let positions: Vec<Vec<f32>> = if !fixed {
+        Vec::new()
+    } else {
+        fs::read_to_string(env::var_os("S259_PATH").unwrap())
+            .unwrap()
+            .lines()
+            .map(|s| s.split_whitespace().map(|v| v.parse().unwrap()).collect())
+            .collect()
+    };
+    let ids: Vec<usize> = arg("S259_IDS", "7,5")
+        .split(',')
+        .map(|v| v.parse().unwrap())
+        .collect();
     let gpu = pollster::block_on(Gpu::open(None, size));
     assert_eq!(gpu.format, OUTPUT);
     let target = attachment(&gpu.device, size, gpu.format, 1, w::TextureUsages::COPY_SRC);
@@ -140,7 +140,9 @@ fn flight() {
             a..=b
         })
         .collect();
-    let limit = if nora_mode { 690 } else { 3451 };
+    let limit = if let Some(k) = d1_leg {
+        ((d1_replay::LEGS[k].seconds + 2.) * 45.) as usize
+    } else if nora_mode { 690 } else { 3451 };
     assert!(skip < limit && (!fixed || skip == 0));
     let steps = num(
         "S259_N",
@@ -158,7 +160,9 @@ fn flight() {
     let stride = num("S259_STRIDE", 1);
     let burst = num("S259_BURST", 0);
 
-    for period_id in period_list {
+    let periods = arg("S259_PERIODS", if fixed { "1,2" } else { "1" });
+    assert!(!capture || fixed || !periods.contains(','));
+    for period_id in periods.split(',').map(|v| v.parse::<usize>().unwrap()) {
         let period = [
             TimeOfDay::Day,
             TimeOfDay::Dusk,
@@ -172,15 +176,7 @@ fn flight() {
         // Reuse immutable pipelines and scene resources only when requested.
         // Start each fixed view with a new terrain stream. Compare with isolated
         // runs before using for timing; never reuse between periods.
-        let run_ids: Vec<usize> = if fixed {
-            d3_views::ids_for_period(d3_mode, period_id, &ids)
-        } else {
-            vec![0usize]
-        };
-        if run_ids.is_empty() {
-            continue;
-        }
-        for &id in &run_ids {
+        for &id in if fixed { &ids[..] } else { &[0usize][..] } {
             let started = Instant::now();
             let samples = num("S259_SAMPLES",1) as u32;
             assert!(matches!(samples,1|4));
@@ -188,56 +184,48 @@ fn flight() {
             assert!(vis<=3);
             eprintln!("diagnostic samples={samples} visibility={vis}");
             let render = FlightRenderer::new(&gpu, size, samples, period, false);
-            eprintln!("Arc07 Dev {} period={} build_s={:.4} size={:?} RT=Dev diagnostic", crate::dev_build_label(),period_id,started.elapsed().as_secs_f64(),size);
+            eprintln!("Arc07 Dev {} period={} build_s={:.4} size={:?} RT=Dev balanced", crate::dev_build_label(),period_id,started.elapsed().as_secs_f64(),size);
             let settings = FlightRenderer::pin_settings(render.period, settings);
             let mut s = Session::new(10, true);
-            let rays_requested=match std::env::var("S259_RAYS").as_deref() {
-                Ok("0") => false, Ok("1") | Err(std::env::VarError::NotPresent) => true,
-                _ => panic!("S259_RAYS must be 0 or 1"),
-            };
-            s.rays=rays_requested;
-            eprintln!("Dev test rays requested={rays_requested}");
+            s.rays = true;
             s.visibility = vis as u8;
             assert!(s.live && !s.is_quad() && !s.is_arc49());
-            let fix = if fixed {
-                match d3_views::select_fixed_target(d3_mode, id, &positions)
-                    .unwrap_or_else(|e| panic!("D3 target error: {e}"))
-                {
-                    d3_views::FixedTarget::D3 => {
-                        let (spec, p, c) =
-                            d3_views::reconstruct_for_period(&mut s, d3_mode, period_id, id, aspect)
-                                .unwrap_or_else(|e| panic!("D3 reconstruct error: {e}"));
-                        assert_eq!(spec.period, period_id, "D3 period mismatch for id {id}");
-                        eprintln!("{}", d3_views::provenance_line(d3_mode, spec, &s, p, c, aspect));
-                        Some((p, c))
-                    }
-                    d3_views::FixedTarget::Tour258 => {
-                        tour258::fly(&mut s, (id - 10000) as f32 / 10.);
-                        let p = s.sample();
-                        Some((p, tour258::camera(&p, aspect)))
-                    }
-                    d3_views::FixedTarget::PathRow => {
-                        let x = positions.iter().find(|v| v[0] as usize == id).unwrap();
-                        s.puppet();
-                        nora::fly(&mut s, 0.);
-                        s.frames.back_mut().unwrap().extra[0] = x[13] as f64;
-                        Some(pinned(s.sample(), x, aspect))
-                    }
-                }
+            let fix = if fixed && id >= 10000 {
+                tour258::fly(&mut s, (id - 10000) as f32 / 10.);
+                let p = s.sample();
+                Some((p, tour258::camera(&p, aspect)))
+            } else if fixed {
+                let x = positions.iter().find(|v| v[0] as usize == id).unwrap();
+                s.puppet();
+                nora::fly(&mut s, 0.);
+                s.frames.back_mut().unwrap().extra[0] = x[13] as f64;
+                Some(pinned(s.sample(), x, aspect))
             } else {
                 None
             };
             let mut primed = false;
-            let photos: &[usize] = if nora_mode {
+            let photos: &[usize] = if d1_leg.is_some() {
+                &[] // The caller chooses explicit frame numbers for this route.
+            } else if nora_mode {
                 &nora::PHOTOS
             } else {
                 &tour258::PHOTOS
             };
-            let lead = if fixed { warm } else { 60 };
+            let lead = if fixed { warm } else if d1_leg.is_some() { 90 } else { 60 };
             let end = if fixed { warm + steps } else { skip + steps };
             for i in (skip..end).step_by(stride) {
-                let t = (i as f32 - lead as f32) / 30.;
-                let (sample, cam, leg) = if let Some((p, c)) = fix {
+                let t = (i as f32 - lead as f32) / if d1_leg.is_some() { 45. } else { 30. };
+                let (sample, cam, leg) = if let Some(k) = d1_leg {
+                    d1_replay::fly(&mut s, k, t);
+                    let pose = d1_replay::at(k, t);
+                    let p = s.sample();
+                    let tick = ((t + 2.) * 120.).round();
+                    let expected = d1_replay::at(k, tick / 120. - 2.);
+                    if i > 1 {
+                        assert!((p.p - expected.p).length() < 0.01, "historic tree pose drift at {i}");
+                    }
+                    (p, pose.camera(aspect), d1_replay::number(period_id, k))
+                } else if let Some((p, c)) = fix {
                     (
                         p,
                         c,
@@ -255,9 +243,9 @@ fn flight() {
                     let p = s.sample();
                     (p, tour258::camera(&p, aspect), tour258::marker(t))
                 };
-                assert!(s.live && s.rays==rays_requested && !sample.arc49);
+                assert!(s.live && s.rays && !sample.arc49);
                 assert_eq!(s.visibility as usize, vis);
-                CAMERA.with(|slot| slot.set(if fixed || nora_mode { Some(cam) } else { None }));
+                CAMERA.with(|slot| slot.set(if fixed || nora_mode || d1_leg.is_some() { Some(cam) } else { None }));
                 let live_cam = CAMERA.with(|slot| slot.get()).unwrap_or_else(||Renderer::camera_frame(&sample,settings,aspect));
                 let delta = live_cam.1.to_cols_array().into_iter().zip(cam.1.to_cols_array()).map(|(a,b)|(a-b).abs()).fold(0f32,f32::max);
                 assert!((cam.0-live_cam.0).length() < 0.001 && delta < 0.001,"camera mismatch frame={i} diff={delta}");
@@ -301,6 +289,7 @@ fn flight() {
                         id,
                         pending: 0,
                     };
+                    let mut recovery = None;
                     pipe.frame(&gpu, meta, |encoder, view| {
                         render.renderer.draw_scene(
                             &gpu,
@@ -311,7 +300,9 @@ fn flight() {
                             settings,
                             None,
                         );
+                        recovery = Some(render.b261_observe(&gpu.device, encoder, i.saturating_add(stride) >= end));
                     });
+                    if let Some(ticket) = recovery { ticket.submitted(); }
                     pipe.pending(render.renderer.map_pending());
                     log_state(&render, period_id, id, i, prep);
                     writeln!(
@@ -337,10 +328,12 @@ fn flight() {
                             settings,
                             None,
                         );
+                        let recovery = render.b261_observe(&gpu.device, &mut encoder, i.saturating_add(stride) >= end);
                         let cmd = encoder.finish();
                         encoded = start.elapsed().as_secs_f64() * 1000.;
                         gpu.queue.submit(Some(cmd));
                         submitted = start.elapsed().as_secs_f64() * 1000.;
+                        recovery.submitted();
                     });
                     for c in &commands {
                         c.wait_until_completed();
