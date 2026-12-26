@@ -165,13 +165,13 @@ impl Scene {
         if !self.direct {
             return None;
         }
-        self.shared_binding(id, super::staged::bytes(id, mesh))
-    }
-    pub(in super::super) fn shared_binding(
-        &self, id: usize, bytes: u64,
-    ) -> Option<(w::Buffer, w::Buffer)> {
         let page = self.pages.get(id)?.as_ref()?;
         let original = page.original.as_ref()?;
+        let stride = if id == 0 { 28 } else { 24 };
+        let small = crate::world::stream::small_indices(mesh);
+        let ibytes = (mesh.indices.len() as u64 * if small { 2 } else { 4 })
+            .next_multiple_of(w::COPY_BUFFER_ALIGNMENT);
+        let bytes = mesh.vertices.len() as u64 * stride + ibytes;
         page.skipped.set(bytes);
         CONSTRUCTION.with(|p| {
             if let Some(t) = p.borrow_mut().as_mut() {

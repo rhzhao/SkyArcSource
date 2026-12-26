@@ -2,46 +2,45 @@
 //! pipeline compilation. Only read the remaining flags when B is enabled.
 use super::{share::Memory, Config};
 
-const HAS_SLIM:bool=true;
-pub(super) struct Request {
-    pub(super) stage:bool,
-    pub(super) slim:bool,
-    pub(super) packed:bool,
-    pub(super) classic:bool,
+pub(super) struct Request<G = bool> {
     pub(super) config: Config,
     pub(super) memory: Memory,
     pub(super) batch: usize,
     pub(super) direct: bool,
+    pub(super) gain: G,
 }
-pub(super) fn read(gain: impl Fn(&str) -> Option<bool>) -> Option<Request> {
+pub(super) fn read(gain: impl Fn(&str) -> Option<bool>) -> Option<Request<bool>> {
+    read_mode(gain, |&on| on)
+}
+pub(super) fn read_mode<G>(
+    gain: impl Fn(&str) -> Option<G>,
+    enabled: impl Fn(&G) -> bool,
+) -> Option<Request<G>> {
     let read = |key| match std::env::var(key) {
         Ok(v) => Ok(v),
         Err(std::env::VarError::NotPresent) => Ok(String::new()),
         Err(_) => Err(format!("invalid text for {key}")),
     };
-    parse(read, gain)
+    parse_mode(read, gain, enabled)
         .map_err(|e| eprintln!("[B261] original city, {e}"))
         .ok()
         .flatten()
 }
+#[cfg(test)]
 fn parse(
     get: impl Fn(&'static str) -> Result<String, String>,
     gain: impl Fn(&str) -> Option<bool>,
-) -> Result<Option<Request>, String> {
+) -> Result<Option<Request<bool>>, String> {
+    parse_mode(get, gain, |&on| on)
+}
+fn parse_mode<G>(
+    get: impl Fn(&'static str) -> Result<String, String>,
+    gain: impl Fn(&str) -> Option<G>,
+    enabled: impl Fn(&G) -> bool,
+) -> Result<Option<Request<G>>, String> {
     let bad = |key: &str, value: &str| format!("unknown {key}={value:?}");
-    let selector = |key| {
-        let v=get(key)?;
-        match v.as_str() {
-            "" | "0" => Ok(false),
-            "1" => Ok(true),
-            _ => Err(bad(key,&v)),
-        }
-    };
-    let stage=selector("SKY261_B_STAGE")?;
-    let slim=selector("SKY261_B_SLIM")?;
     let main = get("SKY261_B")?;
     if matches!(main.as_str(), "" | "0") {
-        if stage || slim {return Err("B_STAGE/B_SLIM require SKY261_B".into())}
         return Ok(None);
     }
     let config = Config::parse(&main).ok_or_else(|| bad("SKY261_B", &main))?;
@@ -70,8 +69,15 @@ fn parse(
     if !matches!(motion.as_str(), "" | "0") {
         return Err("B6 is a separate transition experiment, disabled for this R4 path".into());
     }
+    for unsupported in ["SKY261_B_STAGE", "SKY261_B_SLIM", "SKY261_B_FACADE"] {
+        let val = get(unsupported)?;
+        if !matches!(val.as_str(), "" | "0") {
+            return Err(format!("{unsupported}={val:?} is not installed in this B5 diagnostic node"));
+        }
+    }
     let value = get("SKY261_B5")?;
-    let gain = gain(&value).ok_or_else(|| format!("unsupported SKY261_B5={value:?}"))?;
+    let gain_value = gain(&value).ok_or_else(|| format!("unsupported SKY261_B5={value:?}"))?;
+    let gain_on = enabled(&gain_value);
     let value = get("SKY261_B_BATCH")?;
     let batch = match value.as_str() {
         "" | "0" | "1" => 1,
@@ -81,16 +87,7 @@ fn parse(
             .filter(|n| (2..=22).contains(n))
             .ok_or_else(|| bad("SKY261_B_BATCH", &value))?,
     };
-    if stage && !(config.gpu && packed && batch>1 && memory.share && memory.leaf
-        && !direct && base!="only" && !gain) {
-        return Err("B_STAGE requires GPU, B_PACK=1, B_BATCH=2..22, B_MEMORY=both and no B_DIRECT, B_BASE=only or B5".into())
-    }
-    if stage && cfg!(test) && ["ATLAS_REFERENCE","ATLAS_DISTRICTS"].iter().any(|k|std::env::var_os(k).is_some()){
-        return Err("B_STAGE requires immutable embedded district sources".into())
-    }
-    if slim && !HAS_SLIM {return Err("B_SLIM requires optional B1/r8/apply_slim.py".into())}
-    if slim && !(config.gpu && packed) {return Err("B_SLIM requires GPU and B_PACK=1".into())}
-    if batch > 1 && (!config.gpu || gain || base == "only") {
+    if batch > 1 && (!config.gpu || gain_on || base == "only") {
         return Err("B_BATCH requires GPU district pages with B5 off".into());
     }
     if guard && !matches!(base.as_str(), "1" | "only") {
@@ -120,11 +117,11 @@ fn parse(
         return Err("A has independent source vertex numbers".into());
     }
     Ok(Some(Request {
-        stage, slim, packed, classic: copy=="classic",
         config,
         memory,
         direct,
         batch,
+        gain: gain_value,
     }))
 }
 
@@ -147,37 +144,6 @@ mod tests {
             },
         )
     }
-    #[test]
-    fn b261_stage_strict_prerequisites_and_independent_slim() {
-        let valid=[("SKY261_B","g10"),("SKY261_B_PACK","1"),("SKY261_B_MEMORY","both"),
-            ("SKY261_B_BATCH","11"),("SKY261_B_STAGE","1")];
-        let r=request(&valid).unwrap().unwrap();
-        assert!(r.stage && !r.slim && r.packed && !r.classic && r.batch==11);
-        for (k,v) in [
-            ("SKY261_B_STAGE","true"),("SKY261_B_STAGE","1 "),("SKY261_B_SLIM","2"),
-            ("SKY261_B_DIRECT","1"),("SKY261_B_BATCH","1"),("SKY261_B_COPY","classic"),
-            ("SKY261_B_MEMORY","leaf"),("SKY261_B_MEMORY","share"),("SKY261_B_PACK","0"),
-            ("SKY261_B_BASE","only"),("SKY261_B5","linear"),("SKY261_B","c1"),("SKY261_B","0")
-        ]{
-            let mut values=vec![(k,v)];values.extend(valid);
-            assert!(request(&values).is_err(),"{k}={v}");
-        }
-        for flag in ["","0"] {
-            assert!(request(&[("SKY261_B_STAGE",flag),("SKY261_B_SLIM",flag)]).unwrap().is_none());
-        }
-        for main in ["c2","g10",""] {
-            assert!(request(&[("SKY261_B",main),("SKY261_B_SLIM","1")]).is_err());
-        }
-        let only=[("SKY261_B","g10"),("SKY261_B_PACK","1"),("SKY261_B_SLIM","1")];
-        if HAS_SLIM {
-            let snapshot=request(&only).unwrap().unwrap();
-            assert!(snapshot.slim && !snapshot.stage && snapshot.batch==1);
-            let mut both=valid.to_vec();both.push(("SKY261_B_SLIM","1"));
-            let snapshot=request(&both).unwrap().unwrap();
-            assert!(snapshot.stage && snapshot.slim && snapshot.packed);
-        } else {assert!(request(&only).is_err())}
-    }
-
     #[test]
     fn b261_r4_rejects_ambiguous_flags() {
         assert!(request(&[("SKY261_B_PACK", "oops")]).unwrap().is_none());
@@ -257,23 +223,4 @@ mod tests {
             );
         }
     }
-}
-
-// The standalone kernel probes do not create a whole Scene. Reuse the strict
-// parser even for them. In particular no test silently treats a typo as off.
-#[cfg(test)]
-pub(super) fn probe_kernel() -> Option<(bool, bool, bool)> {
-    let read = |key| match key {
-        "SKY261_B" => Ok("g1".into()),
-        "SKY261_B_PACK" | "SKY261_B_SLIM" | "SKY261_B_COPY" => match std::env::var(key) {
-            Ok(value) => Ok(value),
-            Err(std::env::VarError::NotPresent) => Ok(String::new()),
-            Err(_) => Err(format!("invalid text for {key}")),
-        },
-        _ => Ok(String::new()),
-    };
-    let request = parse(read, |_|Some(false))
-        .map_err(|e| eprintln!("[B261] invalid standalone kernel probe, {e}"))
-        .ok()??;
-    Some((request.packed, request.classic, request.slim))
 }
