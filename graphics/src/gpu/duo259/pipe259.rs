@@ -660,15 +660,3 @@ mod tests {
         assert_eq!(out.lines().count(), golden.lines().count());
     }
 }
-
-// P2 paced261 Mac Dev diagnostic
-pub(super) fn p2_now() -> u64 {
-    now()
-}
-impl Pipe {
-    pub(super) fn p2_meta(&mut self, meta: Meta) {
-        let live = self.lane.0.back_mut().expect("P2 just submitted");
-        assert_eq!(live.shot.seq, meta.frame as u64);
-        live.shot.meta = meta;
-    }
-}
