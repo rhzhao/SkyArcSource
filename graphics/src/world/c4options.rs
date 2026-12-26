@@ -34,7 +34,8 @@ pub(crate) fn select(value: &str, c: &str, b: &str) -> Option<&'static str> {
 }
 
 fn requested(key: &str) -> bool {
-    std::env::var_os(key).is_some_and(|v| !matches!(v.to_str(), Some("" | "off" | "base" | "0")))
+    // Match C6/r4 gate::active, including OFF and whitespace.
+    std::env::var(key).is_ok_and(|v| !matches!(v.trim(), "" | "off" | "OFF" | "base" | "0"))
 }
 fn base_requested(b: &str, base: &str, batch: &str) -> bool {
     active_cluster(b) && base == "only" && matches!(batch, "" | "0" | "1")
@@ -71,6 +72,19 @@ pub(crate) fn mode() -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn base_only_leaves_districts_to_c4() {
+        for b in ["1", "g0", "g2", "c1e2"] {
+            for n in ["", "0", "1"] {
+                assert!(base_requested(b, "only", n));
+            }
+            for n in ["2", "8", "invalid"] {
+                assert!(!base_requested(b, "only", n));
+            }
+            assert!(!base_requested(b, "1", "1"));
+        }
+        assert!(!base_requested("gNaN", "only", "1"));
+    }
     #[test]
     fn ignores_misspelled_options_but_yields_to_active_modes() {
         for c in ["", "0", "base", "off", "d4", "Plane", "foo"] {

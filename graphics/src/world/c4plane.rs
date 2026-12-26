@@ -95,7 +95,12 @@ fn normal(a: Point, b: Point, c: Point) -> Option<[f64; 3]> {
         .chain(b)
         .chain(c)
         .fold(0f32, |m, x| m.max(x.abs()));
-    let ulp = f32::from_bits(max_coord.to_bits() + 1) as f64 - max_coord as f64;
+    // Use the finite predecessor at the largest representable coordinate.
+    let ulp = if max_coord == f32::MAX {
+        max_coord as f64 - f32::from_bits(max_coord.to_bits() - 1) as f64
+    } else {
+        f32::from_bits(max_coord.to_bits() + 1) as f64 - max_coord as f64
+    };
     if area2 <= 256. * ulp * ulp * longest2 {
         return None;
     }

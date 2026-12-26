@@ -24,14 +24,3 @@ pub(super) fn get(
 #[cfg(all(target_os = "macos", not(feature = "survey143")))]
 #[path = "cache261_store.rs"]
 mod store;
-
-#[cfg(not(feature = "survey143"))]
-pub(super) fn load(d: &super::w::Device, m: &mut Mesh, out: &mut Vec<super::Geometry>) -> bool {
-    #[cfg(target_os = "macos")]
-    return store::full::load(d, m, out);
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (d,m,out);
-        false
-    }
-}
