@@ -2,6 +2,8 @@
 mod benchmark;
 #[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
 mod duo259;
+#[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
+mod sky261_a4;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
 mod city_bounds;
@@ -977,6 +979,8 @@ impl Renderer {
         #[cfg(not(feature = "survey143"))]
         let districts = Some(127);
         let mut city = world::map_settlements(true,bake,districts);
+        #[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
+        sky261_a4::snapshot(&city);
         let mut places = Vec::new();
         #[cfg(not(feature = "survey143"))]
         if districts.is_some() {
@@ -2110,6 +2114,13 @@ impl Renderer {
         // Retain every shell, road and nearby detail during navigation. Restore
         // distant glazing and trim on the first settled frame (also for picking).
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
+        #[cfg(all(test, feature = "dev", target_os = "macos", not(feature = "survey143")))]
+        if !map && !settings.economy && !s.arc49 && session.is_some_and(|flight|!flight.is_quad()) {
+            if let Some(page)=self.places.first(){
+                sky261_a4::observe(&page.scenery, s.p+eye,vp,s.time,visibility,self.dim,rays,
+                    |t|in_view(&main_planes,t), |t|near_enough(t,detail_range));
+            }
+        }
         for page in &self.places {
             p.set_pipeline(&self.city[page.facade as usize].main);
             page.bind(&mut p);
