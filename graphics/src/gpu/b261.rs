@@ -19,6 +19,8 @@ pub(super) mod staged;
 use startup::{timed,Phase};
 mod pack;
 const PACKED:&str=include_str!("b261/packed.wgsl");
+mod k14_algorithm;
+pub(super) mod key14;
 mod batches;
 pub(super) mod glass;
 mod share;
@@ -578,6 +580,7 @@ impl Scene {
 }
 
 pub(super) struct Scene {
+    pub(super) k14: Option<key14::Mode>,
     pub(super) a3t: Option<super::a3t::Tracker>,
     gauge: watch::Gauge,
     observation: std::cell::Cell<FlightObservation>,
@@ -617,6 +620,9 @@ impl Scene {
         let archive=loader::Archive::open().and_then(|a|a.with_facade(config.tau)).map_err(|e|eprintln!("[B261] original city, {e}")).ok()?;
         let compute=Some(Compute::new(d)?);
         Some(Self {
+            k14: if memory.share && memory.leaf && stage && batch > 1 && !direct {
+                key14::choose()
+            } else { None },
             gauge: watch::Gauge::default(),
             observation: std::cell::Cell::default(),
             archive,

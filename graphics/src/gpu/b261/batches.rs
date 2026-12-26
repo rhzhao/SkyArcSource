@@ -204,6 +204,12 @@ impl Scene {
         super::glass::remap(id, &mut data, d.limits().max_buffer_size)?;
         let l = d.limits();
         let packed_leaf=self.memory.leaf && self.compute.as_ref().is_some_and(|c|c.packed);
+        if let Some(mode) = self.k14 {
+            // Verify the full untransformed candidate first. The existing
+            // checks below verify the final streams before any publication.
+            data.checked_upload(&l,true,packed_leaf,FACADE_STRIDE)?;
+            super::key14::transform(mode, id, &mut data, remap.as_deref_mut())?;
+        }
         let bounds=data.checked_upload(&l,true,packed_leaf,FACADE_STRIDE)?;
         loader::strict_spheres(&data.clusters)?;
         capacity::capacity(&data.clusters)?;
