@@ -20,6 +20,7 @@ use startup::{timed,Phase};
 mod pack;
 const PACKED:&str=include_str!("b261/packed.wgsl");
 mod batches;
+pub(super) mod glass;
 mod share;
 mod capacity;
 mod rescue;
