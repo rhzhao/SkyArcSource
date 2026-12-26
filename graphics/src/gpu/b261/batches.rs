@@ -226,7 +226,7 @@ impl Scene {
             d2r10_split(id, &mut data, remap.as_deref().ok_or("D2/r10 missing original")?)?;
         }
         #[cfg(all(target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
-        if matches!(id, 6 | 7 | 8 | 9 | 22) {
+        if matches!(id, 7 | 8) {
             if !packed_leaf || self.k14.is_none() {
                 return Err("A1/r18 requires packed shared K17".into());
             }
@@ -592,18 +592,18 @@ fn weld16(d: &mut Data, original: &[u32]) -> Result<(), String> {
 // This private, unpublished candidate is discarded in full on any failure.
 #[cfg(all(target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
 fn a1r18_split(id: usize, data: &mut Data, original: &[u32]) -> Result<(), String> {
-    const BANK: &[u8; 135470] = include_bytes!("a1r18.bin");
+    const BANK: &[u8; 43004] = include_bytes!("a1r18.bin");
     fn crc(bytes: &[u8]) -> u32 {
         let mut c = flate2::Crc::new();
         c.update(bytes);
         c.sum()
     }
     static VALID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*VALID.get_or_init(|| &BANK[..8] == b"A1ROOT18" && crc(BANK) == 0xb87fbd4e) {
+    if !*VALID.get_or_init(|| &BANK[..8] == b"A1ROOT18" && crc(BANK) == 0x9d929447) {
         return Err("A1/r18 unknown ownership table".into());
     }
     let word = |at: usize| u32::from_le_bytes(BANK[at..at + 4].try_into().unwrap()) as usize;
-    if word(8) != 5 || !matches!(id, 6 | 7 | 8 | 9 | 22) {
+    if word(8) != 2 || !matches!(id, 7 | 8) {
         return Err("A1/r18 invalid ownership pages".into());
     }
     let mut start = 12usize;
@@ -713,7 +713,7 @@ fn a1r18_split(id: usize, data: &mut Data, original: &[u32]) -> Result<(), Strin
 }
 
 // A3/R17. Only on validated and still private R55 Pack pages. The A1
-// complete action has already split p06. No cluster, corner or key merge.
+// p06 uses the same rule keys on its original, unsplit cluster order.
 #[cfg(all(target_os = "macos", feature = "dev", not(any(feature = "survey143", feature = "apple-native"))))]
 fn a3r17_raise(id: usize, d: &mut Data) -> Result<(), String> {
     const BANK: &[u8; 23736] = include_bytes!("left17.bin");
@@ -722,7 +722,7 @@ fn a3r17_raise(id: usize, d: &mut Data) -> Result<(), String> {
         c.update(data);
         c.sum()
     }
-    if !(5..=6).contains(&id) || &BANK[..8] != b"ARCLFT17" || revision(BANK) != 0xc8e974d2 {
+    if !(5..=6).contains(&id) || &BANK[..8] != b"ARCLFT17" || revision(BANK) != 0x4b41c7de {
         return Err("A3/r17 unknown policy".into());
     }
     let word = |at: usize| u32::from_le_bytes(BANK[at..at+4].try_into().unwrap());
