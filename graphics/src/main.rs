@@ -90,8 +90,37 @@ struct Display {
     drawn: u32,
     fps: u32,
 }
+
+// The empty fence remains mandatory even after a failed flight. Its optional
+// payload is allowed only for a healthy, retiring generation. Never submit
+// from a destructor, a second queue, or the event-loop thread.
+fn flight_observation(
+    d: &Display,
+    allowed: bool,
+    stop: &direct::Stop,
+) -> Option<(wgpu::CommandBuffer, gpu::B261Observation)> {
+    if !allowed || stop.abandoned() || std::thread::panicking() {
+        return None;
+    }
+    let renderer = d.renderer.as_ref()?;
+    if !renderer.b261_needs_final_observation() {
+        return None;
+    }
+    let mut e = d.gpu.device.create_command_encoder(&Default::default());
+    let ticket = renderer.b261_observe(&d.gpu.device, &mut e, true);
+    if !ticket.recorded() {
+        return None;
+    }
+    let command = e.finish();
+    if stop.abandoned() {
+        return None;
+    }
+    Some((command, ticket))
+}
+
 struct Game {
     gpu_stalled: bool,
+    b261_ready: bool,
     d: Option<Display>,
     s: Session,
     // The quad always flies live. Restore the jet lesson/replay when cycling back.
@@ -159,6 +188,7 @@ impl Game {
                 ..Default::default()
             },
             gpu_stalled: false,
+            b261_ready: false,
             keys: HashSet::new(),
             hud: !flags("--clean"),
             fast: !flags("--quality"),
@@ -382,13 +412,20 @@ impl Game {
     ) -> bool {
         let d = self.d.as_mut().unwrap();
         if (d.period != self.opt.time_of_day || d.dim != d.wanted)
-            && !flight_limit::drain(&d.gpu, "reconfigure", self.smoke)
+            && flight_limit::finish_observing(&d.gpu, "reconfigure", self.smoke, || {
+                flight_observation(
+                    d,
+                    d.period != self.opt.time_of_day && self.b261_ready && !self.gpu_stalled,
+                    stop,
+                )
+            }) != flight_limit::Drain::Complete
         {
             self.gpu_stalled = true;
             return false;
         }
         if stop.requested() { return false; }
         if d.period != self.opt.time_of_day {
+            self.b261_ready = false;
             drop(d.renderer.take());
             d.period = self.opt.time_of_day;
             d.destination = None;
@@ -433,6 +470,8 @@ impl Game {
         if stop.requested() { return false; }
         let request = Instant::now();
         let frame = d.gpu.surface.as_ref().unwrap().get_current_texture();
+        // The loop may close before matching a pending surface error.
+        if frame.is_err() { self.b261_ready = false; }
         let acquired = Instant::now();
         if stop.requested() { return false; }
         // Consume input received while waiting for VSync. A resize drops
@@ -490,7 +529,9 @@ impl Game {
         d.renderer.as_ref().unwrap()
             .draw(&d.gpu, &mut e, &view, &self.s, self.opt, overlay);
         if stop.requested() { return false; }
+        let recovery = d.renderer.as_ref().unwrap().b261_observe(&d.gpu.device, &mut e, false);
         d.gpu.queue.submit(Some(e.finish()));
+        recovery.submitted();
         if !self.fast {
             d.gpu.queue.on_submitted_work_done(d.limit.mark());
         }
@@ -500,6 +541,7 @@ impl Game {
         #[cfg(not(target_os = "macos"))]
         d.window.pre_present_notify();
         frame.present();
+        self.b261_ready = true;
         if self.frames < 2 {
             d.last = Instant::now();
         }
@@ -605,7 +647,9 @@ impl Game {
             renderer.draw(gpu, &mut e, &view, &self.s, self.opt, overlay);
             if stop.requested() { return; }
             gpu.queue.submit(Some(e.finish()));
+            renderer.b261_warmup_submitted();
             self.gpu_stalled = !flight_limit::drain(gpu, "warmup", self.smoke);
+            self.b261_ready = !self.gpu_stalled;
         }
         eprintln!(
             "hidden initialization + offscreen warmup {:.2} ms",
@@ -805,7 +849,13 @@ impl ApplicationHandler<Notice> for Host {
                             // Always drain, including after an earlier timeout. Late
                             // retirement permits destruction but never counts as success.
                             use flight_limit::Drain;
-                            let end = flight_limit::finish(&d.gpu, "shutdown", game.smoke);
+                            let end = flight_limit::finish_observing(&d.gpu, "shutdown", game.smoke, || {
+                                flight_observation(
+                                    d,
+                                    flight.is_ok() && !game.gpu_stalled && game.b261_ready,
+                                    &stop,
+                                )
+                            });
                             if end == Drain::Pending || stop.abandoned() {
                                 // Fatal, not a recoverable scene switch. Keep the device
                                 // and its resources alive until this process exits.

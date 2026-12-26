@@ -93,18 +93,21 @@ pub(super) fn source(id:usize,m:&Mesh)->Checked<Digest>{
 
 fn path(root:&Path,id:usize)->PathBuf{root.join(format!("c{id:02}.arc"))}
 fn root()->Checked<PathBuf>{
-    if let Some(dir)=env::var_os("SKY261_B_RESOURCES"){
-        if dir.is_empty(){return Err("empty SKY261_B_RESOURCES".into())}
-        return Ok(PathBuf::from(dir))
-    }
     let exe=env::current_exe().map_err(|e|e.to_string())?;
     if let Some(macos)=exe.parent().filter(|p|p.ends_with("Contents/MacOS")){
         return Ok(macos.parent().ok_or("missing Contents directory")?.join("Resources/Arc07Clusters"))
     }
     // A bundle never consults the build machine. Cargo run, a workspace
     // checkout or a local target/release executable can find the crate data.
-    if let Some(dir)=env::var_os("CARGO_MANIFEST_DIR"){
-        return Ok(PathBuf::from(dir).join("Arc07Clusters"))
+    // A standalone executable owns its namespace. A present but unusable
+    // namespace must fail closed, even if another checkout has valid files.
+    let mut name=exe.as_os_str().to_os_string();
+    name.push(".resources");
+    let standalone=PathBuf::from(name);
+    match std::fs::symlink_metadata(&standalone) {
+        Ok(_) => return Ok(standalone.join("Arc07Clusters")),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
     }
     let cwd=env::current_dir().map_err(|e|e.to_string())?;
     for parent in std::iter::once(cwd.as_path()).chain(exe.ancestors().skip(1)){
@@ -114,7 +117,7 @@ fn root()->Checked<PathBuf>{
             }
         }
     }
-    Err("missing Arc07Clusters, set SKY261_B_RESOURCES to the resource directory".into())
+    Err("missing Arc07Clusters in app resources, the executable .resources directory or graphics crate".into())
 }
 fn read(file:&Path,bytes:usize,expected:&Digest)->Checked<Vec<u8>>{
     if bytes==0 || bytes>CEILING{return Err("invalid cluster partition length".into())}
@@ -129,25 +132,17 @@ fn read(file:&Path,bytes:usize,expected:&Digest)->Checked<Vec<u8>>{
     Ok(data)
 }
 pub(super) struct Archive{
+    facade:Option<super::facade_guard::Profile>,
     dir:PathBuf, rows:[Row;24],mend:Option<bool>,
 }
 impl Archive{
+ pub(super) fn with_facade(mut self,tau:f32)->Checked<Self>{
+    self.facade=super::facade_guard::Profile::read(tau,self.mend)?;
+    if let Some(profile)=&self.facade {profile.verify_all(&self.rows)?;}
+    Ok(self)
+ }
  pub(super) fn open()->Checked<Self>{
-    let mend=match env::var("SKY261_B_MEND").as_deref(){
-        Ok("1")=>Some(false), Ok("light")=>Some(true),
-        Ok("0"|"")|Err(&env::VarError::NotPresent)=>None,
-        _=>return Err("unknown SKY261_B_MEND".into()),
-    };
-    if !matches!(env::var("SKY261_B6").as_deref(),Ok(""|"0")|Err(&env::VarError::NotPresent)){
-        return Err("Arc07 resource does not contain B6 motion".into())
-    }
-    if !matches!(env::var("SKY261_B_GUARD").as_deref(),Ok(""|"0"|"1")|Err(&env::VarError::NotPresent)){
-        return Err("unknown SKY261_B_GUARD".into())
-    }
-    if matches!(env::var("SKY261_B_BASE").as_deref(),Ok("1"|"only")) &&
-        !matches!(env::var("SKY261_B_GUARD").as_deref(),Ok("1")){
-        return Err("packaged B_BASE requires SKY261_B_GUARD=1".into())
-    }
+    let mend=super::daily::MEND;
     Self::at(root()?,&MANIFEST,mend)
  }
  pub(super) fn at(dir:PathBuf,pin:&Digest,mend:Option<bool>)->Checked<Self>{
@@ -170,7 +165,7 @@ impl Archive{
         let m=f.metadata().map_err(|e|format!("{} {e}",f.display()))?;
         if !m.is_file() || m.len()!=r.bytes as u64{return Err(format!("incomplete cluster page {i}"))}
     }
-    Ok(Self{dir,rows,mend})
+    Ok(Self{dir,rows,mend,facade:None})
  }
  pub(super) fn verify(&self,id:usize,m:&Mesh)->Checked<()>{
     let r=self.rows.get(if id==99{NPAGES}else{id}).filter(|v|v.id as usize==id).ok_or("invalid page")?;
@@ -199,6 +194,10 @@ impl Archive{
             amend(id,&mut d.clusters,light)?;
             strict_spheres(&d.clusters)?;
         }
+    }
+    if let Some(profile)=&self.facade{
+        profile.adjust(id,&mut d.clusters)?;
+        strict_spheres(&d.clusters)?;
     }
     Ok((d,original))
  }
@@ -294,6 +293,7 @@ fn vertices<P:Pod>(m:&Mesh,r:&Row,parts:&mut Parts<'_>,share:bool,encode:fn(&cra
     if digest(&dst)?!=if share{r.shared}else{r.vertices}{return Err("packed live vertices changed".into())}
     let original=if share{
         let indices:Vec<u32>=m.indices.iter().map(|&i|map[i as usize]).collect();
+        if r.id!=0 {super::super::e2_mirror::verify_shared(m,&map,stride,&dst);}
         if digest(bytemuck::cast_slice(&indices))?!=r.original{return Err("shared order changed".into())}
         Some(indices)
     }else{None};
@@ -374,7 +374,7 @@ fn revision(bytes: &[u8]) -> u32 {
 }
 
 const TABLE: &[u8] = include_bytes!("mend.bin");
-const TABLE_CRC: u32 = 0xdafaf963;
+const TABLE_CRC: u32 = 0xf7e47aed;
 fn amend(id: usize, clusters: &mut [Cluster], light: bool) -> Checked<()> {
     let bytes=TABLE;
     static VERIFIED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
