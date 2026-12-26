@@ -1,345 +1,364 @@
-//! Arc07 Dev. Only the immutable, locally pinned cluster plan is packaged.
-//! Original vertices, draw order, lighting and dynamic ranges are taken from
-//! the current Mesh. All input records precede all use by the renderer.
-use super::{Cluster,Data,Mesh};
-use crate::world::survey::{FacadeVertex,SurveyVertex};
-use bytemuck::{Pod,Zeroable};
-use std::{env,fs::File,io::Read,path::{Path,PathBuf}};
-type Checked<T>=Result<T,String>;
-pub(super) type Digest=[u8;32];
-pub(super) const MAGIC:&[u8;8]=b"ARC07C04";
-pub(super) const LZ4:i32=0x100;
-pub(super) const LZFSE:i32=0x801;
-const CEILING:usize=256<<20;
-const NPAGES:usize=23;
-const MANIFEST_LEN:usize=8+24*size_of::<Row>();
-include!("revision.rs");
+//! Checked, page-local decoder for the historical SKYLOD04 Kovik experiment.
+//! No global cache. The enclosing renderer must check terrain before publishing.
+//! SKYLOD04 does not carry a source revision. Pin the audited geometry pairs,
+//! then compare live vertices, topology and tile records to SKYPAGE1 directly.
+use super::{Cluster, Data, Mesh};
+use crate::world::survey::FacadeVertex;
+use flate2::CrcReader;
+use std::{
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub(super) struct Row {
-    pub id:u32, pub src_n:u32,pub src_i:u32,pub tiles:u32,pub scenery:u32,
-    pub stride:u32,pub nv:u32,pub tail:u32,pub ni:u32,pub nc:u32,
-    pub holes:u32,pub attrs:u32,pub bytes:u32,pub codec:i32,
-    pub source:Digest,pub payload:Digest,pub vertices:Digest,pub indices:Digest,
-    pub clusters:Digest,pub shared:Digest,pub original:Digest,
+type Checked<T> = Result<T, String>;
+const NONE: u32 = u32::MAX;
+const FIXED: u32 = 1 << 31;
+const DEFAULT_ROOT: &str = "/Volumes/SkyArcStorage/Diagnostics/LOD/02/main/data";
+
+fn root() -> PathBuf {
+    std::env::var_os("SKY261_B_DATA").map_or_else(|| PathBuf::from(DEFAULT_ROOT), PathBuf::from)
 }
 
-#[cfg(target_os="macos")]
-extern "C" {
-    fn CC_SHA256(data:*const u8,n:u32,out:*mut u8)->*mut u8;
+// Lengths bound allocation before parsing. CRC is an accidental corruption
+// check on frozen binary geometry, never a substitute for matching live inputs.
+#[derive(Clone, Copy)]
+struct Pin(usize, u32);
+const DISTRICTS: [(Pin, Pin); 22] = [
+    (Pin(19926456, 0x4d6095e5), Pin(14803144, 0x7adbfd6f)), // 01
+    (Pin(49970800, 0x754cf3d8), Pin(37721496, 0x67283b81)), // 02
+    (Pin(2517168, 0x34110b6f), Pin(1028504, 0xfeb12d69)),   // 03
+    (Pin(12962040, 0x997ca88b), Pin(8805932, 0x4faf7fed)),  // 04
+    (Pin(50000012, 0x62726f13), Pin(37329932, 0x132c47e9)), // 05
+    (Pin(49976996, 0x18ec4d0e), Pin(37882020, 0x287a285d)), // 06
+    (Pin(49989032, 0xdc28b323), Pin(37603024, 0x168a0611)), // 07
+    (Pin(49989764, 0x5edbe25c), Pin(37512612, 0xce3c87f7)), // 08
+    (Pin(49991740, 0xb1278270), Pin(37369244, 0xb5f32765)), // 09
+    (Pin(16005548, 0x5f0b4ca9), Pin(9357428, 0x88dbb4a9)),  // 10
+    (Pin(15629416, 0xe8fbceac), Pin(10895960, 0x249b1ccd)), // 11
+    (Pin(49988428, 0xc62101a0), Pin(37560476, 0x22128900)), // 12
+    (Pin(49989328, 0x10b8dac5), Pin(37459140, 0xe6e2d835)), // 13
+    (Pin(49989196, 0x7ef5ef78), Pin(37453868, 0xb6ec7cc6)), // 14
+    (Pin(49987880, 0x7c65f754), Pin(37429492, 0xb85b9bc7)), // 15
+    (Pin(49990408, 0xc70b4041), Pin(37727628, 0x1d9c792f)), // 16
+    (Pin(49992932, 0x55bebc75), Pin(37712320, 0xcec7fc21)), // 17
+    (Pin(49366636, 0x161f27be), Pin(34548668, 0x256605f1)), // 18
+    (Pin(49971244, 0x221097b3), Pin(36535708, 0x47b79c40)), // 19
+    (Pin(49960084, 0x8caa582c), Pin(36189472, 0x36e99d26)), // 20
+    (Pin(13896588, 0x6446c446), Pin(10046076, 0x52ac4a4d)), // 21
+    (Pin(14288692, 0x329ece15), Pin(9598028, 0xa05eb935)),  // 22
+];
+const TERRAIN: Pin = Pin(147282592, 0x1fbdaac3);
+
+struct Input {
+    file: CrcReader<File>,
+    pin: Pin,
 }
-#[cfg(target_os="macos")]
-#[link(name="compression")]
-extern "C" {
-    fn compression_decode_buffer(dst:*mut u8,n:usize,src:*const u8,len:usize,
-        scratch:*mut std::ffi::c_void,algorithm:i32)->usize;
+
+impl Input {
+    fn open(path: &Path, pin: Pin) -> Checked<Self> {
+        let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let meta = f.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() || meta.len() != pin.0 as u64 {
+            return Err(format!("unexpected geometry size: {}", path.display()));
+        }
+        Ok(Self {
+            file: CrcReader::new(f),
+            pin,
+        })
+    }
+
+    fn read(&mut self, out: &mut [u8]) -> Checked<()> {
+        self.file.read_exact(out).map_err(|e| e.to_string())
+    }
+
+    fn finish(mut self) -> Checked<()> {
+        if self.file.crc().amount() as usize != self.pin.0
+            || self.file.crc().sum() != self.pin.1
+            || self.file.read(&mut [0]).map_err(|e| e.to_string())? != 0
+        {
+            return Err("unverified geometry revision".into());
+        }
+        Ok(())
+    }
 }
-#[cfg(target_os="macos")]
-pub(super) fn digest(s:&[u8])->Checked<Digest>{
-    let mut out=[0u8;32];
-    let n=u32::try_from(s.len()).map_err(|_|"source exceeds SHA-256 buffer")?;
-    // One-shot CommonCrypto reads n bytes and writes exactly 32.
-    let p=unsafe{CC_SHA256(s.as_ptr(),n,out.as_mut_ptr())};
-    if p.is_null(){return Err("SHA-256 unavailable".into())}
+
+// Do not materialize the 147 MB terrain reference or duplicate a district.
+// Ground::new consumes only xyz + indices. It never reads baked sunlight.
+fn matches_mesh(path: &Path, pin: Pin, mesh: &Mesh, terrain: bool) -> Checked<()> {
+    let mut f = Input::open(path, pin)?;
+    let mut h = [0_u32; 5];
+    f.read(bytemuck::cast_slice_mut(&mut h))?;
+    if bytemuck::cast_slice::<_, u8>(&h[..2]) != b"SKYPAGE1"
+        || mesh.vertices.len() != h[2] as usize
+        || mesh.indices.len() != h[3] as usize
+        || mesh.scenery.len() != h[4] as usize
+        || mesh.indices.len() % 3 != 0
+    {
+        return Err("source page counts, topology or magic changed".into());
+    }
+    let mut scratch = vec![0_u8; 44 * 8192];
+    for vertices in mesh.vertices.chunks(8192) {
+        let bytes = bytemuck::cast_slice::<_, u8>(vertices);
+        let block = &mut scratch[..bytes.len()];
+        f.read(block)?;
+        let same = if terrain {
+            vertices
+                .iter()
+                .zip(block.chunks_exact(44))
+                .all(|(v, raw)| bytemuck::bytes_of(&v.p) == &raw[..12])
+        } else {
+            bytes == block
+        };
+        if !same {
+            return Err("live positions or attributes changed".into());
+        }
+    }
+    for bytes in bytemuck::cast_slice::<_, u8>(&mesh.indices).chunks(scratch.len()) {
+        let block = &mut scratch[..bytes.len()];
+        f.read(block)?;
+        if bytes != block {
+            return Err("live index stream changed".into());
+        }
+    }
+    for tile in &mesh.scenery {
+        let mut stored = [0_u32; 7];
+        f.read(bytemuck::cast_slice_mut(&mut stored))?;
+        let [x, y, z] = tile.center.to_array().map(f32::to_bits);
+        if stored
+            != [
+                x,
+                y,
+                z,
+                tile.radius.to_bits(),
+                tile.reach.to_bits(),
+                tile.far.start,
+                tile.far.end,
+            ]
+        {
+            return Err("live tile bounds or reach changed".into());
+        }
+    }
+    f.finish()
+}
+
+pub(super) fn terrain_valid(mesh: &Mesh) -> Checked<()> {
+    if !cfg!(target_endian = "little") {
+        return Err("SKYPAGE1 requires little endian".into());
+    }
+    matches_mesh(&root().join("pages/page99.bin"), TERRAIN, mesh, true)
+}
+
+pub(super) fn load(id: usize, mesh: &Mesh, facade: bool) -> Checked<Data> {
+    if !cfg!(target_endian = "little")
+        || !(1..=DISTRICTS.len()).contains(&id)
+        || !facade
+        || !FacadeVertex::supports(mesh)
+    {
+        return Err("requires a standalone Kovik facade district".into());
+    }
+    let dir = root();
+    let (raw, lod) = DISTRICTS[id - 1];
+    matches_mesh(
+        &dir.join(format!("pages/page{id:02}.bin")),
+        raw,
+        mesh,
+        false,
+    )?;
+    let mut f = Input::open(&dir.join(format!("lod/page{id:02}.lod")), lod)?;
+    let mut words = vec![0u32; lod.0 / 4];
+    f.read(bytemuck::cast_slice_mut(&mut words))?;
+    f.finish()?;
+    decode(id, mesh, &words)
+}
+
+fn take<'a, T: bytemuck::Pod>(src: &mut &'a [u32], count: u32) -> Checked<&'a [T]> {
+    let n = (count as usize)
+        .checked_mul(std::mem::size_of::<T>() / 4)
+        .ok_or("record size")?;
+    let (head, tail) = src.split_at_checked(n).ok_or("truncated records")?;
+    *src = tail;
+    bytemuck::try_cast_slice(head).map_err(|_| "misaligned records".into())
+}
+
+fn sphere(words: &[u32]) -> Checked<[f32; 4]> {
+    let s = [words[0], words[1], words[2], words[3]].map(f32::from_bits);
+    if s.iter().any(|x| !x.is_finite()) || s[3] < 0. {
+        return Err("invalid cluster sphere".into());
+    }
+    Ok(s)
+}
+
+// A group must replace non-empty sets on both sides at exactly the same
+// threshold. Synchronized group switches alone cannot rule out open seams.
+fn clusters(
+    raw: &[[u32; 19]],
+    groups: &[[u32; 6]],
+    levels: u32,
+    total: u32,
+    leaves: usize,
+) -> Checked<Vec<Cluster>> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut members = vec![[0_u32; 2]; groups.len()];
+    let (mut next, mut level, mut fine) = (0u32, 0u32, 0usize);
+    for r in raw {
+        let c = Cluster {
+            bounds: sphere(&r[..4])?,
+            own: sphere(&r[4..8])?,
+            parent: sphere(&r[8..12])?,
+            error: f32::from_bits(r[12]),
+            parent_error: f32::from_bits(r[13]),
+            first: r[14],
+            count: r[15],
+        };
+        let (here, up, down) = (r[16], r[17], r[18]);
+        if c.first != next
+            || !(1..=128).contains(&c.count)
+            || here < level
+            || here > levels
+            || (here == 0) != (down == NONE)
+            || (here == 0) != (c.error == 0.)
+            || !c.error.is_finite()
+            || c.error < 0.
+            || !(c.parent_error > c.error)
+            || (up == NONE) != (c.parent_error == f32::INFINITY)
+        {
+            return Err(format!(
+                "invalid range, error or level at cluster {}",
+                out.len()
+            ));
+        }
+        if here == 0 {
+            fine += c.count as usize;
+        }
+        next = next.checked_add(c.count).ok_or("range overflow")?;
+        level = here;
+        for (slot, id, bounds, error) in
+            [(0, up, c.parent, c.parent_error), (1, down, c.own, c.error)]
+        {
+            if id == NONE {
+                continue;
+            }
+            let g = groups.get(id as usize).ok_or("group out of bounds")?;
+            if sphere(&g[..4])? != bounds
+                || f32::from_bits(g[4]) != error
+                || !(0.8..=1.).contains(&f32::from_bits(g[5]))
+            {
+                return Err("group mismatch".into());
+            }
+            members[id as usize][slot] += c.count;
+        }
+        if up != NONE && !inside(c.own, c.parent) {
+            return Err("non-nested group spheres".into());
+        }
+        out.push(c);
+    }
+    if fine != leaves || next != total || members.iter().any(|&[old, new]| new == 0 || old <= new) {
+        return Err("incomplete hierarchy".into());
+    }
     Ok(out)
 }
-#[cfg(not(target_os="macos"))]
-pub(super) fn digest(_: &[u8])->Checked<Digest>{Err("Arc07 clusters require macOS".into())}
 
-// No Rust object layout, private pointer, allocator capacity, or frame state.
-// F32 data use original IEEE-754 words. Ground::new consumes XYZ and topology
-// only, not the season's baked normals and paint. Cities use all 44 bytes.
-pub(super) fn source(id:usize,m:&Mesh)->Checked<Digest>{
-    if !cfg!(target_endian="little") || !(id<NPAGES || id==99) || size_of::<crate::world::Vertex>()!=44 {
-        return Err("unsupported source layout".into())
+fn decode(id: usize, mesh: &Mesh, words: &[u32]) -> Checked<Data> {
+    let (h, mut src) = words.split_at_checked(11).ok_or("LOD header")?;
+    if bytemuck::cast_slice::<_, u8>(&h[..2]) != b"SKYLOD04"
+        || h[7] as usize != id
+        || h[6] > 24
+        || h[2] == 0
+        || h[2] > 8192
+        || h[3] == 0
+        || h[3] > 1_100_000
+        || h[4] as usize > mesh.vertices.len()
+        || h[9] > h[2]
+    {
+        return Err("unrecognized district hierarchy".into());
     }
-    let n=|v:usize|u32::try_from(v).map_err(|_|"mesh count overflow");
-    let mut words=vec![id as u32,n(m.vertices.len())?,n(m.indices.len())?,
-        n(m.tiles.len())?,n(m.scenery.len())?,m.cut,m.glass_start,m.casters.start,m.casters.end,
-        m.atlas.map_or(u32::MAX,u32::from),n(m.vessels.len())?,n(m.street_trees.len())?,n(m.lights.len())?];
-    for t in m.tiles.iter().chain(&m.scenery) {
-        words.extend(t.center.to_array().map(f32::to_bits));
-        words.extend([t.radius.to_bits(),t.reach.to_bits(),n(t.id)?,t.far.start,t.far.end]);
-    }
-    for v in &m.vessels {words.extend([v.indices.start,v.indices.end]);}
-    let mut bytes=b"SkyArc/Arc07/Dev/Kovik/source-v4\0".to_vec();
-    bytes.extend_from_slice(bytemuck::cast_slice(&words));
-    // kovik::tree stores Bake::mask(day,dusk) in paint.w for instanced
-    // part-2 trees. These are never part of the DAG. Keep the live instance
-    // untouched, and canonicalize only this lighting channel to Bake::Night.
-    let mut trees=m.street_trees.clone();
-    for tree in &mut trees{
-        if tree.part==2.{
-            if !tree.paint[3].is_finite(){return Err("invalid tree lighting".into())}
-            tree.paint[3]=0.;
-        }
-    }
-    for block in [bytemuck::cast_slice(&m.indices),bytemuck::cast_slice(&trees),bytemuck::cast_slice(&m.lights)]{
-        bytes.extend_from_slice(&digest(block)?);
-    }
-    if id==99 {
-        let mut xyz=Vec::<[f32;3]>::with_capacity(8192);
-        for c in m.vertices.chunks(8192) {
-            xyz.clear();
-            xyz.extend(c.iter().map(|v|v.p));
-            bytes.extend_from_slice(&digest(bytemuck::cast_slice(&xyz))?);
-        }
-    }else{
-        bytes.extend_from_slice(&digest(bytemuck::cast_slice(&m.vertices))?);
-    }
-    digest(&bytes)
-}
-
-fn path(root:&Path,id:usize)->PathBuf{root.join(format!("c{id:02}.arc"))}
-fn root()->Checked<PathBuf>{
-    if let Some(dir)=env::var_os("SKY261_B_RESOURCES"){
-        if dir.is_empty(){return Err("empty SKY261_B_RESOURCES".into())}
-        return Ok(PathBuf::from(dir))
-    }
-    let exe=env::current_exe().map_err(|e|e.to_string())?;
-    if let Some(macos)=exe.parent().filter(|p|p.ends_with("Contents/MacOS")){
-        return Ok(macos.parent().ok_or("missing Contents directory")?.join("Resources/Arc07Clusters"))
-    }
-    // A bundle never consults the build machine. Cargo run, a workspace
-    // checkout or a local target/release executable can find the crate data.
-    if let Some(dir)=env::var_os("CARGO_MANIFEST_DIR"){
-        return Ok(PathBuf::from(dir).join("Arc07Clusters"))
-    }
-    let cwd=env::current_dir().map_err(|e|e.to_string())?;
-    for parent in std::iter::once(cwd.as_path()).chain(exe.ancestors().skip(1)){
-        for dir in [parent.to_path_buf(),parent.join("graphics")]{
-            if dir.join("Cargo.toml").is_file() && dir.join("src/gpu/b261.rs").is_file(){
-                return Ok(dir.join("Arc07Clusters"))
+    let records = take::<[u32; 19]>(&mut src, h[2])?;
+    let triangles = take::<[u32; 4]>(&mut src, h[3])?;
+    // This variant switches levels. Morph targets and spots are never read.
+    take::<[u32; 4]>(&mut src, h[3])?;
+    let groups = take::<[u32; 6]>(&mut src, h[9])?;
+    take::<[f32; 3]>(&mut src, h[10])?;
+    let positions = take::<[f32; 3]>(&mut src, h[4])?;
+    let samples = take::<u32>(&mut src, h[5])?;
+    let tints = take::<[u32; 4]>(&mut src, h[8])?;
+    if !src.is_empty()
+        || samples.iter().any(|&s| {
+            if s & FIXED == 0 {
+                s as usize >= mesh.vertices.len()
+            } else {
+                (s & !FIXED) as usize >= mesh.indices.len() / 3
             }
+        })
+        || tints.iter().any(|t| {
+            t[0] as usize >= mesh.vertices.len()
+                || t[1..].iter().any(|&x| !f32::from_bits(x).is_finite())
+        })
+        || positions.iter().flatten().any(|x| !x.is_finite())
+    {
+        return Err("invalid geometry tables".into());
+    }
+    let mut clusters = clusters(records, groups, h[6], h[3], mesh.indices.len() / 3)?;
+    apply_mend(id, &mut clusters)?;
+    let capacity = triangles.len() * 3;
+    let mut indices = Vec::with_capacity(capacity);
+    let mut vertices = Vec::with_capacity(mesh.vertices.len() * 24);
+
+    // Reuse vertices across the entire page by (welded position, face).
+    // Faces at a position form a short linked list. Fixed ribbons use a
+    // separate namespace: their UVs and distinct source normals are retained.
+    let mut fixed = vec![NONE; mesh.vertices.len()];
+    let mut heads = vec![NONE; positions.len()];
+    let mut links = Vec::<[u32; 2]>::with_capacity(mesh.vertices.len());
+    for &[a, b, c, face] in triangles {
+        if face == NONE {
+            for p in [a, b, c] {
+                let slot = fixed.get_mut(p as usize).ok_or("bad fixed corner")?;
+                if *slot == NONE {
+                    *slot = links.len() as u32;
+                    links.push([NONE, NONE]);
+                    vertices.extend_from_slice(bytemuck::bytes_of(&FacadeVertex::encode(
+                        &mesh.vertices[p as usize],
+                    )));
+                }
+                indices.push(*slot);
+            }
+            continue;
+        }
+        let mut v = if let Some(&sample) = samples.get(face as usize) {
+            *mesh
+                .vertices
+                .get(sample as usize)
+                .ok_or("bad face sample")?
+        } else {
+            let &[sample, r, g, b] = tints.get(face as usize - samples.len()).ok_or("bad tint")?;
+            let mut v = mesh.vertices[sample as usize];
+            v.paint[..3].copy_from_slice(&[r, g, b].map(f32::from_bits));
+            v
+        };
+        for p in [a, b, c] {
+            let head = heads.get_mut(p as usize).ok_or("bad welded corner")?;
+            let mut slot = *head;
+            while slot != NONE && links[slot as usize][0] != face {
+                slot = links[slot as usize][1];
+            }
+            if slot == NONE {
+                slot = links.len() as u32;
+                links.push([face, *head]);
+                *head = slot;
+                v.p = positions[p as usize];
+                vertices.extend_from_slice(bytemuck::bytes_of(&FacadeVertex::encode(&v)));
+            }
+            indices.push(slot);
         }
     }
-    Err("missing Arc07Clusters, set SKY261_B_RESOURCES to the resource directory".into())
-}
-fn read(file:&Path,bytes:usize,expected:&Digest)->Checked<Vec<u8>>{
-    if bytes==0 || bytes>CEILING{return Err("invalid cluster partition length".into())}
-    let mut f=File::open(file).map_err(|e|format!("{} {e}",file.display()))?;
-    let m=f.metadata().map_err(|e|e.to_string())?;
-    if !m.is_file() || m.len()!=bytes as u64{return Err(format!("invalid size {}",file.display()))}
-    let mut data=vec![0u8;bytes];
-    f.read_exact(&mut data).map_err(|e|e.to_string())?;
-    if f.read(&mut [0]).map_err(|e|e.to_string())?!=0 || &digest(&data)?!=expected{
-        return Err(format!("stale or corrupted {}",file.display()))
-    }
-    Ok(data)
-}
-pub(super) struct Archive{
-    facade:Option<super::facade_guard::Profile>,
-    dir:PathBuf, rows:[Row;24],mend:Option<bool>,
-}
-impl Archive{
- pub(super) fn with_facade(mut self,tau:f32)->Checked<Self>{
-    self.facade=super::facade_guard::Profile::read(tau,self.mend)?;
-    Ok(self)
- }
- pub(super) fn open()->Checked<Self>{
-    let mend=match env::var("SKY261_B_MEND").as_deref(){
-        Ok("1")=>Some(false), Ok("light")=>Some(true),
-        Ok("0"|"")|Err(&env::VarError::NotPresent)=>None,
-        _=>return Err("unknown SKY261_B_MEND".into()),
-    };
-    if !matches!(env::var("SKY261_B6").as_deref(),Ok(""|"0")|Err(&env::VarError::NotPresent)){
-        return Err("Arc07 resource does not contain B6 motion".into())
-    }
-    if !matches!(env::var("SKY261_B_GUARD").as_deref(),Ok(""|"0"|"1")|Err(&env::VarError::NotPresent)){
-        return Err("unknown SKY261_B_GUARD".into())
-    }
-    if matches!(env::var("SKY261_B_BASE").as_deref(),Ok("1"|"only")) &&
-        !matches!(env::var("SKY261_B_GUARD").as_deref(),Ok("1")){
-        return Err("packaged B_BASE requires SKY261_B_GUARD=1".into())
-    }
-    Self::at(root()?,&MANIFEST,mend)
- }
- pub(super) fn at(dir:PathBuf,pin:&Digest,mend:Option<bool>)->Checked<Self>{
-    let bytes=read(&dir.join("manifest.bin"),MANIFEST_LEN,pin)?;
-    if !cfg!(target_endian="little") || &bytes[..8]!=MAGIC{return Err("cluster manifest version".into())}
-    let rows=bytemuck::pod_read_unaligned::<[Row;24]>(&bytes[8..]);
-    for (i,r) in rows.iter().enumerate(){
-        if r.id as usize!=if i==NPAGES{99}else{i} || r.src_n==0 || r.src_i==0 {
-            return Err("cluster manifest ordering".into())
-        }
-        if i==NPAGES {continue}
-        if !matches!(r.codec,LZ4|LZFSE) || r.bytes==0 || r.bytes as usize>CEILING
-            || r.stride!=if i==0{28}else{24} || r.nv==0 || r.ni==0 || r.ni%3!=0 || r.nc==0
-            || r.holes>r.nv || r.attrs>r.holes || r.src_n as usize>CEILING/4
-            || r.src_i as usize>CEILING/4 || r.ni as usize>CEILING/4 || r.nc as usize>CEILING/size_of::<Cluster>()
-            || (r.nv as u64+r.tail as u64)*r.stride as u64>CEILING as u64{
-            return Err("invalid cluster limits".into())
-        }
-        let f=path(&dir,i);
-        let m=f.metadata().map_err(|e|format!("{} {e}",f.display()))?;
-        if !m.is_file() || m.len()!=r.bytes as u64{return Err(format!("incomplete cluster page {i}"))}
-    }
-    Ok(Self{dir,rows,mend,facade:None})
- }
- pub(super) fn verify(&self,id:usize,m:&Mesh)->Checked<()>{
-    let r=self.rows.get(if id==99{NPAGES}else{id}).filter(|v|v.id as usize==id).ok_or("invalid page")?;
-    if m.vertices.len()!=r.src_n as usize || m.indices.len()!=r.src_i as usize ||
-       m.tiles.len()!=r.tiles as usize || m.scenery.len()!=r.scenery as usize || source(id,m)?!=r.source{
-        return Err(format!("live Arc07 geometry differs on page {id:02}"))
-    }
-    Ok(())
- }
- pub(super) fn verify_only(&self,id:usize,m:&Mesh)->Checked<()>{
-    if id>=NPAGES{return Err("invalid skipped page".into())}
-    self.verify(id,m)?;
-    let r=&self.rows[id];
-    read(&path(&self.dir,id),r.bytes as usize,&r.payload)?;
-    Ok(())
- }
- pub(super) fn load(&self,id:usize,m:&Mesh,share:bool,max:u64)->Checked<(Data,Option<Vec<u32>>)>{
-    if id>=NPAGES{return Err("invalid cluster page".into())}
-    self.verify(id,m)?;
-    let r=&self.rows[id];
-    let bytes=read(&path(&self.dir,id),r.bytes as usize,&r.payload)?;
-    let (mut d,original)=decode(r,m,&bytes,share,max)?;
-    strict_spheres(&d.clusters)?;
-    if id!=0 {
-        if let Some(light)=self.mend{
-            amend(id,&mut d.clusters,light)?;
-            strict_spheres(&d.clusters)?;
-        }
-    }
-    if let Some(profile)=&self.facade{
-        profile.adjust(id,&mut d.clusters)?;
-        strict_spheres(&d.clusters)?;
-    }
-    Ok((d,original))
- }
+    Ok(Data {
+        vertices,
+        indices,
+        clusters,
+    })
 }
 
-struct Parts<'a>{src:&'a[u8],codec:i32}
-impl<'a> Parts<'a>{
- fn take(&mut self,n:usize)->Checked<&'a[u8]>{
-    let (a,b)=self.src.split_at_checked(n).ok_or("truncated partition")?;
-    self.src=b;
-    Ok(a)
- }
- #[cfg(target_os="macos")]
- fn part(&mut self,max:usize)->Checked<Vec<u8>>{
-    let [raw,n]=bytemuck::pod_read_unaligned::<[u32;2]>(self.take(8)?).map(|x|x as usize);
-    if raw>max || raw>CEILING{return Err("partition section exceeds limits".into())}
-    let bytes=self.take(n)?;
-    if raw==n{return Ok(bytes.to_vec())}
-    if n==0||n>raw{return Err("partition codec length".into())}
-    let mut dst=vec![0u8;raw+1];
-    // An extra output byte makes truncated oversized streams distinguishable.
-    let count=unsafe{compression_decode_buffer(dst.as_mut_ptr(),dst.len(),bytes.as_ptr(),n,
-        std::ptr::null_mut(),self.codec)};
-    if count!=raw{return Err("bad cluster compression stream".into())}
-    dst.truncate(raw);
-    Ok(dst)
- }
- #[cfg(not(target_os="macos"))]
- fn part(&mut self,_:usize)->Checked<Vec<u8>>{Err("cluster codec requires macOS".into())}
-}
-
-#[inline(always)]
-fn var(src:&mut &[u8])->Checked<u32>{
-    let Some((&b,tail))=src.split_first() else{return Err("short reference".into())};
-    *src=tail;
-    if b<128{return Ok(b as u32)}
-    let mut x=(b&127) as u32;
-    for shift in [7,14,21,28]{
-        let Some((&b,tail))=src.split_first() else{return Err("short reference".into())};
-        *src=tail;
-        if shift==28 && b>15{return Err("reference overflow".into())}
-        x|=((b&127) as u32)<<shift;
-        if b<128{return Ok(x)}
-    }
-    Err("bad reference".into())
-}
-#[inline(always)]
-fn delta(src:&mut &[u8],last:&mut u32)->Checked<u32>{
-    let v=var(src)?;
-    *last=last.wrapping_add((v>>1)^0u32.wrapping_sub(v&1));
-    Ok(*last)
-}
-
-fn vertices<P:Pod>(m:&Mesh,r:&Row,parts:&mut Parts<'_>,share:bool,encode:fn(&crate::world::Vertex)->P)->Checked<(Vec<u8>,Option<Vec<u32>>)>{
-    let stride=size_of::<P>();
-    let total=r.nv+r.tail;
-    let count=if share{total}else{r.nv};
-    if stride!=r.stride as usize{return Err("unsupported vertex stride".into())}
-    let mut dst=vec![0u8;count as usize*stride];
-    let encoded=parts.part(m.vertices.len()*5)?;
-    let mut src=encoded.as_slice();
-    let mut map=Vec::<u32>::with_capacity(if share{m.vertices.len()}else{0});
-    let mut id=0;
-    for v in &m.vertices{
-        let i=delta(&mut src,&mut id)?;
-        if i>=total{return Err("source remap outside DAG".into())}
-        if share{map.push(i)}
-        if i<count{
-            let at=i as usize*stride;
-            dst[at..at+stride].copy_from_slice(bytemuck::bytes_of(&encode(v)));
-        }
-    }
-    if !src.is_empty(){return Err("source remap trailing bytes".into())}
-    drop(encoded);
-    let attr=stride-12;
-    let attrs=parts.part(r.attrs as usize*attr)?;
-    if attrs.len()!=r.attrs as usize*attr{return Err("attribute count".into())}
-    let encoded=parts.part(r.holes as usize*15)?;
-    let mut src=encoded.as_slice();
-    let (mut pos,mut index,mut key)=(0u32,0u32,0u32);
-    for _ in 0..r.holes{
-        pos=pos.checked_add(var(&mut src)?).ok_or("extra vertex overflow")?;
-        let i=delta(&mut src,&mut index)?;
-        let k=delta(&mut src,&mut key)?;
-        if pos>=r.nv || i>=r.src_n || k>=r.attrs{return Err("invalid extra vertex".into())}
-        let at=pos as usize*stride;
-        let a=k as usize*attr;
-        dst[at..at+12].copy_from_slice(bytemuck::bytes_of(&m.vertices[i as usize].p));
-        dst[at+12..at+stride].copy_from_slice(&attrs[a..a+attr]);
-        pos+=1;
-    }
-    if !src.is_empty(){return Err("trailing extra vertices".into())}
-    if digest(&dst)?!=if share{r.shared}else{r.vertices}{return Err("packed live vertices changed".into())}
-    let original=if share{
-        let indices:Vec<u32>=m.indices.iter().map(|&i|map[i as usize]).collect();
-        if r.id!=0 {super::super::e2_mirror::verify_shared(m,&map,stride,&dst);}
-        if digest(bytemuck::cast_slice(&indices))?!=r.original{return Err("shared order changed".into())}
-        Some(indices)
-    }else{None};
-    Ok((dst,original))
-}
-
-pub(super) fn decode(r:&Row,m:&Mesh,bytes:&[u8],share:bool,max:u64)->Checked<(Data,Option<Vec<u32>>)>{
-    if (r.nv as u64+if share{r.tail as u64}else{0})*r.stride as u64>max || (share && r.src_i as u64*4>max){
-        return Err("shared source exceeds device limits".into())
-    }
-    let mut parts=Parts{src:bytes,codec:r.codec};
-    let (vertices,original)=if r.id==0{vertices(m,r,&mut parts,share,SurveyVertex::quantize)?}
-    else{vertices(m,r,&mut parts,share,FacadeVertex::encode)?};
-    let mut indices=Vec::with_capacity(r.ni as usize);
-    let encoded=parts.part(r.ni as usize*5)?;
-    let mut src=encoded.as_slice();
-    let mut next=0u32;
-    for _ in 0..r.ni {
-        let back=var(&mut src)?;
-        let i=next.checked_sub(back).ok_or("bad DAG back-reference")?;
-        if back==0{next+=1}
-        indices.push(i);
-    }
-    if !src.is_empty() || next!=r.nv || digest(bytemuck::cast_slice(&indices))?!=r.indices {
-        return Err("invalid DAG index stream".into())
-    }
-    drop(encoded);
-    let n=r.nc as usize;
-    let mut clusters=vec![Cluster::zeroed();n];
-    let encoded=parts.part(n*size_of::<Cluster>())?;
-    if !parts.src.is_empty() || encoded.len()!=n*size_of::<Cluster>() || digest(&encoded)?!=r.clusters{
-        return Err("invalid cluster stream".into())
-    }
-    bytemuck::cast_slice_mut(&mut clusters).copy_from_slice(&encoded);
-    Ok((Data{vertices,indices,clusters},original))
-}
 // Use double precision *before* subtraction. A relative tolerance on the
 // parent radius can be larger than the near plane of a cockpit projection.
 fn inside(a: [f32; 4], b: [f32; 4]) -> bool {
@@ -385,10 +404,8 @@ fn revision(bytes: &[u8]) -> u32 {
 
 const TABLE: &[u8] = include_bytes!("mend.bin");
 const TABLE_CRC: u32 = 0xdafaf963;
-fn amend(id: usize, clusters: &mut [Cluster], light: bool) -> Checked<()> {
-    let bytes=TABLE;
-    static VERIFIED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-    if id >= 23 || bytes.len() < 104 || &bytes[..8] != b"B2MEND01" || ! *VERIFIED.get_or_init(||revision(TABLE)==TABLE_CRC) {
+fn amend(id: usize, clusters: &mut [Cluster], light: bool, bytes: &[u8]) -> Checked<()> {
+    if id >= 23 || bytes.len() < 104 || &bytes[..8] != b"B2MEND01" || revision(bytes) != TABLE_CRC {
         return Err("unverified seam table revision".into());
     }
     let word = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
@@ -441,3 +458,41 @@ fn amend(id: usize, clusters: &mut [Cluster], light: bool) -> Checked<()> {
     Ok(())
 }
 
+pub(super) fn apply_mend(id: usize, clusters: &mut [Cluster]) -> Checked<()> {
+    strict_spheres(clusters)?;
+    let light = match std::env::var("SKY261_B_MEND").as_deref() {
+        Ok("1") => false,
+        Ok("light") => true,
+        _ => return Ok(()),
+    };
+    if matches!(
+        std::env::var("SKY261_B6").as_deref(),
+        Ok("hold" | "1" | "snap2")
+    ) {
+        return Err("choose one seam repair, B2 or B6".into());
+    }
+    amend(id, clusters, light, TABLE)?;
+    strict_spheres(clusters)
+}
+
+// B6/r2, appended by its apply.py. The change of shape needs tables that
+// `load` skips. They are read through the same Input and the same Pin. Only
+// words that have passed are handed out, with the pin they passed, and the caller
+// never reopens the file.
+fn pinned(path: &Path, pin: Pin) -> Checked<(Vec<u32>, (usize, u32))> {
+    let mut f = Input::open(path, pin)?;
+    let mut words = vec![0u32; pin.0 / 4];
+    f.read(bytemuck::cast_slice_mut(&mut words))?;
+    f.finish()?;
+    Ok((words, (pin.0, pin.1)))
+}
+pub(super) fn morph_words(id: usize) -> Checked<(Vec<u32>, (usize, u32))> {
+    if id == 0 {
+        // The hierarchy of B2/r2 with the ends of each change, see bake/main.rs.
+        const BASE: Pin = Pin(261002316, 0x062d2efb);
+        let dir = std::env::var_os("SKY261_B6_DATA").map_or_else(|| PathBuf::from("/Volumes/SkyArcStorage/Diagnostics/Arc07-261/jobs/B6/r2/data"), PathBuf::from);
+        return pinned(&dir.join("page00.lod"), BASE);
+    }
+    let &(_, lod) = DISTRICTS.get(id.wrapping_sub(1)).ok_or("no such district")?;
+    pinned(&root().join(format!("lod/page{id:02}.lod")), lod)
+}

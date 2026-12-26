@@ -1,7 +1,7 @@
 //! Validate a complete generation before replacing any original draw. An
 //! explicit base-only comparison is the only mode without all 22 districts.
 use super::super::Geometry;
-use super::{base::Mode, Mesh, Page, Scene};
+use super::{base::Mode, loader, Mesh, Page, Scene};
 use wgpu as w;
 const DISTRICTS: usize = 22;
 
@@ -23,7 +23,7 @@ fn complete(mode: Mode, slots: impl Iterator<Item = bool>) -> bool {
 
 impl Scene {
     pub(in super::super) fn preflight(&self, terrain: &Mesh) -> bool {
-        super::timed(super::Phase::Terrain,||self.archive.verify(99,terrain))
+        loader::terrain_valid(terrain)
             .map_err(|e| eprintln!("[B261] original city, terrain: {e}"))
             .is_ok()
     }
@@ -33,14 +33,10 @@ impl Scene {
             return false;
         }
         if self.base_mode == Mode::Only {
-            if let Err(e)=self.archive.verify_only(id,mesh){eprintln!("[B261] original city, {e}");return false}
             self.pages.push(None);
             return true;
         }
-        if self.batches.is_some(){
-            return self.add_batch(d,id,mesh).map_err(|e|eprintln!("[B261] original city, batch {id}: {e}")).is_ok()
-        }
-        match Page::load(&self.archive,d, self.compute.as_ref(), id, mesh, self.memory) {
+        match Page::load(d, self.compute.as_ref(), id, mesh, self.memory) {
             Ok(page) => {
                 self.pages.push(Some(page));
                 true
@@ -52,12 +48,6 @@ impl Scene {
         }
     }
     pub(in super::super) fn finish(mut self, d: &w::Device, city: &Mesh) -> Option<Self> {
-        if self.batches.is_some() {
-            self.flush_batch(d).map_err(|e|eprintln!("[B261] original city, final batch: {e}")).ok()?;
-        }
-        if self.base_mode == Mode::Off {
-            self.archive.verify_only(0,city).map_err(|e|eprintln!("[B261] original city, {e}")).ok()?;
-        }
         if self.base_mode != Mode::Off {
             self.load_base(d, city)
                 .map_err(|e| eprintln!("[B261] original city, mixed page: {e}"))
@@ -96,6 +86,7 @@ impl Scene {
             eprintln!("[B261] original city, geometry layout changed");
             return None;
         }
+        self.finish_profiles();
         let mut delta = if self.compute.is_some() {
             size_of::<super::Cut>() as i64
         } else {
@@ -105,20 +96,18 @@ impl Scene {
         for (slot, source) in self.pages.iter_mut().zip(places) {
             let Some(page) = slot else { continue };
             if let Some(original) = page.original.take() {
-                let replaced=if page.skipped.get()>0 {page.skipped.get()}else{source.v.size()+source.i.size()};
-                delta+=original.size() as i64-replaced as i64;
+                delta += original.size() as i64 - source.v.size() as i64 - source.i.size() as i64;
                 source.v = page.vertices.clone();
                 source.i = original;
                 source.index_format = w::IndexFormat::Uint32;
             }
-            if page.capacity==0 {continue}
             delta += (page.vertices.size() + page.output.size() + page.auxiliary) as i64;
             output += page.output.size();
             vertices += page.vertices.size();
             source_indices += page.source_bytes;
         }
         let loaded = self.pages.iter().skip(1).flatten().count();
-        eprintln!("[B261] R4 {:?}, {loaded}/22 districts, base {:?}, memory {:?}, vertices {vertices} B, source {source_indices} B, output {output} B, net B1 GPU {delta} B ({:.2} MiB)",self.config,self.base_mode,self.memory,delta as f64/1048576.);
+        eprintln!("[B261] R3 {:?}, {loaded}/22 districts, base {:?}, memory {:?}, vertices {vertices} B, source {source_indices} B, output {output} B, net B1 GPU {delta} B ({:.2} MiB)",self.config,self.base_mode,self.memory,delta as f64/1048576.);
         Some(self)
     }
 }
