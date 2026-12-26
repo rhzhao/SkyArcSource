@@ -9,6 +9,8 @@ mod b261;
 mod upload261;
 mod a3t;
 mod city_bounds;
+#[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+mod f2_early;
 #[cfg(all(feature = "dev", target_os = "macos", not(feature = "apple-native")))]
 mod d7_wake;
 mod crowns;
@@ -723,7 +725,6 @@ pub struct Renderer {
     sky_pipe: w::RenderPipeline,
     air_pipe: w::RenderPipeline,
     land_pipe: w::RenderPipeline,
-    k14_plain: Option<w::RenderPipeline>,
     city: [CityPipelines; 2],
     city_pure35: Option<MixedPure35Pipelines>,
     ridge_pipe: w::RenderPipeline,
@@ -1201,17 +1202,16 @@ impl Renderer {
         // shares twilight's renderer and needs no page variant.
         a3t::Plan::settle(&mut a3t,b261.as_ref().is_some_and(b261::Scene::a3t_owns_districts));
         let (a3t,scene)=a3t::Plan::shader(a3t,scene,&d.limits(),b261.as_ref().and_then(|b|b.a3t.as_ref()));
-        let k14_mode = b261.as_ref().and_then(|s| s.k14);
-        let k14 = k14_mode.is_some();
-        let k14_guard = k14_mode == Some(b261::key14::Mode::Guard);
-        let scene = b261::key14::source(scene, k14, night_only, a3t.is_some());
+        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+        let scene=f2_early::source(scene,atlas.is_none() && samples==1
+            && matches!(twilight_policy,TwilightPolicy::DevFlight(TimeOfDay::Dusk))
+            && !sky_world::plan::studio_attached());
         let mut e2_pages_ok = true;
         let city_pages = (!night_only).then(|| {
             d.create_shader_module(w::ShaderModuleDescriptor {
                 label: Some("City pages"),
                 source: w::ShaderSource::Wgsl({
-                    let source = b261::key14::pages(pages::source(&scene), k14);
-                    if k14 { assert!(b261::key14::mirror_contract(&source, Some(false)), "K14 City pages contract"); }
+                    let source = pages::source(&scene);
                     if atlas.is_none() && e2_build.enabled() {
                         e2_mirror::checked_pages(source, &mut e2_pages_ok)
                     } else { source }
@@ -1221,8 +1221,6 @@ impl Renderer {
         let e2_filter;
         let mut scene = scene;
         let d1_prepared = d1_trees::prepare(&mut scene, samples, atlas.is_none(), twilight_policy);
-        if k14 { assert!(b261::key14::mirror_contract(&scene, night_only.then_some(true)), "K14 main shader contract"); }
-        let k14_owner = b261::key14::owner(&scene, k14);
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Arc daylight"),
             source: w::ShaderSource::Wgsl({
@@ -1460,7 +1458,6 @@ impl Renderer {
         let a3t_space=a3t.as_ref().and_then(|a|a.space(d,base,&sh));
         let make =
             |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
-                let fs = if k14 && vs == "a3t_owner_vs" { b261::key14::ENTRIES[0] } else { fs };
                 let shade = fs.is_empty() || fs == "solar_depth";
                 let sky_volume = fs == "cloud_fs";
                 let targets = [Some(w::ColorTargetState {
@@ -1506,7 +1503,7 @@ impl Renderer {
                     },
                     fragment: (!fs.is_empty()).then_some(w::FragmentState {
                         module: match &city_pages {
-                            Some(module) if pages::ENTRIES.contains(&fs) || b261::key14::ENTRIES.contains(&fs) => module,
+                            Some(module) if pages::ENTRIES.contains(&fs) => module,
                             _ => &shader,
                         },
                         entry_point: Some(fs),
@@ -1557,26 +1554,12 @@ impl Renderer {
                 clipped: make(vs, clipped, layout, false, 1),
             }
         };
-        let k14_plain = (k14 && (k14_guard || a3t.is_some())).then(|| {
-            let fs = if night_only { "land_fs" } else { pages::ENTRIES[0] };
-            pipe("facade_vs", fs, &facade, false)
-        });
         let city_pipes = |vs: &str, depth_vs: &str, layout: &[w::VertexBufferLayout]| {
             let [plain, clipped] = if vs == "facade_vs" && !night_only {
                 pages::ENTRIES
             } else {
                 ["land_fs", "mirror_land_fs"]
             };
-            if k14 && vs == "facade_vs" {
-                let [key_main, key_clip] = b261::key14::ENTRIES;
-                let main = pipe("k14_vs", key_main, layout, false);
-                let mirror = if k14_guard {
-                    mirrors(vs, plain, clipped, layout, k14_plain.as_ref().expect("K14 reference"))
-                } else {
-                    mirrors("k14_vs", key_main, key_clip, layout, &main)
-                };
-                return CityPipelines { main, mirror, depth: pipe(depth_vs, "", layout, false) };
-            }
             let main = pipe(vs, plain, layout, false);
             CityPipelines {
                 mirror: mirrors(vs, plain, clipped, layout, &main),
@@ -1586,11 +1569,6 @@ impl Renderer {
         };
         let a3t=a3t.map(|a|a.upload(d,a3t_space.as_ref(),&facade,
             if night_only {"land_fs"} else {pages::ENTRIES[0]},&pipe));
-        if cfg!(all(test, feature="dev", target_os="macos")) {
-            eprintln!("[K14] published={k14_mode:?} pages={} owner={} night={} glass_overlay={} e2={}",
-                places.len(), k14_owner && a3t_space.is_some(), night_only,
-                a3t.is_some(), e2_filter.is_some());
-        }
         let has_mixed_pure35 = !night_only
             && places
                 .iter()
@@ -1709,7 +1687,6 @@ impl Renderer {
             sky_pipe,
             air_pipe,
             land_pipe,
-            k14_plain,
             city: city_pipelines,
             city_pure35,
             ridge_pipe,
@@ -2419,7 +2396,6 @@ impl Renderer {
         // Retain every shell, road and nearby detail during navigation. Restore
         // distant glazing and trim on the first settled frame (also for picking).
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
-        let k14_original = self.b261.as_ref().is_some_and(|s| s.k14 == Some(b261::key14::Mode::Guard));
         let a3t_pooled=b261_frame.as_ref().is_some_and(b261::Frame::a3t_districts);
         let a3t=self.a3t.as_ref().filter(|window| {
             !map && !preview && matches!(model, Model::Jet { arc49: false })
@@ -2429,11 +2405,7 @@ impl Renderer {
         });
         for (b261_id,page) in self.places.iter().enumerate() {
             if self.b261.as_ref().is_some_and(b261::Scene::batched) && b261_frame.as_ref().is_some_and(|frame|frame.skip(b261_id)){continue}
-            if page.facade && !a3t_pooled && k14_original {
-                p.set_pipeline(self.k14_plain.as_ref().expect("K14 reference"));
-            } else {
-                p.set_pipeline(&self.city[page.facade as usize].main);
-            }
+            p.set_pipeline(&self.city[page.facade as usize].main);
             if b261_id == 0 && b261_frame.as_ref().is_some_and(|frame| frame.draw_base(
                 &mut p, page, self, |t| in_view(&main_planes, t) && near_enough(t, detail_range), &mut submitted,
             )) {
@@ -2496,7 +2468,7 @@ impl Renderer {
         }
 
         if let Some(window)=a3t.filter(|w|a3t_pooled||w.solid()) {
-            window.draw(&mut p,a3t_pooled,Some(self.k14_plain.as_ref().unwrap_or(&self.city[1].main)),|t|in_view(&main_planes,t),near_enough);
+            window.draw(&mut p,a3t_pooled,Some(&self.city[1].main),|t|in_view(&main_planes,t),near_enough);
         }
         if let Some(traffic) = &self.traffic {
             submitted += traffic.draw(&mut p, &gpu.queue, s.p + eye, s.time, &main_planes, cutoff);
