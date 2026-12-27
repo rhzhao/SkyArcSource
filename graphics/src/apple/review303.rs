@@ -41,6 +41,15 @@ fn flight(s: &mut Session, t: f32, period: u8, nora_leg: bool) -> View {
 }
 
 include!("duorepro.rs");
+#[path = "checks305.rs"]
+mod checks305;
+fn coast305(s: &mut Session, t: f32, period: u8) -> View {
+    super::route::coast305::fly(s, t);
+    let pose = s.sample();
+    assert!(!pose.arc49);
+    let (eye, vp) = tour::camera(&pose, ASPECT);
+    View { pose, eye, vp, period, camera: 0, quality: 1, preview: false, map: false, rays: true }
+}
 
 fn road(s: &Session, id: u32, t: f32) -> View {
     // View from the side. The roadway and the old elevated route must be
@@ -174,6 +183,8 @@ fn motion() {
                 25 => (0, 0.),
                 26 => (2, 0.),
                 27 => (3, 0.),
+                28..=31 => ((id - 28) as u8, 18.5),
+                32..=35 => ((id - 32) as u8, 0.),
                 19 => (0, 463.4383),
                 20 => (0, 20.38465),
                 21 => (0, 235.44464),
@@ -232,9 +243,19 @@ fn motion() {
                 "case,frame,period,time,eye_x,eye_y,eye_z,view_projection,library,planar"
             )
             .unwrap();
-            for j in -8..count {
+            let pre = if id >= 28 { 2 * rate } else { 8 };
+            let settle = env::var_os("SKYARC_NO_SETTLE").is_none();
+            for j in -pre..count {
                 let sec = start + j as f32 / rate as f32;
-                let v = if id == 24 {
+                let v = if id >= 28 {
+                    let bias = env::var("SKYARC_OFFSET").map_or(0., |t| t.parse::<f32>().unwrap());
+                    if id >= 32 {
+                        assert!(bias.is_finite() && bias >= 0., "coast requires a nonnegative offset");
+                        coast305(&mut s, sec + bias, period)
+                    } else {
+                        flight(&mut s, sec + bias, period, false)
+                    }
+                } else if id == 24 {
                     let mut v = recorded(&s, 18, 2.);
                     v.pose.time += sec;
                     v
@@ -260,7 +281,7 @@ fn motion() {
                 };
                 objc::rc::autoreleasepool(|| {
                     let cmd = q.new_command_buffer();
-                    scene.encode(&d, cmd, &targets, &v, Some(&s), true);
+                    scene.encode(&d, cmd, &targets, &v, Some(&s), settle);
                     assert!(
                         scene.selected_city,
                         "selector fallback: case {id} frame {j}"
@@ -393,6 +414,7 @@ struct Work {
     resident: u64,
     cut: bool,
     aircraft: Vec3,
+    clear: bool,
 }
 
 /// Includes the scene, hardware rays, spatial upscale and the final Metal
@@ -407,14 +429,18 @@ fn throughput() {
     // in-memory log, including a monotonic host submission timestamp.
     let mut cadence = "cadence.csv";
     let mut csv = Vec::<u8>::with_capacity(5 * 1024 * 1024);
-    writeln!(csv,"period,tick,t,gpu_start_s,gpu_end_s,cpu_ms,streaming,uploads,foliage,planar,library,allocated_bytes,selected,x,y,z,host_submit_s").unwrap();
+    writeln!(csv,"period,tick,t,gpu_start_s,gpu_end_s,cpu_ms,streaming,uploads,foliage,planar,library,allocated_bytes,selected,x,y,z,host_submit_s,clear").unwrap();
     let periods = env::var("SKYARC_PERIODS").unwrap_or_else(|_| "0,1,2,3".into());
     let rate = match env::var("SKYARC_RATE").as_deref() {
         Ok("60") => 60,
         _ => 30,
     };
     let nora_leg = env::var_os("SKYARC_NORA").is_some();
-    let duration = if nora_leg {
+    let coast = env::var_os("SKYARC_APPROACH").is_some();
+    assert!(!coast || !nora_leg);
+    let duration = if coast {
+        12.
+    } else if nora_leg {
         nora::DURATION
     } else {
         tour::DURATION
@@ -450,6 +476,8 @@ fn throughput() {
             [0u8; 4].as_ptr().cast(),
             4,
         );
+        let serial = env::var_os("SKYARC_STAGES").is_some();
+        if serial {super::stages::begin(&d, &dir).unwrap();}
         let origin = Instant::now();
         for period in periods.split(',').map(|x| x.parse::<u8>().unwrap()) {
             if let Some(t) = &targets.t2 {
@@ -472,7 +500,7 @@ fn throughput() {
                 );
                 writeln!(
                     csv,
-                    "{period},{},{:.6},{a:.9},{b:.9},{:.5},{},{},{},{},{},{},{},{:.3},{:.3},{:.3},{:.9}",
+                    "{period},{},{:.6},{a:.9},{b:.9},{:.5},{},{},{},{},{},{},{},{:.3},{:.3},{:.3},{:.9},{}",
                     x.tick,
                     x.tick as f64 / rate as f64,
                     x.cpu,
@@ -486,7 +514,8 @@ fn throughput() {
                     x.aircraft.x,
                     x.aircraft.y,
                     x.aircraft.z,
-                    x.submitted_s
+                    x.submitted_s,
+                    x.clear
                 )
                 .unwrap();
             };
@@ -494,7 +523,11 @@ fn throughput() {
                 if in_flight.len() == 3 {
                     finish(in_flight.pop_front().unwrap());
                 }
-                let v = flight(&mut s, tick as f32 / rate as f32, period, nora_leg);
+                let sec = tick as f32 / rate as f32;
+                if serial {super::stages::clear();}
+                let v = if coast { coast305(&mut s, sec, period) } else {
+                    flight(&mut s, sec, period, nora_leg)
+                };
                 objc::rc::autoreleasepool(|| {
                     let start = Instant::now();
                     let cmd = q.new_command_buffer();
@@ -505,6 +538,7 @@ fn throughput() {
                     out.set_texture(Some(&display));
                     out.set_load_action(MTLLoadAction::DontCare);
                     out.set_store_action(MTLStoreAction::Store);
+                    if serial {super::stages::attach(pass, "Composite");}
                     let e = cmd.new_render_command_encoder(pass);
                     e.set_render_pipeline_state(targets.t2_composite(base, &composition));
                     e.set_fragment_texture(0, Some(base));
@@ -512,6 +546,10 @@ fn throughput() {
                     e.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
                     e.end_encoding();
                     cmd.commit();
+                    if serial {
+                        cmd.wait_until_completed();
+                        if tick>=0 {super::stages::finish(period as usize, tick as usize+1);}
+                    }
                     in_flight.push_back(Work {
                         cmd: cmd.to_owned(),
                         tick,
@@ -525,6 +563,7 @@ fn throughput() {
                         resident: d.current_allocated_size(),
                         cut: scene.selected_city,
                         aircraft: v.pose.p,
+                        clear: scene.clear_pair,
                     });
                 });
             }
@@ -546,5 +585,6 @@ fn throughput() {
             );
         }
     });
+    super::stages::reset();
     fs::write(dir.join(cadence), csv).unwrap();
 }

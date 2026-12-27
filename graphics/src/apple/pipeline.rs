@@ -27,6 +27,7 @@ fn descriptors(vs: &str) -> Option<&VertexDescriptorRef> {
             a.set_buffer_index(slot);
         }
     };
+    let vs = vs.strip_prefix("water_").unwrap_or(vs);
     match vs {
         "covered_vs" => stream(0, true, 16, &[(Float4, 0)]),
         "shadow_vs" | "air_vs" | "deck_vs" | "land_vs" | "grove_vs" | "leaf_vs" => stream(
@@ -175,6 +176,8 @@ impl Pure35 {
 pub(super) struct Programs {
     #[cfg(skyarc_t2)]
     pub(super) t2b: Option<Box<Programs>>,
+    #[cfg(skyarc_t2)]
+    pub(super) clear: Option<clear305::Slot>,
     /// Only in the daylight and clear dusk libraries.
     pub pure35: Option<Pure35>,
     pub air: Pipe,
@@ -294,6 +297,10 @@ impl DevPrograms {
     }
 }
 
+#[cfg(skyarc_t2)]
+#[path = "clear305.rs"]
+mod clear305;
+
 impl Programs {
     pub fn new(d: &DeviceRef, rt: bool) -> Result<Self, String> {
         let library = if rt {
@@ -401,6 +408,8 @@ impl Programs {
         Ok(Self {
             #[cfg(skyarc_t2)]
             t2b: None,
+            #[cfg(skyarc_t2)]
+            clear: None,
             pure35: None,
             air: pipe("air_vs", "air_fs")?,
             skin: pipe("air_vs", "skin_fs")?,
@@ -495,6 +504,37 @@ fn native_programs_never_trace_in_software() {
         assert_eq!(code, if name == "at_night" { "return true;" } else { "return false;" });
         let function = daylight.split_once(&format!("\nbool {name}(\n")).unwrap().1;
         assert_eq!(function.split_once(") {\n").unwrap().1.split_once("\n}").unwrap().0.trim(), "return false;");
+    }
+    #[cfg(skyarc_t2)]
+    for source in [
+        include_str!(concat!(env!("OUT_DIR"), "/day_primary.metal")),
+        include_str!(concat!(env!("OUT_DIR"), "/day_reflection.metal")),
+        include_str!(concat!(env!("OUT_DIR"), "/dusk_primary.metal")),
+        include_str!(concat!(env!("OUT_DIR"), "/dusk_reflection.metal")),
+        include_str!(concat!(env!("OUT_DIR"), "/sunset_primary.metal")),
+        include_str!(concat!(env!("OUT_DIR"), "/sunset_reflection.metal")),
+    ] {
+        assert_eq!(source.matches("tracer.intersect(").count(), 4);
+        assert_eq!(source.matches("opaque.intersect(").count(), 1);
+        assert!(source.contains("forced_opacity::non_opaque"));
+        for name in ["nativeScene", "nativeRelief", "nativeVehicle"] {
+            assert!(source.contains(&format!("primitive_acceleration_structure {name}")));
+        }
+        assert!(!source.contains("flight_hit(") && !source.contains("relief_hit("));
+        assert!(!source.contains("reliefAny(") && !source.contains("g.canopy_origin.y"));
+        if source.contains("water_ridge_vs") {
+            assert_eq!(source.matches("[[clip_distance]]").count(), 1);
+            assert!(!source.contains("water_k14_vs"));
+            for name in ["mirror_land_fs", "k14_clip_fs", "mixed_facade_clip_fs"] {
+                if name == "mixed_facade_clip_fs" && !source.contains(" mixed_facade_fs(") {
+                    continue;
+                }
+                let body = source.split_once(&format!(" {name}(")).unwrap().1;
+                assert!(body.split_once("\n}").unwrap().0.contains("discard_fragment()"));
+            }
+        } else {
+            assert!(source.contains(" t2b_land_fs(") && source.contains(" t2b_k14_fs("));
+        }
     }
     for source in [hardware, daylight, clear, nocturnal, night] {
         let direct = source.split_once("\nbool no_direct_sun(\n").unwrap().1;

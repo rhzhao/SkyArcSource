@@ -572,6 +572,7 @@ impl Host {
             return Frame::Skipped;
         };
         let (w, h, scale) = stage.fit();
+        c.v3_resize(w, h, scale);
         // Layout or DPI may have changed between callback and dispatch.
         // Reject before touching flight, trial, input or HUD state.
         if let Some(drawable) = update.and_then(|u| u.drawable.as_ref()) {
@@ -721,7 +722,7 @@ impl ApplicationHandler for Host {
                 let now = Instant::now();
                 if let Some(stage) = &mut self.stage {
                     let previous = stage.placed;
-                    let (w, h, _) = stage.fit();
+                    let (w, h, scale) = stage.fit();
                     if previous != stage.placed || matches!(e, WindowEvent::ScaleFactorChanged { .. })
                     {
                         self.resizing(now);
@@ -729,6 +730,7 @@ impl ApplicationHandler for Host {
                     // Events of this batch may still follow before the next
                     // frame. They must not reach buttons of the old layout.
                     if let Some(c) = &mut self.client {
+                        c.v3_resize(w, h, scale);
                         c.resized(w, h);
                     }
                 }

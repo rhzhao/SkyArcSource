@@ -3,7 +3,7 @@
 //! Decoding checks layout and bounds before making the index buffer public.
 use super::*;
 
-const MAGIC: &[u8; 8] = b"RIM294\0\x01";
+const MAGIC: &[u8; 8] = b"RIM294\0\x02";
 
 fn layout(m: &Mesh) -> Result<[u32; 6], String> {
     if !valid_page(m) || m.scenery.is_empty() {
@@ -207,7 +207,10 @@ pub(super) fn decode<'a>(
         for _ in pair[0]..pair[1] {
             let [id, start, end] = r.words::<3>()?;
             let id = id as usize;
-            let g = gates.get(id).ok_or("rim294 unknown gate")?;
+            let g = gates.get(id & !PAIRED).ok_or("rim294 unknown gate")?;
+            if id & PAIRED != 0 && (end <= start || (end - start) % 6 != 0) {
+                return Err("rim294 partial pair span".into());
+            }
             if start != cursor
                 || end <= start
                 || end as usize > packed
@@ -216,7 +219,11 @@ pub(super) fn decode<'a>(
             {
                 return Err("rim294 invalid packed piece".into());
             }
-            pieces.push(Piece { id, ix: start..end });
+            pieces.push(Piece {
+                id,
+                ix: start..end,
+                paired: 0..0,
+            });
             cursor = end;
         }
         if (cursor - first) as usize > t.far.len() {

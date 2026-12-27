@@ -34,6 +34,16 @@ const PLAN: &[(Action, State, u64)] = &[
     (Pause, Paused, 600),
     (Reset, Flying, 3100),
     (Home, Menu, 700),
+    #[cfg(all(feature = "moire-dev", target_os = "macos"))]
+    (Period(2), Menu, 600),
+    #[cfg(all(feature = "moire-dev", target_os = "macos"))]
+    (Start, Flying, 3500),
+    #[cfg(all(feature = "moire-dev", target_os = "macos"))]
+    (Pause, Paused, 600),
+    #[cfg(all(feature = "moire-dev", target_os = "macos"))]
+    (Reset, Flying, 3100),
+    #[cfg(all(feature = "moire-dev", target_os = "macos"))]
+    (Home, Menu, 700),
     (Period(1), Menu, 600),
     (Start, Flying, 3500),
     (Pause, Paused, 600),
@@ -50,6 +60,10 @@ pub(super) struct Check {
     last_shown: u64,
     last_present: Instant,
     original_period: u8,
+    #[cfg(target_os = "ios")]
+    thermal_start: Instant,
+    #[cfg(target_os = "ios")]
+    thermal_next_ms: u128,
 }
 
 impl Check {
@@ -84,6 +98,10 @@ impl Check {
             last_shown: 0,
             last_present: now,
             original_period: 0,
+            #[cfg(target_os = "ios")]
+            thermal_start: now,
+            #[cfg(target_os = "ios")]
+            thermal_next_ms: 0,
         })
     }
 
@@ -102,6 +120,34 @@ impl Check {
 
     pub(super) fn step(&mut self, c: &mut Client) -> bool {
         let now = Instant::now();
+        // The explicit iOS diagnostic runs outside Trial, including while
+        // loading or paused. Check real elapsed time before advancing its plan.
+        #[cfg(target_os = "ios")]
+        {
+            let elapsed_ms = now.duration_since(self.thermal_start).as_millis();
+            if elapsed_ms >= self.thermal_next_ms {
+                use objc::{class, msg_send, runtime::{Object, BOOL, NO}, sel, sel_impl};
+                // Never fabricate samples for missed slots on a blocked UI thread.
+                self.thermal_next_ms = (elapsed_ms / 500 + 1) * 500;
+                let (thermal, low_power): (isize, i8) = unsafe {
+                    let info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
+                    if info.is_null() {
+                        (-1, -1)
+                    } else {
+                        let state: isize = msg_send![info, thermalState];
+                        let low: BOOL = msg_send![info, isLowPowerModeEnabled];
+                        (state, (low != NO) as i8)
+                    }
+                };
+                eprintln!("V3 reflight sample stage={} elapsed_ms={elapsed_ms} thermal={thermal} low_power={low_power}", self.index + 1);
+                if !(0..=1).contains(&thermal) {
+                    // The regular failure path restores the menu state. Hold
+                    // both render paths idle instead of drawing it while hot.
+                    c.v3_stopped = true;
+                    return self.fail(c, if thermal >= 2 { "thermal" } else { "thermal-invalid" });
+                }
+            }
+        }
         if c.gpu.failed || c.gpu.submission_errors() != 0 {
             return self.fail(c, "gpu");
         }
@@ -127,7 +173,10 @@ impl Check {
             if !state_ok {
                 return self.fail(c, "unexpected-state");
             }
-            if now - start > Duration::from_secs(55) || elapsed > Duration::from_millis(ms + 4000) {
+            let budget = if cfg!(all(feature = "moire-dev", target_os = "macos")) {
+                PLAN.iter().map(|&(_, _, ms)| ms).sum::<u64>() + 9000
+            } else { 55_000 };
+            if now - start > Duration::from_millis(budget) || elapsed > Duration::from_millis(ms + 4000) {
                 return self.fail(c, "timeout");
             }
             if shown != self.last_shown {
@@ -156,6 +205,8 @@ impl Check {
             }
             self.index += 1;
             if self.index == PLAN.len() {
+                #[cfg(target_os = "ios")]
+                { c.v3_stopped = true; }
                 eprintln!("SkyArc reflight PASS aircraft=Arc07 stages={} ms={} completed={completed} presented={shown} errors=0",
                     PLAN.len(), (now - start).as_millis());
                 return false;
@@ -188,4 +239,142 @@ impl Check {
         }
         true
     }
+}
+
+// Standalone layer exercises the same client actions and GPU work without
+// a window. Count completed submissions, never infer onscreen presentation.
+#[cfg(all(test, feature = "moire-dev", target_os = "macos", skyarc_t2))]
+#[test]
+#[ignore = "Mac Arc07 hardware RT, MetalFX Temporal, isolated HOME"]
+fn detached_reflight_305() {
+    use objc::rc::autoreleasepool;
+    assert!(super::t2::configured());
+    autoreleasepool(|| {
+        let layer = metal::MetalLayer::new();
+        layer.set_opaque(true);
+        let mut c = Client::new(layer, 2.);
+        assert!(c.trial.is_none() && c.session.is_none());
+        let tick = |c: &mut Client| autoreleasepool(|| c.tick(1426.5, 1003.5, 2., None));
+        let loading = Instant::now();
+        while !c.gpu.ready() || c.ui.loading || c.dirty || c.redraw {
+            assert!(!c.gpu.failed && loading.elapsed().as_secs() < 80);
+            tick(&mut c);
+            c.gpu.drain();
+            std::thread::park_timeout(Duration::from_millis(5));
+        }
+        c.gpu.poll();
+        assert!(c.gpu.supports_rt() && c.rt && c.ui.quality == 1);
+        let mut legs = 0;
+        let mut restarts = 0;
+        let mut periods = [false; 4];
+        for (stage, &(action, state, _)) in PLAN.iter().enumerate() {
+            let before = c.gpu.completed_frames();
+            c.action(action);
+            assert!(!c.ui.arc49 && !c.ui.drone);
+            assert_eq!(c.session.is_some(), state != Menu);
+            assert_eq!(c.ui.paused, state == Paused);
+            let flight = state == Flying;
+            let count = if flight { 36 } else { 1 };
+            let mut resets = 0;
+            let mut first = 0;
+            let mut last = 0;
+            for k in 0..count {
+                if k % 3 == 0 { c.gpu.drain(); }
+                assert!(tick(&mut c), "stage {stage} frame {k}");
+                assert_eq!(c.can_link(), flight);
+                let temporal = c.gpu.checked_temporal();
+                assert_eq!(temporal.is_some(), flight, "stage {stage} frame {k}");
+                if let Some(reset) = temporal {
+                    let session = c.session.as_ref().unwrap();
+                    assert!(session.live && !session.is_arc49() && !session.is_quad());
+                    last = session.cur().tick;
+                    if k == 0 {
+                        assert!(reset, "stale history at stage {stage}");
+                        first = last;
+                    }
+                    resets += usize::from(reset);
+                }
+            }
+            c.gpu.drain();
+            c.gpu.poll();
+            assert_eq!(c.gpu.pending_frames(), 0);
+            assert_eq!(c.gpu.submission_errors(), 0);
+            assert_eq!(c.gpu.presented_frames(), 0);
+            let completed = c.gpu.completed_frames() - before;
+            assert_eq!(completed, count);
+            if flight {
+                assert!(last > first && resets <= 3, "no sustained motion at stage {stage}");
+                periods[c.ui.period as usize] = true;
+                legs += 1;
+                restarts += usize::from(action == Reset);
+            }
+            eprintln!("305 detached stage={} action={action:?} period={} completed={completed} resets={resets} from={first} to={last}",stage+1,c.ui.period);
+        }
+        assert_eq!((legs, restarts, periods), (13, 7, [true; 4]));
+        assert!(c.session.is_none() && c.ui.mode == 0);
+    });
+}
+
+// The flight clock and HUD run normally. This test only exercises submission
+// and completion. An unhosted CAMetalLayer cannot measure display cadence.
+#[cfg(all(test, feature = "moire-dev", target_os = "macos", skyarc_t2))]
+#[test]
+#[ignore = "Mac Arc07 hardware RT, MetalFX Temporal, isolated HOME"]
+fn detached_coast_305() {
+    use objc::rc::autoreleasepool;
+    let period = std::env::var("SKYARC_COAST_PERIOD").unwrap();
+    let args = ["--duo", "coast", "--only-period", &period, "--run", "native305"]
+        .map(str::to_owned);
+    assert!(super::t2::configured());
+    autoreleasepool(|| {
+        let layer = metal::MetalLayer::new();
+        layer.set_opaque(true);
+        let mut c = Client::new(layer, 2.);
+        assert!(c.session.is_none() && c.trial.is_none());
+        c.trial = Some(super::trial::Trial::new(&args).unwrap());
+        c.action(Start);
+        let start = Instant::now();
+        let interval = Duration::from_secs_f64(1. / 60.);
+        let mut deadline = start;
+        let mut temporal = 0;
+        let mut resets = 0;
+        while c.trial.is_some() {
+            assert!(start.elapsed().as_secs() < 110 && !c.gpu.failed);
+            let ok = autoreleasepool(|| c.tick(1426.5, 1003.5, 2., None));
+            if ok && c.gpu.ready() {
+                if let Some(reset) = c.gpu.checked_temporal() {
+                    assert!(c.rt && c.ui.quality == 1 && c.gpu.supports_rt());
+                    let s = c.session.as_ref().unwrap();
+                    assert!(s.live && !s.is_arc49() && !s.is_quad());
+                    if reset {
+                        eprintln!("305 temporal reset at frame={temporal} tick={}", s.cur().tick);
+                    }
+                    temporal += 1;
+                    resets += usize::from(reset);
+                }
+            }
+            // Keep the base RT path active through entry into the measured
+            // leg. A late pair may replace it without invalidating T2 history.
+            if ok && temporal == 180 && std::env::var_os("SKYARC_HOLD_CLEAR").is_some() {
+                c.gpu.foreground(true);
+                eprintln!("305 released clear worker after {temporal} submissions");
+            }
+            // Trial::observe anchors its clock on first submission. Wait one
+            // display period from that anchor to avoid replaying the same
+            // 120 Hz simulation tick after a slow first frame. Never burst.
+            let now = Instant::now();
+            if ok && temporal == 1 { deadline = now; }
+            deadline += interval;
+            while deadline <= now { deadline += interval; }
+            std::thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
+        c.gpu.drain();
+        c.gpu.poll();
+        assert_eq!(c.gpu.pending_frames(), 0);
+        assert_eq!(c.gpu.submission_errors(), 0);
+        assert_eq!(c.gpu.presented_frames(), 0);
+        assert!(c.session.is_none() && c.ui.mode == 0);
+        assert!(temporal > 120 && resets == 1);
+        eprintln!("305 detached coast period={period} temporal={temporal} resets={resets} completed={}", c.gpu.completed_frames());
+    });
 }

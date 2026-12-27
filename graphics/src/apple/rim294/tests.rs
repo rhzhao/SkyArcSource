@@ -55,7 +55,7 @@ fn paired_liners_keep_their_source_order_and_gate() {
             s.runs(
                 &m.scenery,
                 &[false, true],
-                &s.mask(Vec3::ZERO, offset),
+                &s.mask(Vec3::ZERO, offset, false),
                 |_| true,
                 |t| t.id == 0 || near,
                 |extra, pure, ix| out.push((extra, pure, ix)),
@@ -75,6 +75,9 @@ fn paired_liners_keep_their_source_order_and_gate() {
 fn reject_stale_or_damaged_payloads_before_publication() {
     let mut m = page(33.);
     let mut bytes = bake(&m).unwrap();
+    let mut stale = bytes.clone();
+    stale[7] = 1; // pre-certification payload
+    assert!(codec::decode(&m, &stale).is_err());
     for n in 0..bytes.len() {
         assert!(codec::decode(&m, &bytes[..n]).is_err());
     }
@@ -99,4 +102,74 @@ fn animated_corner_preserves_whole_ordinary_chunk() {
     clip.submit(false, 18..30, &outside, |ix| submissions.push(ix));
     clip.submit(true, 0..6, &outside, |ix| submissions.push(ix));
     assert_eq!(submissions, [18..30]);
+}
+
+#[test]
+fn extended_pairs_keep_original_order_and_skip_unbacked_geometry() {
+    let mut m = page(33.);
+    // The test uses +Z-facing shell and glazing, with a complete adjacent
+    // trim and a deliberate 3 cm physical separation from the wall.
+    for v in &mut m.vertices[8..] {
+        v.p[2] = 0.03;
+    }
+    for (reach, expected) in [(5000., true), (10000., true), (2500., false)] {
+        m.scenery[0].reach = reach;
+        let payload = bake(&m).unwrap();
+        let (mut s, _, bytes) = codec::decode(&m, &payload).unwrap();
+        let combined = s.compact(bytes).unwrap();
+        assert_eq!(combined.is_some(), expected);
+        let count = (bytes.len() / 4) as u32;
+        let mut selected = Vec::new();
+        s.runs(
+            &m.scenery,
+            &[true; 2],
+            &s.mask(Vec3::ZERO, Vec3::X * 12000., true),
+            |_| true,
+            |t| t.id == 0,
+            |extra, _, ix| {
+                if extra {
+                    selected.push(ix)
+                }
+            },
+        );
+        assert_eq!(
+            selected,
+            if expected {
+                vec![count..count + 12]
+            } else {
+                vec![]
+            }
+        );
+        let mut close = Vec::new();
+        s.runs(
+            &m.scenery,
+            &[true; 2],
+            &s.mask(Vec3::ZERO, Vec3::ZERO, true),
+            |_| true,
+            |_| true,
+            |extra, _, ix| close.push((extra, ix)),
+        );
+        assert_eq!(close, [(false, 0..30)]);
+    }
+    m.scenery[0].reach = 10000.;
+    // The center still lies inside the wall. One corner overhangs.
+    m.vertices[14].p[0] = 8.1;
+    let payload = bake(&m).unwrap();
+    let (mut s, _, bytes) = codec::decode(&m, &payload).unwrap();
+    assert!(s.compact(bytes).unwrap().is_none());
+}
+
+#[test]
+fn window_and_trim_fall_back_together_if_the_trim_is_behind_the_wall() {
+    let mut m = page(33.);
+    for v in &mut m.vertices[8..12] {
+        v.p[2] = -0.03;
+    }
+    for v in &mut m.vertices[12..16] {
+        v.p[2] = 0.03;
+    }
+    let payload = bake(&m).unwrap();
+    let (mut s, _, bytes) = codec::decode(&m, &payload).unwrap();
+    assert_eq!(bytes.len(), 12 * 4);
+    assert!(s.compact(bytes).unwrap().is_none());
 }

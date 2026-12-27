@@ -3,6 +3,8 @@
 use super::*;
 use std::collections::HashMap;
 
+mod pair305;
+
 const PAD: Vec3 = Vec3::new(2.4, 2.5, 2.4);
 const CELL: f32 = 32.;
 
@@ -267,7 +269,11 @@ fn append(pieces: &mut Vec<Piece>, base: usize, id: usize, ix: Range<u32>) {
             return;
         }
     }
-    pieces.push(Piece { id, ix });
+    pieces.push(Piece {
+        id,
+        ix,
+        paired: 0..0,
+    });
 }
 fn include(slot: &mut Option<Bounds>, q: Bounds) {
     if let Some(b) = slot {
@@ -388,7 +394,7 @@ impl Schedule {
         let count = self
             .pieces
             .iter()
-            .filter(|p| self.gates[p.id].r2 > 0.)
+            .filter(|p| self.gates[p.id & !PAIRED].r2 > 0.)
             .map(|p| p.ix.len())
             .sum::<usize>();
         if count == 0 || count > u32::MAX as usize || count as u64 * 4 > limit {
@@ -402,7 +408,7 @@ impl Schedule {
             let base = compact.len();
             offsets.push(base);
             for p in &self.pieces[r[0]..r[1]] {
-                if self.gates[p.id].r2 <= 0. {
+                if self.gates[p.id & !PAIRED].r2 <= 0. {
                     continue;
                 }
                 let start = ix.len() as u32;
@@ -667,6 +673,8 @@ pub(super) fn prepare(m: &Mesh) -> Result<(Schedule, Vec<u32>, ClipList), String
     // check the actual Metal device limit before allocating at load time.
     const LIMIT: u64 = u32::MAX as u64 * 4;
     let mut schedule = Schedule::build(m, LIMIT).ok_or("rim294 invalid page 00 source")?;
+    // Failure to certify leaves the legacy schedule unchanged.
+    let _ = pair305::tag(m, &mut schedule);
     let packed = if let Some(indices) = schedule.pack(&m.indices, LIMIT) {
         indices
     } else {

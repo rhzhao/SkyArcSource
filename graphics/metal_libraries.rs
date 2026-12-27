@@ -8,6 +8,8 @@ mod t2b_shader;
 mod cluster_shader294;
 #[path = "glass_shader294.rs"]
 mod glass_shader294;
+#[path = "clear305.rs"]
+mod clear305;
 #[path = "key294.rs"]
 mod key294;
 #[path = "trail294.rs"]
@@ -53,6 +55,7 @@ pub(super) fn build(temporal: bool) {
         "trail294.rs",
         "src/apple/msl/trail294.metal",
         "key294.rs",
+        "clear305.rs",
         "glass_shader294.rs",
     ] {
         println!("cargo:rerun-if-changed={source}");
@@ -97,20 +100,21 @@ pub(super) fn build(temporal: bool) {
         "composite",
     ].into_iter();
     let libraries = libraries.chain(temporal.then_some("t2b"));
-    for name in libraries {
+    for name in libraries.chain(clear305::LIBS.into_iter().filter(|_| temporal)) {
         let folder = match name {
             "composite" => apple,
             "post" | "t2b" => msl.as_path(),
             _ => variants.as_path(),
         };
         let src = folder.join(format!("{name}.metal"));
-        if !matches!(name, "clusters" | "t2b") {
+        if !matches!(name, "clusters" | "t2b") && !clear305::LIBS.contains(&name) {
             println!("cargo:rerun-if-changed={}", src.display());
         }
         let object = out.join(format!("{name}.air"));
         let library = out.join(format!("{name}.metallib"));
         let compiled = out.join(format!("{name}.metal"));
         let code = match name {
+            _ if clear305::LIBS.contains(&name) => clear305::generate(&out, name),
             "clusters" => cluster_shader294::source(),
             "t2b" => concat!(
                 include_str!("src/apple/msl/post.metal"), "\n",
