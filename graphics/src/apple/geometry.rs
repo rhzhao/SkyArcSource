@@ -86,6 +86,18 @@ impl Geometry {
         let compact = FacadeVertex::supports(&m);
         Self::page(d, m, compact, true)
     }
+    // The remapped stream keeps every original triangle and its range, so
+    // all offscreen passes use the original topology. No extra district VBO.
+    pub(super) fn pooled(m: Mesh,v:Buffer,i:Buffer)->Result<Self,String>{
+        if !FacadeVertex::supports(&m) || i.length()!=m.indices.len() as u64 * 4 || v.length()%FACADE_STRIDE!=0 {
+            return Err("unexpected A1 district layout".into())
+        }
+        let above_water=MirrorFlags::new(&m,true);
+        let occ=super::lab218::tile_boxes(&m.vertices,&m.indices,&m.scenery,true);
+        Ok(Self{v,i,index_type:MTLIndexType::UInt32,tail:0,len:m.indices.len() as u32,
+            cut:m.cut,glass_start:m.glass_start,casters:m.casters,tiles:m.tiles,
+            scenery:m.scenery,above_water,pure35:Default::default(),facade:true,occ})
+    }
     /// The city base page also carries roads and vessels and cannot use the compact layout.
     pub fn city_base(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
         Self::page(d, m, false, true)
@@ -179,7 +191,7 @@ impl Geometry {
     }
     /// Trees of a streamed tile. Vertex buffer 0 holds one 44 B `Vertex` per
     /// instance. `eye` is the absolute world position of the camera.
-    pub fn grove(&self, enc: &RenderCommandEncoderRef, tile: &Tile, eye: Vec3) {
+    pub fn grove(&self, enc: &RenderCommandEncoderRef, tile: &Tile, eye: Vec3, trees: Option<&super::trees294::Trees>) {
         let (vertices, instances) = world::grove::ranges(
             self.tail,
             self.casters.clone(),
@@ -190,6 +202,7 @@ impl Geometry {
             return;
         }
         enc.set_vertex_buffer(0, Some(&self.v), u64::from(self.glass_start) * STRIDE);
+        if let Some(trees)=trees {return trees.draw(enc,vertices,instances.len() as u64)}
         enc.draw_primitives_instanced(
             MTLPrimitiveType::Triangle,
             u64::from(vertices.start),

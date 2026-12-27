@@ -37,6 +37,8 @@ case "${1:-mac}" in
   args+=(--target "$target"); bin="$CARGO_TARGET_DIR/$target/release/sky-apple";;
  *) exit 2;;
 esac
+: "${SKYARC_A1_PACK:?run the macOS a1-bake tool with a new output folder first}"
+test -s "$SKYARC_A1_PACK/index.json"
 cargo build "${args[@]}"
 work=$(mktemp -d "$out/.build.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -72,6 +74,21 @@ else:
   UISupportedInterfaceOrientations=["UIInterfaceOrientationLandscapeRight","UIInterfaceOrientationLandscapeLeft"],UIStatusBarHidden=True,UIRequiresFullScreen=True)
 with open(contents+'/Info.plist','wb') as f:plistlib.dump(p,f)
 PY
+res="$contents"
+if [[ "$platform" == MacOSX ]];then res="$contents/Resources";fi
+python3 - "$SKYARC_A1_PACK" "$res/Arc294" <<'PACK'
+import json, pathlib, shutil, sys
+src, dst=map(pathlib.Path,sys.argv[1:])
+info=json.loads((src/'index.json').read_bytes())
+parts=info["parts"]
+if len(parts)!=34 or len(info['sources'])!=24:raise SystemExit('incomplete 294 package')
+dst.mkdir()
+for name, metadata in parts.items():
+    if not name.isalnum():raise SystemExit('invalid part name')
+    part=src/(name+'.bin')
+    if part.is_symlink() or not part.is_file() or part.stat().st_size!=metadata['bytes']:raise SystemExit(f'bad {part.name}')
+    shutil.copyfile(part,dst/part.name)
+PACK
 if [[ "$platform" != iPhoneOS ]];then
  xattr -cr "$app"
  codesign --force --sign - "$app"
