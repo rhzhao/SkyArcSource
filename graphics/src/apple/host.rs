@@ -83,20 +83,6 @@ pub(super) fn throttle_click() {
 
 const FRAME: Duration = Duration::from_nanos(16_666_667);
 
-pub(super) fn report_clock() {
-    let platform = if cfg!(all(
-        target_os = "ios",
-        target_arch = "aarch64",
-        not(target_abi = "sim"),
-        not(target_abi = "macabi")
-    )) {
-        "iphoneos"
-    } else {
-        "other"
-    };
-    eprintln!("V3 host source=260 clock=timer interval_ns={} platform={platform}", FRAME.as_nanos());
-}
-
 const DOWN: u8 = 0;
 const MOVE: u8 = 1;
 const END: u8 = 2;
@@ -435,7 +421,7 @@ impl Default for Host {
 
 impl Host {
     fn drawing(&self) -> bool {
-        self.client.as_ref().is_some_and(|c| !c.v3_stopped) && self.running && !self.hidden
+        self.client.is_some() && self.running && !self.hidden
     }
 
     /// Apply a lifecycle change. A visible macOS window without focus is
@@ -477,10 +463,6 @@ impl Host {
             return;
         };
         let (w, h, scale) = stage.fit();
-        c.v3_resize(w, h, scale);
-        if c.v3_stopped {
-            return;
-        }
         if w >= 1. && h >= 1. {
             #[cfg(target_os = "ios")]
             if c.ui.mode == 2
@@ -614,11 +596,10 @@ impl ApplicationHandler for Host {
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(stage) = &mut self.stage {
-                    let (w, h, scale) = stage.fit();
+                    let (w, h, _) = stage.fit();
                     // Events of this batch may still follow before the next
                     // frame. They must not reach buttons of the old layout.
                     if let Some(c) = &mut self.client {
-                        c.v3_resize(w, h, scale);
                         c.resized(w, h);
                     }
                 }
@@ -631,13 +612,6 @@ impl ApplicationHandler for Host {
             WindowEvent::Focused(on) if cfg!(target_os = "macos") => {
                 self.focused = on;
                 self.lifecycle();
-            }
-            WindowEvent::Focused(false) if cfg!(target_os = "ios") => {
-                // Joining the first window scene can briefly change the key
-                // window before there is a measured layout.
-                if let Some(c) = self.client.as_mut().filter(|c| c.v3_layout.is_some()) {
-                    c.v3_abort("inactive");
-                }
             }
             WindowEvent::Touch(t) => {
                 let Some(stage) = &self.stage else { return };
@@ -698,9 +672,6 @@ impl ApplicationHandler for Host {
         autoreleasepool(|| {
             self.sync_text_input();
             if !self.drawing() {
-                // A terminal test also parks the GPU gate and releases the
-                // host's idle assertion, even if UIKit stays foregrounded.
-                self.lifecycle();
                 el.set_control_flow(ControlFlow::Wait);
                 return;
             }

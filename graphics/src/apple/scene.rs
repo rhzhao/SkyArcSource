@@ -787,7 +787,7 @@ impl Scene {
         }
         &self.shadow
     }
-    fn bind(&self, e: &Encoder, u: &Uniforms, targets: &Targets) -> bool {
+    fn bind(&self, e: &Encoder, u: &Uniforms, targets: &Targets) {
         send(e, u);
         self.inputs.bind(e);
         for (slot, t) in [
@@ -800,12 +800,11 @@ impl Scene {
         ] {
             e.set_fragment_texture(slot, Some(t));
         }
-        self.bind_rays(e, u)
+        self.bind_rays(e, u);
     }
-    fn bind_rays(&self, e: &Encoder, u: &Uniforms) -> bool {
+    fn bind_rays(&self, e: &Encoder, u: &Uniforms) {
         let mut sizes = [self.block_count as u32 * 16, 0, 0];
-        let rays = self.rt.as_ref().filter(|_| u.optics[0] > 0.5);
-        if let Some((_, accel)) = rays {
+        if let Some((_, accel)) = self.rt.as_ref().filter(|_| u.optics[0] > 0.5) {
             let quad = u.flap[3] > 0.5;
             let arc49 = false;
             accel.bind_for(e, quad, arc49);
@@ -814,7 +813,6 @@ impl Scene {
         // Naga's buffer size table follows the original runtime array declarations.
         e.set_fragment_bytes(20, 12, sizes.as_ptr().cast());
         e.set_vertex_bytes(20, 12, sizes.as_ptr().cast());
-        rays.is_some()
     }
     #[allow(clippy::too_many_arguments)]
     fn traffic(
@@ -873,8 +871,6 @@ impl Scene {
         self.stream.advance(d, &self.land.tiles, p, drift, true);
         assert!(!self.stream.pending());
     }
-    /// Returns the RT binding of the main pass on this command. Initialization
-    /// commands have no drawable and never supply the trial observation.
     pub fn encode(
         &mut self,
         d: &DeviceRef,
@@ -883,7 +879,7 @@ impl Scene {
         v: &View,
         session: Option<&Session>,
         settle: bool,
-    ) -> bool {
+    ) {
         let (focus, drift) = v.pose.streaming_focus(v.camera, v.eye);
         self.stream.advance(d, &self.land.tiles, focus, drift, settle);
         self.settle_at = self.stream.pending().then_some((focus, drift));
@@ -942,7 +938,7 @@ impl Scene {
                 eprintln!("Scene initialization failed, rebuilding shadows");
             }
         }
-        self.encode_snapshot(d, cmd, t, v, session, true)
+        self.encode_snapshot(d, cmd, t, v, session, true);
     }
 
     fn encode_snapshot(
@@ -953,7 +949,7 @@ impl Scene {
         v: &View,
         session: Option<&Session>,
         measured: bool,
-    ) -> bool {
+    ) {
         let pass = |name: &str, color: Option<&TextureRef>, depth: Option<&TextureRef>| {
             begin_pass(cmd, name, color, depth, measured)
         };
@@ -1254,7 +1250,7 @@ impl Scene {
             e.end_encoding();
         }
         let e = pass("Survey and flight", Some(&t.image), Some(&t.depth));
-        let main_rt = self.bind(e, &u, t);
+        self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));
         e.set_depth_stencil_state(&self.opaque);
         let aircraft = !map && !(quad && v.camera == 0) && clip.iter().all(|a| a.w >= -15.);
@@ -1446,8 +1442,6 @@ impl Scene {
         e.set_fragment_sampler_state(0, Some(&self.linear));
         triangle(e, &pipes.post, 3);
         e.end_encoding();
-        // A hardware stage requires both the trace resources and an RT library.
-        main_rt && self.experiment218.library != 0
     }
 }
 // Whole runs drawn with the fixed 3.5 pair: main image, planar reflection.
