@@ -1,4 +1,4 @@
-//! Dev 295 r57coast. K19 Pack and its original draw streams form one
+//! Dev 296 r57guard. K22 Pack and its original draw streams form one
 //! unpublished candidate. The K14 vertex ABI is unchanged. Source identities
 //! qualify the entire generation before publication. All visibility queries
 //! and lighting decisions still use the frame being encoded.
@@ -7,6 +7,8 @@ use crate::world::Mesh;
 use glam::{Mat4, Vec3, Vec4};
 use metal::DeviceRef;
 mod compute;
+mod guard;
+use super::pipeline::ModuleError;
 mod storage;
 use storage::Reader;
 #[cfg(all(feature = "a1-bake", target_os = "macos"))]
@@ -66,12 +68,14 @@ use super::trace::TraceBuilder;
 use crate::world::{self, lighting::Bake};
 pub(super) struct City {
     engine: compute::Engine,
+    owners: guard::Owners,
     pub(super) rim: rim294::Rim,
     pub(super) glass: glass294::Overlay,
 }
 pub(super) struct Prepared {
     pub(super) flight: Option<City>,
     pub(super) pack_rejected: bool,
+    pub(super) original_glass: Option<glass294::Original>,
     pub(super) base: Mesh,
     pub(super) pages: Vec<Geometry>,
     pub(super) terrain: Mesh,
@@ -79,43 +83,54 @@ pub(super) struct Prepared {
     pub(super) builder: Option<TraceBuilder>,
 }
 impl Prepared {
-    pub(super) fn load(d: &DeviceRef, can_trace: bool) -> Result<Self, String> {
+    pub(super) fn load(
+        d: &DeviceRef,
+        can_trace: bool,
+        gate: &super::render::Gate,
+    ) -> Result<Self, String> {
         let enabled = !sky_world::plan::studio_attached();
         #[cfg(all(test, target_os = "macos"))]
         let enabled = enabled && std::env::var_os("SKYARC_REFERENCE_CITY").is_none();
-        if enabled {
-            match Self::build(d, can_trace, true) {
-                Ok(data) => {
-                    if let Some(city) = &data.flight {
-                        let [a, b] = city.cluster_counts();
-                        eprintln!("SkyArc A1 Dev295 [K19] ready generation={} pages=22 owners=1,12 clusters={a},{b}",
-                            storage::GENERATION);
-                        return Ok(data);
-                    }
-                    eprintln!("SkyArc A1 Dev295 [K19] rejected: missing Pack owners");
-                }
-                Err(why) => eprintln!("SkyArc A1 Dev295 [K19] rejected: {why}"),
-            }
-        } else {
-            eprintln!("SkyArc A1 Dev295 [K19] disabled");
+        if !enabled {
+            eprintln!("SkyArc A1 Dev296 [K22] disabled");
+            return Self::build(d, can_trace, false).map_err(|e| e.to_string());
         }
-        // No mixed generations. A rejected candidate has dropped every GPU
-        // allocation and RT builder before a new full city can be published.
-        let mut data = Self::build(d, can_trace, false)?;
-        data.pack_rejected = enabled;
-        eprintln!("SkyArc A1 Dev295 [K19] full source fallback ready");
+        // A rejected candidate and all its autoreleased temporaries must go
+        // out of scope before the original survey starts again.
+        match objc::rc::autoreleasepool(|| Self::build(d, can_trace, true)) {
+            Ok(data) => {
+                if let Some(city) = &data.flight {
+                    let [a, b] = city.cluster_counts();
+                    eprintln!("SkyArc A1 Dev296 [K22] staged generation={} pages=22 owners=1,12 clusters={a},{b}", city.generation());
+                    return Ok(data);
+                }
+                eprintln!("SkyArc A1 Dev296 [K22] rejected: missing Pack owners");
+            }
+            Err(ModuleError::Reject(why)) => eprintln!("SkyArc A1 Dev296 [K22] rejected: {why}"),
+            Err(ModuleError::Host(why)) => return Err(why),
+        }
+        // The renderer may have closed while candidate validation ran.
+        // Match the late rejection gate before allocating a second city.
+        gate.ensure_open()?;
+        Self::original(d, can_trace)
+    }
+
+    pub(super) fn original(d: &DeviceRef, can_trace: bool) -> Result<Self, String> {
+        let mut data = Self::build(d, can_trace, false).map_err(|e| e.to_string())?;
+        data.pack_rejected = true;
+        eprintln!("SkyArc A1 Dev296 [K22] full source fallback ready");
         Ok(data)
     }
-    fn build(d: &DeviceRef, can_trace: bool, encoded: bool) -> Result<Self, String> {
+
+    fn build(d: &DeviceRef, can_trace: bool, encoded: bool) -> Result<Self, ModuleError> {
         let mut input = if encoded {
-            // Reject an incomplete Pack before creating either owner's GPU
-            // buffers. No ordinary cluster plan can consume these remaps.
-            let mut reader = Reader::open()?;
+            let mut reader = Reader::open().map_err(ModuleError::Reject)?;
             let engine = compute::Engine::new(d, &mut reader)?;
-            Some((reader, engine))
+            Some((reader, engine, guard::Owners::default()))
         } else {
             None
         };
+        let mut extension = (!encoded).then(glass294::OriginalPlan::default);
         let mut builder = can_trace.then(|| TraceBuilder::new(d));
         let mut base = world::map_settlements(true, Bake::Survey, Some(127));
         let mut pages = Vec::with_capacity(23);
@@ -125,19 +140,24 @@ impl Prepared {
                 return;
             }
             let id = pages.len() + 1;
-            let make = || -> Result<Geometry, String> {
-                let pooled = if let Some((reader, engine)) = &mut input {
-                    reader.verify(id, &m)?;
+            let make = || -> Result<Geometry, ModuleError> {
+                let pooled = if let Some((reader, engine, _)) = &input {
+                    reader.verify(id, &m).map_err(ModuleError::Reject)?;
                     Some(engine.original(d, reader, id, m.indices.len())?)
                 } else {
+                    glass294::OriginalPlan::take(&mut extension, &m);
                     None
                 };
                 if let Some(b) = &mut builder {
                     b.add(&m, false)
                 }
-                match pooled {
-                    Some((v, i)) => Geometry::pooled(m, v, i),
-                    None => Geometry::district(d, m),
+                if let Some((v, i)) = pooled {
+                    let p = Geometry::pooled(m, v, i).map_err(ModuleError::Reject)?;
+                    let (_, _, owners) = input.as_mut().ok_or("K22 lost owner stage")?;
+                    owners.district(&p);
+                    Ok(p)
+                } else {
+                    Ok(Geometry::district(d, m)?)
                 }
             };
             match make() {
@@ -148,31 +168,54 @@ impl Prepared {
         if let Some(why) = error {
             return Err(why);
         }
+        if pages.len() != 22 {
+            return Err(ModuleError::Reject("incomplete native districts".into()));
+        }
         if let Some(b) = &mut builder {
             b.add(&base, false)
         }
-        let preview = if let Some((reader, engine)) = input {
-            if pages.len() != 22 {
-                return Err("incomplete native districts".into());
-            }
+        let preview = if let Some((reader, engine, owners)) = input {
             let lights = std::mem::take(&mut base.lights);
-            reader.verify(0, &base)?;
-            let rim = rim294::Rim::load(d, &base, &reader.read("rim")?)?;
+            reader.verify(0, &base).map_err(ModuleError::Reject)?;
+            let rim =
+                rim294::Rim::load(d, &base, &reader.read("rim").map_err(ModuleError::Reject)?)
+                    .map_err(|e| {
+                        if e == "rim294 Metal allocation failed" {
+                            ModuleError::Host(e)
+                        } else {
+                            ModuleError::Reject(e)
+                        }
+                    })?;
             base.lights = lights;
-            let glass = glass294::Overlay::upload(d, &reader.read("glass")?)?;
-            Some((reader, City { engine, rim, glass }))
+            let glass = glass294::Overlay::upload(
+                d,
+                &reader.read("glass").map_err(ModuleError::Reject)?,
+                engine.owners(),
+            )?;
+            Some((
+                reader,
+                City {
+                    engine,
+                    owners,
+                    rim,
+                    glass,
+                },
+            ))
         } else {
             None
         };
         let (terrain, heights) = world::terrain_for(Bake::Survey);
-        let flight = if let Some((reader, city)) = preview {
-            reader.verify(99, &terrain)?;
+        let flight = if let Some((reader, mut city)) = preview {
+            reader.verify(99, &terrain).map_err(ModuleError::Reject)?;
+            city.owners.sources(&base, &terrain);
             Some(city)
         } else {
             None
         };
+        let original_glass = extension.map(|p| p.upload(d)).transpose()?.flatten();
         Ok(Self {
             flight,
+            original_glass,
             pack_rejected: false,
             base,
             pages,
@@ -184,13 +227,38 @@ impl Prepared {
 }
 
 impl City {
-    pub(super) fn cluster_counts(&self) -> [u32; 2] {
-        self.engine.cluster_counts()
+    pub(super) fn generation(&self) -> &'static str {
+        storage::GENERATION
     }
-    /// Only after the flight has stopped and every GPU submission completed.
-    /// Each generation can supply at most one snapshot, in owner order 1, 12.
+
+    pub(super) fn stage_sources(
+        &mut self,
+        d: &DeviceRef,
+        pages: &[Geometry],
+        land: &Geometry,
+    ) -> Result<(), String> {
+        self.owners.stage(d, self.engine.owners(), pages, land)
+    }
+
+    pub(super) fn verify_publish(
+        &self,
+        d: &DeviceRef,
+        pages: &[Geometry],
+        land: &Geometry,
+    ) -> Result<(), String> {
+        self.owners.verify(d, self.engine.owners(), pages, land)?;
+        self.engine.verify_publish(d)?;
+        self.glass.verify_publish(d, self.engine.owners())
+    }
+
+    /// Post-flight only, once all submissions have completed. This snapshot
+    /// belongs solely to the accepted scene, in owner order 1, 12.
     pub(super) fn final_args(&self) -> Option<[[u32; 4]; 2]> {
         self.engine.final_args()
+    }
+
+    pub(super) fn cluster_counts(&self) -> [u32; 2] {
+        self.engine.cluster_counts()
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare(

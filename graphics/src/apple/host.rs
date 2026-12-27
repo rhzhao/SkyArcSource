@@ -94,7 +94,7 @@ pub(super) fn report_clock() {
     } else {
         "other"
     };
-    eprintln!("V3 host source=295 clock=timer interval_ns={} platform={platform}", FRAME.as_nanos());
+    eprintln!("V3 host source=296 clock=timer interval_ns={} platform={platform}", FRAME.as_nanos());
 }
 
 const DOWN: u8 = 0;

@@ -1,15 +1,15 @@
 [package]
 name = "sky-arc"
-version = "0.10.87"
+version = "0.10.88"
 edition = "2021"
 publish = false
 
 [package.metadata.skyarc]
-dev_build = 295
-apple_build = 295
-a1_generation = "Arc07-295/K19-Pack/r57coast/Paired-Rim/Solid/1/0.10.87"
-a1_asset_dir = "Arc295K19"
-a1_index = "arc295k19.json"
+dev_build = 296
+apple_build = 296
+a1_generation = "Arc07-296/K22-Pack/r57guard/Paired-Rim/Solid/1/0.10.88"
+a1_asset_dir = "Arc296K22"
+a1_index = "arc296k22.json"
 
 [dependencies]
 serde_json={version="1", optional=true}

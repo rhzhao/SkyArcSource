@@ -6,7 +6,7 @@ use super::{
     geometry::{self, Geometry, Stream},
     inputs::Inputs,
     mixsets,
-    pipeline::{Programs, CLOUD, COLOR, DEPTH},
+    pipeline::{ModuleError, Programs, CLOUD, COLOR, DEPTH},
     ray,
     render::{buffer, texture, Gate, View},
     trace::Trace,
@@ -182,9 +182,56 @@ pub(super) struct K14Frame {
     pub rim_rejected: bool,
 }
 
+// A validation rejection permits one clean rebuild. Host failures retain
+// their existing error path, and the original city cannot recursively retry.
+fn build_or_replay<T>(
+    gate: &Gate,
+    mut assemble: impl FnMut(bool) -> Result<T, ModuleError>,
+) -> Result<T, String> {
+    gate.ensure_open()?;
+    let scene = match assemble(false) {
+        Ok(scene) => scene,
+        Err(ModuleError::Host(reason)) => return Err(reason),
+        Err(ModuleError::Reject(reason)) => {
+            eprintln!("K22 native publication rejected: {reason}");
+            gate.ensure_open()?;
+            assemble(true).map_err(|e| match e {
+                ModuleError::Host(reason) | ModuleError::Reject(reason) => reason,
+            })?
+        }
+    };
+    gate.ensure_open()?;
+    Ok(scene)
+}
+
+#[test]
+fn k22_rebuilds_only_a_rejected_candidate_and_only_once() {
+    let gate = Gate::default();
+    for (reject, fail_replay, expected) in [
+        (false, false, Err("host".to_owned())),
+        (true, false, Ok("original")),
+        (true, true, Err("original rejected".to_owned())),
+    ] {
+        let mut calls = Vec::new();
+        let result = build_or_replay(&gate, |replay| {
+            calls.push(replay);
+            match (replay, reject, fail_replay) {
+                (false, false, _) => Err(ModuleError::Host("host".into())),
+                (false, true, _) => Err(ModuleError::Reject("invalid owner".into())),
+                (true, _, true) => Err(ModuleError::Reject("original rejected".into())),
+                (true, _, false) => Ok("original"),
+            }
+        });
+        assert_eq!(result, expected);
+        assert_eq!(calls, if reject { vec![false, true] } else { vec![false] });
+    }
+    assert_eq!(build_or_replay(&gate, |replay| Ok(replay)), Ok(false));
+}
+
 pub(super) struct Scene {
     k14_source: K14Frame,
     k14_initialized: bool,
+    verified_modules: Vec<&'static str>,
     pub(super) mist_test: MistTest,
     pub(super) full_mirror: bool,
     proof218: Option<sea_proof::Relief>,
@@ -207,6 +254,7 @@ pub(super) struct Scene {
     block_count: usize,
     city: Vec<Geometry>,
     pub(super) flight294: Option<super::city294::City>,
+    original_glass: Option<super::glass294::Original>,
     land: Geometry,
     stream: Stream,
     settle_at: Option<(Vec3, Vec3)>,
@@ -514,7 +562,7 @@ impl Scene {
         self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));
         for m in &self.city {
-            let which = if m.facade && self.flight294.is_some() { &pipes.k14 } else if m.facade { &pipes.facade } else { &pipes.town };
+            let which = if m.facade && self.flight294.is_some() { &pipes.packed().k14 } else if m.facade { &pipes.facade } else { &pipes.town };
             e.set_render_pipeline_state(which);
 
             for tile in &m.scenery {
@@ -574,10 +622,41 @@ impl Scene {
 
     pub fn build(d: &DeviceRef, q: &CommandQueueRef, gate: Gate) -> Result<Self, String> {
         let start = Instant::now();
-        let bake = Bake::Survey;
         let can_trace = ray::supported(d);
-        let super::city294::Prepared{flight:flight294,pack_rejected,base:mut city,mut pages,mut builder,terrain,heights} =
-            super::city294::Prepared::load(d,can_trace)?;
+        build_or_replay(&gate, |replay| {
+            // A rejected candidate (including its BLAS and derived programs)
+            // must be gone before collecting the unmodified districts again.
+            objc::rc::autoreleasepool(|| {
+                let prepared = if replay {
+                    super::city294::Prepared::original(d, can_trace)?
+                } else {
+                    super::city294::Prepared::load(d, can_trace, &gate)?
+                };
+                // Preparation may outlive the renderer. Stop before allocating
+                // more buffers for either the candidate or the original city.
+                gate.ensure_open()?;
+                if replay && (prepared.flight.is_some() || !prepared.pack_rejected) {
+                    return Err(ModuleError::Host("K22 invalid original replay".into()));
+                }
+                Self::assemble(d, q, &gate, prepared, start)
+            })
+        })
+    }
+
+    fn assemble(
+        d: &DeviceRef, q: &CommandQueueRef, gate: &Gate,
+        prepared: super::city294::Prepared, start: Instant,
+    ) -> Result<Self, ModuleError> {
+        let bake = Bake::Survey;
+        let super::city294::Prepared {
+            flight: mut flight294, pack_rejected, original_glass, base: mut city, mut pages,
+            mut builder, terrain, heights,
+        } = prepared;
+        if flight294.is_some()
+            && (pack_rejected || original_glass.is_some() || sky_world::plan::studio_attached())
+        {
+            return Err(ModuleError::Reject("K22 invalid candidate source".into()));
+        }
         let beacons = buffer(d, bytemuck::cast_slice(&city.lights));
         let avenues = buffer(d, bytemuck::cast_slice(&city.street_trees));
         let mut blocks = city.reflection_grid();
@@ -590,6 +669,12 @@ impl Scene {
             b.sun_bounds(&mut blocks);
         }
         let land = Geometry::upload(d, terrain)?;
+        if let Some(candidate) = &mut flight294 {
+            // Pin the actual ground, base and 22 district V/I pairs before
+            // the hardware builder consumes the same terrain vertex buffer.
+            candidate.stage_sources(d, &pages, &land).map_err(ModuleError::Reject)?;
+        }
+        gate.ensure_open()?;
         let outfits: Vec<_> = FLEET.iter().map(|&arc49| world::outfit_for(arc49)).collect();
         let proxies: Vec<_> = FLEET
             .iter()
@@ -601,7 +686,7 @@ impl Scene {
             ray::support(d)?;
             let trace = builder
                 .ok_or("RT unavailable")?
-                .finish_fleet(d, q, &gate, &land.v, &proxies, &drone)?;
+                .finish_fleet(d, q, gate, &land.v, &proxies, &drone)?;
             eprintln!(
                 "SkyArc A1 Metal hardware RT • {} triangles",
                 trace.triangles()
@@ -631,66 +716,105 @@ impl Scene {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let raster = Programs::new(d, false)?;
-        let rt = trace
-            .map(|trace| Programs::new(d, true).map(|pipes| (pipes, trace)))
-            .transpose()
-            .map_err(|reason| eprintln!("SkyArc A1 RT OFF • {reason}"))
-            .ok()
-            .flatten();
+        gate.ensure_open()?;
+        let modules = Programs::loader(flight294.is_some());
+        let raster = modules.new(d, false)?;
+        let rt = if let Some(trace) = trace {
+            match modules.new(d, true) {
+                Ok(pipes) => Some((pipes, trace)),
+                Err(ModuleError::Host(reason)) => {
+                    eprintln!("SkyArc A1 RT OFF • {reason}");
+                    None
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         // This runs on the scene loader. Never compile during a period switch.
         #[cfg(any(target_os = "ios", test))]
         let (nocturnal, night_town) = if rt.is_some() && super::mobile_profile() {
             let start = Instant::now();
             let before = d.current_allocated_size();
-            objc::rc::autoreleasepool(|| match Programs::nocturnal(d) {
+            match objc::rc::autoreleasepool(|| modules.nocturnal(d)) {
                 Ok(n) => {
                     eprintln!("SkyArc night N ready in {:?} (+{} bytes)", start.elapsed(),
                         d.current_allocated_size().saturating_sub(before));
                     (Some(n), None)
                 }
-                Err(e) => {
+                Err(ModuleError::Host(e)) => {
                     eprintln!("SkyArc night N unavailable, using existing town path: {e}");
                     let old = Programs::night_town(d).map_err(|error| {
                         eprintln!("SkyArc night town using regular hardware RT: {error}");
                     }).ok();
                     (None, old)
                 }
-            })
+                Err(error) => return Err(error),
+            }
         } else {
             (None, None)
         };
-        let daylight = rt.as_ref().and_then(|_| {
+        let daylight = if rt.is_some() {
             let start = Instant::now();
             let before = d.current_allocated_size();
-            let result = objc::rc::autoreleasepool(|| Programs::daylight(d));
+            let result = objc::rc::autoreleasepool(|| modules.daylight(d));
             match result {
                 Ok(library) => {
                     eprintln!("SkyArc daylight D ready in {:?} (+{} bytes)", start.elapsed(),
                         d.current_allocated_size().saturating_sub(before));
                     Some(library)
                 }
-                Err(e) => {
+                Err(ModuleError::Host(e)) => {
                     eprintln!("SkyArc daylight D using regular hardware RT: {e}");
                     None
                 }
+                Err(error) => return Err(error),
             }
-        });
-        let clear_dusk = daylight.as_ref().and_then(|_| {
+        } else { None };
+        let clear_dusk = if daylight.is_some() {
             let start = Instant::now();
             let before = d.current_allocated_size();
-            match objc::rc::autoreleasepool(|| Programs::clear_dusk(d)) {
+            match objc::rc::autoreleasepool(|| modules.clear_dusk(d)) {
                 Ok(programs) => {
                     eprintln!("SkyArc clear dusk ready in {:?} (+{} bytes)", start.elapsed(),
                         d.current_allocated_size().saturating_sub(before));
                     Some(programs)
                 }
-                Err(e) => {
+                Err(ModuleError::Host(e)) => {
                     eprintln!("SkyArc clear dusk using daylight D: {e}");
                     None
                 }
+                Err(error) => return Err(error),
             }
-        });
+        } else { None };
+
+        // Nothing has been sent to the render thread yet. Check the final
+        // device objects, including clipped reflection and Solid pipelines,
+        // then move these exact resources into one immutable scene. A failed
+        // candidate must not start a stream or leave an owner mask behind.
+        gate.ensure_open()?;
+        let mut verified_modules = Vec::new();
+        if let Some(candidate) = &flight294 {
+            candidate.verify_publish(d, &pages, &land).map_err(ModuleError::Reject)?;
+            for (name, programs) in [
+                ("raster", Some(&raster)),
+                ("hardware", rt.as_ref().map(|(p, _)| p)),
+                ("daylight", daylight.as_ref()),
+                ("clear_dusk", clear_dusk.as_ref()),
+                #[cfg(any(target_os = "ios", test))]
+                ("nocturnal", nocturnal.as_ref()),
+            ] {
+                if let Some(programs) = programs {
+                    programs.verify_k22(d).map_err(|reason| {
+                        ModuleError::Reject(format!("{name}: {reason}"))
+                    })?;
+                    verified_modules.push(name);
+                }
+            }
+            if sky_world::plan::studio_attached() {
+                return Err(ModuleError::Reject("K22 source changed during assembly".into()));
+            }
+        }
         let sampler = SamplerDescriptor::new();
         sampler.set_min_filter(MTLSamplerMinMagFilter::Linear);
         sampler.set_mag_filter(MTLSamplerMinMagFilter::Linear);
@@ -720,6 +844,7 @@ impl Scene {
         Ok(Self {
             k14_source,
             k14_initialized: false,
+            verified_modules,
             mist_test: MistTest::Normal,
             full_mirror: false,
             proof218: super::lab218::arm().sea().then(||sea_proof::Relief::new(heights)),
@@ -740,6 +865,7 @@ impl Scene {
             trees294:super::trees294::Trees::new(d)?,
             city: pages,
             flight294,
+            original_glass,
             land,
             stream: geometry::stream(d, bake),
             settle_at: None,
@@ -774,6 +900,21 @@ impl Scene {
             first_city: Some(q.to_owned()),
         })
     }
+    // Called exactly once by the renderer which accepted this worker's
+    // complete scene. A late result sent to a dropped receiver has no receipt.
+    pub(super) fn report_publication(&self) {
+        let generation = self.k14_source.generation;
+        if let Some(city) = &self.flight294 {
+            let [a, b] = self.k14_source.clusters;
+            eprintln!(
+                "K22 native publication accepted generation={generation} resource_generation={} owners=1,12 clusters={a},{b} modules={}",
+                city.generation(), self.verified_modules.join(","),
+            );
+        } else if matches!(self.k14_source.path, K14Path::PackRejected) {
+            eprintln!("K22 original city ready generation={generation}");
+        }
+    }
+
     pub fn cancel_uploads(&mut self, cmd: &CommandBufferRef) {
         self.car_upload.cancel(cmd);
         self.effects.cancel_uploads(cmd);
@@ -1257,7 +1398,7 @@ impl Scene {
 
             for m in &self.city {
                 let (opaque, clipped) = if m.facade && self.flight294.is_some() {
-                    (&pipes.k14, &pipes.k14_clip)
+                    (&pipes.packed().k14, &pipes.packed().k14_clip)
                 } else if m.facade {
                     (&pipes.facade, &pipes.facade_mirror)
                 } else {
@@ -1300,15 +1441,15 @@ impl Scene {
         }
         // The native View has no externally tracked eye. Only ordinary
         // Arc07 flight views qualify. Other views draw the full source mesh.
-        let flight = self.flight294.as_ref().filter(|_| {
-            !map && !v.map && !v.preview && !quad && !arc49 && v.quality != 0
-        });
+        let flight_view = !map && !v.map && !v.preview && !quad && !arc49 && v.quality != 0;
+        let flight = self.flight294.as_ref().filter(|_| flight_view);
         let selected = flight.filter(|c| c.prepare(cmd, v.vp, t.size, clip, s.p, absolute, cutoff));
         let mut k14 = self.k14_source;
         if flight.is_some() {
             k14.path = if selected.is_some() { K14Path::Selected } else { K14Path::CutRejected };
         }
-        let window = flight.filter(|_| matches!(time, TimeOfDay::Dusk | TimeOfDay::Sunset)).map(|c|&c.glass);
+        let window_view = flight_view && matches!(time, TimeOfDay::Dusk | TimeOfDay::Sunset);
+        let window = flight.filter(|_| window_view).map(|c| &c.glass);
         let e = pass("Survey and flight", Some(&t.image), Some(&t.depth));
         let main_rt = self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));
@@ -1389,8 +1530,8 @@ impl Scene {
                 k14.rim_rejected = flight.is_some();
             } else if let Some(selected)=selected {
                 if matches!(id,1|12) {
-                    e.set_render_pipeline_state(&pipes.k14);
-                    if let Some(window)=window {window.district(e,&pipes.a3t,id)}
+                    e.set_render_pipeline_state(&pipes.packed().k14);
+                    if let Some(window)=window {window.district(e,&pipes.packed().a3t,id)}
                     selected.draw(e,id);
                     k14.owners |= if id == 1 { 1 } else { 2 };
                 }
@@ -1401,12 +1542,18 @@ impl Scene {
                 mixed_subset(m, e, town, &p.main, shown);
                 continue;
             }
-            e.set_render_pipeline_state(if m.facade && self.flight294.is_some() { &pipes.k14 }
+            e.set_render_pipeline_state(if m.facade && self.flight294.is_some() { &pipes.packed().k14 }
                 else if m.facade { &pipes.facade } else { town });
             subset(m, e, &m.scenery, shown);
         }
         if let Some(window) = window {
-            window.draw(e,&pipes.a3t,&pipes.facade,&self.opaque,selected.is_some(),|t| visible(&clip,t),range);
+            window.draw(e,&pipes.packed().a3t,&pipes.facade,&self.opaque,selected.is_some(),|t| visible(&clip,t),range);
+        } else if window_view {
+            // A full replay uses the original district addresses. No mask,
+            // owner or vertex address from a rejected Pack is usable here.
+            if let (Some(glass), Some(solid)) = (&self.original_glass, &pipes.original_solid) {
+                glass.draw(e, &pipes.facade, solid, |t| visible(&clip, t), range);
+            }
         }
         let traffic = if map {
             None

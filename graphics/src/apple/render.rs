@@ -56,6 +56,13 @@ impl Gate {
             cmd.wait_until_scheduled();
         }
     }
+    pub(super) fn ensure_open(&self) -> Result<(), String> {
+        let (lock, _) = &*self.0;
+        if lock.lock().unwrap().closed {
+            return Err("renderer closed".into());
+        }
+        Ok(())
+    }
     fn close(&self) {
         let (lock, wake) = &*self.0;
         lock.lock().unwrap().closed = true;
@@ -488,9 +495,10 @@ impl Renderer {
             match self.pending.try_recv() {
                 Ok(s) => {
                     self.scene = Some(s);
-                    #[cfg(target_os = "ios")]
                     if let Some(scene) = &mut self.scene {
+                        #[cfg(target_os = "ios")]
                         scene.display_queue(&self.q);
+                        scene.report_publication();
                     }
                     changed = true
                 }
@@ -721,6 +729,18 @@ impl Renderer {
         self.submitted.push_back(cmd.to_owned());
         true
     }
+}
+
+#[test]
+fn closed_renderer_blocks_late_publication_or_replay() {
+    let gate = Gate::default();
+    let worker = gate.clone();
+    gate.set_active(false);
+    assert!(worker.ensure_open().is_ok());
+    gate.close();
+    assert!(worker.ensure_open().is_err());
+    gate.set_active(true);
+    assert!(worker.ensure_open().is_err());
 }
 
 #[test]
