@@ -296,13 +296,13 @@ fn record(n: u8, idx: usize, cpu_ms: f64) {
 /// Optional readback run. Encode the copy before the next frame can touch the
 /// target, then read its own staging texture only once the command retires.
 /// Do not pool results from this diagnostic with the timing-only run.
-struct SampledFrame {
+pub(super) struct SampledFrame {
     texture: Texture,
     path: std::path::PathBuf,
 }
 
 impl SampledFrame {
-    fn take(
+    pub(super) fn take(
         d: &DeviceRef,
         cmd: &CommandBufferRef,
         targets: &Targets,
@@ -342,7 +342,7 @@ impl SampledFrame {
         }
     }
 
-    fn save(self) {
+    pub(super) fn save(self) {
         let (w, h) = (self.texture.width(), self.texture.height());
         let mut data = vec![0u8; (w * h * 4) as usize];
         self.texture.get_bytes(

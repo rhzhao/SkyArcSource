@@ -7,6 +7,10 @@ use std::f32::consts::TAU;
 #[path = "route/nora.rs"]
 pub mod nora;
 
+#[cfg(all(feature = "apple-native", test, target_os = "macos"))]
+#[path = "route/tour258.rs"]
+pub mod tour258;
+
 pub struct Leg {
     pub name: &'static str,
     pub seconds: f32,

@@ -1,5 +1,12 @@
-//! Compile the frozen 249 Metal sources for the *target* SDK. No shader
-//! translation, shared shader cache or runtime source fallback is involved.
+//! Offline target-specific Metal compilation for A1.
+#[path = "cluster_shader294.rs"]
+mod cluster_shader294;
+#[path = "glass_shader294.rs"]
+mod glass_shader294;
+#[path = "key294.rs"]
+mod key294;
+#[path = "trail294.rs"]
+mod trail294;
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -33,6 +40,16 @@ pub(super) fn build() {
         _ => panic!("unsupported SkyArc Apple target: {target}"),
     };
     println!("cargo:rerun-if-changed=metal_libraries.rs");
+    for source in [
+        "cluster_shader294.rs",
+        "src/gpu/b261/packed.wgsl",
+        "trail294.rs",
+        "src/apple/msl/trail294.metal",
+        "key294.rs",
+        "glass_shader294.rs",
+    ] {
+        println!("cargo:rerun-if-changed={source}");
+    }
     for key in ["DEVELOPER_DIR", "SDKROOT", "TOOLCHAINS"] {
         println!("cargo:rerun-if-env-changed={key}");
     }
@@ -43,10 +60,22 @@ pub(super) fn build() {
         cmd
     };
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-env-changed=SKYARC_A1_PACK");
+    let pin = out.join("arc294.json");
+    if cfg!(feature = "a1-bake") {
+        fs::write(pin, b"").unwrap();
+    } else {
+        let path =
+            PathBuf::from(env::var_os("SKYARC_A1_PACK").expect("pre-encode A1 with a1-bake"))
+                .join("index.json");
+        println!("cargo:rerun-if-changed={}", path.display());
+        fs::copy(&path, pin).expect("missing A1 static geometry");
+    }
     let apple = Path::new("src/apple");
     let msl = apple.join("msl");
     let variants = msl.join("arc07");
     for name in [
+        "clusters",
         "apple",
         "hardware",
         "daylight",
@@ -62,21 +91,31 @@ pub(super) fn build() {
             _ => variants.as_path(),
         };
         let src = folder.join(format!("{name}.metal"));
-        println!("cargo:rerun-if-changed={}", src.display());
+        if name != "clusters" {
+            println!("cargo:rerun-if-changed={}", src.display());
+        }
         let object = out.join(format!("{name}.air"));
         let library = out.join(format!("{name}.metallib"));
-        // Keep a byte-for-byte copy for the existing source contract tests.
-        // Only the binary libraries are embedded in the app.
-        fs::copy(&src, out.join(format!("{name}.metal"))).unwrap();
+        let compiled = out.join(format!("{name}.metal"));
+        let code = match name {
+            "clusters" => cluster_shader294::source(),
+            "apple" | "hardware" | "daylight" | "clear_dusk" | "nocturnal" => {
+                let src = fs::read_to_string(&src).unwrap();
+                glass_shader294::extend(&key294::apply(&trail294::apply(&src)))
+            }
+            _ => fs::read_to_string(&src).unwrap(),
+        };
+        fs::write(&compiled, code).unwrap();
         run(xcrun("metal")
             .args([
                 "-std=metal3.0",
+                "-fpreserve-invariance",
                 "-target",
                 air,
                 "-Werror=array-bounds",
                 "-c",
             ])
-            .arg(&src)
+            .arg(&compiled)
             .arg("-o")
             .arg(&object));
         run(xcrun("metallib").arg(&object).arg("-o").arg(&library));
