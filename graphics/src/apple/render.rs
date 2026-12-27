@@ -472,6 +472,9 @@ impl Renderer {
         buf.extend_from_slice(data);
         self.ui.pending = Some((size, buf));
     }
+    pub(super) fn has_frame_slot(&self) -> bool {
+        self.submitted.len() < IN_FLIGHT
+    }
     pub fn draw(
         &mut self,
         out: [u32; 2],
@@ -479,8 +482,9 @@ impl Renderer {
         session: Option<&Session>,
         verify: bool,
         mut trial: Option<&mut super::trial::Trial>,
+        linked: Option<&MetalDrawableRef>,
     ) -> bool {
-        if self.submitted.len() >= IN_FLIGHT {
+        if !self.has_frame_slot() {
             return false;
         }
         let max = if v.quality == 2 {
@@ -496,8 +500,12 @@ impl Renderer {
             .as_ref()
             .is_none_or(|s| s.output != out || s.input != input || s.wants_fx != wants_fx)
         {
-            self.layer
-                .set_drawable_size(CGSize::new(out[0] as f64, out[1] as f64));
+            if self.surface.as_ref().is_none_or(|s| s.output != out) {
+                self.layer
+                    .set_drawable_size(CGSize::new(out[0] as f64, out[1] as f64));
+            }
+            #[cfg(feature = "facade-history")]
+            if let Some(scene) = &mut self.scene { scene.windows.clear(); }
             self.surface = None;
             let fx = if wants_fx {
                 Scaler::new(&self.d, input, out)
@@ -522,6 +530,14 @@ impl Renderer {
                 targets,
                 fx,
             });
+        }
+        // An in-flight display-link update can have the pre-rotation size.
+        // Do not mutate the world, encode or acquire a second drawable for it.
+        if linked.is_some_and(|d| {
+            let t = d.texture();
+            t.width() != out[0] as u64 || t.height() != out[1] as u64
+        }) {
+            return false;
         }
         let s = self.surface.as_ref().unwrap();
 
@@ -565,7 +581,7 @@ impl Renderer {
         // Hold a scarce drawable only for scaling and presentation. If
         // acquisition fails, the encoded shadow update was never submitted.
         let acquire = std::time::Instant::now();
-        let Some(drawable) = self.layer.next_drawable() else {
+        let Some(drawable) = linked.or_else(|| self.layer.next_drawable()) else {
             if let Some(scene) = &mut self.scene {
                 scene.cancel_uploads(cmd);
                 scene.invalidate_shadows();
@@ -601,8 +617,14 @@ impl Renderer {
                 self.scene.as_ref().is_some_and(Scene::streaming),
             );
         }
-        cmd.present_drawable(drawable);
-        cmd.commit();
+        if linked.is_some() {
+            // CAMetalDisplayLink requires work committed before present.
+            cmd.commit();
+            drawable.present();
+        } else {
+            cmd.present_drawable(drawable);
+            cmd.commit();
+        }
         // Track only committed work; a frame dropped for lack of a drawable
         // never reaches the GPU and must not pin the HUD texture.
         self.ui.used_by(cmd);

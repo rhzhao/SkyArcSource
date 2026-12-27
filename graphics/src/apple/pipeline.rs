@@ -80,7 +80,7 @@ fn make(d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool) -> Res
     p.set_label(&format!("{vs} + {fs}"));
     p.set_vertex_function(Some(&*lib.get_function(vs, None)?));
     p.set_vertex_descriptor(descriptors(vs));
-    if !matches!(fs, "cloud_fs" | "shock_fs" | "fs" | "compose_fs") {
+    if !matches!(fs, "cloud_fs" | "shock_fs" | "fs" | "facade_history_fs" | "compose_fs") {
         p.set_depth_attachment_pixel_format(DEPTH);
     }
     if !fs.is_empty() {
@@ -93,6 +93,10 @@ fn make(d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool) -> Res
         } else {
             COLOR
         });
+        #[cfg(feature = "facade-history")]
+        if fs == "facade_history_fs" {
+            p.color_attachments().object_at(1).unwrap().set_pixel_format(COLOR);
+        }
         if alpha {
             use MTLBlendFactor::*;
             a.set_blending_enabled(true);
@@ -122,6 +126,11 @@ macro_rules! library {
             env!("OUT_DIR"), "/", $name, ".metallib"
         ))).map_err(|e| format!("{} Metal library: {e}", $name))
     };
+}
+#[cfg(feature = "facade-history")]
+pub(super) fn facade_history(d: &DeviceRef) -> Result<Pipe, String> {
+    let l = library!(d, "post")?;
+    make(d, &l, "vs", "facade_history_fs", false)
 }
 pub(super) fn compose(d: &DeviceRef) -> Result<Pipe, String> {
     let l = library!(d, "composite")?;

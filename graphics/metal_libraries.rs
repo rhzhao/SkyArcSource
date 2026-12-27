@@ -1,4 +1,7 @@
 //! Offline target-specific Metal compilation for A1.
+#[cfg(feature = "facade-history")]
+#[path = "facade_history.rs"]
+mod facade_history;
 #[path = "cluster_shader294.rs"]
 mod cluster_shader294;
 #[path = "glass_shader294.rs"]
@@ -41,6 +44,8 @@ pub(super) fn build() {
     };
     println!("cargo:rerun-if-changed=metal_libraries.rs");
     for source in [
+        "facade_history.rs",
+        "src/apple/msl/facade_history.metal",
         "cluster_shader294.rs",
         "src/gpu/b261/packed.wgsl",
         "trail294.rs",
@@ -104,6 +109,13 @@ pub(super) fn build() {
                 glass_shader294::extend(&key294::apply(&trail294::apply(&src)))
             }
             _ => fs::read_to_string(&src).unwrap(),
+        };
+        #[cfg(feature = "facade-history")]
+        let code = match name {
+            "apple" | "hardware" | "daylight" | "clear_dusk" | "nocturnal" | "night" =>
+                facade_history::mark(code),
+            "post" => code + "\n" + include_str!("src/apple/msl/facade_history.metal"),
+            _ => code,
         };
         fs::write(&compiled, code).unwrap();
         run(xcrun("metal")

@@ -75,7 +75,43 @@ pub(super) struct Trial {
     thermal: (isize, i8),
     checked: Option<Instant>,
 }
+// Nora starts its wall-clock epoch at the first submitted frame. Stay on
+// the timer until then, including after a rejected drawable. The first link
+// callback will anchor motion after startup instead of before its expensive
+// initialization. Other timed trials do not replace their start time.
+fn ready_for_link(nora: Option<u8>, submitted: usize) -> bool {
+    nora.is_none() || submitted != 0
+}
+
+#[cfg(test)]
+#[test]
+fn nora_anchors_after_first_submission_even_after_a_retry() {
+    let mut timeline = super::pacing::Timeline::default();
+    let start = Instant::now();
+    let nora = Some(1);
+    assert!(ready_for_link(None, 0));
+    // A rejected first attempt, then a 60 ms initialization on the timer.
+    for ms in [0, 16] {
+        let target = ready_for_link(nora, 0).then_some(3.0);
+        assert_eq!(target, None);
+        timeline.step(start + Duration::from_millis(ms), Duration::from_millis(16), target);
+    }
+    let epoch = start + Duration::from_millis(76);
+    let at = epoch + Duration::from_millis(17);
+    let target = ready_for_link(nora, 1).then_some(3.1);
+    assert!(target.is_some());
+    let (_, first) = timeline.step(at, Duration::from_millis(77), target);
+    assert_eq!(first.checked_duration_since(epoch), Some(Duration::from_millis(17)));
+    let (_, next) = timeline.step(at + Duration::from_millis(15), Duration::from_millis(15), Some(3.116));
+    assert_eq!(next.checked_duration_since(first), Some(Duration::from_millis(16)));
+}
+
 impl Trial {
+    pub(super) fn can_link(&self) -> bool {
+        !self.photos && !self.diagnostic && self.end.is_none()
+            && ready_for_link(self.nora, self.frames.len())
+    }
+
     pub fn new(args: &[String]) -> Option<Self> {
         let arg = |flag: &str| {
             args.windows(2)
@@ -83,7 +119,7 @@ impl Trial {
                 .map(|p| p[1].as_str())
         };
         let mode = arg("--duo")?;
-        let airframe = mode == "airframe" && cfg!(feature = "arc49");
+        let airframe = mode == "airframe" && cfg!(any());
         let nora = if matches!(mode, "nora" | "nora-photos" | "nora-stages") {
             if args.iter().any(|a| matches!(a.as_str(), "--only-shot" | "--photo-weather" | "--mist-test" | "--full-mirror")) {
                 return None;

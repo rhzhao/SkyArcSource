@@ -11,8 +11,7 @@ export CARGO_TARGET_DIR="$CARGO_TARGET_DIR/native-$source_id"
 unset IPHONEOS_DEPLOYMENT_TARGET
 out="${SKYARC_NATIVE_OUT:-$HOME/Applications/SkyArc-Apple}"
 case "${2:-}" in
- --arc49) echo "This source distribution contains Arc07." >&2; exit 2;;
- ""|--arc07-only) features=apple-native;;
+ ""|--arc07-only) features=a1-flight;;
  *) echo 'usage: build-native.sh mac|sim|ios [--arc07-only]' >&2; exit 2;;
 esac
 args=(--release --locked -p sky-arc --no-default-features --features "$features" --bin sky-apple)
