@@ -271,10 +271,12 @@ pub(super) struct Scene {
     pub(super) planar_encoded: bool,
     #[cfg(all(test, skyarc_t2))]
     pub(super) clear_pair: bool,
-    // Count page-zero residential sectors at the real visibility callback.
-    // No GPU readback, extra traversal or branch in a shipped build.
-    #[cfg(all(test, skyarc_t2))]
+    // Count page-zero sectors in the existing visibility callback. The U
+    // iOS trial needs these observations outside the Mac test harness.
+    #[cfg(any(target_os = "ios", all(test, skyarc_t2)))]
     pub(super) housing: [usize; 5],
+    #[cfg(any(target_os = "ios", all(test, skyarc_t2)))]
+    pub(super) rim_actual: &'static str,
     #[cfg(all(test, skyarc_t2))]
     pub(super) force_standard: bool,
     #[cfg(all(test, skyarc_t2))]
@@ -842,8 +844,10 @@ impl Scene {
             planar_encoded: false,
             #[cfg(all(test, skyarc_t2))]
             clear_pair: false,
-            #[cfg(all(test, skyarc_t2))]
+            #[cfg(any(target_os = "ios", all(test, skyarc_t2)))]
             housing: [0; 5],
+            #[cfg(any(target_os = "ios", all(test, skyarc_t2)))]
+            rim_actual: "None",
             #[cfg(all(test, skyarc_t2))]
             force_standard: false,
             #[cfg(all(test, skyarc_t2))]
@@ -1097,6 +1101,8 @@ impl Scene {
             trial.prime_centered(cmd, &t.image, &t.depth);
         }
     }
+    /// Only the current presentation command can report a W4 resolve.
+    /// Priming and abandoned draws must never supply the next frame's flag.
     pub fn encode(
         &mut self,
         d: &DeviceRef,
@@ -1105,7 +1111,7 @@ impl Scene {
         v: &View,
         session: Option<&Session>,
         settle: bool,
-    ) {
+    ) -> bool {
         let (focus, drift) = v.pose.streaming_focus(v.camera, v.eye);
         self.stream.advance(d, &self.land.tiles, focus, drift, settle);
         self.settle_at = self.stream.pending().then_some((focus, drift));
@@ -1186,7 +1192,7 @@ impl Scene {
                 eprintln!("Scene initialization failed, rebuilding shadows");
             }
         }
-        self.encode_snapshot(d, cmd, t, v, session, true);
+        self.encode_snapshot(d, cmd, t, v, session, true)
     }
 
     fn encode_snapshot(
@@ -1197,7 +1203,17 @@ impl Scene {
         v: &View,
         session: Option<&Session>,
         measured: bool,
-    ) {
+    ) -> bool {
+        // A warm-up may have encoded the very same view. Discard its
+        // counters, including when this snapshot bypasses Rim entirely.
+        #[cfg(any(target_os = "ios", all(test, skyarc_t2)))]
+        {
+            self.rim_actual = "None";
+            self.housing = [0; 5];
+            if let Some(city) = &self.flight294 {
+                city.rim.paired_submitted.set(0);
+            }
+        }
         let pass = |name: &str, color: Option<&TextureRef>, depth: Option<&TextureRef>| {
             begin_pass(cmd, name, color, depth, measured)
         };
@@ -1674,7 +1690,7 @@ impl Scene {
         } else {
             1.
         };
-        #[cfg(all(test, skyarc_t2))]
+        #[cfg(any(target_os = "ios", all(test, skyarc_t2)))]
         let counts = std::cell::Cell::new([0usize; 5]);
         let continuous_rim = flight07 && cutoff > world::RESIDENTIAL_REACH
             && flight.is_some_and(|city| city.rim.has_pairs());
@@ -1684,7 +1700,7 @@ impl Scene {
             let near = range(t, detail);
             let keep = city_range(page, t.reach, flight07, near)
                 || page0_backing(page, t.reach, paired);
-            #[cfg(all(test, skyarc_t2))]
+            #[cfg(any(target_os = "ios", all(test, skyarc_t2)))]
             if page == 0 {
                 let mut stats = counts.get();
                 if t.reach == world::RESIDENTIAL_REACH {
@@ -1730,15 +1746,25 @@ impl Scene {
                 let use_rim = !self.force_standard;
                 #[cfg(not(all(test, skyarc_t2)))]
                 let use_rim = true;
-                #[cfg(all(test, skyarc_t2))]
+                #[cfg(any(target_os = "ios", all(test, skyarc_t2)))]
                 counts.set([0; 5]); // exclude optional lab counters
                 let rim_size = t.size;
                 #[cfg(all(test, skyarc_t2))]
                 let rim_size = if self.invalid_rim_extent { [0, rim_size[1]] } else { rim_size };
-                if use_rim && flight.is_some_and(|c| c.rim.draw(
+                let used_rim = use_rim && flight.is_some_and(|c| c.rim.draw(
                     e,m,town,pipes.pure35.as_ref().map(|p| &*p.main),rim_view,rim_size,s.p,eye,continuous_rim,
                     |t| visible(&clip,t),|t| primary(id, t, continuous_rim),
-                )) {continue}
+                ));
+                #[cfg(any(target_os = "ios", all(test, skyarc_t2)))]
+                {
+                    self.rim_actual = match (used_rim, continuous_rim, use_rim && flight.is_some()) {
+                        (true, true, _) => "Paired",
+                        (true, false, _) => "Base",
+                        (false, _, true) => "Rejected",
+                        (false, _, false) => "Source",
+                    };
+                }
+                if used_rim { continue; }
             } else if let Some(selected)=selected {
                 if matches!(id,1|12) {
                     e.set_render_pipeline_state(&pipes.k14);
@@ -1756,7 +1782,7 @@ impl Scene {
                 else if m.facade { &pipes.facade } else { town });
             subset(m, e, &m.scenery, shown);
         }
-        #[cfg(all(test, skyarc_t2))]
+        #[cfg(any(target_os = "ios", all(test, skyarc_t2)))]
         { self.housing = counts.get(); }
         if let Some(window) = window {
             window.draw(e,&pipes.a3t,&pipes.facade,&self.opaque,selected.is_some(),|t| visible(&clip,t),range);
@@ -1880,13 +1906,13 @@ impl Scene {
         #[cfg(skyarc_t2)]
         if t2_active {
             t2.unwrap().world(leaf_event,terrain,&self.land.tiles);
-            return;
+            return false;
         }
         #[cfg(feature = "facade-history")]
         {
             if history && self.windows.resolve(d, cmd, v, &u, t.size, &t.image, &t.depth,
                                                 &t.color, &self.linear, measured) {
-                return;
+                return true;
             }
             self.windows.clear();
         }
@@ -1895,6 +1921,7 @@ impl Scene {
         e.set_fragment_sampler_state(0, Some(&self.linear));
         triangle(e, &pipes.post, 3);
         e.end_encoding();
+        false
     }
 }
 // Whole runs drawn with the fixed 3.5 pair: main image, planar reflection.

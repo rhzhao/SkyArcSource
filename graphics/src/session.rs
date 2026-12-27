@@ -61,7 +61,16 @@ pub fn attitude(f: &Frame) -> Quat {
 // projected horizontal heading is undefined. Parallel transport remains
 // continuous across it, even when the aircraft itself is rolling.
 fn transport(prev: Quat, front: Vec3) -> Quat {
-    let rotation = Quat::from_rotation_arc(prev * Vec3::NEG_Z, front);
+    let from = prev * Vec3::NEG_Z;
+    let dot = from.dot(front);
+    // glam 0.29 treats tiny turns as the identity. Keep these fixed-step
+    // changes, preserving its regular and antiparallel handling elsewhere.
+    let rotation = if dot > 1.0 - 2.0 * f32::EPSILON {
+        let c = from.cross(front);
+        Quat::from_xyzw(c.x, c.y, c.z, 1.0 + dot).normalize()
+    } else {
+        Quat::from_rotation_arc(from, front)
+    };
     let basis = (rotation * prev).normalize();
     let up = basis * Vec3::Y;
     // Gentle horizon recovery in upright flight, no roll snap when inverted.
@@ -107,7 +116,7 @@ fn surface_animation_has_full_authority_and_bounded_mix() {
 pub struct Session {
     quad: Option<quad::Quad>,
     visual_stick: [[f32; 2]; 2],
-    #[cfg(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos"))]
+    #[cfg(feature = "apple-native")]
     puppet: bool,
     chase: [Quat; 2],
     tracking: [Quat; 2],
@@ -196,7 +205,7 @@ impl Session {
             throttle_target: None,
             flight,
             visual_stick: [[0.; 2]; 2],
-            #[cfg(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos"))]
+            #[cfg(feature = "apple-native")]
             puppet: false,
             chase: [Quat::IDENTITY; 2],
             tracking: [Quat::from_rotation_y(-scenario.start.launch.heading_deg.to_radians()); 2],
@@ -311,7 +320,7 @@ impl Session {
         self.step_frame(input, |_| {});
     }
     // The recorded tour supplies the aircraft state, including the control surfaces.
-    #[cfg(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos"))]
+    #[cfg(feature = "apple-native")]
     pub(crate) fn puppet(&mut self) {
         self.puppet = true;
     }
@@ -355,9 +364,9 @@ impl Session {
             let goal = (input.axes[axis] as f32 + input.keys[axis] as f32).clamp(-1.,1.);
             *value += (goal - *value).clamp(-0.085,0.085);
         }
-        #[cfg(not(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos")))]
+        #[cfg(not(feature = "apple-native"))]
         let mut f = self.flight.step(input).expect("flight integration");
-        #[cfg(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos"))]
+        #[cfg(feature = "apple-native")]
         let mut f = if self.puppet {
             // Keep fixed-step camera and vapour history without flying a hidden jet.
             let mut frame = *self.cur();
@@ -814,6 +823,52 @@ mod tests {
         assert!(s.streaming_focus(8, eye).0.distance(station.0) < 0.01);
         assert_eq!(s.streaming_focus(3, eye), (s.p, s.v));
     }
+    #[test]
+    fn transport_keeps_small_turns_and_stops_aligned() {
+        for axis in [Vec3::Y, Vec3::X] {
+            for sign in [-1.0_f32, 1.] {
+                let mut prev = Quat::IDENTITY;
+                for k in 1..=1250 {
+                    let angle = (sign * 0.005 * k.min(1204) as f32).to_radians();
+                    let q = Quat::from_axis_angle(axis, angle).normalize();
+                    let front = q * Vec3::NEG_Z;
+                    let next = transport(prev, front);
+                    let actual = next * Vec3::NEG_Z;
+                    assert!(next.is_finite() && next.is_normalized());
+                    // A unit-vector chord is sensitive at sub-degree angles.
+                    assert!(actual.distance(front) < 2e-6, "tick {k}, axis {axis:?}");
+                    let moved = actual.distance(prev * Vec3::NEG_Z);
+                    if k <= 1204 {
+                        assert!((8e-5..9.5e-5).contains(&moved));
+                    } else {
+                        assert!(moved < 2e-6);
+                    }
+                    prev = next;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn transport_handles_rolled_slow_loops_and_opposites() {
+        let mut prev = Quat::IDENTITY;
+        for k in 1..=72_000 {
+            let a = (0.01 * k as f32).to_radians();
+            let q = (Quat::from_rotation_x(a) * Quat::from_rotation_z(a * 0.5)).normalize();
+            let front = (if k % 2 == 0 { q } else { -q }) * Vec3::NEG_Z;
+            let next = transport(prev, front);
+            assert!(next.is_finite() && next.is_normalized());
+            assert!((next * Vec3::NEG_Z).distance(front) < 2e-6);
+            assert!((next * Vec3::Y).dot(prev * Vec3::Y) > 0.999);
+            prev = next;
+        }
+        for front in [Vec3::Z, Vec3::new(0.0003, 0., 1.).normalize()] {
+            let q = transport(Quat::IDENTITY, front);
+            assert!(q.is_finite() && q.is_normalized());
+            assert!((q * Vec3::NEG_Z).distance(front) < 0.001);
+        }
+    }
+
     #[test]
     fn camera_crosses_vertical_four_times_without_a_flip() {
         let mut p = Session::new(0, false).sample();

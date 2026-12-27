@@ -47,6 +47,7 @@ mod stages;
 mod windows;
 mod trace;
 mod trial;
+mod ready_v3;
 mod ui;
 use crate::session::Session;
 use camera::Camera;
@@ -303,6 +304,8 @@ struct Client {
     verify: bool,
     tour: Option<usize>,
     trial: Option<trial::Trial>,
+    v3_stopped: bool,
+    v3_layout: Option<(f32, f32, f32)>,
     reflight: Option<reflight::Check>,
     start: Instant,
     last: Instant,
@@ -323,6 +326,10 @@ impl Client {
                 .and_then(|a| a[1].parse::<u8>().ok())
         };
         let trial = trial::Trial::new(&args);
+        let v3_stopped = trial.is_none() && args.iter().any(|s| s == "--duo");
+        if v3_stopped {
+            eprintln!("V3 invalid trial arguments or duplicate output; refusing to fly");
+        }
         lab218::init(&args, trial.is_some());
         let drone = trial.is_none() && args.iter().any(|s| s == "--drone");
         let arc49 = cfg!(any()) && !drone && trial.as_ref().map_or_else(
@@ -356,6 +363,8 @@ impl Client {
             rt: !args.iter().any(|s| s == "--rt-off"),
             verify: args.iter().any(|s| s == "--verify" || s == "--verify-tour"),
             trial,
+            v3_stopped,
+            v3_layout: None,
             reflight,
             tour: args.iter().any(|s| s == "--verify-tour").then_some(0),
             start: now,
@@ -380,7 +389,29 @@ impl Client {
         }
         c
     }
+    fn v3_abort(&mut self, reason: &'static str) {
+        ready_v3::interrupt();
+        if self.reflight.is_some() {
+            eprintln!("SkyArc reflight FAIL reason={reason}");
+            self.reflight = None;
+            self.v3_stopped = true;
+        }
+        if let Some(t) = &mut self.trial {
+            self.v3_stopped = true;
+            t.abort(reason);
+        }
+    }
+    fn v3_resize(&mut self, w: f32, h: f32, scale: f32) {
+        // Initial layout and repeated notifications are harmless. Keep an
+        // independent baseline even while the cool-down mode skips rendering.
+        if self.v3_layout.is_some_and(|l| l != (w, h, scale)) {
+            self.v3_abort("layout");
+        }
+    }
     fn active(&mut self, on: bool) {
+        if !on && self.active && self.v3_layout.is_some() {
+            self.v3_abort("inactive");
+        }
         self.active = on;
         self.frames = 0;
         self.last_fps = Instant::now();
@@ -395,9 +426,6 @@ impl Client {
         self.timeline.reset();
         self.dirty = true;
         if !on {
-            if let Some(t) = self.trial.as_mut() {
-                t.interrupt();
-            }
             self.keys.clear();
             self.release_controls();
         }
@@ -1036,7 +1064,7 @@ impl Client {
     // Keep the timer during bootstrap, maps, paused flight and fixed-frame
     // diagnostics. A resize first needs to configure the new drawable size.
     fn can_link(&self) -> bool {
-        self.ui.mode == 2
+        !self.v3_stopped && self.ui.mode == 2
             && !self.ui.paused
             && self.active
             && self.gpu.ready()
@@ -1064,7 +1092,18 @@ impl Client {
         if cfg!(target_os = "ios") && !self.active {
             return false;
         }
+        self.v3_resize(w, h, scale);
+        self.v3_layout.get_or_insert((w, h, scale));
+        if self.v3_stopped {
+            return false;
+        }
         let now = Instant::now();
+        if let Some(t) = &mut self.trial {
+            if !t.guard(now) {
+                self.v3_stopped = t.finished(now);
+                return false;
+            }
+        }
         if self.gpu.poll() {
             self.dirty = true;
             self.ui.loading = !self.gpu.ready();
@@ -1073,6 +1112,13 @@ impl Client {
             if self.gpu.failed {
                 self.message("场景初始化失败，请重新启动".into())
             }
+        }
+        if ready_v3::tick(self.gpu.ready(), self.gpu.failed) {
+            return false;
+        }
+        if self.gpu.failed && self.trial.is_some() {
+            self.v3_abort("gpu-failed");
+            return false;
         }
         if self.gpu.access_revoked() { return false; }
         // Admit display ticks before advancing the simulation. Reap completed
@@ -1162,7 +1208,7 @@ impl Client {
         }
         if let Some(t) = self.trial.as_mut().filter(|_| self.gpu.ready()) {
             let Some(s) = self.session.as_mut() else {
-                self.trial = None;
+                self.v3_abort("session-lost");
                 return false;
             };
             let ready = t.advance(s, motion);
@@ -1170,10 +1216,8 @@ impl Client {
             // accounting, UI refresh, FPS and timeouts stay on wall time.
             t.cpu = now;
             if !ready {
-                if t.finished(now) {
-                    self.trial = None;
-                    self.action(Action::Home);
-                }
+                // Leave the last frame idle while the host retrieves this run.
+                self.v3_stopped = t.finished(now);
                 return false;
             }
             self.ui.period = t.period;

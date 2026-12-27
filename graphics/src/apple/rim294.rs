@@ -331,10 +331,26 @@ impl ClipList {
     }
 }
 
+// A merged extra draw can straddle the end of the original index prefix.
+// Only its emitted suffix contains the additional paired triangles.
+#[cfg(any(target_os = "ios", test))]
+fn paired_triangles(ix: Range<u32>, original_end: u32) -> usize {
+    ix.end.saturating_sub(ix.start.max(original_end)) as usize / 3
+}
+
+#[test]
+fn paired_count_excludes_the_original_prefix_and_counts_merged_ranges_once() {
+    assert_eq!(paired_triangles(0..18, 24), 0);
+    assert_eq!(paired_triangles(6..24, 24), 0);
+    assert_eq!(paired_triangles(18..36, 24), 4);
+    assert_eq!(paired_triangles(24..36, 24), 4);
+    assert_eq!(paired_triangles(30..36, 24), 2);
+}
+
 pub(super) struct Rim {
-    #[cfg(all(test, skyarc_t2))]
+    #[cfg(any(target_os = "ios", all(test, skyarc_t2)))]
     original_end: u32,
-    #[cfg(all(test, skyarc_t2))]
+    #[cfg(any(target_os = "ios", all(test, skyarc_t2)))]
     pub(super) paired_submitted: std::cell::Cell<usize>,
     has_pairs: bool,
     schedule: Schedule,
@@ -352,7 +368,7 @@ impl Rim {
             return Err("rim294 expected a wide mixed page".into());
         }
         let (mut schedule, clip, bytes) = codec::decode(m, data)?;
-        #[cfg(all(test, skyarc_t2))]
+        #[cfg(any(target_os = "ios", all(test, skyarc_t2)))]
         let original_end = (bytes.len() / 4) as u32;
         let joined = schedule.compact(bytes)?;
         let bytes = joined.as_deref().unwrap_or(bytes);
@@ -361,9 +377,9 @@ impl Rim {
         }
         let packed = super::render::buffer(d, bytes).ok_or("rim294 Metal allocation failed")?;
         Ok(Self {
-            #[cfg(all(test, skyarc_t2))]
+            #[cfg(any(target_os = "ios", all(test, skyarc_t2)))]
             original_end,
-            #[cfg(all(test, skyarc_t2))]
+            #[cfg(any(target_os = "ios", all(test, skyarc_t2)))]
             paired_submitted: std::cell::Cell::new(0),
             has_pairs: joined.is_some(),
             schedule,
@@ -397,6 +413,8 @@ impl Rim {
         visible: impl Fn(&Tile) -> bool,
         near: impl Fn(&Tile) -> bool,
     ) -> bool {
+        #[cfg(any(target_os = "ios", all(test, skyarc_t2)))]
+        self.paired_submitted.set(0);
         // A refusal must leave the encoder untouched for the ordinary pass.
         if page.facade
             || page.scenery.as_ptr() as usize != self.scenery
@@ -424,6 +442,8 @@ impl Rim {
         let mask = self.schedule.mask(origin, offset, continuous);
         let view = ClipView::new(vp, origin);
         let mut fast = false;
+        #[cfg(any(target_os = "ios", all(test, skyarc_t2)))]
+        let mut paired = 0usize;
         e.set_render_pipeline_state(town);
         self.schedule.runs(
             &page.scenery,
@@ -440,13 +460,6 @@ impl Rim {
                         }
                     }
                     if extra {
-                        #[cfg(all(test, skyarc_t2))]
-                        {
-                            let start = ix.start.max(self.original_end);
-                            let triangles = ix.end.saturating_sub(start) as usize / 3;
-                            self.paired_submitted
-                                .set(self.paired_submitted.get() + triangles);
-                        }
                         e.set_vertex_buffer(0, Some(&page.v), 0);
                         e.draw_indexed_primitives(
                             MTLPrimitiveType::Triangle,
@@ -455,6 +468,10 @@ impl Rim {
                             &self.packed,
                             u64::from(ix.start) * 4,
                         );
+                        #[cfg(any(target_os = "ios", all(test, skyarc_t2)))]
+                        {
+                            paired += paired_triangles(ix, self.original_end);
+                        }
                     } else {
                         page.draw(e, ix);
                     }
@@ -466,6 +483,8 @@ impl Rim {
                 }
             },
         );
+        #[cfg(any(target_os = "ios", all(test, skyarc_t2)))]
+        self.paired_submitted.set(paired);
         true
     }
 }
