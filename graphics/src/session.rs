@@ -74,6 +74,27 @@ fn transport(prev: Quat, front: Vec3) -> Quat {
     basis
 }
 
+// Remove only the tiny pointing errors left on the two fixed-step frames.
+// Keep the original transport history, its horizon-recovery decision and
+// the original slerp hemisphere, even on a nearly antiparallel step.
+fn display_track(raw: [Quat; 2], a: Quat, b: Quat, t: f32) -> Quat {
+    let residual = |track: Quat, body: Quat| {
+        let from = track * Vec3::NEG_Z;
+        let to = body * Vec3::NEG_Z;
+        let d = from.dot(to);
+        // Allow f32 roundoff around the much smaller glam cutoff.
+        if d > 0.99999 {
+            let c = from.cross(to);
+            Quat::from_xyzw(c.x, c.y, c.z, 1. + d)
+        } else {
+            // Do not steer a deliberately offset basis toward the nose.
+            Quat::IDENTITY * 2.
+        }
+    };
+    let correction = (residual(raw[0], a) * (1. - t) + residual(raw[1], b) * t).normalize();
+    (correction * raw[0].slerp(raw[1], t)).normalize()
+}
+
 // Integrate at the fixed 120 Hz flight rate. Work in the aircraft frame so
 // rolls, inverted flight and vertical loops never encounter a horizon clamp.
 fn follow_body(previous: Quat, body: Quat) -> Quat {
@@ -463,7 +484,11 @@ impl Session {
             quad: self.is_quad(),
             arc49: self.is_arc49(),
             chase: self.chase[0].slerp(self.chase[1], t).normalize(),
-            track: self.tracking[0].slerp(self.tracking[1], t).normalize(),
+            track: if self.is_quad() {
+                self.tracking[0].slerp(self.tracking[1], t).normalize()
+            } else {
+                display_track(self.tracking, qa, qb, t)
+            },
             p,
             q,
             v: self.travel(velocity(a).lerp(velocity(b), t), q),
@@ -814,6 +839,62 @@ mod tests {
         assert!(s.streaming_focus(8, eye).0.distance(station.0) < 0.01);
         assert_eq!(s.streaming_focus(3, eye), (s.p, s.v));
     }
+    #[test]
+    fn sampled_tracking_follows_small_turns_through_a_stop() {
+        for axis in [Vec3::X, Vec3::Y] {
+            let mut body = Quat::IDENTITY;
+            let mut raw = Quat::IDENTITY;
+            for k in 1..=1260 {
+                let angle = (k.min(1204) as f32 * 0.005).to_radians();
+                let q = Quat::from_axis_angle(axis, angle).normalize();
+                let next = transport(raw, q * Vec3::NEG_Z);
+                for t in [0., 0.25, 0.5, 0.75, 1.] {
+                    let sample = display_track([raw, next], body, -q, t);
+                    let front = body.slerp(q, t).normalize() * Vec3::NEG_Z;
+                    assert!(sample.is_normalized());
+                    assert!((sample * Vec3::NEG_Z).distance(front) < 2e-6);
+                }
+                raw = next;
+                body = q;
+            }
+        }
+    }
+
+    #[test]
+    fn sampled_tracking_keeps_the_raw_half_turn_path() {
+        let a = Quat::from_rotation_x(0.02_f32.to_radians());
+        let b = Quat::from_rotation_x(std::f32::consts::PI);
+        let first = transport(Quat::IDENTITY, a * Vec3::NEG_Z);
+        let last = transport(first, b * Vec3::NEG_Z);
+        for t in [0., 0.25, 0.5, 0.75, 1.] {
+            let original = first.slerp(last, t).normalize();
+            let sample = display_track([first, last], a, b, t);
+            for axis in [Vec3::NEG_Z, Vec3::Y] {
+                assert!((original * axis).distance(sample * axis) < 0.002);
+            }
+        }
+    }
+
+    #[test]
+    fn sampling_does_not_change_transport_during_recovery() {
+        let mut s = Session::new(11, true);
+        let mut previous = s.tracking[1];
+        for k in 1..=4320 {
+            let axes = match k {
+                1..=802 | 907..=1368 => [1., 0., 0.],
+                803..=906 => [0., 1., 0.],
+                _ => [0.; 3],
+            };
+            s.tick(PilotInput { axes, ..Default::default() });
+            let next = transport(previous, attitude(s.cur()) * Vec3::NEG_Z);
+            let frame = s.sample();
+            assert_eq!(s.tracking, [previous, next]);
+            assert!((frame.track * Vec3::Y).distance(next * Vec3::Y) < 0.002);
+            assert!((frame.track * Vec3::NEG_Z).distance(frame.q * Vec3::NEG_Z) < 2e-6);
+            previous = next;
+        }
+    }
+
     #[test]
     fn camera_crosses_vertical_four_times_without_a_flip() {
         let mut p = Session::new(0, false).sample();
