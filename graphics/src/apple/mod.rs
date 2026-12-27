@@ -29,8 +29,6 @@ mod ray;
 #[path = "../../../bench/render020/proxy/metal/probe.rs"]
 mod proxy_metal_check;
 pub(crate) mod render;
-mod ready_v3;
-mod reflight;
 #[cfg(all(test, target_os = "macos"))]
 mod review;
 #[cfg(all(test,target_os="macos",not(feature="a1-bake")))]
@@ -296,10 +294,6 @@ struct Client {
     verify: bool,
     tour: Option<usize>,
     trial: Option<trial::Trial>,
-    reflight: Option<reflight::Check>,
-    v3_test: bool,
-    v3_stopped: bool,
-    v3_layout: Option<(f32, f32, f32)>,
     start: Instant,
     last: Instant,
     last_hud: Instant,
@@ -317,33 +311,13 @@ impl Client {
                 .find(|a| a[0] == name)
                 .and_then(|a| a[1].parse::<u8>().ok())
         };
-        let requested = |flag: &str| {
-            args.iter().any(|s| {
-                s == flag || s.strip_prefix(flag).is_some_and(|v| v.starts_with('='))
-            })
-        };
-        let duo = requested("--duo");
-        let check = requested("--check-reflight");
-        let ready = requested("--v3-ready");
-        let v3_test = duo || check || ready;
-        if v3_test {
-            host::report_clock();
-        }
-        // Never reserve a trial directory for a conflicting launch mode.
-        let trial = if check || ready { None } else { trial::Trial::new(&args) };
-        let reflight = reflight::Check::new(&args);
-        let v3_stopped = (duo && trial.is_none())
-            || (check && reflight.is_none())
-            || (ready && !cfg!(target_os = "ios"));
-        if v3_stopped {
-            eprintln!("V3 invalid trial arguments or duplicate output; refusing to fly");
-        }
+        let trial = trial::Trial::new(&args);
         lab218::init(&args, trial.is_some());
         let drone = trial.is_none() && args.iter().any(|s| s == "--drone");
         let arc49 = cfg!(any()) && !drone && trial.as_ref().map_or_else(
             || args.iter().any(|s| s == "--arc49"), |t| t.inspecting_arc49());
         let mut c = Self {
-            gpu: Renderer::new(layer, reflight.is_some()).expect("Apple Metal renderer"),
+            gpu: Renderer::new(layer).expect("Apple Metal renderer"),
             painter: instruments::Painter::default(),
             ui: Ui {
                 loading: true,
@@ -370,10 +344,6 @@ impl Client {
             rt: !args.iter().any(|s| s == "--rt-off"),
             verify: args.iter().any(|s| s == "--verify" || s == "--verify-tour"),
             trial,
-            reflight,
-            v3_test,
-            v3_stopped,
-            v3_layout: None,
             tour: args.iter().any(|s| s == "--verify-tour").then_some(0),
             start: now,
             last: now,
@@ -388,38 +358,15 @@ impl Client {
             c.ui.left = host::control_default(true, None);
             c.ui.large = host::control_default(false, None);
         }
-        if !v3_test && args.iter().any(|s| s == "--map") {
+        if args.iter().any(|s| s == "--map") {
             c.action(Action::Map)
         }
-        if c.trial.is_some() || (!v3_test && args.iter().any(|s| s == "--fly")) {
+        if c.trial.is_some() || args.iter().any(|s| s == "--fly") {
             c.action(Action::Start)
         }
         c
     }
-    fn v3_abort(&mut self, reason: &'static str) {
-        if !self.v3_test || self.v3_stopped {
-            return;
-        }
-        self.v3_stopped = true;
-        ready_v3::interrupt();
-        if self.reflight.take().is_some() {
-            eprintln!("SkyArc reflight FAIL reason={reason}");
-        }
-        if let Some(t) = &mut self.trial {
-            t.abort(reason);
-        }
-    }
-    fn v3_resize(&mut self, w: f32, h: f32, scale: f32) {
-        // Only the first valid timer tick pins the layout. Catch even a
-        // transient zero size or scale change between two submissions.
-        if self.v3_layout.is_some_and(|l| l != (w, h, scale)) {
-            self.v3_abort("layout");
-        }
-    }
     fn active(&mut self, on: bool) {
-        if !on && self.active {
-            self.v3_abort("inactive");
-        }
         self.active = on;
         self.frames = 0;
         self.last_fps = Instant::now();
@@ -429,6 +376,9 @@ impl Client {
         self.last = Instant::now();
         self.dirty = true;
         if !on {
+            if let Some(t) = self.trial.as_mut() {
+                t.interrupt();
+            }
             self.keys.clear();
             self.release_controls();
         }
@@ -701,7 +651,7 @@ impl Client {
     }
     fn text(&mut self, _text: &str) {}
     fn key(&mut self, k: &str, pressed: bool) {
-        if self.v3_test {
+        if self.trial.is_some() {
             return;
         }
         if !pressed {
@@ -743,7 +693,7 @@ impl Client {
         self.action(a)
     }
     fn pointer(&mut self, id: u64, phase: u8, x: f32, y: f32) {
-        if self.v3_test {
+        if self.trial.is_some() {
             return;
         }
         let p = Vec2::new(x, y);
@@ -1049,22 +999,13 @@ impl Client {
         i
     }
     fn tick(&mut self, w: f32, h: f32, scale: f32) {
-        if self.v3_stopped || w < 1. || h < 1. {
+        if w < 1. || h < 1. {
             return;
         }
         if cfg!(target_os = "ios") && !self.active {
             return;
         }
-        if self.v3_test {
-            self.v3_layout.get_or_insert((w, h, scale));
-        }
         let now = Instant::now();
-        if let Some(t) = &mut self.trial {
-            if !t.guard(now) {
-                self.v3_stopped = t.finished(now, &self.gpu);
-                return;
-            }
-        }
         let dt = (now - self.last).min(Duration::from_millis(100));
         self.last = now;
         if self.gpu.poll() {
@@ -1074,25 +1015,6 @@ impl Client {
             self.frames = 0;
             if self.gpu.failed {
                 self.message("场景初始化失败，请重新启动".into())
-            }
-        }
-        if self.v3_test {
-            // Start the cool-down only after Scene::build has been received.
-            if ready_v3::tick(self.gpu.ready(), self.gpu.failed) {
-                self.v3_stopped = ready_v3::done();
-                return;
-            }
-            if self.gpu.failed || self.gpu.access_revoked() || self.gpu.submission_errors() != 0 {
-                self.v3_abort("gpu-failed");
-                return;
-            }
-            // Poll completions before crediting progress to this stage.
-            if let Some(mut check) = self.reflight.take() {
-                if !check.step(self) {
-                    self.v3_stopped = true;
-                    return;
-                }
-                self.reflight = Some(check);
             }
         }
         if self.toast.is_some_and(|t| t.elapsed().as_secs() > 3) {
@@ -1171,11 +1093,14 @@ impl Client {
         }
         if let Some(t) = self.trial.as_mut().filter(|_| self.gpu.ready()) {
             let Some(s) = self.session.as_mut() else {
-                self.v3_abort("session-lost");
+                self.trial = None;
                 return;
             };
             if !t.advance(s, now) {
-                self.v3_stopped = t.finished(now, &self.gpu);
+                if t.finished(now) {
+                    self.trial = None;
+                    self.action(Action::Home);
+                }
                 return;
             }
             self.ui.period = t.period;

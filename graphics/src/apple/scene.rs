@@ -161,30 +161,7 @@ impl LeafKey {
         self.tiles[id / 64] & (1 << (id % 64)) != 0
     }
 }
-// Returned by value from the exact main pass which encoded this command.
-// No reference to an in-flight Metal buffer crosses into trial bookkeeping.
-#[derive(Clone, Copy, Default)]
-pub(super) enum K14Path {
-    #[default]
-    NoScene,
-    PackRejected,
-    PackDisabled,
-    OtherView,
-    CutRejected,
-    Selected,
-}
-#[derive(Clone, Copy, Default)]
-pub(super) struct K14Frame {
-    pub generation: u32,
-    pub clusters: [u32; 2],
-    pub path: K14Path,
-    pub owners: u8,
-    pub rim_rejected: bool,
-}
-
 pub(super) struct Scene {
-    k14_source: K14Frame,
-    k14_initialized: bool,
     pub(super) mist_test: MistTest,
     pub(super) full_mirror: bool,
     proof218: Option<sea_proof::Relief>,
@@ -576,7 +553,7 @@ impl Scene {
         let start = Instant::now();
         let bake = Bake::Survey;
         let can_trace = ray::supported(d);
-        let super::city294::Prepared{flight:flight294,pack_rejected,base:mut city,mut pages,mut builder,terrain,heights} =
+        let super::city294::Prepared{flight:flight294,base:mut city,mut pages,mut builder,terrain,heights} =
             super::city294::Prepared::load(d,can_trace)?;
         let beacons = buffer(d, bytemuck::cast_slice(&city.lights));
         let avenues = buffer(d, bytemuck::cast_slice(&city.street_trees));
@@ -701,25 +678,7 @@ impl Scene {
             land.len / 3,
             start.elapsed()
         );
-        // Issue a token once per scene, even when a later build has identical
-        // record counts. An unpublished scene cannot contribute a trial row.
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static NEXT_GENERATION: AtomicU32 = AtomicU32::new(1);
-        let k14_source = K14Frame {
-            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
-            clusters: flight294.as_ref().map_or([0; 2], |city| city.cluster_counts()),
-            path: if flight294.is_some() {
-                K14Path::OtherView
-            } else if pack_rejected {
-                K14Path::PackRejected
-            } else {
-                K14Path::PackDisabled
-            },
-            ..Default::default()
-        };
         Ok(Self {
-            k14_source,
-            k14_initialized: false,
             mist_test: MistTest::Normal,
             full_mirror: false,
             proof218: super::lab218::arm().sea().then(||sea_proof::Relief::new(heights)),
@@ -785,15 +744,6 @@ impl Scene {
     pub fn supports_rt(&self) -> bool {
         self.rt.is_some()
     }
-    // The renderer has verified completion of every display submission.
-    // Initialization uses separate, synchronous commands on this generation.
-    pub(super) fn k14_final_args(&self) -> Option<(u32, [[u32; 4]; 2])> {
-        if !self.k14_initialized || self.k14_source.generation == 0 {
-            return None;
-        }
-        let city = self.flight294.as_ref()?;
-        Some((self.k14_source.generation, city.final_args()?))
-    }
     // The first fill is optional. On resume any remaining meshes are
     // transferred by the render thread under its normal per-frame budget.
     pub(super) fn stop_early_uploads(&self) {
@@ -829,7 +779,7 @@ impl Scene {
         }
         &self.shadow
     }
-    fn bind(&self, e: &Encoder, u: &Uniforms, targets: &Targets) -> bool {
+    fn bind(&self, e: &Encoder, u: &Uniforms, targets: &Targets) {
         send(e, u);
         self.inputs.bind(e);
         for (slot, t) in [
@@ -842,12 +792,11 @@ impl Scene {
         ] {
             e.set_fragment_texture(slot, Some(t));
         }
-        self.bind_rays(e, u)
+        self.bind_rays(e, u);
     }
-    fn bind_rays(&self, e: &Encoder, u: &Uniforms) -> bool {
+    fn bind_rays(&self, e: &Encoder, u: &Uniforms) {
         let mut sizes = [self.block_count as u32 * 16, 0, 0];
-        let rays = self.rt.as_ref().filter(|_| u.optics[0] > 0.5);
-        if let Some((_, accel)) = rays {
+        if let Some((_, accel)) = self.rt.as_ref().filter(|_| u.optics[0] > 0.5) {
             let quad = u.flap[3] > 0.5;
             let arc49 = false;
             accel.bind_for(e, quad, arc49);
@@ -856,7 +805,6 @@ impl Scene {
         // Naga's buffer size table follows the original runtime array declarations.
         e.set_fragment_bytes(20, 12, sizes.as_ptr().cast());
         e.set_vertex_bytes(20, 12, sizes.as_ptr().cast());
-        rays.is_some()
     }
     #[allow(clippy::too_many_arguments)]
     fn traffic(
@@ -915,8 +863,6 @@ impl Scene {
         self.stream.advance(d, &self.land.tiles, p, drift, true);
         assert!(!self.stream.pending());
     }
-    /// Returns the RT binding and main-view geometry on this command. Initialization
-    /// commands have no drawable and never supply the trial observation.
     pub fn encode(
         &mut self,
         d: &DeviceRef,
@@ -925,7 +871,7 @@ impl Scene {
         v: &View,
         session: Option<&Session>,
         settle: bool,
-    ) -> (bool, K14Frame) {
+    ) {
         let (focus, drift) = v.pose.streaming_focus(v.camera, v.eye);
         self.stream.advance(d, &self.land.tiles, focus, drift, settle);
         self.settle_at = self.stream.pending().then_some((focus, drift));
@@ -979,13 +925,12 @@ impl Scene {
                 status
             };
             eprintln!("Scene initialization {status:?} {:?}", started.elapsed());
-            self.k14_initialized = status == MTLCommandBufferStatus::Completed;
             if status != MTLCommandBufferStatus::Completed {
                 self.invalidate_shadows();
                 eprintln!("Scene initialization failed, rebuilding shadows");
             }
         }
-        self.encode_snapshot(d, cmd, t, v, session, true)
+        self.encode_snapshot(d, cmd, t, v, session, true);
     }
 
     fn encode_snapshot(
@@ -996,7 +941,7 @@ impl Scene {
         v: &View,
         session: Option<&Session>,
         measured: bool,
-    ) -> (bool, K14Frame) {
+    ) {
         let pass = |name: &str, color: Option<&TextureRef>, depth: Option<&TextureRef>| {
             begin_pass(cmd, name, color, depth, measured)
         };
@@ -1304,13 +1249,9 @@ impl Scene {
             !map && !v.map && !v.preview && !quad && !arc49 && v.quality != 0
         });
         let selected = flight.filter(|c| c.prepare(cmd, v.vp, t.size, clip, s.p, absolute, cutoff));
-        let mut k14 = self.k14_source;
-        if flight.is_some() {
-            k14.path = if selected.is_some() { K14Path::Selected } else { K14Path::CutRejected };
-        }
         let window = flight.filter(|_| matches!(time, TimeOfDay::Dusk | TimeOfDay::Sunset)).map(|c|&c.glass);
         let e = pass("Survey and flight", Some(&t.image), Some(&t.depth));
-        let main_rt = self.bind(e, &u, t);
+        self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));
         e.set_depth_stencil_state(&self.opaque);
         let aircraft = !map && !(quad && v.camera == 0) && clip.iter().all(|a| a.w >= -15.);
@@ -1386,13 +1327,11 @@ impl Scene {
                     e,m,town,pipes.pure35.as_ref().map(|p| &*p.main),v.vp,t.size,s.p,eye,
                     |t| visible(&clip,t),|t|range(t,detail),
                 )) {continue}
-                k14.rim_rejected = flight.is_some();
             } else if let Some(selected)=selected {
                 if matches!(id,1|12) {
                     e.set_render_pipeline_state(&pipes.k14);
                     if let Some(window)=window {window.district(e,&pipes.a3t,id)}
                     selected.draw(e,id);
-                    k14.owners |= if id == 1 { 1 } else { 2 };
                 }
                 continue
             }
@@ -1523,8 +1462,6 @@ impl Scene {
         e.set_fragment_sampler_state(0, Some(&self.linear));
         triangle(e, &pipes.post, 3);
         e.end_encoding();
-        // A hardware stage requires both the trace resources and an RT library.
-        (main_rt && self.experiment218.library != 0, k14)
     }
 }
 // Whole runs drawn with the fixed 3.5 pair: main image, planar reflection.

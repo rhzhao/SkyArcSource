@@ -67,7 +67,6 @@ pub(super) struct City {
 }
 pub(super) struct Prepared {
     pub(super) flight: Option<City>,
-    pub(super) pack_rejected: bool,
     pub(super) base: Mesh,
     pub(super) pages: Vec<Geometry>,
     pub(super) terrain: Mesh,
@@ -90,11 +89,7 @@ impl Prepared {
         }
         // No mixed generations. A rejected candidate has dropped every GPU
         // allocation and RT builder before a new full city can be published.
-        let mut source = Self::build(d, can_trace, false)?;
-        // An enabled candidate can only reach here on rejection. Studio and
-        // explicit reference runs request the source directly.
-        source.pack_rejected = enabled;
-        Ok(source)
+        Self::build(d, can_trace, false)
     }
     fn build(d: &DeviceRef, can_trace: bool, encoded: bool) -> Result<Self, String> {
         let mut input = if encoded {
@@ -159,7 +154,6 @@ impl Prepared {
         };
         Ok(Self {
             flight,
-            pack_rejected: false,
             base,
             pages,
             builder,
@@ -170,14 +164,6 @@ impl Prepared {
 }
 
 impl City {
-    pub(super) fn cluster_counts(&self) -> [u32; 2] {
-        self.engine.cluster_counts()
-    }
-    /// Only after the flight has stopped and every GPU submission completed.
-    /// Each generation can supply at most one snapshot, in owner order 1, 12.
-    pub(super) fn final_args(&self) -> Option<[[u32; 4]; 2]> {
-        self.engine.final_args()
-    }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare(
         &self,

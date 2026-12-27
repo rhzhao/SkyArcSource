@@ -7,7 +7,6 @@ use metal::{
     MTLIndexType, MTLPrimitiveType, MTLSize, MTLStorageMode, RenderCommandEncoderRef,
 };
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 const _: () = assert!(size_of::<Cut>() == 112);
 const LANES: u64 = 128;
@@ -15,7 +14,6 @@ const LANES: u64 = 128;
 pub(super) struct Engine {
     steps: [ComputePipelineState; 4],
     batches: [Batch; 2],
-    final_read: AtomicBool,
 }
 
 struct Batch {
@@ -32,7 +30,7 @@ struct Batch {
     dispatch: [u64; 4],
 }
 
-// Only used for unpublished immutable input or after GPU writers have completed.
+// Only used for unpublished immutable input or in a drained test submission.
 fn read_words<const N: usize>(b: &Buffer, first: u64) -> Result<[u32; N], String> {
     if b.storage_mode() != MTLStorageMode::Shared || first + N as u64 > b.length() / 4 {
         return Err("city294: invalid shared buffer range".into());
@@ -159,26 +157,7 @@ impl Engine {
                 pipeline("lod_copy")?,
             ],
             batches: [Batch::new(d, reader, 1)?, Batch::new(d, reader, 12)?],
-            final_read: AtomicBool::new(false),
         })
-    }
-
-    pub(super) fn cluster_counts(&self) -> [u32; 2] {
-        // The validated byte length of binding 0 used by arrayLength in WGSL.
-        self.batches.each_ref().map(|b| b.sizes[0] / 32)
-    }
-
-    pub(super) fn final_args(&self) -> Option<[[u32; 4]; 2]> {
-        // Renderer checks GPU completion. This guard only prevents reuse of
-        // the same generation, including a retry after a partial read failure.
-        if self.final_read.swap(true, Ordering::Relaxed) {
-            return None;
-        }
-        // Skip Draw and current status. Read recovered, rejected, flags, first.
-        Some([
-            read_words::<4>(&self.batches[0].args, 6).ok()?,
-            read_words::<4>(&self.batches[1].args, 6).ok()?,
-        ])
     }
 
     fn batch(&self, owner: usize) -> &Batch {
