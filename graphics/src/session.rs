@@ -107,7 +107,7 @@ fn surface_animation_has_full_authority_and_bounded_mix() {
 pub struct Session {
     quad: Option<quad::Quad>,
     visual_stick: [[f32; 2]; 2],
-    #[cfg(feature = "apple-native")]
+    #[cfg(all(feature = "apple-native", test, target_os = "macos"))]
     puppet: bool,
     chase: [Quat; 2],
     tracking: [Quat; 2],
@@ -196,7 +196,7 @@ impl Session {
             throttle_target: None,
             flight,
             visual_stick: [[0.; 2]; 2],
-            #[cfg(feature = "apple-native")]
+            #[cfg(all(feature = "apple-native", test, target_os = "macos"))]
             puppet: false,
             chase: [Quat::IDENTITY; 2],
             tracking: [Quat::from_rotation_y(-scenario.start.launch.heading_deg.to_radians()); 2],
@@ -311,7 +311,7 @@ impl Session {
         self.step_frame(input, |_| {});
     }
     // The recorded tour supplies the aircraft state, including the control surfaces.
-    #[cfg(feature = "apple-native")]
+    #[cfg(all(feature = "apple-native", test, target_os = "macos"))]
     pub(crate) fn puppet(&mut self) {
         self.puppet = true;
     }
@@ -355,9 +355,9 @@ impl Session {
             let goal = (input.axes[axis] as f32 + input.keys[axis] as f32).clamp(-1.,1.);
             *value += (goal - *value).clamp(-0.085,0.085);
         }
-        #[cfg(not(feature = "apple-native"))]
+        #[cfg(not(all(feature = "apple-native", test, target_os = "macos")))]
         let mut f = self.flight.step(input).expect("flight integration");
-        #[cfg(feature = "apple-native")]
+        #[cfg(all(feature = "apple-native", test, target_os = "macos"))]
         let mut f = if self.puppet {
             // Keep fixed-step camera and vapour history without flying a hidden jet.
             let mut frame = *self.cur();

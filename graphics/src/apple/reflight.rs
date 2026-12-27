@@ -50,10 +50,6 @@ pub(super) struct Check {
     last_shown: u64,
     last_present: Instant,
     original_period: u8,
-    #[cfg(target_os = "ios")]
-    thermal_start: Instant,
-    #[cfg(target_os = "ios")]
-    thermal_next_ms: u128,
 }
 
 impl Check {
@@ -88,10 +84,6 @@ impl Check {
             last_shown: 0,
             last_present: now,
             original_period: 0,
-            #[cfg(target_os = "ios")]
-            thermal_start: now,
-            #[cfg(target_os = "ios")]
-            thermal_next_ms: 0,
         })
     }
 
@@ -110,34 +102,6 @@ impl Check {
 
     pub(super) fn step(&mut self, c: &mut Client) -> bool {
         let now = Instant::now();
-        // The explicit iOS diagnostic runs outside Trial, including while
-        // loading or paused. Check real elapsed time before advancing its plan.
-        #[cfg(target_os = "ios")]
-        {
-            let elapsed_ms = now.duration_since(self.thermal_start).as_millis();
-            if elapsed_ms >= self.thermal_next_ms {
-                use objc::{class, msg_send, runtime::{Object, BOOL, NO}, sel, sel_impl};
-                // Never fabricate samples for missed slots on a blocked UI thread.
-                self.thermal_next_ms = (elapsed_ms / 500 + 1) * 500;
-                let (thermal, low_power): (isize, i8) = unsafe {
-                    let info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
-                    if info.is_null() {
-                        (-1, -1)
-                    } else {
-                        let state: isize = msg_send![info, thermalState];
-                        let low: BOOL = msg_send![info, isLowPowerModeEnabled];
-                        (state, (low != NO) as i8)
-                    }
-                };
-                eprintln!("V3 reflight sample stage={} elapsed_ms={elapsed_ms} thermal={thermal} low_power={low_power}", self.index + 1);
-                if !(0..=1).contains(&thermal) {
-                    // The regular failure path restores the menu state. Hold
-                    // both render paths idle instead of drawing it while hot.
-                    c.v3_stopped = true;
-                    return self.fail(c, if thermal >= 2 { "thermal" } else { "thermal-invalid" });
-                }
-            }
-        }
         if c.gpu.failed || c.gpu.submission_errors() != 0 {
             return self.fail(c, "gpu");
         }
@@ -186,8 +150,6 @@ impl Check {
             );
             self.index += 1;
             if self.index == PLAN.len() {
-                #[cfg(target_os = "ios")]
-                { c.v3_stopped = true; }
                 eprintln!("SkyArc reflight PASS aircraft=Arc07 stages={} ms={} completed={completed} presented={shown} errors=0",
                     PLAN.len(), (now - start).as_millis());
                 return false;

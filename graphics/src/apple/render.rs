@@ -586,12 +586,12 @@ impl Renderer {
             t.start_diagnostic(&self.d);
         }
         let cmd = self.q.new_command_buffer();
-        let w4_input = if let Some(scene) = &mut self.scene {
+        if let Some(scene) = &mut self.scene {
             v.rays &= !self.disable_rt;
             let before = std::time::Instant::now();
             scene.mist_test = trial.as_ref().map(|t| t.mist_test).unwrap_or_default();
             scene.full_mirror = trial.as_ref().is_some_and(|t| t.full_mirror);
-            let w4 = scene.encode(
+            scene.encode(
                 &self.d,
                 cmd,
                 &s.targets,
@@ -607,7 +607,6 @@ impl Renderer {
                 t.nora_stats.2 = scene.planar_encoded;
                 t.sample218=scene.experiment218;
             }
-            w4
         } else {
             let pass = RenderPassDescriptor::new();
             let dst = pass.color_attachments().object_at(0).unwrap();
@@ -616,8 +615,7 @@ impl Renderer {
             dst.set_store_action(MTLStoreAction::Store);
             dst.set_clear_color(MTLClearColor::new(0.012, 0.034, 0.052, 1.));
             cmd.new_render_command_encoder(pass).end_encoding();
-            W4Input::Off
-        };
+        }
         let fx =
             s.fx.as_ref()
                 .filter(|_| v.quality == 1 || (v.map && v.quality == 0 && !v.preview));
@@ -648,9 +646,6 @@ impl Renderer {
         enc.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
         enc.end_encoding();
         if let Some(t) = trial.as_mut() {
-            let path = trial_path(w4_input != W4Input::Off, !std::ptr::eq(base, &*s.targets.color));
-            // reset_actual is reserved for T2. W4 has its own submission counts.
-            t.actual = (path, 0, 0, -1, -1, -1);
             t.observe(
                 cmd,
                 drawable,
@@ -686,10 +681,6 @@ impl Renderer {
             cmd.present_drawable(drawable);
             cmd.commit();
         }
-        if let Some(t) = trial.as_mut() {
-            t.committed();
-            t.w4.record(w4_input);
-        }
         // Track only committed work; a frame dropped for lack of a drawable
         // never reaches the GPU and must not pin the HUD texture.
         self.ui.used_by(cmd);
@@ -715,92 +706,6 @@ impl Renderer {
         self.submitted.push_back(cmd.to_owned());
         true
     }
-}
-
-// One value per encoded command. Only a committed trial frame contributes
-// to the counts. A bound, weighted history need not pass every shader gate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum W4Input {
-    Off,
-    Empty,
-    Rejected,
-    Reused,
-}
-
-#[derive(Default)]
-pub(super) struct W4Counts {
-    submitted: u32,
-    reused: u32,
-    empty: u32,
-    rejected: u32,
-    // One-based flight.csv data rows. Covers the ten expected cold starts
-    // and cuts without per-frame allocation or logging during the flight.
-    first_reset_rows: [u32; 16],
-}
-
-impl W4Counts {
-    fn record(&mut self, input: W4Input) {
-        self.submitted += 1;
-        match input {
-            W4Input::Off => return,
-            W4Input::Reused => {
-                self.reused += 1;
-                return;
-            }
-            W4Input::Empty => self.empty += 1,
-            W4Input::Rejected => self.rejected += 1,
-        }
-        let index = (self.empty + self.rejected - 1) as usize;
-        if let Some(row) = self.first_reset_rows.get_mut(index) {
-            *row = self.submitted;
-        }
-    }
-
-    pub(super) fn report(&self) {
-        let resets = self.empty + self.rejected;
-        let w4 = self.reused + resets;
-        let n = self.first_reset_rows.len().min(resets as usize);
-        eprintln!(
-            "Duo W4 submitted={} w4={w4} reused={} empty={} rejected={} resets={resets} off={} first_reset_rows={:?}",
-            self.submitted, self.reused, self.empty, self.rejected, self.submitted - w4,
-            &self.first_reset_rows[..n],
-        );
-    }
-}
-
-#[test]
-fn w4_counts_preserve_non_w4_rows_and_bound_the_reset_sample() {
-    use W4Input::*;
-    let mut counts = W4Counts::default();
-    for input in [Empty, Reused, Off, Empty, Rejected, Reused] {
-        counts.record(input);
-    }
-    assert_eq!((counts.submitted, counts.reused, counts.empty, counts.rejected), (6, 2, 2, 1));
-    assert_eq!(&counts.first_reset_rows[..3], &[1, 4, 5]);
-    let mut cleared = W4Counts::default();
-    for _ in 0..100 {
-        cleared.record(Empty);
-    }
-    assert_eq!((cleared.submitted, cleared.reused, cleared.empty), (100, 0, 100));
-    assert_eq!(cleared.first_reset_rows[15], 16);
-}
-
-// W4 resolves to targets.color and can feed Spatial. The existing fx
-// column reports that second stage independently, even on W4 frames.
-fn trial_path(w4: bool, scaled: bool) -> &'static str {
-    match (w4, scaled) {
-        (true, _) => "W4",
-        (false, true) => "Spatial",
-        (false, false) => "Native",
-    }
-}
-
-#[test]
-fn trial_path_follows_the_composite_and_successful_resolve() {
-    assert_eq!(trial_path(true, true), "W4");
-    assert_eq!(trial_path(true, false), "W4");
-    assert_eq!(trial_path(false, true), "Spatial");
-    assert_eq!(trial_path(false, false), "Native");
 }
 
 #[test]

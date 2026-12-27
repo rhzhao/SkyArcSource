@@ -4,7 +4,7 @@
 use super::{
     frame::Uniforms,
     pipeline::{self, Pipe, COLOR},
-    render::{texture, View, W4Input},
+    render::{texture, View},
 };
 use glam::{Mat4, Vec3};
 use metal::*;
@@ -166,15 +166,15 @@ impl History {
         output: &TextureRef,
         linear: &SamplerStateRef,
         measured: bool,
-    ) -> W4Input {
+    ) -> bool {
         let Some(camera) = Camera::read(v, u, size) else {
             self.clear();
-            return W4Input::Off;
+            return false;
         };
         if !self.ensure(d, size) {
-            return W4Input::Off;
+            return false;
         }
-        let Some(pipe) = &self.pipe else { return W4Input::Off };
+        let Some(pipe) = &self.pipe else { return false };
         let pair = self.storage.as_mut().unwrap();
         let prior = self.last.and_then(|old| camera.prior(old));
         let mut data = [0f32; 20];
@@ -215,15 +215,6 @@ impl History {
         e.set_fragment_bytes(0, std::mem::size_of_val(&data) as u64, data.as_ptr().cast());
         e.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
         e.end_encoding();
-        // Observe the same texture selection and weight that we just encoded,
-        // before replacing the previous camera. No second projection test.
-        let history_input = if prior.is_some() && data[16] > 0. {
-            W4Input::Reused
-        } else if self.last.is_some() {
-            W4Input::Rejected
-        } else {
-            W4Input::Empty
-        };
         // Same tracked Metal queue, read from the previous write only.
         // A cancelled command buffer or a GPU error invalidates last.
         pair.write = 1 - pair.write;
@@ -232,7 +223,7 @@ impl History {
         if prior.is_some() && measured {
             self.applied += 1;
         }
-        history_input
+        true
     }
 }
 

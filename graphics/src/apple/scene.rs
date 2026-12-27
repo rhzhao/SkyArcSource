@@ -8,7 +8,7 @@ use super::{
     mixsets,
     pipeline::{Programs, CLOUD, COLOR, DEPTH},
     ray,
-    render::{buffer, texture, Gate, View, W4Input},
+    render::{buffer, texture, Gate, View},
     trace::Trace,
 };
 use crate::{
@@ -884,8 +884,6 @@ impl Scene {
         self.stream.advance(d, &self.land.tiles, p, drift, true);
         assert!(!self.stream.pending());
     }
-    /// Report W4 only for the command intended for presentation. Return
-    /// values from priming draws are discarded, never reused for a later row.
     pub fn encode(
         &mut self,
         d: &DeviceRef,
@@ -894,7 +892,7 @@ impl Scene {
         v: &View,
         session: Option<&Session>,
         settle: bool,
-    ) -> W4Input {
+    ) {
         let (focus, drift) = v.pose.streaming_focus(v.camera, v.eye);
         self.stream.advance(d, &self.land.tiles, focus, drift, settle);
         self.settle_at = self.stream.pending().then_some((focus, drift));
@@ -953,7 +951,7 @@ impl Scene {
                 eprintln!("Scene initialization failed, rebuilding shadows");
             }
         }
-        self.encode_snapshot(d, cmd, t, v, session, true)
+        self.encode_snapshot(d, cmd, t, v, session, true);
     }
 
     fn encode_snapshot(
@@ -964,7 +962,7 @@ impl Scene {
         v: &View,
         session: Option<&Session>,
         measured: bool,
-    ) -> W4Input {
+    ) {
         let pass = |name: &str, color: Option<&TextureRef>, depth: Option<&TextureRef>| {
             begin_pass(cmd, name, color, depth, measured)
         };
@@ -1498,12 +1496,9 @@ impl Scene {
         e.end_encoding();
         #[cfg(feature = "facade-history")]
         {
-            if history {
-                let w4 = self.windows.resolve(d, cmd, v, &u, t.size, &t.image, &t.depth,
-                                              &t.color, &self.linear, measured);
-                if w4 != W4Input::Off {
-                    return w4;
-                }
+            if history && self.windows.resolve(d, cmd, v, &u, t.size, &t.image, &t.depth,
+                                                &t.color, &self.linear, measured) {
+                return;
             }
             self.windows.clear();
         }
@@ -1512,7 +1507,6 @@ impl Scene {
         e.set_fragment_sampler_state(0, Some(&self.linear));
         triangle(e, &pipes.post, 3);
         e.end_encoding();
-        W4Input::Off
     }
 }
 // Whole runs drawn with the fixed 3.5 pair: main image, planar reflection.
