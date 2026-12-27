@@ -23,6 +23,7 @@ mod mixsets;
 use scene::runs;
 mod notes;
 mod pacing;
+mod reflight;
 mod lab218;
 mod pipeline;
 mod ray;
@@ -299,6 +300,7 @@ struct Client {
     verify: bool,
     tour: Option<usize>,
     trial: Option<trial::Trial>,
+    reflight: Option<reflight::Check>,
     start: Instant,
     last: Instant,
     timeline: pacing::Timeline,
@@ -322,8 +324,9 @@ impl Client {
         let drone = trial.is_none() && args.iter().any(|s| s == "--drone");
         let arc49 = cfg!(any()) && !drone && trial.as_ref().map_or_else(
             || args.iter().any(|s| s == "--arc49"), |t| t.inspecting_arc49());
+        let reflight = reflight::Check::new(&args);
         let mut c = Self {
-            gpu: Renderer::new(layer).expect("Apple Metal renderer"),
+            gpu: Renderer::new(layer, reflight.is_some()).expect("Apple Metal renderer"),
             painter: instruments::Painter::default(),
             ui: Ui {
                 loading: true,
@@ -350,6 +353,7 @@ impl Client {
             rt: !args.iter().any(|s| s == "--rt-off"),
             verify: args.iter().any(|s| s == "--verify" || s == "--verify-tour"),
             trial,
+            reflight,
             tour: args.iter().any(|s| s == "--verify-tour").then_some(0),
             start: now,
             last: now,
@@ -538,6 +542,7 @@ impl Client {
                 }
             }
             Pause => {
+                self.gpu.reset_history();
                 if let Some(s) = self.session.as_mut() {
                     s.paused = !s.paused;
                     self.ui.paused = s.paused;
@@ -585,6 +590,7 @@ impl Client {
     /// Shared start of every flight: release controls, close menus, keep
     /// weather and visibility across restarts.
     fn enter(&mut self, next: Session) {
+        self.gpu.reset_history();
         self.ui.drone = next.is_quad();
         self.ui.arc49 = next.is_arc49();
         eprintln!("SkyArc selected aircraft={}", if next.is_quad() { "Quad" } else if next.is_arc49() { "Arc49" } else { "Arc07" });
@@ -1050,7 +1056,8 @@ impl Client {
                 self.message("场景初始化失败，请重新启动".into())
             }
         }
-        // Only the display-link path already owns a drawable. Reap completed
+        if self.gpu.access_revoked() { return false; }
+        // Admit display ticks before advancing the simulation. Reap completed
         // work before admission, then let the next accepted frame cover any
         // skipped time once, subject to the usual 100 ms simulation cap.
         if update.is_some() && !self.gpu.has_frame_slot() {
@@ -1305,7 +1312,7 @@ impl Client {
             self.session.as_ref(),
             self.verify,
             self.trial.as_mut().filter(|_| fly),
-            update.map(|u| &*u.drawable),
+            update.and_then(|u| u.drawable.as_deref()),
         );
         if self.redraw && fly {
             if let Some(t) = self.trial.as_mut() {

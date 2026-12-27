@@ -1,20 +1,27 @@
-//! Optional CAMetalDisplayLink clock for active native flights.
+//! Display-synchronized motion for native flights. On iOS, the display link
+//! supplies timestamps only. Menus, pauses, re-flights and flight all use
+//! the same CAMetalLayer acquisition and command-buffer presentation path.
 //!
 //! Core Animation and winit share the main run loop. The delegate only keeps
 //! the most recent update and signals winit. It must never borrow the Host
 //! from Objective-C, including during a nested AppKit layout pass.
 #![allow(unexpected_cfgs)]
 
+#[cfg(target_os = "macos")]
 use foreign_types::{ForeignType, ForeignTypeRef};
-use metal::{MetalDrawable, MetalDrawableRef, MetalLayer};
+#[cfg(target_os = "macos")]
+use metal::MetalDrawableRef;
+use metal::{MetalDrawable, MetalLayer};
 use objc::{
     class,
     declare::ClassDecl,
     msg_send,
-    rc::{autoreleasepool, StrongPtr},
-    runtime::{Class, Object, Protocol, Sel, BOOL, YES},
+    rc::StrongPtr,
+    runtime::{Class, Object, Sel, BOOL, YES},
     sel, sel_impl,
 };
+#[cfg(target_os = "macos")]
+use objc::{rc::autoreleasepool, runtime::Protocol};
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
@@ -62,7 +69,7 @@ fn requested_latency(mut args: impl Iterator<Item = std::ffi::OsString>) -> f32 
 }
 
 pub(super) struct Update {
-    pub drawable: MetalDrawable,
+    pub drawable: Option<MetalDrawable>,
     pub presentation: f64,
     deadline: f64,
 }
@@ -155,45 +162,62 @@ thread_local! {
     static CURRENT: RefCell<Weak<Mailbox>> = const { RefCell::new(Weak::new()) };
 }
 
-extern "C" fn update(_: &Object, _: Sel, link: Id, info: Id) {
-    let Some(slot) = CURRENT
+fn mailbox(link: Id) -> Option<Rc<Mailbox>> {
+    let slot = CURRENT
         .try_with(|s| s.try_borrow().ok()?.upgrade())
-        .ok()
-        .flatten()
-    else {
-        return;
-    };
-    if slot.link != link || info.is_null() {
+        .ok()??;
+    (slot.link == link).then_some(slot)
+}
+
+impl Mailbox {
+    fn deliver(&self, frame: Update) {
+        self.callbacks.set(self.callbacks.get() + 1);
+        if self.pending.replace(Some(frame)).is_some() {
+            self.replaced.set(self.replaced.get() + 1);
+        } else {
+            let _ = self.wake.send_event(());
+        }
+    }
+}
+
+// Only a timestamp crosses the callback boundary. In particular, there is
+// never a retained IOSurface to abandon on a pause, resize or restart.
+extern "C" fn display_tick(_: &Object, _: Sel, link: Id) {
+    let Some(slot) = mailbox(link) else { return };
+    // SAFETY: only the registered CADisplayLink can reach this point.
+    let target: f64 = unsafe { msg_send![link, targetTimestamp] };
+    if target.is_finite() && target > 0. {
+        slot.deliver(Update {
+            drawable: None,
+            presentation: target,
+            deadline: target,
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn update(_: &Object, _: Sel, link: Id, info: Id) {
+    let Some(slot) = mailbox(link) else { return };
+    if info.is_null() {
         return;
     }
-    slot.callbacks.set(slot.callbacks.get() + 1);
     // SAFETY: callback values are borrowed for this invocation. The drawable
     // gets exactly one independent retain until consumed, superseded or stopped.
     autoreleasepool(|| unsafe {
         let presentation: f64 = msg_send![info, targetPresentationTimestamp];
         let deadline: f64 = msg_send![info, targetTimestamp];
         let raw: Id = msg_send![info, drawable];
-        if raw.is_null()
-            || !presentation.is_finite()
-            || !deadline.is_finite()
-            || presentation <= 0.
-            || deadline <= 0.
+        if !raw.is_null()
+            && presentation.is_finite()
+            && deadline.is_finite()
+            && presentation > 0.
+            && deadline > 0.
         {
-            return;
-        }
-        let drawable = MetalDrawableRef::from_ptr(raw.cast()).to_owned();
-        if slot
-            .pending
-            .replace(Some(Update {
-                drawable,
+            slot.deliver(Update {
+                drawable: Some(MetalDrawableRef::from_ptr(raw.cast()).to_owned()),
                 presentation,
                 deadline,
-            }))
-            .is_some()
-        {
-            slot.replaced.set(slot.replaced.get() + 1);
-        } else {
-            let _ = slot.wake.send_event(());
+            });
         }
     });
 }
@@ -205,12 +229,17 @@ fn delegate_class() -> Option<&'static Class> {
         // Some QuartzCore builds expose the link class but no runtime
         // protocol object in a pure Rust executable. The required selector
         // is sufficient for Objective-C dispatch in that case.
+        #[cfg(target_os = "macos")]
         if let Some(protocol) = Protocol::get("CAMetalDisplayLinkDelegate") {
             decl.add_protocol(protocol);
         }
-        // SAFETY: CAMetalDisplayLinkDelegate's only required method is
-        // void metalDisplayLink:(CAMetalDisplayLink*) needsUpdate:(...*).
+        // SAFETY: the selectors use the Objective-C sender / delegate ABIs.
         unsafe {
+            decl.add_method(
+                sel!(displayTick:),
+                display_tick as extern "C" fn(&Object, Sel, Id),
+            );
+            #[cfg(target_os = "macos")]
             decl.add_method(
                 sel!(metalDisplayLink:needsUpdate:),
                 update as extern "C" fn(&Object, Sel, Id, Id),
@@ -222,15 +251,21 @@ fn delegate_class() -> Option<&'static Class> {
 
 struct Link {
     raw: StrongPtr,
+    clock_only: bool,
     // CAMetalDisplayLink.delegate is weak.
     _delegate: StrongPtr,
     slot: Rc<Mailbox>,
 }
 
 impl Link {
-    fn install(layer: &MetalLayer, wake: Rc<EventLoopProxy<()>>, latency: f32) -> Option<Self> {
-        // Class lookup keeps macOS <14 and iOS <17 on the old timer.
-        let class = Class::get("CAMetalDisplayLink")?;
+    fn install(
+        _layer: &MetalLayer,
+        view: Id,
+        wake: Rc<EventLoopProxy<()>>,
+        _latency: f32,
+    ) -> Option<Self> {
+        let clock_only =
+            cfg!(target_os = "ios") || std::env::args_os().any(|a| a == "--scene-display-link");
         let delegate_class = delegate_class()?;
         // SAFETY: main thread only. All +1 objects have an RAII owner
         // before registration. The run loop and mode are Foundation-owned.
@@ -244,8 +279,42 @@ impl Link {
             if run_loop.is_null() || (*delegate).is_null() {
                 return None;
             }
-            let alloc: Id = msg_send![class, alloc];
-            let raw = StrongPtr::new(msg_send![alloc, initWithMetalLayer: layer.as_ptr() as Id]);
+            #[cfg(target_os = "macos")]
+            let raw = if clock_only {
+                // Allow exercising the phone's clock-only path on an NSView.
+                let available: BOOL =
+                    msg_send![view, respondsToSelector: sel!(displayLinkWithTarget:selector:)];
+                if available != YES {
+                    return None;
+                }
+                let link: Id =
+                    msg_send![view, displayLinkWithTarget: *delegate selector: sel!(displayTick:)];
+                if link.is_null() {
+                    return None;
+                }
+                StrongPtr::retain(link)
+            } else {
+                let class = Class::get("CAMetalDisplayLink")?;
+                let alloc: Id = msg_send![class, alloc];
+                StrongPtr::new(msg_send![alloc, initWithMetalLayer: _layer.as_ptr() as Id])
+            };
+            #[cfg(target_os = "ios")]
+            let raw = {
+                // UIKit's scene API follows the active screen of a folding phone.
+                let window: Id = msg_send![view, window];
+                let scene: Id = msg_send![window, windowScene];
+                let available: BOOL =
+                    msg_send![scene, respondsToSelector: sel!(displayLinkWithTarget:selector:)];
+                let link: Id = if available == YES {
+                    msg_send![scene, displayLinkWithTarget: *delegate selector: sel!(displayTick:)]
+                } else {
+                    msg_send![class!(CADisplayLink), displayLinkWithTarget: *delegate selector: sel!(displayTick:)]
+                };
+                if link.is_null() {
+                    return None;
+                }
+                StrongPtr::retain(link)
+            };
             if (*raw).is_null() {
                 return None;
             }
@@ -258,13 +327,17 @@ impl Link {
             });
             let link = Self {
                 raw,
+                clock_only,
                 _delegate: delegate,
                 slot,
             };
             CURRENT.with(|s| s.replace(Rc::downgrade(&link.slot)));
             let _: () = msg_send![*link.raw, setPreferredFrameRateRange: RATE];
-            let _: () = msg_send![*link.raw, setPreferredFrameLatency: latency];
-            let _: () = msg_send![*link.raw, setDelegate: *link._delegate];
+            #[cfg(target_os = "macos")]
+            if !clock_only {
+                let _: () = msg_send![*link.raw, setPreferredFrameLatency: _latency];
+                let _: () = msg_send![*link.raw, setDelegate: *link._delegate];
+            }
             let _: () = msg_send![*link.raw, addToRunLoop: run_loop forMode: NSRunLoopCommonModes];
             Some(link)
         }
@@ -278,7 +351,10 @@ impl Drop for Link {
         // Invalidate before another caller can use layer.nextDrawable.
         unsafe {
             let _: () = msg_send![*self.raw, setPaused: YES];
-            let _: () = msg_send![*self.raw, setDelegate: std::ptr::null_mut::<Object>()];
+            #[cfg(target_os = "macos")]
+            if !self.clock_only {
+                let _: () = msg_send![*self.raw, setDelegate: std::ptr::null_mut::<Object>()];
+            }
             let _: () = msg_send![*self.raw, invalidate];
         }
         self.slot.pending.take();
@@ -302,7 +378,7 @@ pub(super) struct Driver {
 impl Driver {
     pub fn new(wake: EventLoopProxy<()>) -> Self {
         let latency = requested_latency(std::env::args_os());
-        eprintln!("SkyArc display link requested (30–60 Hz, preferred 60) latency={latency}");
+        eprintln!("SkyArc display link requested (30–60 Hz, preferred 60)");
         Self {
             wake: Rc::new(wake),
             latency,
@@ -345,7 +421,12 @@ impl Driver {
 
     // None hands control back to the original timer.
     // An empty update just means the main loop woke for an unrelated event.
-    pub fn poll(&mut self, layer: &MetalLayer, now: Instant) -> Option<(Instant, Option<Update>)> {
+    pub fn poll(
+        &mut self,
+        layer: &MetalLayer,
+        view: Id,
+        now: Instant,
+    ) -> Option<(Instant, Option<Update>)> {
         if !self.availability.ready(now) {
             return None;
         }
@@ -355,7 +436,7 @@ impl Driver {
             self.stale = 0;
             self.late = 0;
             self.last_target = 0.;
-            self.link = Link::install(layer, self.wake.clone(), self.latency);
+            self.link = Link::install(layer, view, self.wake.clone(), self.latency);
             if self.link.is_none() {
                 self.availability = Availability::Unsupported;
                 self.fallbacks += 1;
@@ -363,6 +444,11 @@ impl Driver {
                 return None;
             }
             self.expires = Instant::now() + WATCHDOG;
+            if self.link.as_ref()?.clock_only {
+                eprintln!("SkyArc CADisplayLink clock-only, queue presentation");
+            } else {
+                eprintln!("SkyArc CAMetalDisplayLink latency={}", self.latency);
+            }
             self.report("started");
         }
         let slot = &self.link.as_ref()?.slot;
@@ -527,6 +613,19 @@ mod tests {
         assert!(!state.ready(now + RESIZE_SETTLE * 2));
     }
 
+    #[test]
+    fn time_only_callback_uses_a_single_sender_and_no_drawable() {
+        let callback = delegate_class()
+            .unwrap()
+            .instance_method(sel!(displayTick:))
+            .unwrap();
+        assert_eq!(callback.arguments_count(), 3);
+        assert_eq!(callback.return_type().as_str(), "v");
+        assert_eq!(callback.argument_type(2).unwrap().as_str(), "@");
+        assert!(mailbox(std::ptr::null_mut()).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn callback_abi_matches_quartz_core_without_creating_a_gpu_device() {
         assert_eq!(std::mem::size_of::<RateRange>(), 12);

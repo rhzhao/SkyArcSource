@@ -12,6 +12,7 @@ use metal::*;
 use objc::{msg_send, runtime::Object, sel, sel_impl};
 use std::collections::VecDeque;
 use std::sync::{
+    atomic::{AtomicU64, Ordering},
     mpsc::{self, Receiver},
     Arc, Condvar, Mutex,
 };
@@ -319,10 +320,15 @@ pub(super) struct Renderer {
     pub failed: bool,
     pub disable_rt: bool,
     submitted: VecDeque<CommandBuffer>,
+    completed: u64,
+    errors: u64,
+    revoked: bool,
+    // Only the explicit re-flight check attaches a presentation counter.
+    presented: Option<Arc<AtomicU64>>,
     no_fx: bool,
 }
 impl Renderer {
-    pub fn new(layer: MetalLayer) -> Result<Self, String> {
+    pub fn new(layer: MetalLayer, observe_present: bool) -> Result<Self, String> {
         let d = Device::system_default().ok_or("Metal unavailable")?;
         let q = d.new_command_queue();
         eprintln!("SkyArc Apple • native Metal • {}", d.name());
@@ -375,12 +381,38 @@ impl Renderer {
             failed: false,
             disable_rt: false,
             submitted: VecDeque::new(),
+            completed: 0,
+            errors: 0,
+            revoked: false,
+            presented: observe_present.then(|| Arc::new(AtomicU64::new(0))),
             no_fx: false,
         })
+    }
+    pub(super) fn completed_frames(&self) -> u64 {
+        self.completed
+    }
+    pub(super) fn pending_frames(&self) -> u64 {
+        self.submitted.len() as u64
+    }
+    pub(super) fn presented_frames(&self) -> u64 {
+        self.presented.as_ref().map_or(0, |n| n.load(Ordering::Relaxed))
+    }
+    pub(super) fn submission_errors(&self) -> u64 {
+        self.errors
+    }
+    pub(super) fn access_revoked(&self) -> bool {
+        self.revoked
+    }
+    pub(super) fn reset_history(&mut self) {
+        #[cfg(feature = "facade-history")]
+        if let Some(scene) = &mut self.scene {
+            scene.windows.clear();
+        }
     }
     pub fn foreground(&mut self, active: bool) {
         self.gate.set_active(active);
         if !active {
+            self.reset_history();
             if let Some(scene) = &self.scene {
                 scene.stop_early_uploads();
             }
@@ -405,7 +437,15 @@ impl Renderer {
                             msg_send![err, code]
                         }
                     };
+                    self.errors += 1;
                     eprintln!("Metal submission error {code}");
+                    // MTLCommandBufferErrorAccessRevoked is terminal for this
+                    // process. Retrying cannot work and allocated a new surface
+                    // each tick on 301. Stop both the link and the timer path.
+                    if code == 4 {
+                        self.failed = true;
+                        self.revoked = true;
+                    }
                     if code != 7 {
                         self.no_fx = true;
                         self.disable_rt = true;
@@ -416,7 +456,7 @@ impl Renderer {
                     self.surface = None;
                     changed = true;
                 }
-                MTLCommandBufferStatus::Completed => {}
+                MTLCommandBufferStatus::Completed => self.completed += 1,
                 _ => break,
             }
             self.submitted.pop_front();
@@ -424,6 +464,7 @@ impl Renderer {
                 slot.idle();
             }
         }
+        if self.revoked { return changed; }
         changed |= self.ui.retry(&self.d);
         if self.scene.is_none() && !self.failed {
             match self.pending.try_recv() {
@@ -473,7 +514,7 @@ impl Renderer {
         self.ui.pending = Some((size, buf));
     }
     pub(super) fn has_frame_slot(&self) -> bool {
-        self.submitted.len() < IN_FLIGHT
+        !self.revoked && self.submitted.len() < IN_FLIGHT
     }
     pub fn draw(
         &mut self,
@@ -616,6 +657,21 @@ impl Renderer {
                 out,
                 self.scene.as_ref().is_some_and(Scene::streaming),
             );
+        }
+        if let Some(presented) = &self.presented {
+            let count = presented.clone();
+            let shown = block2::RcBlock::new(move |raw: *mut std::ffi::c_void| {
+                // The handler runs on Metal's thread, with only an atomic clone.
+                let displayed: f64 = unsafe { msg_send![raw.cast::<Object>(), presentedTime] };
+                if displayed.is_finite() && displayed > 0. {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            // SAFETY: the drawable copies the block and releases it after display.
+            unsafe {
+                let block: *mut Object = std::ptr::from_ref(&*shown).cast_mut().cast();
+                let _: () = msg_send![drawable, addPresentedHandler: block];
+            }
         }
         if linked.is_some() {
             // CAMetalDisplayLink requires work committed before present.

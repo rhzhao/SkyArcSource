@@ -498,7 +498,8 @@ impl Host {
         }
         let driver = self.display.as_mut()?;
         let was_active = driver.active();
-        let Some((watchdog, update)) = driver.poll(&self.stage.as_ref()?.layer, now) else {
+        let stage = self.stage.as_ref()?;
+        let Some((watchdog, update)) = driver.poll(&stage.layer, stage.view, now) else {
             // A timeout invalidated an active link. Re-enter the timer once,
             // preserving its deadlines on unrelated input or window events.
             if was_active {
@@ -573,8 +574,8 @@ impl Host {
         let (w, h, scale) = stage.fit();
         // Layout or DPI may have changed between callback and dispatch.
         // Reject before touching flight, trial, input or HUD state.
-        if let Some(ticket) = update {
-            let texture = ticket.drawable.texture();
+        if let Some(drawable) = update.and_then(|u| u.drawable.as_ref()) {
+            let texture = drawable.texture();
             let expected = c.output_size(w, h, scale);
             if !drawable_fits([w, h], expected, [texture.width(), texture.height()]) {
                 return Frame::WrongSize;
@@ -805,6 +806,15 @@ impl ApplicationHandler for Host {
                 return;
             }
             let now = Instant::now();
+            if self.active {
+                if let Some(c) = self.client.as_mut() {
+                    if let Some(mut check) = c.reflight.take() {
+                        if check.step(c) {
+                            c.reflight = Some(check);
+                        }
+                    }
+                }
+            }
             if self.display.is_some() {
                 if let Some(deadline) = self.display_deadline(now) {
                     // The delegate wakes winit. Only arm a safety timeout.
