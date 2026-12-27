@@ -2,7 +2,6 @@
 #[cfg(feature = "facade-history")]
 #[path = "facade_history.rs"]
 mod facade_history;
-#[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
 #[path="t2b_shader.rs"]
 mod t2b_shader;
 #[path = "cluster_shader294.rs"]
@@ -35,7 +34,7 @@ fn run(command: &mut Command) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-pub(super) fn build() {
+pub(super) fn build(temporal: bool) {
     let target = env::var("TARGET").unwrap();
     let (sdk, air) = match target.as_str() {
         "aarch64-apple-darwin" | "x86_64-apple-darwin" => ("macosx", "air64-apple-macos13.0"),
@@ -82,8 +81,7 @@ pub(super) fn build() {
     let apple = Path::new("src/apple");
     let msl = apple.join("msl");
     let variants = msl.join("arc07");
-    #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
-    if sdk == "macosx" {
+    if temporal {
         println!("cargo:rerun-if-changed=t2b_shader.rs");
         println!("cargo:rerun-if-changed=src/apple/msl/t2.metal");
     }
@@ -98,8 +96,7 @@ pub(super) fn build() {
         "post",
         "composite",
     ].into_iter();
-    #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
-    let libraries = libraries.chain((sdk == "macosx").then_some("t2b"));
+    let libraries = libraries.chain(temporal.then_some("t2b"));
     for name in libraries {
         let folder = match name {
             "composite" => apple,
@@ -115,7 +112,6 @@ pub(super) fn build() {
         let compiled = out.join(format!("{name}.metal"));
         let code = match name {
             "clusters" => cluster_shader294::source(),
-            #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
             "t2b" => concat!(
                 include_str!("src/apple/msl/post.metal"), "\n",
                 include_str!("src/apple/composite.metal"), "\n",
@@ -127,8 +123,7 @@ pub(super) fn build() {
             }
             _ => fs::read_to_string(&src).unwrap(),
         };
-        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
-        let extra = if sdk == "macosx"
+        let extra = if temporal
             && matches!(name,"hardware"|"daylight"|"clear_dusk"|"nocturnal") {
             t2b_shader::entries(&code)
         } else { String::new() };
@@ -139,7 +134,6 @@ pub(super) fn build() {
             "post" => code + "\n" + include_str!("src/apple/msl/facade_history.metal"),
             _ => code,
         };
-        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
         let code=code+&extra;
         fs::write(&compiled, code).unwrap();
         let mut metal=xcrun("metal");

@@ -148,6 +148,12 @@ impl Check {
                 "SkyArc reflight end stage={} action={action:?} period={} ms={} completed={done} presented={presented} can_link={}",
                 self.index + 1, c.ui.period, elapsed.as_millis(), c.can_link()
             );
+            #[cfg(skyarc_t2)]
+            {
+                let (submitted, resets) = std::mem::take(&mut c.gpu.reflight_temporal);
+                eprintln!("SkyArc T2 check stage={} period={} temporal={submitted} resets={resets}",
+                    self.index + 1, c.ui.period);
+            }
             self.index += 1;
             if self.index == PLAN.len() {
                 eprintln!("SkyArc reflight PASS aircraft=Arc07 stages={} ms={} completed={completed} presented={shown} errors=0",

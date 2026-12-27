@@ -158,7 +158,7 @@ pub(super) fn compose(d: &DeviceRef) -> Result<Pipe, String> {
 }
 /// Dev 249's fixed 3.5 material for whole runs of a mixed city page. Same
 /// vertex function and layout as `town`. Built as a pair or not at all.
-#[cfg_attr(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")),derive(Clone))]
+#[cfg_attr(skyarc_t2,derive(Clone))]
 pub(super) struct Pure35 {
     pub main: Pipe,
     pub mirror: Pipe,
@@ -171,9 +171,9 @@ impl Pure35 {
         })
     }
 }
-#[cfg_attr(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")),derive(Clone))]
+#[cfg_attr(skyarc_t2,derive(Clone))]
 pub(super) struct Programs {
-    #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+    #[cfg(skyarc_t2)]
     pub(super) t2b: Option<Box<Programs>>,
     /// Only in the daylight and clear dusk libraries.
     pub pure35: Option<Pure35>,
@@ -326,7 +326,7 @@ impl Programs {
             .map_err(|e| eprintln!("SkyArc {name}: mixed city runs use the town pipelines: {e}"))
             .ok();
         let mut normal = Self::from_library(d, true, shader.clone())?;
-        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        #[cfg(skyarc_t2)]
         if let Some(fixed)=&pure35 {
             if normal.t2b.is_some() {
                 match make_variant(d,&shader,"settlement_vs","mixed_facade_fs",false,true) {
@@ -353,9 +353,9 @@ impl Programs {
 
     fn from_library(d: &DeviceRef, rt: bool, shader: Library) -> Result<Self, String> {
         let program = Self::single(d, rt, &shader)?;
-        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        #[cfg(skyarc_t2)]
         let mut program = program;
-        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        #[cfg(skyarc_t2)]
         if rt && super::t2::supported(d) {
             // Clone references to unchanged PSOs. Only the primary entries
             // below are compiled, once per selected library on the loader.
@@ -367,7 +367,7 @@ impl Programs {
         }
         Ok(program)
     }
-    #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+    #[cfg(skyarc_t2)]
     fn primary_t2b(&self,d:&DeviceRef,lib:&LibraryRef)->Result<Box<Self>,String> {
         let mut p=Box::new(self.clone());
         let opaque=|vs:&str,fs:&str|make_variant(d,lib,vs,fs,false,true);
@@ -399,7 +399,7 @@ impl Programs {
         let pipe = |vs: &str, fs: &str| make(d, shader, vs, fs, false);
         let alpha = |vs: &str, fs: &str| make(d, shader, vs, fs, true);
         Ok(Self {
-            #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+            #[cfg(skyarc_t2)]
             t2b: None,
             pure35: None,
             air: pipe("air_vs", "air_fs")?,

@@ -735,7 +735,7 @@ impl ApplicationHandler for Host {
                 self.next = now;
             }
             WindowEvent::Occluded(hidden) => {
-                #[cfg(all(feature = "moire-dev", target_os = "macos"))]
+                #[cfg(all(skyarc_t2, target_os = "macos"))]
                 if self.hidden != hidden && !self.focused {
                     // No active transition is emitted while unfocused.
                     if let Some(c) = &mut self.client {

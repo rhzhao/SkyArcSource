@@ -1,12 +1,12 @@
 [package]
 name = "sky-arc"
-version = "0.10.89"
+version = "0.10.90"
 edition = "2021"
 publish = false
 
 [package.metadata.skyarc]
-dev_build = 303
-apple_build = 303
+dev_build = 304
+apple_build = 304
 
 [dependencies]
 serde_json={version="1", optional=true}
@@ -51,7 +51,7 @@ default=["dev"]
 dev=["dep:wgpu","dep:pollster"]
 a1-bake=["apple-native"]
 facade-history=["apple-native"]
-# A1 301 enables the validated flight defaults on both Apple targets.
+# Native A1 and Mac Dev share the temporal renderer, with separate controls.
 a1-flight=["facade-history"]
 # Standalone Mac development client with native rendering and a separate bundle ID.
 moire-dev=["facade-history"]

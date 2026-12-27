@@ -38,7 +38,7 @@ mod review294;
 #[cfg(all(test, target_os="macos", not(feature = "a1-bake")))]
 #[cfg_attr(feature = "moire-dev", path = "review303.rs")]
 mod review299;
-#[cfg(feature = "moire-dev")]
+#[cfg(skyarc_t2)]
 mod t2;
 mod route;
 mod scene;
@@ -389,7 +389,7 @@ impl Client {
         }
         // Visible, unfocused windows can still draw on macOS. Drop both
         // histories at both edges, without blocking the host on a drain.
-        #[cfg(all(feature = "moire-dev", target_os = "macos"))]
+        #[cfg(all(skyarc_t2, target_os = "macos"))]
         self.gpu.reset_history();
         self.last = Instant::now();
         self.timeline.reset();
@@ -409,7 +409,7 @@ impl Client {
     }
     fn action(&mut self, a: Action) {
         use Action::*;
-        #[cfg(feature = "moire-dev")]
+        #[cfg(skyarc_t2)]
         if matches!(a, Home | Map | Aircraft(_) | Station(_) | Instruments | Track | Recenter |
             View | Pause | ZoomIn | ZoomOut | RT | Period(_) | Weather(_) | Visibility(_) |
             Quality | SetQuality(_) | Takeover) {
@@ -639,7 +639,7 @@ impl Client {
         if self.size == Vec2::new(w, h) {
             return;
         }
-        #[cfg(feature = "moire-dev")]
+        #[cfg(skyarc_t2)]
         self.gpu.restart_t2();
         self.release_controls();
         self.hits.clear();
@@ -673,7 +673,7 @@ impl Client {
         true
     }
     fn motion(&mut self) {
-        #[cfg(feature = "moire-dev")]
+        #[cfg(skyarc_t2)]
         self.gpu.restart_t2();
         self.preview = Some(Instant::now());
         self.redraw = true;

@@ -30,5 +30,15 @@ fn main() {
     std::fs::write(out.join("twilight.rg8"), data).unwrap();
     std::fs::write(out.join("twilight.csv"), records).unwrap();
     #[cfg(feature = "apple-native")]
-    metal_libraries::build();
+    {
+        // build.rs runs on the host. Choose one contract for the target's
+        // offline libraries and Rust client, including the native A1 build.
+        let temporal = !cfg!(feature = "a1-bake")
+            && (cfg!(feature = "moire-dev") || cfg!(feature = "a1-flight"));
+        println!("cargo:rustc-check-cfg=cfg(skyarc_t2)");
+        if temporal {
+            println!("cargo:rustc-cfg=skyarc_t2");
+        }
+        metal_libraries::build(temporal);
+    }
 }

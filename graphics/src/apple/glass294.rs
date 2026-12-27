@@ -29,7 +29,7 @@ const MAX_VERTICES: usize = 1 << 19;
 const REACH: f32 = 2500.;
 const OUTER: f32 = 4000.;
 
-#[cfg_attr(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")),derive(Clone))]
+#[cfg_attr(skyarc_t2,derive(Clone))]
 pub(super) struct Pipes {
     owner: Pipe,
     stable: Pipe,

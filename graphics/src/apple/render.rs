@@ -304,18 +304,18 @@ impl Hud {
 // belong to a surface that has already been replaced after a resize.
 struct Submitted {
     cmd: CommandBuffer,
-    #[cfg(feature = "moire-dev")]
+    #[cfg(skyarc_t2)]
     temporal: bool,
     // Queued before the first failed Temporal command was retired. It
     // cannot be counted as a failed retry on the new Spatial surface.
-    #[cfg(feature = "moire-dev")]
+    #[cfg(skyarc_t2)]
     predates_fallback: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Recovery {
     Stop,
     Invalidate,
-    #[cfg(feature = "moire-dev")]
+    #[cfg(skyarc_t2)]
     Spatial,
     Raster,
 }
@@ -324,7 +324,7 @@ fn recover(code: isize, temporal: bool, predates_fallback: bool) -> Recovery {
         4 => Recovery::Stop,
         7 => Recovery::Invalidate,
         _ if predates_fallback => Recovery::Invalidate,
-        #[cfg(feature = "moire-dev")]
+        #[cfg(skyarc_t2)]
         _ if temporal => Recovery::Spatial,
         _ => {
             let _ = temporal;
@@ -333,7 +333,7 @@ fn recover(code: isize, temporal: bool, predates_fallback: bool) -> Recovery {
     }
 }
 struct Surface {
-    #[cfg(feature = "moire-dev")]
+    #[cfg(skyarc_t2)]
     wants_t2: bool,
     wants_fx: bool,
     output: [u32; 2],
@@ -354,8 +354,12 @@ pub(super) struct Renderer {
     pub failed: bool,
     pub disable_rt: bool,
     submitted: VecDeque<Submitted>,
-    #[cfg(feature = "moire-dev")]
+    #[cfg(skyarc_t2)]
     t2_rejected: bool,
+    // Submitted Temporal frames and history resets within the current
+    // --check-reflight step. Normal flight has no presentation observer.
+    #[cfg(skyarc_t2)]
+    pub(super) reflight_temporal: (u64, u64),
     completed: u64,
     errors: u64,
     revoked: bool,
@@ -417,8 +421,10 @@ impl Renderer {
             failed: false,
             disable_rt: false,
             submitted: VecDeque::new(),
-            #[cfg(feature = "moire-dev")]
+            #[cfg(skyarc_t2)]
             t2_rejected: false,
+            #[cfg(skyarc_t2)]
+            reflight_temporal: (0, 0),
             completed: 0,
             errors: 0,
             revoked: false,
@@ -441,14 +447,14 @@ impl Renderer {
     pub(super) fn access_revoked(&self) -> bool {
         self.revoked
     }
-    #[cfg(feature = "moire-dev")]
+    #[cfg(skyarc_t2)]
     pub(super) fn restart_t2(&self) {
         if let Some(t) = self.surface.as_ref().and_then(|s| s.targets.t2.as_ref()) {
             t.restart();
         }
     }
     pub(super) fn reset_history(&mut self) {
-        #[cfg(feature = "moire-dev")]
+        #[cfg(skyarc_t2)]
         self.restart_t2();
         #[cfg(feature = "facade-history")]
         if let Some(scene) = &mut self.scene {
@@ -486,9 +492,9 @@ impl Renderer {
                     };
                     self.errors += 1;
                     eprintln!("Metal submission error {code}");
-                    #[cfg(feature = "moire-dev")]
+                    #[cfg(skyarc_t2)]
                     let recovery = recover(code, frame.temporal, frame.predates_fallback);
-                    #[cfg(not(feature = "moire-dev"))]
+                    #[cfg(not(skyarc_t2))]
                     let recovery = recover(code, false, false);
                     match recovery {
                         Recovery::Stop => {
@@ -497,7 +503,7 @@ impl Renderer {
                             self.revoked = true;
                         }
                         Recovery::Invalidate => {}
-                        #[cfg(feature = "moire-dev")]
+                        #[cfg(skyarc_t2)]
                         Recovery::Spatial => {
                             self.t2_rejected = true;
                             for queued in self.submitted.iter_mut().skip(1) {
@@ -577,7 +583,7 @@ impl Renderer {
         // Do not mix retries with the tail of a failed Temporal batch.
         // poll() retires the old commands on later ticks without making
         // the display-link handler wait for the GPU.
-        #[cfg(feature = "moire-dev")]
+        #[cfg(skyarc_t2)]
         if self.t2_rejected && self.submitted.iter().any(|frame| frame.predates_fallback) {
             return false;
         }
@@ -607,12 +613,12 @@ impl Renderer {
             .is_none_or(|s| s.output != out || s.input != input || s.wants_fx != wants_fx);
         // Photographs require BGRA8. A Nora timing run records only
         // timestamps and can exercise the real Temporal drawable.
-        #[cfg(feature = "moire-dev")]
+        #[cfg(skyarc_t2)]
         let wants_t2 = super::t2::configured() && wants_fx && v.quality == 1
             && trial.as_ref().is_none_or(|t| t.live_timing())
             && !self.t2_rejected && !self.disable_rt
             && self.scene.as_ref().is_some_and(Scene::t2_ready);
-        #[cfg(feature = "moire-dev")]
+        #[cfg(skyarc_t2)]
         let rebuild = rebuild || self.surface.as_ref().is_some_and(|s| s.wants_t2 != wants_t2);
         if rebuild {
             if self.surface.as_ref().is_none_or(|s| s.output != out) {
@@ -622,6 +628,16 @@ impl Renderer {
             #[cfg(feature = "facade-history")]
             if let Some(scene) = &mut self.scene { scene.windows.clear(); }
             self.surface = None;
+            // Resize can overlap the previous generation's in-flight frames.
+            // Allocate mandatory targets first. A transient failure must not
+            // permanently stop scene delivery or display-link admission.
+            let Some(targets) = Targets::new(&self.d, input) else {
+                if !self.no_fx {
+                    eprintln!("Retrying Metal target allocation without upscalers {input:?}");
+                    self.no_fx = true;
+                }
+                return false;
+            };
             let fx = if wants_fx {
                 Scaler::new(&self.d, input, out)
             } else {
@@ -633,19 +649,14 @@ impl Renderer {
                 out,
                 fx.is_some()
             );
-            let Some(targets) = Targets::new(&self.d, input) else {
-                eprintln!("Metal render target allocation failed {input:?}");
-                self.failed = true;
-                return false;
-            };
-            #[cfg(feature = "moire-dev")]
+            #[cfg(skyarc_t2)]
             let targets = {
                 let mut t = targets;
                 if wants_t2 { t.install_t2(&self.d, out); }
                 t
             };
             self.surface = Some(Surface {
-                #[cfg(feature = "moire-dev")]
+                #[cfg(skyarc_t2)]
                 wants_t2,
                 wants_fx,
                 output: out,
@@ -681,7 +692,7 @@ impl Renderer {
                 session,
                 trial.as_ref().is_some_and(|t| t.settle()),
             );
-            #[cfg(feature = "moire-dev")]
+            #[cfg(skyarc_t2)]
             if s.targets.t2.as_ref().is_some_and(super::t2::Trial::failed) {
                 // Stabilization is synchronous. This submission has already
                 // taken the centered path, so release the failed trial now.
@@ -713,7 +724,7 @@ impl Renderer {
         // acquisition fails, the encoded shadow update was never submitted.
         let acquire = std::time::Instant::now();
         let Some(drawable) = linked.or_else(|| self.layer.next_drawable()) else {
-            #[cfg(feature = "moire-dev")]
+            #[cfg(skyarc_t2)]
             self.restart_t2();
             if let Some(scene) = &mut self.scene {
                 scene.cancel_uploads(cmd);
@@ -724,13 +735,13 @@ impl Renderer {
         if let Some(t) = trial.as_mut() {
             t.wait = acquire.elapsed().as_secs_f64() * 1e3;
         }
-        #[cfg(feature = "moire-dev")]
+        #[cfg(skyarc_t2)]
         let base = if let Some(scene) = &self.scene {
             scene.t2_output(cmd, &s.targets, fx)
         } else {
             fx.map_or(&*s.targets.color, |f| f.encode(cmd, &s.targets.color))
         };
-        #[cfg(not(feature = "moire-dev"))]
+        #[cfg(not(skyarc_t2))]
         let base = fx.map_or(&*s.targets.color, |f| f.encode(cmd, &s.targets.color));
         let pass = RenderPassDescriptor::new();
         let dst = pass.color_attachments().object_at(0).unwrap();
@@ -739,16 +750,16 @@ impl Renderer {
         dst.set_store_action(MTLStoreAction::Store);
         super::stages::attach(pass, "Composite");
         let enc = cmd.new_render_command_encoder(pass);
-        #[cfg(feature = "moire-dev")]
+        #[cfg(skyarc_t2)]
         let overlay = s.targets.t2_composite(base, &self.overlay);
-        #[cfg(feature = "moire-dev")]
+        #[cfg(skyarc_t2)]
         let temporal = !std::ptr::eq(overlay, &*self.overlay);
-        #[cfg(feature = "moire-dev")]
+        #[cfg(skyarc_t2)]
         if temporal {
             static ACTIVE: std::sync::Once = std::sync::Once::new();
-            ACTIVE.call_once(|| eprintln!("Dev MetalFX Temporal active on drawable"));
+            ACTIVE.call_once(|| eprintln!("MetalFX Temporal active on drawable"));
         }
-        #[cfg(not(feature = "moire-dev"))]
+        #[cfg(not(skyarc_t2))]
         let overlay = &self.overlay;
         enc.set_render_pipeline_state(overlay);
         enc.set_fragment_texture(0, Some(base));
@@ -756,7 +767,7 @@ impl Renderer {
         enc.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
         enc.end_encoding();
         if let Some(t) = trial.as_mut() {
-            #[cfg(feature = "moire-dev")]
+            #[cfg(skyarc_t2)]
             if temporal {
                 t.record_temporal(s.targets.t2.as_ref().unwrap().resolved_with_reset());
             }
@@ -798,6 +809,11 @@ impl Renderer {
         // Track only committed work; a frame dropped for lack of a drawable
         // never reaches the GPU and must not pin the HUD texture.
         self.ui.used_by(cmd);
+        #[cfg(skyarc_t2)]
+        if temporal && self.presented.is_some() {
+            self.reflight_temporal.0 += 1;
+            self.reflight_temporal.1 += u64::from(s.targets.t2.as_ref().unwrap().resolved_with_reset());
+        }
         if let Some(t) = trial.as_mut().filter(|t| t.diagnostic) {
             t.diagnostic_finished(cmd);
         }
@@ -819,16 +835,16 @@ impl Renderer {
         }
         self.submitted.push_back(Submitted {
             cmd: cmd.to_owned(),
-            #[cfg(feature = "moire-dev")]
+            #[cfg(skyarc_t2)]
             temporal,
-            #[cfg(feature = "moire-dev")]
+            #[cfg(skyarc_t2)]
             predates_fallback: false,
         });
         true
     }
 }
 
-#[cfg(all(test, feature = "moire-dev"))]
+#[cfg(all(test, skyarc_t2))]
 #[test]
 fn temporal_failure_only_demotes_a_fresh_spatial_retry() {
     for temporal in [true, false] {

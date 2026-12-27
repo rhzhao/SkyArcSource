@@ -1,5 +1,5 @@
 //! Arc07 T2, a single primary raster and one MetalFX Temporal invocation.
-//! Mac moire-dev only. One immutable scene, target generation and serial queue.
+//! Mac Dev and native A1. One immutable scene, target generation and serial queue.
 use super::{
     frame::Uniforms,
     pipeline::DEPTH,
@@ -7,7 +7,9 @@ use super::{
 };
 use glam::{Mat4, Vec3};
 use metal::*;
-use std::{cell::Cell, env, sync::OnceLock};
+use std::cell::Cell;
+#[cfg(any(feature = "moire-dev", test))]
+use std::{env, sync::OnceLock};
 
 #[path = "t2_abi.rs"]
 mod abi;
@@ -25,12 +27,14 @@ pub(super) enum Mode {
     ReverseY,
     ReverseMotion,
 }
+#[cfg(any(feature = "moire-dev", test))]
 const DEV_DEFAULT: bool = cfg!(all(
     feature = "moire-dev",
     target_os = "macos",
     not(feature = "a1-bake"),
     not(test)
 ));
+#[cfg(any(feature = "moire-dev", test))]
 fn output_mode(setting: Result<String, env::VarError>, dev_default: bool) -> Mode {
     match setting.as_deref() {
         Err(env::VarError::NotPresent) if dev_default => Mode::T2,
@@ -44,6 +48,12 @@ fn output_mode(setting: Result<String, env::VarError>, dev_default: bool) -> Mod
         _ => Mode::Off,
     }
 }
+// Production never consults the developer's jitter/diagnostic overrides.
+#[cfg(all(feature = "a1-flight", not(test)))]
+pub(super) fn mode() -> Mode {
+    Mode::T2
+}
+#[cfg(any(feature = "moire-dev", test))]
 pub(super) fn mode() -> Mode {
     // One mode per process, fixed before any rendering pipeline is built.
     static MODE: OnceLock<Mode> = OnceLock::new();
@@ -64,6 +74,11 @@ fn native_offset([x, y]: [f32; 2], mode: Mode) -> [f32; 2] {
         _ => [-x, -y],
     }
 }
+#[cfg(all(feature = "a1-flight", not(test)))]
+pub(super) fn configured() -> bool {
+    requested()
+}
+#[cfg(any(feature = "moire-dev", test))]
 pub(super) fn configured() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     requested() && *ON.get_or_init(|| env::var_os("SKYARC_T2_FORCE_FALLBACK").is_none())
@@ -514,6 +529,9 @@ impl Trial {
         }
         let lib =
             d.new_library_with_data(include_bytes!(concat!(env!("OUT_DIR"), "/t2b.metallib")))?;
+        #[cfg(all(feature = "a1-flight", not(test)))]
+        let car_aa = true;
+        #[cfg(any(feature = "moire-dev", test))]
         let car_aa = match env::var("SKYARC_T2_CAR_AA").as_deref() {
             Ok("1") => true,
             Err(env::VarError::NotPresent) => DEV_DEFAULT,
