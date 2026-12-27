@@ -1,15 +1,12 @@
 [package]
 name = "sky-arc"
-version = "0.10.88"
+version = "0.10.90"
 edition = "2021"
 publish = false
 
 [package.metadata.skyarc]
-dev_build = 296
-apple_build = 296
-a1_generation = "Arc07-296/K22-Pack/r57guard/Paired-Rim/Solid/1/0.10.88"
-a1_asset_dir = "Arc296K22"
-a1_index = "arc296k22.json"
+dev_build = 304
+apple_build = 304
 
 [dependencies]
 serde_json={version="1", optional=true}
@@ -53,6 +50,11 @@ naga={version="24",features=["wgsl-in","spv-out"]}
 default=["dev"]
 dev=["dep:wgpu","dep:pollster"]
 a1-bake=["apple-native"]
+facade-history=["apple-native"]
+# Native A1 and Mac Dev share the temporal renderer, with separate controls.
+a1-flight=["facade-history"]
+# Standalone Mac development client with native rendering and a separate bundle ID.
+moire-dev=["facade-history"]
 apple-native=["dep:naga","dep:block2","dep:serde_json","dep:serde"]
 # Tooling only. Rebuild the airport and outlying geometry against the
 # ungraded regional survey, without linking either city into the other.

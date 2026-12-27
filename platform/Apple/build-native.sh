@@ -10,10 +10,14 @@ source_id=$(pwd -P | shasum -a 256 | cut -c1-20)
 export CARGO_TARGET_DIR="$CARGO_TARGET_DIR/native-$source_id"
 unset IPHONEOS_DEPLOYMENT_TARGET
 out="${SKYARC_NATIVE_OUT:-$HOME/Applications/SkyArc-Apple}"
+product="SkyArc Apple"
 case "${2:-}" in
- --arc49) echo "This source distribution contains Arc07." >&2; exit 2;;
- ""|--arc07-only) features=apple-native;;
- *) echo 'usage: build-native.sh mac|sim|ios [--arc07-only]' >&2; exit 2;;
+ ""|--arc07-only) features=a1-flight;;
+ --dev)
+    [[ "${1:-mac}" == mac ]] || { echo '--dev requires the Mac target' >&2; exit 2; }
+    features=moire-dev
+    product="SkyArc Dev";;
+ *) echo 'usage: build-native.sh mac|sim|ios [--arc07-only|--dev (mac only)]' >&2; exit 2;;
 esac
 args=(--release --locked -p sky-arc --no-default-features --features "$features" --bin sky-apple)
 assets="$PWD/platform/Apple/FlightLab/Assets.xcassets"
@@ -39,46 +43,14 @@ case "${1:-mac}" in
 esac
 : "${SKYARC_A1_PACK:?run the macOS a1-bake tool with a new output folder first}"
 test -s "$SKYARC_A1_PACK/index.json"
-# Independently validate the declared generation before Cargo and before publishing.
-check_pack() {
-  python3 - "$SKYARC_A1_PACK" "$1" <<'PACK'
-import json, pathlib, re, shutil, sys
-src=pathlib.Path(sys.argv[1])
-metadata=pathlib.Path('graphics/Cargo.toml').read_text()
-field=lambda key: re.search(r'^'+key+r' = "([^"]+)"$',metadata,re.M)[1]
-directory=field('a1_asset_dir')
-if not directory.isalnum() or field('a1_index')!=directory.lower()+'.json':
-    raise SystemExit("invalid A1 asset namespace")
-index=src/'index.json'
-if src.is_symlink() or index.is_symlink() or not index.is_file():
-    raise SystemExit("invalid A1 manifest")
-info=json.loads(index.read_bytes())
-parts=info["parts"]
-if info["generation"]!=field('a1_generation') or info["generation"].split('/')[-1]!=field('version'):
-    raise SystemExit('wrong A1 geometry generation')
-expected={'rim','glass'}|{f'i{i}' for i in range(1,23)}|{f'{p}{i}' for p in ('v','records','words','rules','receipts') for i in (1,12)}
-if set(parts)!=expected or set(info['sources'])!={str(i) for i in [*range(23),99]}:
-    raise SystemExit('incomplete A1 package')
-if {f.name for f in src.iterdir()}!={n+'.bin' for n in expected}|{'index.json'}:
-    raise SystemExit('unexpected A1 directory content')
-dst=pathlib.Path(sys.argv[2])/directory if sys.argv[2] else None
-if dst is not None: dst.mkdir()
-for name, part_meta in parts.items():
-    part=src/(name+'.bin')
-    if part.is_symlink() or not part.is_file() or part.stat().st_size!=part_meta['bytes']:
-        raise SystemExit(f'bad {part.name}')
-    if dst is not None: shutil.copyfile(part,dst/part.name)
-PACK
-}
-check_pack ""
 cargo build "${args[@]}"
 work=$(mktemp -d "$out/.build.XXXXXX")
-printf 'Retaining build staging at %s\n' "$work" >&2
-app="$work/SkyArc Apple.app"
+trap 'rm -rf "$work"' EXIT
+app="$work/$product.app"
 if [[ "$platform" == MacOSX ]]; then
   contents="$app/Contents"
   mkdir -p "$contents/MacOS" "$contents/Resources" "$work/SkyArc.iconset"
-  cp "$bin" "$contents/MacOS/SkyArcApple"
+  cp -c "$bin" "$contents/MacOS/SkyArcApple" || cp "$bin" "$contents/MacOS/SkyArcApple"
   for edge in 16 32 128 256 512;do
    for ratio in 1 2;do suffix=""; if [[ $ratio == 2 ]];then suffix=@2x;fi
     sips -Z $((edge*ratio)) "$assets/AppIcon.appiconset/SkyArc.png" --out "$work/SkyArc.iconset/icon_${edge}x${edge}$suffix.png" >/dev/null
@@ -91,13 +63,15 @@ else
   cp "$bin" "$app/SkyArcApple"
   xcrun --sdk "$sdk" actool "$assets" --compile "$app" --platform "$sdk" --target-device iphone --minimum-deployment-target 17.0 --app-icon AppIcon --output-partial-info-plist "$work/icons.plist" >&2
 fi
-python3 - "$contents" "$platform" "$work" <<'PY'
+python3 - "$contents" "$platform" "$work" "$product" <<'PY'
 import plistlib,sys,re
-contents,platform,work=sys.argv[1:]
+contents,platform,work,product=sys.argv[1:]
+dev=product=="SkyArc Dev"
+kind="dev_build" if dev else "apple_build"
 version=re.search(r'^version = "(.*)"',open('graphics/Cargo.toml').read(),re.M)[1]
-build=re.search(r'^apple_build = ([0-9]+)$',open('graphics/Cargo.toml').read(),re.M)[1]
-p=dict(CFBundleExecutable="SkyArcApple",CFBundleIdentifier="org.skyarc.flightlab.apple",CFBundlePackageType="APPL",
- CFBundleDisplayName="SkyArc Apple",CFBundleName="SkyArc Apple",CFBundleVersion=build,CFBundleShortVersionString=version,CFBundleInfoDictionaryVersion="6.0", CFBundleSupportedPlatforms=[platform])
+build=re.search(r'^'+kind+r' = ([0-9]+)$',open('graphics/Cargo.toml').read(),re.M)[1]
+p=dict(CFBundleExecutable="SkyArcApple",CFBundleIdentifier="org.skyarc.flightlab.dev" if dev else "org.skyarc.flightlab.apple",CFBundlePackageType="APPL",
+ CFBundleDisplayName=product,CFBundleName=product,CFBundleVersion=build,CFBundleShortVersionString=version,CFBundleInfoDictionaryVersion="6.0", CFBundleSupportedPlatforms=[platform])
 if platform=="MacOSX":
  p.update(NSHighResolutionCapable=True,NSPrincipalClass="NSApplication",LSMinimumSystemVersion="13.0",CFBundleIconFile="SkyArc.icns")
 else:
@@ -108,14 +82,35 @@ with open(contents+'/Info.plist','wb') as f:plistlib.dump(p,f)
 PY
 res="$contents"
 if [[ "$platform" == MacOSX ]];then res="$contents/Resources";fi
-check_pack "$res"
+python3 - "$SKYARC_A1_PACK" "$res/Arc294" "$product" <<'PACK'
+import json, pathlib, shutil, subprocess, sys
+src, dst=map(pathlib.Path,sys.argv[1:3])
+dev=sys.argv[3]=="SkyArc Dev"
+info=json.loads((src/'index.json').read_bytes())
+parts=info["parts"]
+if len(parts)!=34 or len(info['sources'])!=24:raise SystemExit('incomplete 294 package')
+dst.mkdir()
+for name, metadata in parts.items():
+    if not name.isalnum():raise SystemExit('invalid part name')
+    part=src/(name+'.bin')
+    if part.is_symlink() or not part.is_file() or part.stat().st_size!=metadata['bytes']:raise SystemExit(f'bad {part.name}')
+    # APFS clones preserve the immutable data set without a second full copy.
+    if not dev or subprocess.run(['/bin/cp','-c',part,dst/part.name]).returncode:
+        shutil.copyfile(part,dst/part.name)
+PACK
 if [[ "$platform" != iPhoneOS ]];then
  xattr -cr "$app"
  codesign --force --sign - "$app"
  codesign --verify --strict "$app"
 fi
-dest="$out/$platform/SkyArc Apple.app"
+dest="$out/$platform/$product.app"
 mkdir -p "$out/$platform"
-if [[ -e "$dest" || -L "$dest" ]];then echo "Choose a new output directory" >&2; exit 1;fi
+if [[ -d "$dest" ]]; then
+ if [[ "$product" == "SkyArc Dev" ]]; then
+  echo "Choose a fresh SKYARC_NATIVE_OUT to preserve $dest" >&2
+  exit 1
+ fi
+ mv "$dest" "$work/old.app"
+fi
 mv "$app" "$dest"
 echo "$dest"

@@ -1,18 +1,16 @@
-// Call tick() after polling scene initialization. A ready process stays idle
+// Call tick() at the very start of Client::tick. A ready process stays idle
 // after either terminal result. All entry points run on the winit UI thread.
 #[cfg(not(target_os = "ios"))]
 pub fn tick(_: bool, _: bool) -> bool {
     false
 }
 #[cfg(not(target_os = "ios"))]
-pub fn done() -> bool {
-    false
-}
+pub fn keep_awake() {}
 #[cfg(not(target_os = "ios"))]
 pub fn interrupt() {}
 
 #[cfg(target_os = "ios")]
-pub use self::ios::{done, interrupt, tick};
+pub use self::ios::{interrupt, keep_awake, tick};
 
 #[cfg(target_os = "ios")]
 mod ios {
@@ -134,8 +132,15 @@ mod ios {
         }
     }
 
-    pub fn done() -> bool {
-        MODE.with(|m| matches!(&*m.borrow(), Mode::Done))
+    pub fn keep_awake() {
+        if MODE.with(|m| {
+            matches!(
+                &*m.borrow(),
+                Mode::Test | Mode::Start(Some(_)) | Mode::Sampling(_)
+            )
+        }) {
+            foreground(true);
+        }
     }
 
     fn heat() -> Option<(isize, i8)> {

@@ -14,6 +14,9 @@ pub(crate) fn dev_build_label() -> &'static str {
 }
 #[cfg(feature = "apple-native")]
 pub(crate) fn build_label() -> &'static str {
+    #[cfg(feature = "moire-dev")]
+    return concat!("DEV ", env!("CARGO_PKG_VERSION"), " · Build ", env!("SKYARC_DEV_BUILD"));
+    #[cfg(not(feature = "moire-dev"))]
     concat!("A1 ", env!("CARGO_PKG_VERSION"), " · Build ", env!("SKYARC_APPLE_BUILD"))
 }
 #[cfg(all(test, feature = "dev"))]

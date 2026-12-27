@@ -56,13 +56,6 @@ impl Gate {
             cmd.wait_until_scheduled();
         }
     }
-    pub(super) fn ensure_open(&self) -> Result<(), String> {
-        let (lock, _) = &*self.0;
-        if lock.lock().unwrap().closed {
-            return Err("renderer closed".into());
-        }
-        Ok(())
-    }
     fn close(&self) {
         let (lock, wake) = &*self.0;
         lock.lock().unwrap().closed = true;
@@ -307,7 +300,41 @@ impl Hud {
         false
     }
 }
+// Keep the provenance with the actual submission. A late error may
+// belong to a surface that has already been replaced after a resize.
+struct Submitted {
+    cmd: CommandBuffer,
+    #[cfg(skyarc_t2)]
+    temporal: bool,
+    // Queued before the first failed Temporal command was retired. It
+    // cannot be counted as a failed retry on the new Spatial surface.
+    #[cfg(skyarc_t2)]
+    predates_fallback: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recovery {
+    Stop,
+    Invalidate,
+    #[cfg(skyarc_t2)]
+    Spatial,
+    Raster,
+}
+fn recover(code: isize, temporal: bool, predates_fallback: bool) -> Recovery {
+    match code {
+        4 => Recovery::Stop,
+        7 => Recovery::Invalidate,
+        _ if predates_fallback => Recovery::Invalidate,
+        #[cfg(skyarc_t2)]
+        _ if temporal => Recovery::Spatial,
+        _ => {
+            let _ = temporal;
+            Recovery::Raster
+        }
+    }
+}
 struct Surface {
+    #[cfg(skyarc_t2)]
+    wants_t2: bool,
     wants_fx: bool,
     output: [u32; 2],
     input: [u32; 2],
@@ -326,12 +353,17 @@ pub(super) struct Renderer {
     gate: Gate,
     pub failed: bool,
     pub disable_rt: bool,
-    submitted: VecDeque<CommandBuffer>,
+    submitted: VecDeque<Submitted>,
+    #[cfg(skyarc_t2)]
+    t2_rejected: bool,
+    // Submitted Temporal frames and history resets within the current
+    // --check-reflight step. Normal flight has no presentation observer.
+    #[cfg(skyarc_t2)]
+    pub(super) reflight_temporal: (u64, u64),
     completed: u64,
     errors: u64,
     revoked: bool,
-    // Timed trials use their own per-drawable callbacks. Only the separate
-    // re-flight check needs this counter.
+    // Only the explicit re-flight check attaches a presentation counter.
     presented: Option<Arc<AtomicU64>>,
     no_fx: bool,
 }
@@ -389,6 +421,10 @@ impl Renderer {
             failed: false,
             disable_rt: false,
             submitted: VecDeque::new(),
+            #[cfg(skyarc_t2)]
+            t2_rejected: false,
+            #[cfg(skyarc_t2)]
+            reflight_temporal: (0, 0),
             completed: 0,
             errors: 0,
             revoked: false,
@@ -405,38 +441,30 @@ impl Renderer {
     pub(super) fn presented_frames(&self) -> u64 {
         self.presented.as_ref().map_or(0, |n| n.load(Ordering::Relaxed))
     }
-    pub(super) fn begin_reflight_stage(&mut self) -> u64 {
-        // Late presentations from earlier stages retain only the old counter.
-        let shown = self.presented_frames();
-        if self.presented.is_some() {
-            self.presented = Some(Arc::new(AtomicU64::new(shown)));
-        }
-        shown
-    }
     pub(super) fn submission_errors(&self) -> u64 {
         self.errors
     }
     pub(super) fn access_revoked(&self) -> bool {
         self.revoked
     }
-    /// Post-flight only. The timer stops calling poll during the callback
-    /// grace period, so an empty queue cannot be assumed after a timeout.
-    /// Retired failures are counted by poll. Check each remaining command
-    /// without waiting or encoding anything, then copy the two sticky reports.
-    pub(super) fn k14_after_completion(&self) -> Option<(u32, [[u32; 4]; 2])> {
-        if self.revoked
-            || self.failed
-            || self.errors != 0
-            || (self.completed == 0 && self.submitted.is_empty())
-            || self.submitted.iter().any(|cmd| cmd.status() != MTLCommandBufferStatus::Completed)
-        {
-            return None;
+    #[cfg(skyarc_t2)]
+    pub(super) fn restart_t2(&self) {
+        if let Some(t) = self.surface.as_ref().and_then(|s| s.targets.t2.as_ref()) {
+            t.restart();
         }
-        self.scene.as_ref()?.k14_final_args()
+    }
+    pub(super) fn reset_history(&mut self) {
+        #[cfg(skyarc_t2)]
+        self.restart_t2();
+        #[cfg(feature = "facade-history")]
+        if let Some(scene) = &mut self.scene {
+            scene.windows.clear();
+        }
     }
     pub fn foreground(&mut self, active: bool) {
         self.gate.set_active(active);
         if !active {
+            self.reset_history();
             if let Some(scene) = &self.scene {
                 scene.stop_early_uploads();
             }
@@ -444,13 +472,14 @@ impl Renderer {
         }
     }
     pub fn drain(&mut self) {
-        for cmd in &self.submitted {
-            cmd.wait_until_completed();
+        for frame in &self.submitted {
+            frame.cmd.wait_until_completed();
         }
     }
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
-        while let Some(c) = self.submitted.front() {
+        while let Some(frame) = self.submitted.front() {
+            let c = &frame.cmd;
             match c.status() {
                 MTLCommandBufferStatus::Error => {
                     let code: isize = unsafe {
@@ -463,15 +492,29 @@ impl Renderer {
                     };
                     self.errors += 1;
                     eprintln!("Metal submission error {code}");
-                    // AccessRevoked is terminal for this process. Avoid a new
-                    // surface allocation and failing command every timer tick.
-                    if code == 4 {
-                        self.failed = true;
-                        self.revoked = true;
-                    }
-                    if code != 7 {
-                        self.no_fx = true;
-                        self.disable_rt = true;
+                    #[cfg(skyarc_t2)]
+                    let recovery = recover(code, frame.temporal, frame.predates_fallback);
+                    #[cfg(not(skyarc_t2))]
+                    let recovery = recover(code, false, false);
+                    match recovery {
+                        Recovery::Stop => {
+                            // Access revoked is terminal for the process.
+                            self.failed = true;
+                            self.revoked = true;
+                        }
+                        Recovery::Invalidate => {}
+                        #[cfg(skyarc_t2)]
+                        Recovery::Spatial => {
+                            self.t2_rejected = true;
+                            for queued in self.submitted.iter_mut().skip(1) {
+                                queued.predates_fallback = true;
+                            }
+                            eprintln!("Temporal submission failed. Reverting to Spatial");
+                        }
+                        Recovery::Raster => {
+                            self.no_fx = true;
+                            self.disable_rt = true;
+                        }
                     }
                     if let Some(scene) = &mut self.scene {
                         scene.invalidate_shadows();
@@ -487,18 +530,15 @@ impl Renderer {
                 slot.idle();
             }
         }
-        if self.revoked {
-            return changed;
-        }
+        if self.revoked { return changed; }
         changed |= self.ui.retry(&self.d);
         if self.scene.is_none() && !self.failed {
             match self.pending.try_recv() {
                 Ok(s) => {
                     self.scene = Some(s);
+                    #[cfg(target_os = "ios")]
                     if let Some(scene) = &mut self.scene {
-                        #[cfg(target_os = "ios")]
                         scene.display_queue(&self.q);
-                        scene.report_publication();
                     }
                     changed = true
                 }
@@ -539,6 +579,16 @@ impl Renderer {
         buf.extend_from_slice(data);
         self.ui.pending = Some((size, buf));
     }
+    pub(super) fn has_frame_slot(&self) -> bool {
+        // Do not mix retries with the tail of a failed Temporal batch.
+        // poll() retires the old commands on later ticks without making
+        // the display-link handler wait for the GPU.
+        #[cfg(skyarc_t2)]
+        if self.t2_rejected && self.submitted.iter().any(|frame| frame.predates_fallback) {
+            return false;
+        }
+        !self.revoked && self.submitted.len() < IN_FLIGHT
+    }
     pub fn draw(
         &mut self,
         out: [u32; 2],
@@ -546,8 +596,9 @@ impl Renderer {
         session: Option<&Session>,
         verify: bool,
         mut trial: Option<&mut super::trial::Trial>,
+        linked: Option<&MetalDrawableRef>,
     ) -> bool {
-        if self.revoked || self.submitted.len() >= IN_FLIGHT || out.contains(&0) {
+        if !self.has_frame_slot() {
             return false;
         }
         let max = if v.quality == 2 {
@@ -558,14 +609,35 @@ impl Renderer {
         let ratio = (max / out[0].max(out[1]) as f32).min(1.);
         let input = out.map(|n| ((n as f32 * ratio).round() as u32).max(1));
         let wants_fx = input != out && !self.no_fx && (v.quality == 1 || (v.map && v.quality == 0));
-        if self
-            .surface
-            .as_ref()
-            .is_none_or(|s| s.output != out || s.input != input || s.wants_fx != wants_fx)
-        {
-            self.layer
-                .set_drawable_size(CGSize::new(out[0] as f64, out[1] as f64));
+        let rebuild = self.surface.as_ref()
+            .is_none_or(|s| s.output != out || s.input != input || s.wants_fx != wants_fx);
+        // Photographs require BGRA8. The validated --duo ... --v3-no-t2
+        // control bypasses only Temporal, leaving the usual PSOs and FX.
+        #[cfg(skyarc_t2)]
+        let wants_t2 = super::t2::configured() && wants_fx && v.quality == 1
+            && trial.as_ref().is_none_or(|t| t.live_timing() && !t.control)
+            && !self.t2_rejected && !self.disable_rt
+            && self.scene.as_ref().is_some_and(Scene::t2_ready);
+        #[cfg(skyarc_t2)]
+        let rebuild = rebuild || self.surface.as_ref().is_some_and(|s| s.wants_t2 != wants_t2);
+        if rebuild {
+            if self.surface.as_ref().is_none_or(|s| s.output != out) {
+                self.layer
+                    .set_drawable_size(CGSize::new(out[0] as f64, out[1] as f64));
+            }
+            #[cfg(feature = "facade-history")]
+            if let Some(scene) = &mut self.scene { scene.windows.clear(); }
             self.surface = None;
+            // Resize can overlap the previous generation's in-flight frames.
+            // Allocate mandatory targets first. A transient failure must not
+            // permanently stop scene delivery or display-link admission.
+            let Some(targets) = Targets::new(&self.d, input) else {
+                if !self.no_fx {
+                    eprintln!("Retrying Metal target allocation without upscalers {input:?}");
+                    self.no_fx = true;
+                }
+                return false;
+            };
             let fx = if wants_fx {
                 Scaler::new(&self.d, input, out)
             } else {
@@ -577,12 +649,15 @@ impl Renderer {
                 out,
                 fx.is_some()
             );
-            let Some(targets) = Targets::new(&self.d, input) else {
-                eprintln!("Metal render target allocation failed {input:?}");
-                self.failed = true;
-                return false;
+            #[cfg(skyarc_t2)]
+            let targets = {
+                let mut t = targets;
+                if wants_t2 { t.install_t2(&self.d, out); }
+                t
             };
             self.surface = Some(Surface {
+                #[cfg(skyarc_t2)]
+                wants_t2,
                 wants_fx,
                 output: out,
                 input,
@@ -590,20 +665,26 @@ impl Renderer {
                 fx,
             });
         }
-        let s = self.surface.as_ref().unwrap();
+        // An in-flight display-link update can have the pre-rotation size.
+        // Do not mutate the world, encode or acquire a second drawable for it.
+        if linked.is_some_and(|d| {
+            let t = d.texture();
+            t.width() != out[0] as u64 || t.height() != out[1] as u64
+        }) {
+            return false;
+        }
+        let s = self.surface.as_mut().unwrap();
 
         if let Some(t) = trial.as_mut().filter(|t| t.diagnostic) {
             t.start_diagnostic(&self.d);
         }
         let cmd = self.q.new_command_buffer();
-        let k14 = if let Some(scene) = &mut self.scene {
+        let w4_resolved = if let Some(scene) = &mut self.scene {
             v.rays &= !self.disable_rt;
             let before = std::time::Instant::now();
             scene.mist_test = trial.as_ref().map(|t| t.mist_test).unwrap_or_default();
             scene.full_mirror = trial.as_ref().is_some_and(|t| t.full_mirror);
-            // Keep the original view for encoding. Record what this command
-            // bound in its main pass, including any RT fallback.
-            let (main_rt, k14) = scene.encode(
+            let w4 = scene.encode(
                 &self.d,
                 cmd,
                 &s.targets,
@@ -611,7 +692,14 @@ impl Renderer {
                 session,
                 trial.as_ref().is_some_and(|t| t.settle()),
             );
-            v.rays = main_rt;
+            #[cfg(skyarc_t2)]
+            if s.targets.t2.as_ref().is_some_and(super::t2::Trial::failed) {
+                // Stabilization is synchronous. This submission has already
+                // taken the centered path, so release the failed trial now.
+                self.t2_rejected = true;
+                s.wants_t2 = false;
+                s.targets.t2 = None;
+            }
             if let Some(t) = trial.as_mut() {
                 t.enc = before.elapsed().as_secs_f64() * 1e3;
                 let (n, bytes) = scene.uploaded();
@@ -620,9 +708,8 @@ impl Renderer {
                 t.nora_stats.2 = scene.planar_encoded;
                 t.sample218=scene.experiment218;
             }
-            k14
+            w4
         } else {
-            v.rays = false;
             let pass = RenderPassDescriptor::new();
             let dst = pass.color_attachments().object_at(0).unwrap();
             dst.set_texture(Some(&s.targets.color));
@@ -630,7 +717,7 @@ impl Renderer {
             dst.set_store_action(MTLStoreAction::Store);
             dst.set_clear_color(MTLClearColor::new(0.012, 0.034, 0.052, 1.));
             cmd.new_render_command_encoder(pass).end_encoding();
-            Default::default()
+            false
         };
         let fx =
             s.fx.as_ref()
@@ -638,12 +725,9 @@ impl Renderer {
         // Hold a scarce drawable only for scaling and presentation. If
         // acquisition fails, the encoded shadow update was never submitted.
         let acquire = std::time::Instant::now();
-        // Rotation may leave a drawable of the previous size queued. Drop it
-        // before observing or committing a frame with mismatched dimensions.
-        let Some(drawable) = self.layer.next_drawable().filter(|drawable| {
-            let texture = drawable.texture();
-            texture.width() == u64::from(out[0]) && texture.height() == u64::from(out[1])
-        }) else {
+        let Some(drawable) = linked.or_else(|| self.layer.next_drawable()) else {
+            #[cfg(skyarc_t2)]
+            self.restart_t2();
             if let Some(scene) = &mut self.scene {
                 scene.cancel_uploads(cmd);
                 scene.invalidate_shadows();
@@ -653,10 +737,14 @@ impl Renderer {
         if let Some(t) = trial.as_mut() {
             t.wait = acquire.elapsed().as_secs_f64() * 1e3;
         }
+        #[cfg(skyarc_t2)]
+        let base = if let Some(scene) = &self.scene {
+            scene.t2_output(cmd, &s.targets, fx)
+        } else {
+            fx.map_or(&*s.targets.color, |f| f.encode(cmd, &s.targets.color))
+        };
+        #[cfg(not(skyarc_t2))]
         let base = fx.map_or(&*s.targets.color, |f| f.encode(cmd, &s.targets.color));
-        // Spatial returns its own texture. The native composite can still
-        // stretch an undersized input when the scaler could not be created.
-        let spatial = !std::ptr::eq(base, &*s.targets.color);
         let pass = RenderPassDescriptor::new();
         let dst = pass.color_attachments().object_at(0).unwrap();
         dst.set_texture(Some(drawable.texture()));
@@ -664,21 +752,45 @@ impl Renderer {
         dst.set_store_action(MTLStoreAction::Store);
         super::stages::attach(pass, "Composite");
         let enc = cmd.new_render_command_encoder(pass);
-        enc.set_render_pipeline_state(&self.overlay);
+        #[cfg(skyarc_t2)]
+        let overlay = s.targets.t2_composite(base, &self.overlay);
+        #[cfg(skyarc_t2)]
+        let temporal = !std::ptr::eq(overlay, &*self.overlay);
+        #[cfg(skyarc_t2)]
+        if temporal {
+            static ACTIVE: std::sync::Once = std::sync::Once::new();
+            ACTIVE.call_once(|| eprintln!("MetalFX Temporal active on drawable"));
+        }
+        #[cfg(not(skyarc_t2))]
+        let overlay = &self.overlay;
+        enc.set_render_pipeline_state(overlay);
         enc.set_fragment_texture(0, Some(base));
         enc.set_fragment_texture(1, Some(self.ui.texture()));
         enc.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
         enc.end_encoding();
         if let Some(t) = trial.as_mut() {
-            let path = if spatial { "Spatial" } else { "Native" };
-            t.actual = (path, 0, 0, -1, -1, -1);
+            #[cfg(skyarc_t2)]
+            let temporal_reset =
+                temporal.then(|| s.targets.t2.as_ref().unwrap().resolved_with_reset());
+            #[cfg(skyarc_t2)]
+            if let Some(reset) = temporal_reset {
+                t.record_temporal(reset);
+            }
+            #[cfg(not(skyarc_t2))]
+            let temporal_reset = None;
+            let (path, reset) = trial_path(
+                temporal_reset,
+                w4_resolved,
+                !std::ptr::eq(base, &*s.targets.color),
+            );
+            t.actual = (path, reset, 0, -1, -1, -1);
             t.observe(
                 cmd,
                 drawable,
                 &self.d,
                 &v,
                 base,
-                spatial,
+                fx.is_some(),
                 input,
                 out,
                 self.scene.as_ref().is_some_and(Scene::streaming),
@@ -687,26 +799,37 @@ impl Renderer {
         if let Some(presented) = &self.presented {
             let count = presented.clone();
             let shown = block2::RcBlock::new(move |raw: *mut std::ffi::c_void| {
+                // The handler runs on Metal's thread, with only an atomic clone.
                 let displayed: f64 = unsafe { msg_send![raw.cast::<Object>(), presentedTime] };
                 if displayed.is_finite() && displayed > 0. {
                     count.fetch_add(1, Ordering::Relaxed);
                 }
             });
-            // The drawable copies the block, which holds only this stage's
-            // counter. No renderer or UI state crosses to Metal's thread.
+            // SAFETY: the drawable copies the block and releases it after display.
             unsafe {
                 let block: *mut Object = std::ptr::from_ref(&*shown).cast_mut().cast();
                 let _: () = msg_send![drawable, addPresentedHandler: block];
             }
         }
-        cmd.present_drawable(drawable);
-        cmd.commit();
+        if linked.is_some() {
+            // CAMetalDisplayLink requires work committed before present.
+            cmd.commit();
+            drawable.present();
+        } else {
+            cmd.present_drawable(drawable);
+            cmd.commit();
+        }
         if let Some(t) = trial.as_mut() {
-            t.committed(k14);
+            t.committed();
         }
         // Track only committed work; a frame dropped for lack of a drawable
         // never reaches the GPU and must not pin the HUD texture.
         self.ui.used_by(cmd);
+        #[cfg(skyarc_t2)]
+        if temporal && self.presented.is_some() {
+            self.reflight_temporal.0 += 1;
+            self.reflight_temporal.1 += u64::from(s.targets.t2.as_ref().unwrap().resolved_with_reset());
+        }
         if let Some(t) = trial.as_mut().filter(|t| t.diagnostic) {
             t.diagnostic_finished(cmd);
         }
@@ -722,27 +845,56 @@ impl Renderer {
                 "Apple frame period={} rt={} scale={} status={:?}",
                 v.period,
                 v.rays,
-                spatial,
+                fx.is_some(),
                 cmd.status()
             );
         }
-        self.submitted.push_back(cmd.to_owned());
+        self.submitted.push_back(Submitted {
+            cmd: cmd.to_owned(),
+            #[cfg(skyarc_t2)]
+            temporal,
+            #[cfg(skyarc_t2)]
+            predates_fallback: false,
+        });
         true
     }
 }
 
-#[test]
-fn closed_renderer_blocks_late_publication_or_replay() {
-    let gate = Gate::default();
-    let worker = gate.clone();
-    gate.set_active(false);
-    assert!(worker.ensure_open().is_ok());
-    gate.close();
-    assert!(worker.ensure_open().is_err());
-    gate.set_active(true);
-    assert!(worker.ensure_open().is_err());
+// T2 is identified by the composite pipeline selected for the bound texture.
+// A successful W4 pass can also feed Spatial. Preserve the existing fx column
+// and only label a plain post pass Spatial if its scaled output was bound.
+fn trial_path(temporal_reset: Option<bool>, w4: bool, scaled: bool) -> (&'static str, u8) {
+    match (temporal_reset, w4, scaled) {
+        (Some(reset), _, _) => ("T2", u8::from(reset)),
+        (None, true, _) => ("W4", 0),
+        (None, false, true) => ("Spatial", 0),
+        (None, false, false) => ("Native", 0),
+    }
 }
 
+#[test]
+fn trial_path_follows_the_composite_and_successful_resolve() {
+    assert_eq!(trial_path(Some(true), false, true), ("T2", 1));
+    assert_eq!(trial_path(Some(false), false, true), ("T2", 0));
+    assert_eq!(trial_path(None, true, true), ("W4", 0));
+    assert_eq!(trial_path(None, true, false), ("W4", 0));
+    assert_eq!(trial_path(None, false, true), ("Spatial", 0));
+    assert_eq!(trial_path(None, false, false), ("Native", 0));
+}
+
+#[cfg(all(test, skyarc_t2))]
+#[test]
+fn temporal_failure_only_demotes_a_fresh_spatial_retry() {
+    for temporal in [true, false] {
+        for stale in [true, false] {
+            assert_eq!(recover(4, temporal, stale), Recovery::Stop);
+            assert_eq!(recover(7, temporal, stale), Recovery::Invalidate);
+        }
+        assert_eq!(recover(8, temporal, true), Recovery::Invalidate);
+    }
+    assert_eq!(recover(8, true, false), Recovery::Spatial);
+    assert_eq!(recover(8, false, false), Recovery::Raster);
+}
 #[test]
 #[ignore = "uses an actual Metal queue"]
 fn suspend_stops_build_submissions_until_resumed_or_closed() {

@@ -4,44 +4,17 @@ use super::{
     loader::{self, Digest},
     Mesh,
 };
-use crate::apple::{pipeline::ModuleError, render};
+use crate::apple::render;
 use metal::{Buffer, DeviceRef};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs::File, io::Read, path::PathBuf};
 type Result<T> = std::result::Result<T, String>;
 const CHUNK: usize = 1 << 20;
 const LZ4: i32 = 0x100;
-pub(super) const GENERATION: &str = env!("SKYARC_A1_GENERATION");
-
-// Independent of the encoder. Each owner is an eleven-district stream.
-// The original page indices and the output capacity have the same extent
-// but belong to different allocations. Neither is the packed word stream.
-pub(super) struct Budget {
-    pub(super) owner: usize,
-    pub(super) vertices: usize,
-    pub(super) words: usize,
-    pub(super) leaf: usize,
-    pub(super) clusters: usize,
-    pub(super) groups: usize,
-}
-pub(super) const BUDGETS: [Budget; 2] = [
-    Budget {
-        owner: 1,
-        vertices: 102_148_512,
-        words: 48_395_592,
-        leaf: 43_556_436,
-        clusters: 77_889,
-        groups: 3_397,
-    },
-    Budget {
-        owner: 12,
-        vertices: 127_136_832,
-        words: 63_788_832,
-        leaf: 56_838_444,
-        clusters: 73_513,
-        groups: 4_450,
-    },
-];
+const GENERATION: &str = concat!(
+    "Arc07-294/K14-Pack/Guard-10/Paired-Rim/Solid/1/",
+    env!("CARGO_PKG_VERSION")
+);
 #[link(name = "compression")]
 extern "C" {
     #[cfg(all(feature = "a1-bake", target_os = "macos"))]
@@ -92,36 +65,10 @@ impl Index {
             || !self.parts.values().all(|p| {
                 p.size > 0
                     && p.size <= (256 << 20)
-                    && p.bytes >= 5 * p.size.div_ceil(CHUNK)
                     && p.bytes <= p.size + 4 * p.size.div_ceil(CHUNK)
             })
         {
             return Err("incomplete A1 geometry generation".into());
-        }
-        for b in &BUDGETS {
-            for (part, size) in [
-                ("v", b.vertices),
-                ("words", b.words),
-                ("records", b.clusters * 32),
-                ("receipts", (b.clusters + 1) * 20),
-                ("rules", b.groups * 20),
-            ] {
-                let key = format!("{part}{}", b.owner);
-                if self.parts[&key].size != size {
-                    return Err(format!("r57guard mismatched Pack table {key}"));
-                }
-            }
-            let mut original = 0;
-            for id in b.owner..b.owner + 11 {
-                let bytes = self.parts[&format!("i{id}")].size;
-                if bytes % 12 != 0 {
-                    return Err(format!("r57guard misaligned original page {id}"));
-                }
-                original += bytes;
-            }
-            if original != b.leaf {
-                return Err(format!("r57guard incomplete original owner {}", b.owner));
-            }
         }
         Ok(())
     }
@@ -255,29 +202,17 @@ impl Reader {
         let exe = std::env::current_exe().map_err(io)?;
         let base = exe.parent().ok_or("missing bundle")?;
         let dir = if cfg!(target_os = "ios") {
-            base.join(env!("SKYARC_A1_ASSET_DIR"))
+            base.join("Arc294")
         } else {
-            base.join("../Resources").join(env!("SKYARC_A1_ASSET_DIR"))
+            base.join("../Resources/Arc294")
         };
         #[cfg(all(test, target_os = "macos"))]
         let dir = std::env::var_os("SKYARC_A1_PACK")
             .map(PathBuf::from)
             .unwrap_or(dir);
-        if !std::fs::symlink_metadata(&dir).map_err(io)?.is_dir() {
-            return Err("K22 invalid Pack directory".into());
-        }
-        let pinned = include_bytes!(concat!(env!("OUT_DIR"), "/arc296k22.json"));
+        let pinned = include_bytes!(concat!(env!("OUT_DIR"), "/arc294.json"));
         let index: Index = serde_json::from_slice(pinned).map_err(|e| e.to_string())?;
         index.validate()?;
-        // K22 preflight, before any district upload. Open/decode still checks
-        // the actual file length and content against the pinned digest.
-        for (key, part) in &index.parts {
-            let meta = std::fs::symlink_metadata(dir.join(format!("{key}.bin")))
-                .map_err(|e| format!("missing Pack part {key}: {e}"))?;
-            if !meta.is_file() || meta.len() != part.bytes as u64 {
-                return Err(format!("wrong Pack extent {key}"));
-            }
-        }
         Ok(Self { index, dir })
     }
     pub(super) fn verify(&self, id: usize, m: &Mesh) -> Result<()> {
@@ -298,16 +233,10 @@ impl Reader {
         part.decode(file, &mut bytes)?;
         Ok(bytes)
     }
-    pub(super) fn buffer(
-        &self,
-        d: &DeviceRef,
-        name: &str,
-    ) -> std::result::Result<Buffer, ModuleError> {
-        let (part, file) = self.part(name).map_err(ModuleError::Reject)?;
+    pub(super) fn buffer(&self, d: &DeviceRef, name: &str) -> Result<Buffer> {
+        let (part, file) = self.part(name)?;
         if part.size as u64 > d.max_buffer_length() {
-            return Err(ModuleError::Reject(format!(
-                "static {name} exceeds device budget"
-            )));
+            return Err(format!("static {name} exceeds device budget"));
         }
         let buf = render::shared(d, part.size as u64)?;
         let data = buf.contents().cast::<u8>();
@@ -317,31 +246,7 @@ impl Reader {
         // Sole owner, CPU accessible shared storage; not submitted until verified.
         part.decode(file, unsafe {
             std::slice::from_raw_parts_mut(data, part.size)
-        })
-        .map_err(ModuleError::Reject)?;
+        })?;
         Ok(buf)
-    }
-}
-
-#[cfg(all(test, target_os = "macos", not(feature = "a1-bake")))]
-#[test]
-fn k22_rejects_foreign_and_incomplete_index() {
-    let pinned = include_bytes!(concat!(env!("OUT_DIR"), "/arc296k22.json"));
-    let fresh = || serde_json::from_slice::<Index>(pinned).unwrap();
-    fresh().validate().unwrap();
-    let mut pack = fresh();
-    pack.generation.push_str("/old");
-    assert!(pack.validate().is_err());
-    let mut pack = fresh();
-    pack.sources.remove(&99);
-    assert!(pack.validate().is_err());
-    let mut pack = fresh();
-    let original = pack.parts.remove("i22").unwrap();
-    pack.parts.insert("i23".into(), original);
-    assert!(pack.validate().is_err());
-    for key in ["v1", "words12", "records1", "rules12", "receipts1", "i22"] {
-        let mut pack = fresh();
-        pack.parts.get_mut(key).unwrap().size += 12;
-        assert!(pack.validate().is_err(), "accepted changed {key}");
     }
 }

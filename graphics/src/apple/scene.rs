@@ -6,7 +6,7 @@ use super::{
     geometry::{self, Geometry, Stream},
     inputs::Inputs,
     mixsets,
-    pipeline::{ModuleError, Programs, CLOUD, COLOR, DEPTH},
+    pipeline::{Programs, CLOUD, COLOR, DEPTH},
     ray,
     render::{buffer, texture, Gate, View},
     trace::Trace,
@@ -161,77 +161,9 @@ impl LeafKey {
         self.tiles[id / 64] & (1 << (id % 64)) != 0
     }
 }
-// Returned by value from the exact main pass which encoded this command.
-// No reference to an in-flight Metal buffer crosses into trial bookkeeping.
-#[derive(Clone, Copy, Default)]
-pub(super) enum K14Path {
-    #[default]
-    NoScene,
-    PackRejected,
-    PackDisabled,
-    OtherView,
-    CutRejected,
-    Selected,
-}
-#[derive(Clone, Copy, Default)]
-pub(super) struct K14Frame {
-    pub generation: u32,
-    pub clusters: [u32; 2],
-    pub path: K14Path,
-    pub owners: u8,
-    pub rim_rejected: bool,
-}
-
-// A validation rejection permits one clean rebuild. Host failures retain
-// their existing error path, and the original city cannot recursively retry.
-fn build_or_replay<T>(
-    gate: &Gate,
-    mut assemble: impl FnMut(bool) -> Result<T, ModuleError>,
-) -> Result<T, String> {
-    gate.ensure_open()?;
-    let scene = match assemble(false) {
-        Ok(scene) => scene,
-        Err(ModuleError::Host(reason)) => return Err(reason),
-        Err(ModuleError::Reject(reason)) => {
-            eprintln!("K22 native publication rejected: {reason}");
-            gate.ensure_open()?;
-            assemble(true).map_err(|e| match e {
-                ModuleError::Host(reason) | ModuleError::Reject(reason) => reason,
-            })?
-        }
-    };
-    gate.ensure_open()?;
-    Ok(scene)
-}
-
-#[test]
-fn k22_rebuilds_only_a_rejected_candidate_and_only_once() {
-    let gate = Gate::default();
-    for (reject, fail_replay, expected) in [
-        (false, false, Err("host".to_owned())),
-        (true, false, Ok("original")),
-        (true, true, Err("original rejected".to_owned())),
-    ] {
-        let mut calls = Vec::new();
-        let result = build_or_replay(&gate, |replay| {
-            calls.push(replay);
-            match (replay, reject, fail_replay) {
-                (false, false, _) => Err(ModuleError::Host("host".into())),
-                (false, true, _) => Err(ModuleError::Reject("invalid owner".into())),
-                (true, _, true) => Err(ModuleError::Reject("original rejected".into())),
-                (true, _, false) => Ok("original"),
-            }
-        });
-        assert_eq!(result, expected);
-        assert_eq!(calls, if reject { vec![false, true] } else { vec![false] });
-    }
-    assert_eq!(build_or_replay(&gate, |replay| Ok(replay)), Ok(false));
-}
-
 pub(super) struct Scene {
-    k14_source: K14Frame,
-    k14_initialized: bool,
-    verified_modules: Vec<&'static str>,
+    #[cfg(skyarc_t2)]
+    t2_epoch: u64,
     pub(super) mist_test: MistTest,
     pub(super) full_mirror: bool,
     proof218: Option<sea_proof::Relief>,
@@ -240,6 +172,10 @@ pub(super) struct Scene {
     cover: super::mirror_crop::Cover,
     rects: Vec<[f32; 4]>,
     leaves: Option<LeafKey>,
+    #[cfg(test)]
+    pub(super) rebuilt_foliage: bool,
+    #[cfg(test)]
+    pub(super) selected_city: bool,
     // Held only until the first draw. iOS uses its presentation queue.
     first_city: Option<CommandQueue>,
     raster: Programs,
@@ -254,7 +190,6 @@ pub(super) struct Scene {
     block_count: usize,
     city: Vec<Geometry>,
     pub(super) flight294: Option<super::city294::City>,
-    original_glass: Option<super::glass294::Original>,
     land: Geometry,
     stream: Stream,
     settle_at: Option<(Vec3, Vec3)>,
@@ -274,6 +209,8 @@ pub(super) struct Scene {
     opaque: DepthStencilState,
     alpha: DepthStencilState,
     shade: DepthStencilState,
+    #[cfg(feature = "facade-history")]
+    pub(super) windows: super::windows::History,
     linear: SamplerState,
     shadow: Texture,
     landing_depth: Option<Texture>,
@@ -292,6 +229,8 @@ pub(super) enum MistTest {
     Clear,
 }
 pub(super) struct Targets {
+    #[cfg(skyarc_t2)]
+    pub(super) t2: Option<super::t2::Trial>,
     image: Texture,
     depth: Texture,
     mirror: Texture,
@@ -308,6 +247,14 @@ fn mirror_size(size: [u32; 2]) -> [u32; 2] {
     size.map(|n| (n * 1536).div_ceil(longest).max(1))
 }
 impl Targets {
+    #[cfg(skyarc_t2)]
+    pub(super) fn t2_composite<'a>(&'a self,base:&TextureRef,original:&'a RenderPipelineStateRef)->&'a RenderPipelineStateRef {
+        self.t2.as_ref().map_or(original,|t| t.composite(base,original))
+    }
+    #[cfg(skyarc_t2)]
+    pub(super) fn install_t2(&mut self, d: &DeviceRef, output: [u32;2]) {
+        self.t2 = super::t2::Trial::install(d,self.size,output,&self.depth);
+    }
     pub fn new(d: &DeviceRef, size: [u32; 2]) -> Option<Self> {
         let mirror = mirror_size(size);
         let weather = size.map(|n| {
@@ -318,6 +265,8 @@ impl Targets {
             }
         });
         Some(Self {
+            #[cfg(skyarc_t2)]
+            t2: None,
             image: texture(d, size, COLOR, false)?,
             depth: texture(d, size, DEPTH, false)?,
             mirror: texture(d, mirror, COLOR, false)?,
@@ -336,6 +285,16 @@ fn begin_pass<'a>(
     depth: Option<&TextureRef>,
     measured: bool,
 ) -> &'a Encoder {
+    begin_with_depth(cmd, name, color, depth, measured, false)
+}
+fn begin_with_depth<'a>(
+    cmd: &'a CommandBufferRef,
+    name: &str,
+    color: Option<&TextureRef>,
+    depth: Option<&TextureRef>,
+    measured: bool,
+    keep_depth: bool,
+) -> &'a Encoder {
     let pass = RenderPassDescriptor::new();
     if let Some(t) = color {
         let c = pass.color_attachments().object_at(0).unwrap();
@@ -352,7 +311,7 @@ fn begin_pass<'a>(
         z.set_texture(Some(t));
         z.set_clear_depth(if color.is_some() { 0. } else { 1. });
         z.set_load_action(MTLLoadAction::Clear);
-        z.set_store_action(if color.is_some() {
+        z.set_store_action(if color.is_some() && !keep_depth {
             MTLStoreAction::DontCare
         } else {
             MTLStoreAction::Store
@@ -562,7 +521,7 @@ impl Scene {
         self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));
         for m in &self.city {
-            let which = if m.facade && self.flight294.is_some() { &pipes.packed().k14 } else if m.facade { &pipes.facade } else { &pipes.town };
+            let which = if m.facade && self.flight294.is_some() { &pipes.k14 } else if m.facade { &pipes.facade } else { &pipes.town };
             e.set_render_pipeline_state(which);
 
             for tile in &m.scenery {
@@ -622,41 +581,10 @@ impl Scene {
 
     pub fn build(d: &DeviceRef, q: &CommandQueueRef, gate: Gate) -> Result<Self, String> {
         let start = Instant::now();
-        let can_trace = ray::supported(d);
-        build_or_replay(&gate, |replay| {
-            // A rejected candidate (including its BLAS and derived programs)
-            // must be gone before collecting the unmodified districts again.
-            objc::rc::autoreleasepool(|| {
-                let prepared = if replay {
-                    super::city294::Prepared::original(d, can_trace)?
-                } else {
-                    super::city294::Prepared::load(d, can_trace, &gate)?
-                };
-                // Preparation may outlive the renderer. Stop before allocating
-                // more buffers for either the candidate or the original city.
-                gate.ensure_open()?;
-                if replay && (prepared.flight.is_some() || !prepared.pack_rejected) {
-                    return Err(ModuleError::Host("K22 invalid original replay".into()));
-                }
-                Self::assemble(d, q, &gate, prepared, start)
-            })
-        })
-    }
-
-    fn assemble(
-        d: &DeviceRef, q: &CommandQueueRef, gate: &Gate,
-        prepared: super::city294::Prepared, start: Instant,
-    ) -> Result<Self, ModuleError> {
         let bake = Bake::Survey;
-        let super::city294::Prepared {
-            flight: mut flight294, pack_rejected, original_glass, base: mut city, mut pages,
-            mut builder, terrain, heights,
-        } = prepared;
-        if flight294.is_some()
-            && (pack_rejected || original_glass.is_some() || sky_world::plan::studio_attached())
-        {
-            return Err(ModuleError::Reject("K22 invalid candidate source".into()));
-        }
+        let can_trace = ray::supported(d);
+        let super::city294::Prepared{flight:flight294,base:mut city,mut pages,mut builder,terrain,heights} =
+            super::city294::Prepared::load(d,can_trace)?;
         let beacons = buffer(d, bytemuck::cast_slice(&city.lights));
         let avenues = buffer(d, bytemuck::cast_slice(&city.street_trees));
         let mut blocks = city.reflection_grid();
@@ -669,12 +597,6 @@ impl Scene {
             b.sun_bounds(&mut blocks);
         }
         let land = Geometry::upload(d, terrain)?;
-        if let Some(candidate) = &mut flight294 {
-            // Pin the actual ground, base and 22 district V/I pairs before
-            // the hardware builder consumes the same terrain vertex buffer.
-            candidate.stage_sources(d, &pages, &land).map_err(ModuleError::Reject)?;
-        }
-        gate.ensure_open()?;
         let outfits: Vec<_> = FLEET.iter().map(|&arc49| world::outfit_for(arc49)).collect();
         let proxies: Vec<_> = FLEET
             .iter()
@@ -686,7 +608,7 @@ impl Scene {
             ray::support(d)?;
             let trace = builder
                 .ok_or("RT unavailable")?
-                .finish_fleet(d, q, gate, &land.v, &proxies, &drone)?;
+                .finish_fleet(d, q, &gate, &land.v, &proxies, &drone)?;
             eprintln!(
                 "SkyArc A1 Metal hardware RT • {} triangles",
                 trace.triangles()
@@ -716,105 +638,75 @@ impl Scene {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        gate.ensure_open()?;
-        let modules = Programs::loader(flight294.is_some());
-        let raster = modules.new(d, false)?;
-        let rt = if let Some(trace) = trace {
-            match modules.new(d, true) {
-                Ok(pipes) => Some((pipes, trace)),
-                Err(ModuleError::Host(reason)) => {
-                    eprintln!("SkyArc A1 RT OFF • {reason}");
-                    None
-                }
-                Err(error) => return Err(error),
-            }
-        } else {
-            None
-        };
+        #[cfg(feature = "moire-dev")]
+        let super::pipeline::DevPrograms { raster, hardware, daylight, clear_dusk } =
+            super::pipeline::DevPrograms::load(d, trace.is_some())?;
+        #[cfg(feature = "moire-dev")]
+        let rt = hardware.zip(trace);
+        #[cfg(not(feature = "moire-dev"))]
+        let raster = Programs::new(d, false)?;
+        #[cfg(not(feature = "moire-dev"))]
+        let rt = trace
+            .map(|trace| Programs::new(d, true).map(|pipes| (pipes, trace)))
+            .transpose()
+            .map_err(|reason| eprintln!("SkyArc A1 RT OFF • {reason}"))
+            .ok()
+            .flatten();
         // This runs on the scene loader. Never compile during a period switch.
         #[cfg(any(target_os = "ios", test))]
         let (nocturnal, night_town) = if rt.is_some() && super::mobile_profile() {
             let start = Instant::now();
             let before = d.current_allocated_size();
-            match objc::rc::autoreleasepool(|| modules.nocturnal(d)) {
+            objc::rc::autoreleasepool(|| match Programs::nocturnal(d) {
                 Ok(n) => {
                     eprintln!("SkyArc night N ready in {:?} (+{} bytes)", start.elapsed(),
                         d.current_allocated_size().saturating_sub(before));
                     (Some(n), None)
                 }
-                Err(ModuleError::Host(e)) => {
+                Err(e) => {
                     eprintln!("SkyArc night N unavailable, using existing town path: {e}");
                     let old = Programs::night_town(d).map_err(|error| {
                         eprintln!("SkyArc night town using regular hardware RT: {error}");
                     }).ok();
                     (None, old)
                 }
-                Err(error) => return Err(error),
-            }
+            })
         } else {
             (None, None)
         };
-        let daylight = if rt.is_some() {
+        #[cfg(not(feature = "moire-dev"))]
+        let daylight = rt.as_ref().and_then(|_| {
             let start = Instant::now();
             let before = d.current_allocated_size();
-            let result = objc::rc::autoreleasepool(|| modules.daylight(d));
+            let result = objc::rc::autoreleasepool(|| Programs::daylight(d));
             match result {
                 Ok(library) => {
                     eprintln!("SkyArc daylight D ready in {:?} (+{} bytes)", start.elapsed(),
                         d.current_allocated_size().saturating_sub(before));
                     Some(library)
                 }
-                Err(ModuleError::Host(e)) => {
+                Err(e) => {
                     eprintln!("SkyArc daylight D using regular hardware RT: {e}");
                     None
                 }
-                Err(error) => return Err(error),
             }
-        } else { None };
-        let clear_dusk = if daylight.is_some() {
+        });
+        #[cfg(not(feature = "moire-dev"))]
+        let clear_dusk = daylight.as_ref().and_then(|_| {
             let start = Instant::now();
             let before = d.current_allocated_size();
-            match objc::rc::autoreleasepool(|| modules.clear_dusk(d)) {
+            match objc::rc::autoreleasepool(|| Programs::clear_dusk(d)) {
                 Ok(programs) => {
                     eprintln!("SkyArc clear dusk ready in {:?} (+{} bytes)", start.elapsed(),
                         d.current_allocated_size().saturating_sub(before));
                     Some(programs)
                 }
-                Err(ModuleError::Host(e)) => {
+                Err(e) => {
                     eprintln!("SkyArc clear dusk using daylight D: {e}");
                     None
                 }
-                Err(error) => return Err(error),
             }
-        } else { None };
-
-        // Nothing has been sent to the render thread yet. Check the final
-        // device objects, including clipped reflection and Solid pipelines,
-        // then move these exact resources into one immutable scene. A failed
-        // candidate must not start a stream or leave an owner mask behind.
-        gate.ensure_open()?;
-        let mut verified_modules = Vec::new();
-        if let Some(candidate) = &flight294 {
-            candidate.verify_publish(d, &pages, &land).map_err(ModuleError::Reject)?;
-            for (name, programs) in [
-                ("raster", Some(&raster)),
-                ("hardware", rt.as_ref().map(|(p, _)| p)),
-                ("daylight", daylight.as_ref()),
-                ("clear_dusk", clear_dusk.as_ref()),
-                #[cfg(any(target_os = "ios", test))]
-                ("nocturnal", nocturnal.as_ref()),
-            ] {
-                if let Some(programs) = programs {
-                    programs.verify_k22(d).map_err(|reason| {
-                        ModuleError::Reject(format!("{name}: {reason}"))
-                    })?;
-                    verified_modules.push(name);
-                }
-            }
-            if sky_world::plan::studio_attached() {
-                return Err(ModuleError::Reject("K22 source changed during assembly".into()));
-            }
-        }
+        });
         let sampler = SamplerDescriptor::new();
         sampler.set_min_filter(MTLSamplerMinMagFilter::Linear);
         sampler.set_mag_filter(MTLSamplerMinMagFilter::Linear);
@@ -825,26 +717,7 @@ impl Scene {
             land.len / 3,
             start.elapsed()
         );
-        // Issue a token once per scene, even when a later build has identical
-        // record counts. An unpublished scene cannot contribute a trial row.
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static NEXT_GENERATION: AtomicU32 = AtomicU32::new(1);
-        let k14_source = K14Frame {
-            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
-            clusters: flight294.as_ref().map_or([0; 2], |city| city.cluster_counts()),
-            path: if flight294.is_some() {
-                K14Path::OtherView
-            } else if pack_rejected {
-                K14Path::PackRejected
-            } else {
-                K14Path::PackDisabled
-            },
-            ..Default::default()
-        };
         Ok(Self {
-            k14_source,
-            k14_initialized: false,
-            verified_modules,
             mist_test: MistTest::Normal,
             full_mirror: false,
             proof218: super::lab218::arm().sea().then(||sea_proof::Relief::new(heights)),
@@ -865,7 +738,6 @@ impl Scene {
             trees294:super::trees294::Trees::new(d)?,
             city: pages,
             flight294,
-            original_glass,
             land,
             stream: geometry::stream(d, bake),
             settle_at: None,
@@ -886,6 +758,8 @@ impl Scene {
             opaque: depth(d, true, true),
             alpha: depth(d, false, true),
             shade: depth(d, true, false),
+            #[cfg(feature = "facade-history")]
+            windows: super::windows::History::new(d),
             linear: d.new_sampler(&sampler),
             foliage: texture(d, [3072; 2], DEPTH, false).ok_or("foliage depth")?,
             shadow: texture(d, [512; 2], DEPTH, false).ok_or("jet depth")?,
@@ -897,43 +771,29 @@ impl Scene {
             vessel_depth: texture(d, [vessel_side; 2], DEPTH, false).ok_or("vessel depth")?,
             cell: None,
             leaves: None,
+            #[cfg(test)]
+            rebuilt_foliage: false,
+            #[cfg(test)]
+            selected_city: false,
+            #[cfg(skyarc_t2)]
+            t2_epoch: 0,
             first_city: Some(q.to_owned()),
         })
     }
-    // Called exactly once by the renderer which accepted this worker's
-    // complete scene. A late result sent to a dropped receiver has no receipt.
-    pub(super) fn report_publication(&self) {
-        let generation = self.k14_source.generation;
-        if let Some(city) = &self.flight294 {
-            let [a, b] = self.k14_source.clusters;
-            eprintln!(
-                "K22 native publication accepted generation={generation} resource_generation={} owners=1,12 clusters={a},{b} modules={}",
-                city.generation(), self.verified_modules.join(","),
-            );
-        } else if matches!(self.k14_source.path, K14Path::PackRejected) {
-            eprintln!("K22 original city ready generation={generation}");
-        }
-    }
-
     pub fn cancel_uploads(&mut self, cmd: &CommandBufferRef) {
         self.car_upload.cancel(cmd);
         self.effects.cancel_uploads(cmd);
     }
     pub fn invalidate_shadows(&mut self) {
+        #[cfg(skyarc_t2)]
+        { self.t2_epoch = self.t2_epoch.wrapping_add(1); }
+        #[cfg(feature = "facade-history")]
+        self.windows.clear();
         self.cell = None;
         self.leaves = None;
     }
     pub fn supports_rt(&self) -> bool {
         self.rt.is_some()
-    }
-    // The renderer has verified completion of every display submission.
-    // Initialization uses separate, synchronous commands on this generation.
-    pub(super) fn k14_final_args(&self) -> Option<(u32, [[u32; 4]; 2])> {
-        if !self.k14_initialized || self.k14_source.generation == 0 {
-            return None;
-        }
-        let city = self.flight294.as_ref()?;
-        Some((self.k14_source.generation, city.final_args()?))
     }
     // The first fill is optional. On resume any remaining meshes are
     // transferred by the render thread under its normal per-frame budget.
@@ -970,7 +830,7 @@ impl Scene {
         }
         &self.shadow
     }
-    fn bind(&self, e: &Encoder, u: &Uniforms, targets: &Targets) -> bool {
+    fn bind(&self, e: &Encoder, u: &Uniforms, targets: &Targets) {
         send(e, u);
         self.inputs.bind(e);
         for (slot, t) in [
@@ -983,12 +843,11 @@ impl Scene {
         ] {
             e.set_fragment_texture(slot, Some(t));
         }
-        self.bind_rays(e, u)
+        self.bind_rays(e, u);
     }
-    fn bind_rays(&self, e: &Encoder, u: &Uniforms) -> bool {
+    fn bind_rays(&self, e: &Encoder, u: &Uniforms) {
         let mut sizes = [self.block_count as u32 * 16, 0, 0];
-        let rays = self.rt.as_ref().filter(|_| u.optics[0] > 0.5);
-        if let Some((_, accel)) = rays {
+        if let Some((_, accel)) = self.rt.as_ref().filter(|_| u.optics[0] > 0.5) {
             let quad = u.flap[3] > 0.5;
             let arc49 = false;
             accel.bind_for(e, quad, arc49);
@@ -997,7 +856,6 @@ impl Scene {
         // Naga's buffer size table follows the original runtime array declarations.
         e.set_fragment_bytes(20, 12, sizes.as_ptr().cast());
         e.set_vertex_bytes(20, 12, sizes.as_ptr().cast());
-        rays.is_some()
     }
     #[allow(clippy::too_many_arguments)]
     fn traffic(
@@ -1017,16 +875,13 @@ impl Scene {
         poses.clear();
         poses.reserve(f.count);
         let mut groups = vec![];
+        let limit = cut.min(1350.).powi(2);
         for (model, geo) in f.models.iter().zip(cars) {
             let start = poses.len();
             for car in &model.cars {
-                let (pos, q) = f.pose(car, time);
-                if crate::world::kovik::zone(pos.x, pos.z) & 127 != 0
-                    || pos.distance_squared(eye) > cut.min(1350.).powi(2)
-                    || clip.iter().any(|p| p.truncate().dot(pos - eye) < -8.)
-                {
+                let Some((pos, q)) = f.visible_pose(car, time, Some(127), eye, limit, clip) else {
                     continue;
-                }
+                };
                 let [r, g, b] = car.tint;
                 poses.push([pos.x, pos.y, pos.z, q.x, q.y, q.z, q.w, r, g, b, geo.nose]);
             }
@@ -1056,8 +911,44 @@ impl Scene {
         self.stream.advance(d, &self.land.tiles, p, drift, true);
         assert!(!self.stream.pending());
     }
-    /// Returns the RT binding and main-view geometry on this command. Initialization
-    /// commands have no drawable and never supply the trial observation.
+    #[cfg(skyarc_t2)]
+    pub(super) fn t2_ready(&self)->bool {
+        // A non-test Mac has no night-only fields. In the mobile-budget
+        // test the old town fallback lacks a temporal alpha contract.
+        #[cfg(any(target_os = "ios", test))]
+        let night = (self.nocturnal.as_ref().map(|p| p.t2b.is_some()), self.night_town.is_some());
+        #[cfg(not(any(target_os = "ios", test)))]
+        let night = (None, false);
+        super::t2::libraries_ready(
+            self.rt.as_ref().is_some_and(|(p,_)| p.t2b.is_some()),
+            self.daylight.as_ref().map(|p| p.t2b.is_some()),
+            self.clear_dusk.as_ref().map(|p| p.t2b.is_some()),
+            night,
+        )
+    }
+    #[cfg(skyarc_t2)]
+    pub(super) fn t2_output<'a>(
+        &self, cmd: &CommandBufferRef, t: &'a Targets, spatial: Option<&'a super::fx::Scaler>,
+    ) -> &'a TextureRef {
+        if let Some(trial) = &t.t2 {
+            if let Some(rgb) = trial.resolve(cmd,&t.image,&t.depth,&self.linear) {
+                return rgb;
+            }
+        }
+        spatial.map_or(&*t.color, |scaler| scaler.encode(cmd,&t.color))
+    }
+    // Reuse one existing initialization submission. A menu has no flight
+    // projection, so prime the scaler only with explicitly initialized inputs.
+    #[cfg(skyarc_t2)]
+    fn prime_temporal(&self, cmd: &CommandBufferRef, t: &Targets, trial: &super::t2::Trial) {
+        if trial.resolve(cmd, &t.image, &t.depth, &self.linear).is_none() {
+            begin_with_depth(cmd, "Prime Temporal on reset", Some(&t.image),
+                Some(&t.depth), false, true).end_encoding();
+            trial.prime_centered(cmd, &t.image, &t.depth);
+        }
+    }
+    /// Only the current presentation command can report a W4 resolve.
+    /// Priming and abandoned draws must never supply the next frame's flag.
     pub fn encode(
         &mut self,
         d: &DeviceRef,
@@ -1066,7 +957,7 @@ impl Scene {
         v: &View,
         session: Option<&Session>,
         settle: bool,
-    ) -> (bool, K14Frame) {
+    ) -> bool {
         let (focus, drift) = v.pose.streaming_focus(v.camera, v.eye);
         self.stream.advance(d, &self.land.tiles, focus, drift, settle);
         self.settle_at = self.stream.pending().then_some((focus, drift));
@@ -1076,6 +967,8 @@ impl Scene {
             let started = Instant::now();
             let before = queue.new_command_buffer();
             before.set_label("Initialize scene");
+            #[cfg(all(skyarc_t2, target_os = "ios"))]
+            let warm = t.t2.as_ref().filter(|tr| tr.start_warmup());
             // A scissored raster draw leaves first-use differences on A20 Pro.
             // Use exactly the upcoming frame's pipelines, including D/N.
             #[cfg(target_os = "ios")]
@@ -1101,9 +994,17 @@ impl Scene {
                 // snapshot. The clipped raster draws alone miss RT first use.
                 self.encode_snapshot(d, before, t, v, session, false);
             }
+            #[cfg(all(skyarc_t2, target_os = "ios"))]
+            if let Some(trial) = warm {
+                self.prime_temporal(before, t, trial);
+            }
             before.commit();
             before.wait_until_completed();
             let status = before.status();
+            #[cfg(all(skyarc_t2, target_os = "ios"))]
+            if let Some(trial) = warm {
+                trial.finish_warmup(status == MTLCommandBufferStatus::Completed);
+            }
             #[cfg(target_os = "macos")]
             let status = if status == MTLCommandBufferStatus::Completed {
                 // On M5 Pro a single pass can shift the transient to the
@@ -1112,15 +1013,26 @@ impl Scene {
                 self.invalidate_shadows();
                 let settle = queue.new_command_buffer();
                 settle.set_label("Stabilize first Mac scene");
+                // Reuse the existing synchronous stabilization submission.
+                // No new scene draw, tick, history phase or command buffer.
+                #[cfg(skyarc_t2)]
+                let warm = t.t2.as_ref().filter(|tr| tr.start_warmup());
                 self.encode_snapshot(d, settle, t, v, session, false);
+                #[cfg(skyarc_t2)]
+                if let Some(trial) = warm {
+                    self.prime_temporal(settle, t, trial);
+                }
                 settle.commit();
                 settle.wait_until_completed();
+                #[cfg(skyarc_t2)]
+                if let Some(trial) = warm {
+                    trial.finish_warmup(settle.status() == MTLCommandBufferStatus::Completed);
+                }
                 settle.status()
             } else {
                 status
             };
             eprintln!("Scene initialization {status:?} {:?}", started.elapsed());
-            self.k14_initialized = status == MTLCommandBufferStatus::Completed;
             if status != MTLCommandBufferStatus::Completed {
                 self.invalidate_shadows();
                 eprintln!("Scene initialization failed, rebuilding shadows");
@@ -1137,7 +1049,7 @@ impl Scene {
         v: &View,
         session: Option<&Session>,
         measured: bool,
-    ) -> (bool, K14Frame) {
+    ) -> bool {
         let pass = |name: &str, color: Option<&TextureRef>, depth: Option<&TextureRef>| {
             begin_pass(cmd, name, color, depth, measured)
         };
@@ -1204,6 +1116,44 @@ impl Scene {
         let range = |tile: &Tile, ratio: f32| {
             tile.center.distance_squared(absolute) <= (tile.reach * ratio + tile.radius).powi(2)
         };
+        let flight = self.flight294.as_ref().filter(|_| {
+            !map && !v.map && !v.preview && !quad && !arc49 && v.quality != 0
+        });
+        let prepare_city = |sides| flight.filter(|c| c.prepare(cmd, v.vp, t.size, sides, s.p, absolute, cutoff));
+        // Validate the center K14 cut before any jittered raster. None is
+        // a real fallback, never a request to re-dispatch this frame.
+        #[cfg(skyarc_t2)]
+        let t2 = t.t2.as_ref().filter(|tr| measured || tr.warming());
+        #[cfg(skyarc_t2)]
+        let ready = t2.is_some_and(|tr|tr.accepts(v,&u)) && pipes.t2b.is_some()
+            && hardware.is_some() && flight.is_some() && !cabin;
+        #[cfg(skyarc_t2)]
+        #[cfg(any(target_os="ios",test))]
+        let ready = ready && !(eligible_night && self.night_town.is_some());
+        #[cfg(skyarc_t2)]
+        let padded = if ready { super::t2::guard(v.vp,t.size) } else { v.vp };
+        #[cfg(skyarc_t2)]
+        let early = ready.then(|| prepare_city(planes(padded)));
+        #[cfg(skyarc_t2)]
+        let t2_uniforms = t2.and_then(|trial| {
+            let enabled = early.flatten().is_some() && hardware.is_some()
+                && !cabin && !v.pose.arc49 && !quad && !arc49 && !map;
+            trial.begin(v,&u,t.size,enabled,pipes as *const Programs as usize,self.t2_epoch)
+        });
+        #[cfg(skyarc_t2)]
+        let t2_active = t2_uniforms.is_some();
+        #[cfg(skyarc_t2)]
+        let clip = if t2_active { planes(padded) } else { clip };
+        let rim_view = v.vp;
+        #[cfg(skyarc_t2)]
+        let rim_view = if t2_active { padded } else { rim_view };
+        #[cfg(skyarc_t2)]
+        let mut leaf_event = 0u8;
+        #[cfg(skyarc_t2)]
+        let mut terrain = super::t2::Terrain::new();
+        let screen = &u;
+        #[cfg(skyarc_t2)]
+        let screen = t2_uniforms.as_ref().unwrap_or(screen);
         let proxy = if quad { &self.drone } else { &plane.proxy };
         let end = if s.act[3] > 0.01 {
             proxy.len
@@ -1215,7 +1165,7 @@ impl Scene {
         // The w flag is set only after foliage bookkeeping (xyz is its origin).
         let mist = if u.pulse[0].max(u.pulse[1]).max(u.aero[0]) > 0.007 {
             mist_crop(
-                v.vp * Mat4::from_quat(s.q),
+                Mat4::from_cols_array(&screen.vp) * Mat4::from_quat(s.q),
                 t.size,
                 u.pulse[0] + u.pulse[1] <= 0.005,
             )
@@ -1231,7 +1181,7 @@ impl Scene {
         });
         if let (Some(layer), Some(bounds)) = (shock, mist) {
             let e = pass("Condensation", Some(layer), None);
-            send(e, &u);
+            send(e, screen);
             self.inputs.bind(e);
             let [x, y, w, h] = layer_crop(bounds, t.size);
             e.set_scissor_rect(MTLScissorRect {
@@ -1244,7 +1194,7 @@ impl Scene {
             e.end_encoding();
         }
         let e = pass("Cloud volume", Some(&t.cloud), None);
-        send(e, &u);
+        send(e, screen);
         self.inputs.bind(e);
         triangle(e, &pipes.cloud, 3);
         e.end_encoding();
@@ -1309,6 +1259,8 @@ impl Scene {
             e.end_encoding();
             self.cell = Some(cell);
         }
+        #[cfg(test)]
+        { self.rebuilt_foliage = false; }
         if direct && quality >= 0 {
             let mut key = LeafKey {
                 center: u.leaf_center,
@@ -1325,6 +1277,23 @@ impl Scene {
                 }
             }
             if self.leaves.as_ref() != Some(&key) {
+                #[cfg(skyarc_t2)]
+                {
+                    // A snapped center changes filtering. A caster-set change
+                    // can reveal a new full-strength shadow within the reach.
+                    // Keep 2060 m scheduling churn from discarding all nearby
+                    // history. Include a 120 m center snap and a conservative
+                    // 48 m tree shadow along the current directional light.
+                    let reach = (1240. + 120. + 48. / u.sun[1].max(0.01)).min(2060.);
+                    let changed = self.leaves.as_ref().is_none_or(|old| {
+                        old.tiles != key.tiles && self.land.tiles.iter().any(|tile|
+                            old.contains(tile.id) != key.contains(tile.id)
+                            && tile.center.distance_squared(absolute) <= (reach + tile.radius).powi(2))
+                    });
+                    leaf_event = if changed { 4 } else { 1 };
+                }
+                #[cfg(test)]
+                { self.rebuilt_foliage = true; }
                 let e = pass("Foliage sunlight", None, Some(&self.foliage));
                 e.set_depth_stencil_state(&self.shade);
                 send(e, &u);
@@ -1362,8 +1331,16 @@ impl Scene {
             && self.proof218.as_ref().is_some_and(|r|r.hidden(v.vp, eye, absolute, cutoff));
         self.planar_encoded = u.atmosphere[3] > 0. && sea.peek().is_some() && !self.experiment218.hidden_sea;
         if self.planar_encoded {
-            let rev = u.mirror();
+            let rev = screen.mirror();
             let sides = planes(Mat4::from_cols_array(&rev.vp));
+            #[cfg(skyarc_t2)]
+            let sides = if t2_active {
+                // Mirrored jitter is defined in primary-input units. Pad by
+                // at least half a sample in both primary and mirror units.
+                let mirror = mirror_size(t.size);
+                let dim = [mirror[0].min(t.size[0]), mirror[1].min(t.size[1])];
+                planes(super::t2::guard(Mat4::from_cols_array(&u.mirror().vp),dim))
+            } else { sides };
             let e = pass(
                 "Planar reflection",
                 Some(&t.mirror),
@@ -1398,7 +1375,7 @@ impl Scene {
 
             for m in &self.city {
                 let (opaque, clipped) = if m.facade && self.flight294.is_some() {
-                    (&pipes.packed().k14, &pipes.packed().k14_clip)
+                    (&pipes.k14, &pipes.k14_clip)
                 } else if m.facade {
                     (&pipes.facade, &pipes.facade_mirror)
                 } else {
@@ -1439,21 +1416,51 @@ impl Scene {
             triangle(e, &pipes.sky, 3);
             e.end_encoding();
         }
-        // The native View has no externally tracked eye. Only ordinary
-        // Arc07 flight views qualify. Other views draw the full source mesh.
-        let flight_view = !map && !v.map && !v.preview && !quad && !arc49 && v.quality != 0;
-        let flight = self.flight294.as_ref().filter(|_| flight_view);
-        let selected = flight.filter(|c| c.prepare(cmd, v.vp, t.size, clip, s.p, absolute, cutoff));
-        let mut k14 = self.k14_source;
-        if flight.is_some() {
-            k14.path = if selected.is_some() { K14Path::Selected } else { K14Path::CutRejected };
+        #[cfg(skyarc_t2)]
+        let selected = early.unwrap_or_else(||prepare_city(clip));
+        #[cfg(not(skyarc_t2))]
+        let selected = prepare_city(clip);
+        #[cfg(skyarc_t2)]
+        if let Some(j) = t2_uniforms {
+            u.vp = j.vp;
+            u.inv = j.inv;
         }
-        let window_view = flight_view && matches!(time, TimeOfDay::Dusk | TimeOfDay::Sunset);
-        let window = flight.filter(|_| window_view).map(|c| &c.glass);
-        let e = pass("Survey and flight", Some(&t.image), Some(&t.depth));
-        let main_rt = self.bind(e, &u, t);
+        #[cfg(test)]
+        { self.selected_city = selected.is_some(); }
+        let window = flight.filter(|_| matches!(time, TimeOfDay::Dusk | TimeOfDay::Sunset)).map(|c|&c.glass);
+        // Primary flight view only. xyzw = block count, opaque facade mask,
+        // survey flag, lighting switches. The mirror has already been encoded.
+        #[cfg(feature = "facade-history")]
+        let history = selected.is_some() && !cabin && hardware.is_some()
+            && v.quality == 1 && self.windows.active() && u.size[3] == 0.;
+        #[cfg(skyarc_t2)]
+        let history = if t2_active {
+            // A temporal frame cannot feed the centered W4 history. Keep its
+            // storage and PSO ready for the next ineligible or fallback frame.
+            self.windows.clear();
+            false
+        } else {
+            history
+        };
+        #[cfg(feature = "facade-history")]
+        if history { u.canopy_origin[1] = 1.; }
+        #[cfg(not(feature = "facade-history"))]
+        let history = false;
+        let keep_depth = history;
+        #[cfg(skyarc_t2)]
+        let keep_depth = keep_depth || t2_active;
+        #[cfg(skyarc_t2)]
+        let pipes = if t2_active { pipes.t2b.as_deref().expect("validated T2b primary") } else { pipes };
+        let e = begin_with_depth(cmd, "Survey and flight", Some(&t.image), Some(&t.depth),
+                                 measured, keep_depth);
+        self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));
         e.set_depth_stencil_state(&self.opaque);
+        #[cfg(skyarc_t2)]
+        if t2_active {
+            // Read only by translucent PSOs. Opaque output never blends.
+            e.set_blend_color(0.,0.,0.,128./255.);
+        }
         let aircraft = !map && !(quad && v.camera == 0) && clip.iter().all(|a| a.w >= -15.);
         let body = if quad {
             proxy
@@ -1524,16 +1531,14 @@ impl Scene {
         for (id,m) in self.city.iter().enumerate() {
             if id==0 {
                 if flight.is_some_and(|c| c.rim.draw(
-                    e,m,town,pipes.pure35.as_ref().map(|p| &*p.main),v.vp,t.size,s.p,eye,
+                    e,m,town,pipes.pure35.as_ref().map(|p| &*p.main),rim_view,t.size,s.p,eye,
                     |t| visible(&clip,t),|t|range(t,detail),
                 )) {continue}
-                k14.rim_rejected = flight.is_some();
             } else if let Some(selected)=selected {
                 if matches!(id,1|12) {
-                    e.set_render_pipeline_state(&pipes.packed().k14);
-                    if let Some(window)=window {window.district(e,&pipes.packed().a3t,id)}
+                    e.set_render_pipeline_state(&pipes.k14);
+                    if let Some(window)=window {window.district(e,&pipes.a3t,id)}
                     selected.draw(e,id);
-                    k14.owners |= if id == 1 { 1 } else { 2 };
                 }
                 continue
             }
@@ -1542,18 +1547,12 @@ impl Scene {
                 mixed_subset(m, e, town, &p.main, shown);
                 continue;
             }
-            e.set_render_pipeline_state(if m.facade && self.flight294.is_some() { &pipes.packed().k14 }
+            e.set_render_pipeline_state(if m.facade && self.flight294.is_some() { &pipes.k14 }
                 else if m.facade { &pipes.facade } else { town });
             subset(m, e, &m.scenery, shown);
         }
         if let Some(window) = window {
-            window.draw(e,&pipes.packed().a3t,&pipes.facade,&self.opaque,selected.is_some(),|t| visible(&clip,t),range);
-        } else if window_view {
-            // A full replay uses the original district addresses. No mask,
-            // owner or vertex address from a rejected Pack is usable here.
-            if let (Some(glass), Some(solid)) = (&self.original_glass, &pipes.original_solid) {
-                glass.draw(e, &pipes.facade, solid, |t| visible(&clip, t), range);
-            }
+            window.draw(e,&pipes.a3t,&pipes.facade,&self.opaque,selected.is_some(),|t| visible(&clip,t),range);
         }
         let traffic = if map {
             None
@@ -1581,10 +1580,14 @@ impl Scene {
             }
             if t.center.distance_squared(focus) < geometry::DETAIL.powi(2) {
                 if let Some(m) = self.stream.active.get(&t.id) {
+                    #[cfg(skyarc_t2)]
+                    if t2_active { terrain.mark(t.id,true); }
                     fine.push((t, m));
                     return false;
                 }
             }
+            #[cfg(skyarc_t2)]
+            if t2_active { terrain.mark(t.id,false); }
             true
         });
         e.set_render_pipeline_state(&pipes.land);
@@ -1665,13 +1668,27 @@ impl Scene {
             triangle(e, &pipes.glass, 6);
         }
         e.end_encoding();
+        // The paired t2_output prepares Temporal. Composition applies the grade.
+        // Ineligible frames stay centered and use the unmodified post pass.
+        #[cfg(skyarc_t2)]
+        if t2_active {
+            t2.unwrap().world(leaf_event,terrain,&self.land.tiles);
+            return false;
+        }
+        #[cfg(feature = "facade-history")]
+        {
+            if history && self.windows.resolve(d, cmd, v, &u, t.size, &t.image, &t.depth,
+                                                &t.color, &self.linear, measured) {
+                return true;
+            }
+            self.windows.clear();
+        }
         let e = pass("Edge AA and grade", Some(&t.color), None);
         e.set_fragment_texture(0, Some(&t.image));
         e.set_fragment_sampler_state(0, Some(&self.linear));
         triangle(e, &pipes.post, 3);
         e.end_encoding();
-        // A hardware stage requires both the trace resources and an RT library.
-        (main_rt && self.experiment218.library != 0, k14)
+        false
     }
 }
 // Whole runs drawn with the fixed 3.5 pair: main image, planar reflection.

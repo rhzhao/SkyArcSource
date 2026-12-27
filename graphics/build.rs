@@ -3,6 +3,11 @@ mod metal_libraries;
 #[path = "src/world/lighting/cloud_map.rs"]
 mod cloud_map;
 fn main() {
+    if cfg!(feature = "moire-dev") {
+        assert!(std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+            && !cfg!(any(feature = "a1-bake", feature = "a1-flight")),
+            "The facade research paths are restricted to Mac Dev builds");
+    }
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=Info.plist");
     let manifest = include_str!("Cargo.toml");
@@ -26,21 +31,14 @@ fn main() {
     std::fs::write(out.join("twilight.csv"), records).unwrap();
     #[cfg(feature = "apple-native")]
     {
-        // One identity for the host encoder and the two halves of the native reader.
-        let field = |key: &str| {
-            let prefix = format!("{key} = ");
-            manifest.lines().find_map(|line| line.strip_prefix(&prefix))
-                .and_then(|s| s.strip_prefix('"')?.strip_suffix('"'))
-                .expect("missing A1 pack metadata")
-        };
-        let generation = field("a1_generation");
-        let directory = field("a1_asset_dir");
-        let index = field("a1_index");
-        assert_eq!(generation.rsplit('/').next(), Some(env!("CARGO_PKG_VERSION")));
-        assert!(directory.starts_with("Arc") && directory.chars().all(|c| c.is_ascii_alphanumeric()));
-        assert_eq!(index, format!("{}.json", directory.to_ascii_lowercase()));
-        println!("cargo:rustc-env=SKYARC_A1_GENERATION={generation}");
-        println!("cargo:rustc-env=SKYARC_A1_ASSET_DIR={directory}");
-        metal_libraries::build(index, generation);
+        // build.rs runs on the host. Choose one contract for the target's
+        // offline libraries and Rust client, including the native A1 build.
+        let temporal = !cfg!(feature = "a1-bake")
+            && (cfg!(feature = "moire-dev") || cfg!(feature = "a1-flight"));
+        println!("cargo:rustc-check-cfg=cfg(skyarc_t2)");
+        if temporal {
+            println!("cargo:rustc-cfg=skyarc_t2");
+        }
+        metal_libraries::build(temporal);
     }
 }

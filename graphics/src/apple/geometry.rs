@@ -79,11 +79,6 @@ pub(super) struct Geometry {
     pub occ: Vec<[f32; 6]>,
 }
 impl Geometry {
-    // Retain the actual buffers consumed by draw(), never a wrapper address.
-    pub(super) fn source_pair(&self) -> (&Buffer, &Buffer, MTLIndexType) {
-        (&self.v, &self.i, self.index_type)
-    }
-
     pub fn upload(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
         Self::page(d, m, false, false)
     }
