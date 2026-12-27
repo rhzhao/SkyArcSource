@@ -7,10 +7,6 @@ use std::f32::consts::TAU;
 #[path = "route/nora.rs"]
 pub mod nora;
 
-#[cfg(feature = "apple-native")]
-#[path = "route/coast305.rs"]
-pub mod coast305;
-
 #[cfg(all(feature = "apple-native", test, target_os = "macos"))]
 #[path = "route/tour258.rs"]
 pub mod tour258;

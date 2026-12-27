@@ -611,11 +611,11 @@ impl Renderer {
         let wants_fx = input != out && !self.no_fx && (v.quality == 1 || (v.map && v.quality == 0));
         let rebuild = self.surface.as_ref()
             .is_none_or(|s| s.output != out || s.input != input || s.wants_fx != wants_fx);
-        // Photographs require BGRA8. The validated --duo ... --v3-no-t2
-        // control bypasses only Temporal, leaving the usual PSOs and FX.
+        // Photographs require BGRA8. A Nora timing run records only
+        // timestamps and can exercise the real Temporal drawable.
         #[cfg(skyarc_t2)]
         let wants_t2 = super::t2::configured() && wants_fx && v.quality == 1
-            && trial.as_ref().is_none_or(|t| t.live_timing() && !t.control)
+            && trial.as_ref().is_none_or(|t| t.live_timing())
             && !self.t2_rejected && !self.disable_rt
             && self.scene.as_ref().is_some_and(Scene::t2_ready);
         #[cfg(skyarc_t2)]
@@ -679,12 +679,12 @@ impl Renderer {
             t.start_diagnostic(&self.d);
         }
         let cmd = self.q.new_command_buffer();
-        let w4_resolved = if let Some(scene) = &mut self.scene {
+        if let Some(scene) = &mut self.scene {
             v.rays &= !self.disable_rt;
             let before = std::time::Instant::now();
             scene.mist_test = trial.as_ref().map(|t| t.mist_test).unwrap_or_default();
             scene.full_mirror = trial.as_ref().is_some_and(|t| t.full_mirror);
-            let w4 = scene.encode(
+            scene.encode(
                 &self.d,
                 cmd,
                 &s.targets,
@@ -708,7 +708,6 @@ impl Renderer {
                 t.nora_stats.2 = scene.planar_encoded;
                 t.sample218=scene.experiment218;
             }
-            w4
         } else {
             let pass = RenderPassDescriptor::new();
             let dst = pass.color_attachments().object_at(0).unwrap();
@@ -717,8 +716,7 @@ impl Renderer {
             dst.set_store_action(MTLStoreAction::Store);
             dst.set_clear_color(MTLClearColor::new(0.012, 0.034, 0.052, 1.));
             cmd.new_render_command_encoder(pass).end_encoding();
-            false
-        };
+        }
         let fx =
             s.fx.as_ref()
                 .filter(|_| v.quality == 1 || (v.map && v.quality == 0 && !v.preview));
@@ -770,20 +768,9 @@ impl Renderer {
         enc.end_encoding();
         if let Some(t) = trial.as_mut() {
             #[cfg(skyarc_t2)]
-            let temporal_reset =
-                temporal.then(|| s.targets.t2.as_ref().unwrap().resolved_with_reset());
-            #[cfg(skyarc_t2)]
-            if let Some(reset) = temporal_reset {
-                t.record_temporal(reset);
+            if temporal {
+                t.record_temporal(s.targets.t2.as_ref().unwrap().resolved_with_reset());
             }
-            #[cfg(not(skyarc_t2))]
-            let temporal_reset = None;
-            let (path, reset) = trial_path(
-                temporal_reset,
-                w4_resolved,
-                !std::ptr::eq(base, &*s.targets.color),
-            );
-            t.actual = (path, reset, 0, -1, -1, -1);
             t.observe(
                 cmd,
                 drawable,
@@ -818,9 +805,6 @@ impl Renderer {
         } else {
             cmd.present_drawable(drawable);
             cmd.commit();
-        }
-        if let Some(t) = trial.as_mut() {
-            t.committed();
         }
         // Track only committed work; a frame dropped for lack of a drawable
         // never reaches the GPU and must not pin the HUD texture.
@@ -858,28 +842,6 @@ impl Renderer {
         });
         true
     }
-}
-
-// T2 is identified by the composite pipeline selected for the bound texture.
-// A successful W4 pass can also feed Spatial. Preserve the existing fx column
-// and only label a plain post pass Spatial if its scaled output was bound.
-fn trial_path(temporal_reset: Option<bool>, w4: bool, scaled: bool) -> (&'static str, u8) {
-    match (temporal_reset, w4, scaled) {
-        (Some(reset), _, _) => ("T2", u8::from(reset)),
-        (None, true, _) => ("W4", 0),
-        (None, false, true) => ("Spatial", 0),
-        (None, false, false) => ("Native", 0),
-    }
-}
-
-#[test]
-fn trial_path_follows_the_composite_and_successful_resolve() {
-    assert_eq!(trial_path(Some(true), false, true), ("T2", 1));
-    assert_eq!(trial_path(Some(false), false, true), ("T2", 0));
-    assert_eq!(trial_path(None, true, true), ("W4", 0));
-    assert_eq!(trial_path(None, true, false), ("W4", 0));
-    assert_eq!(trial_path(None, false, true), ("Spatial", 0));
-    assert_eq!(trial_path(None, false, false), ("Native", 0));
 }
 
 #[cfg(all(test, skyarc_t2))]

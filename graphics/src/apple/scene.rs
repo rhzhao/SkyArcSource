@@ -947,8 +947,6 @@ impl Scene {
             trial.prime_centered(cmd, &t.image, &t.depth);
         }
     }
-    /// Only the current presentation command can report a W4 resolve.
-    /// Priming and abandoned draws must never supply the next frame's flag.
     pub fn encode(
         &mut self,
         d: &DeviceRef,
@@ -957,7 +955,7 @@ impl Scene {
         v: &View,
         session: Option<&Session>,
         settle: bool,
-    ) -> bool {
+    ) {
         let (focus, drift) = v.pose.streaming_focus(v.camera, v.eye);
         self.stream.advance(d, &self.land.tiles, focus, drift, settle);
         self.settle_at = self.stream.pending().then_some((focus, drift));
@@ -1038,7 +1036,7 @@ impl Scene {
                 eprintln!("Scene initialization failed, rebuilding shadows");
             }
         }
-        self.encode_snapshot(d, cmd, t, v, session, true)
+        self.encode_snapshot(d, cmd, t, v, session, true);
     }
 
     fn encode_snapshot(
@@ -1049,7 +1047,7 @@ impl Scene {
         v: &View,
         session: Option<&Session>,
         measured: bool,
-    ) -> bool {
+    ) {
         let pass = |name: &str, color: Option<&TextureRef>, depth: Option<&TextureRef>| {
             begin_pass(cmd, name, color, depth, measured)
         };
@@ -1673,13 +1671,13 @@ impl Scene {
         #[cfg(skyarc_t2)]
         if t2_active {
             t2.unwrap().world(leaf_event,terrain,&self.land.tiles);
-            return false;
+            return;
         }
         #[cfg(feature = "facade-history")]
         {
             if history && self.windows.resolve(d, cmd, v, &u, t.size, &t.image, &t.depth,
                                                 &t.color, &self.linear, measured) {
-                return true;
+                return;
             }
             self.windows.clear();
         }
@@ -1688,7 +1686,6 @@ impl Scene {
         e.set_fragment_sampler_state(0, Some(&self.linear));
         triangle(e, &pipes.post, 3);
         e.end_encoding();
-        false
     }
 }
 // Whole runs drawn with the fixed 3.5 pair: main image, planar reflection.
