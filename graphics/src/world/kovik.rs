@@ -72,7 +72,7 @@ pub(super) fn populate(m: &mut Mesh, instance: bool) {
     let mut region = Pack::open(asset!("surrounds.z"));
     append_region(m, instance, &mut region);
     assert!(region.done());
-    append_city(m, instance, asset!("city.z"), None);
+    append_city(m, instance, asset!("city.z"), None, None);
 }
 
 fn append_region(m: &mut Mesh, instance: bool, region: &mut Pack) {
@@ -111,6 +111,7 @@ fn append_city(
     instance: bool,
     bytes: &[u8],
     mut emit: Option<&mut dyn FnMut(Mesh)>,
+    mut decks: Option<&mut crate::traffic::RoadDecks>,
 ) {
     let mut city = Pack::open(bytes);
     assert_eq!(&city.next::<[u8; 8]>(), b"KOVIK005");
@@ -136,6 +137,11 @@ fn append_city(
         counts.0 += u32::from(n);
         counts.1 += (u32::from(n) - 2) * 3;
         let ribbon = (24..=27).contains(&k);
+        if detail == 0 && matches!(k, 24..=26 | 28) {
+            if let Some(decks) = decks.as_deref_mut() {
+                decks.face(points);
+            }
+        }
         #[cfg(test)]
         let (k, r, g, b) = if clay && !ribbon {
             (0, 184, 184, 184)
@@ -486,7 +492,7 @@ pub(super) fn components(m: &mut Mesh, instance: bool) {
 pub(crate) fn districts(m: &mut Mesh, mut emit: impl FnMut(Mesh)) {
     #[cfg(test)]
     if let Some(path) = std::env::var_os("ATLAS_REFERENCE") {
-        append_city(m, true, &std::fs::read(path).unwrap(), Some(&mut emit));
+        append_city(m, true, &std::fs::read(path).unwrap(), Some(&mut emit), None);
         return;
     }
     // A test build can read staged packets without linking another copy
@@ -496,7 +502,7 @@ pub(crate) fn districts(m: &mut Mesh, mut emit: impl FnMut(Mesh)) {
         let path = std::path::PathBuf::from(path);
         for i in 1..=7 {
             let bytes = std::fs::read(path.join(format!("{i:02}.z"))).unwrap();
-            append_city(m, true, &bytes, Some(&mut emit));
+            append_city(m, true, &bytes, Some(&mut emit), None);
             let lights = std::fs::read(path.join(format!("{i:02}.lights"))).unwrap();
             assert_eq!(lights.len() % 16, 0);
             m.lights.extend(
@@ -525,11 +531,15 @@ pub(crate) fn districts(m: &mut Mesh, mut emit: impl FnMut(Mesh)) {
         district!("atlas150", "07"),
         district!("atlas154", "08"),
     ];
+    let mut decks = crate::traffic::RoadDecks::begin(m);
     for (bytes, lights) in layers {
-        append_city(m, true, bytes, Some(&mut emit));
+        append_city(m, true, bytes, Some(&mut emit), decks.as_mut());
         for light in lights.chunks_exact(16) {
             m.lights.push(bytemuck::pod_read_unaligned(light));
         }
+    }
+    if let Some(decks) = decks {
+        decks.publish();
     }
 }
 
