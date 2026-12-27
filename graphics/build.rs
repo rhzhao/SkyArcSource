@@ -3,6 +3,11 @@ mod metal_libraries;
 #[path = "src/world/lighting/cloud_map.rs"]
 mod cloud_map;
 fn main() {
+    if cfg!(feature = "moire-dev") {
+        assert!(std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+            && !cfg!(any(feature = "a1-bake", feature = "a1-flight")),
+            "The facade research paths are restricted to Mac Dev builds");
+    }
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=Info.plist");
     let manifest = include_str!("Cargo.toml");

@@ -36,7 +36,10 @@ mod review;
 #[cfg(all(test,target_os="macos",not(feature="a1-bake")))]
 mod review294;
 #[cfg(all(test, target_os="macos", not(feature = "a1-bake")))]
+#[cfg_attr(feature = "moire-dev", path = "review303.rs")]
 mod review299;
+#[cfg(feature = "moire-dev")]
+mod t2;
 mod route;
 mod scene;
 mod stages;
@@ -384,6 +387,10 @@ impl Client {
         if cfg!(target_os = "ios") {
             self.gpu.foreground(on);
         }
+        // Visible, unfocused windows can still draw on macOS. Drop both
+        // histories at both edges, without blocking the host on a drain.
+        #[cfg(all(feature = "moire-dev", target_os = "macos"))]
+        self.gpu.reset_history();
         self.last = Instant::now();
         self.timeline.reset();
         self.dirty = true;
@@ -402,6 +409,13 @@ impl Client {
     }
     fn action(&mut self, a: Action) {
         use Action::*;
+        #[cfg(feature = "moire-dev")]
+        if matches!(a, Home | Map | Aircraft(_) | Station(_) | Instruments | Track | Recenter |
+            View | Pause | ZoomIn | ZoomOut | RT | Period(_) | Weather(_) | Visibility(_) |
+            Quality | SetQuality(_) | Takeover) {
+            // Even two changes between consecutive drawables may break history.
+            self.gpu.restart_t2();
+        }
         self.dirty = true;
         self.points.clear();
         match a {
@@ -625,6 +639,8 @@ impl Client {
         if self.size == Vec2::new(w, h) {
             return;
         }
+        #[cfg(feature = "moire-dev")]
+        self.gpu.restart_t2();
         self.release_controls();
         self.hits.clear();
         self.size = Vec2::ZERO;
@@ -657,6 +673,8 @@ impl Client {
         true
     }
     fn motion(&mut self) {
+        #[cfg(feature = "moire-dev")]
+        self.gpu.restart_t2();
         self.preview = Some(Instant::now());
         self.redraw = true;
     }

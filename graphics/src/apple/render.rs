@@ -300,7 +300,41 @@ impl Hud {
         false
     }
 }
+// Keep the provenance with the actual submission. A late error may
+// belong to a surface that has already been replaced after a resize.
+struct Submitted {
+    cmd: CommandBuffer,
+    #[cfg(feature = "moire-dev")]
+    temporal: bool,
+    // Queued before the first failed Temporal command was retired. It
+    // cannot be counted as a failed retry on the new Spatial surface.
+    #[cfg(feature = "moire-dev")]
+    predates_fallback: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recovery {
+    Stop,
+    Invalidate,
+    #[cfg(feature = "moire-dev")]
+    Spatial,
+    Raster,
+}
+fn recover(code: isize, temporal: bool, predates_fallback: bool) -> Recovery {
+    match code {
+        4 => Recovery::Stop,
+        7 => Recovery::Invalidate,
+        _ if predates_fallback => Recovery::Invalidate,
+        #[cfg(feature = "moire-dev")]
+        _ if temporal => Recovery::Spatial,
+        _ => {
+            let _ = temporal;
+            Recovery::Raster
+        }
+    }
+}
 struct Surface {
+    #[cfg(feature = "moire-dev")]
+    wants_t2: bool,
     wants_fx: bool,
     output: [u32; 2],
     input: [u32; 2],
@@ -319,7 +353,9 @@ pub(super) struct Renderer {
     gate: Gate,
     pub failed: bool,
     pub disable_rt: bool,
-    submitted: VecDeque<CommandBuffer>,
+    submitted: VecDeque<Submitted>,
+    #[cfg(feature = "moire-dev")]
+    t2_rejected: bool,
     completed: u64,
     errors: u64,
     revoked: bool,
@@ -381,6 +417,8 @@ impl Renderer {
             failed: false,
             disable_rt: false,
             submitted: VecDeque::new(),
+            #[cfg(feature = "moire-dev")]
+            t2_rejected: false,
             completed: 0,
             errors: 0,
             revoked: false,
@@ -403,7 +441,15 @@ impl Renderer {
     pub(super) fn access_revoked(&self) -> bool {
         self.revoked
     }
+    #[cfg(feature = "moire-dev")]
+    pub(super) fn restart_t2(&self) {
+        if let Some(t) = self.surface.as_ref().and_then(|s| s.targets.t2.as_ref()) {
+            t.restart();
+        }
+    }
     pub(super) fn reset_history(&mut self) {
+        #[cfg(feature = "moire-dev")]
+        self.restart_t2();
         #[cfg(feature = "facade-history")]
         if let Some(scene) = &mut self.scene {
             scene.windows.clear();
@@ -420,13 +466,14 @@ impl Renderer {
         }
     }
     pub fn drain(&mut self) {
-        for cmd in &self.submitted {
-            cmd.wait_until_completed();
+        for frame in &self.submitted {
+            frame.cmd.wait_until_completed();
         }
     }
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
-        while let Some(c) = self.submitted.front() {
+        while let Some(frame) = self.submitted.front() {
+            let c = &frame.cmd;
             match c.status() {
                 MTLCommandBufferStatus::Error => {
                     let code: isize = unsafe {
@@ -439,16 +486,29 @@ impl Renderer {
                     };
                     self.errors += 1;
                     eprintln!("Metal submission error {code}");
-                    // MTLCommandBufferErrorAccessRevoked is terminal for this
-                    // process. Retrying cannot work and allocated a new surface
-                    // each tick on 301. Stop both the link and the timer path.
-                    if code == 4 {
-                        self.failed = true;
-                        self.revoked = true;
-                    }
-                    if code != 7 {
-                        self.no_fx = true;
-                        self.disable_rt = true;
+                    #[cfg(feature = "moire-dev")]
+                    let recovery = recover(code, frame.temporal, frame.predates_fallback);
+                    #[cfg(not(feature = "moire-dev"))]
+                    let recovery = recover(code, false, false);
+                    match recovery {
+                        Recovery::Stop => {
+                            // Access revoked is terminal for the process.
+                            self.failed = true;
+                            self.revoked = true;
+                        }
+                        Recovery::Invalidate => {}
+                        #[cfg(feature = "moire-dev")]
+                        Recovery::Spatial => {
+                            self.t2_rejected = true;
+                            for queued in self.submitted.iter_mut().skip(1) {
+                                queued.predates_fallback = true;
+                            }
+                            eprintln!("Temporal submission failed. Reverting to Spatial");
+                        }
+                        Recovery::Raster => {
+                            self.no_fx = true;
+                            self.disable_rt = true;
+                        }
                     }
                     if let Some(scene) = &mut self.scene {
                         scene.invalidate_shadows();
@@ -514,6 +574,13 @@ impl Renderer {
         self.ui.pending = Some((size, buf));
     }
     pub(super) fn has_frame_slot(&self) -> bool {
+        // Do not mix retries with the tail of a failed Temporal batch.
+        // poll() retires the old commands on later ticks without making
+        // the display-link handler wait for the GPU.
+        #[cfg(feature = "moire-dev")]
+        if self.t2_rejected && self.submitted.iter().any(|frame| frame.predates_fallback) {
+            return false;
+        }
         !self.revoked && self.submitted.len() < IN_FLIGHT
     }
     pub fn draw(
@@ -536,11 +603,18 @@ impl Renderer {
         let ratio = (max / out[0].max(out[1]) as f32).min(1.);
         let input = out.map(|n| ((n as f32 * ratio).round() as u32).max(1));
         let wants_fx = input != out && !self.no_fx && (v.quality == 1 || (v.map && v.quality == 0));
-        if self
-            .surface
-            .as_ref()
-            .is_none_or(|s| s.output != out || s.input != input || s.wants_fx != wants_fx)
-        {
+        let rebuild = self.surface.as_ref()
+            .is_none_or(|s| s.output != out || s.input != input || s.wants_fx != wants_fx);
+        // Photographs require BGRA8. A Nora timing run records only
+        // timestamps and can exercise the real Temporal drawable.
+        #[cfg(feature = "moire-dev")]
+        let wants_t2 = super::t2::configured() && wants_fx && v.quality == 1
+            && trial.as_ref().is_none_or(|t| t.live_timing())
+            && !self.t2_rejected && !self.disable_rt
+            && self.scene.as_ref().is_some_and(Scene::t2_ready);
+        #[cfg(feature = "moire-dev")]
+        let rebuild = rebuild || self.surface.as_ref().is_some_and(|s| s.wants_t2 != wants_t2);
+        if rebuild {
             if self.surface.as_ref().is_none_or(|s| s.output != out) {
                 self.layer
                     .set_drawable_size(CGSize::new(out[0] as f64, out[1] as f64));
@@ -564,7 +638,15 @@ impl Renderer {
                 self.failed = true;
                 return false;
             };
+            #[cfg(feature = "moire-dev")]
+            let targets = {
+                let mut t = targets;
+                if wants_t2 { t.install_t2(&self.d, out); }
+                t
+            };
             self.surface = Some(Surface {
+                #[cfg(feature = "moire-dev")]
+                wants_t2,
                 wants_fx,
                 output: out,
                 input,
@@ -580,7 +662,7 @@ impl Renderer {
         }) {
             return false;
         }
-        let s = self.surface.as_ref().unwrap();
+        let s = self.surface.as_mut().unwrap();
 
         if let Some(t) = trial.as_mut().filter(|t| t.diagnostic) {
             t.start_diagnostic(&self.d);
@@ -599,6 +681,14 @@ impl Renderer {
                 session,
                 trial.as_ref().is_some_and(|t| t.settle()),
             );
+            #[cfg(feature = "moire-dev")]
+            if s.targets.t2.as_ref().is_some_and(super::t2::Trial::failed) {
+                // Stabilization is synchronous. This submission has already
+                // taken the centered path, so release the failed trial now.
+                self.t2_rejected = true;
+                s.wants_t2 = false;
+                s.targets.t2 = None;
+            }
             if let Some(t) = trial.as_mut() {
                 t.enc = before.elapsed().as_secs_f64() * 1e3;
                 let (n, bytes) = scene.uploaded();
@@ -623,6 +713,8 @@ impl Renderer {
         // acquisition fails, the encoded shadow update was never submitted.
         let acquire = std::time::Instant::now();
         let Some(drawable) = linked.or_else(|| self.layer.next_drawable()) else {
+            #[cfg(feature = "moire-dev")]
+            self.restart_t2();
             if let Some(scene) = &mut self.scene {
                 scene.cancel_uploads(cmd);
                 scene.invalidate_shadows();
@@ -632,6 +724,13 @@ impl Renderer {
         if let Some(t) = trial.as_mut() {
             t.wait = acquire.elapsed().as_secs_f64() * 1e3;
         }
+        #[cfg(feature = "moire-dev")]
+        let base = if let Some(scene) = &self.scene {
+            scene.t2_output(cmd, &s.targets, fx)
+        } else {
+            fx.map_or(&*s.targets.color, |f| f.encode(cmd, &s.targets.color))
+        };
+        #[cfg(not(feature = "moire-dev"))]
         let base = fx.map_or(&*s.targets.color, |f| f.encode(cmd, &s.targets.color));
         let pass = RenderPassDescriptor::new();
         let dst = pass.color_attachments().object_at(0).unwrap();
@@ -640,12 +739,27 @@ impl Renderer {
         dst.set_store_action(MTLStoreAction::Store);
         super::stages::attach(pass, "Composite");
         let enc = cmd.new_render_command_encoder(pass);
-        enc.set_render_pipeline_state(&self.overlay);
+        #[cfg(feature = "moire-dev")]
+        let overlay = s.targets.t2_composite(base, &self.overlay);
+        #[cfg(feature = "moire-dev")]
+        let temporal = !std::ptr::eq(overlay, &*self.overlay);
+        #[cfg(feature = "moire-dev")]
+        if temporal {
+            static ACTIVE: std::sync::Once = std::sync::Once::new();
+            ACTIVE.call_once(|| eprintln!("Dev MetalFX Temporal active on drawable"));
+        }
+        #[cfg(not(feature = "moire-dev"))]
+        let overlay = &self.overlay;
+        enc.set_render_pipeline_state(overlay);
         enc.set_fragment_texture(0, Some(base));
         enc.set_fragment_texture(1, Some(self.ui.texture()));
         enc.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
         enc.end_encoding();
         if let Some(t) = trial.as_mut() {
+            #[cfg(feature = "moire-dev")]
+            if temporal {
+                t.record_temporal(s.targets.t2.as_ref().unwrap().resolved_with_reset());
+            }
             t.observe(
                 cmd,
                 drawable,
@@ -703,11 +817,30 @@ impl Renderer {
                 cmd.status()
             );
         }
-        self.submitted.push_back(cmd.to_owned());
+        self.submitted.push_back(Submitted {
+            cmd: cmd.to_owned(),
+            #[cfg(feature = "moire-dev")]
+            temporal,
+            #[cfg(feature = "moire-dev")]
+            predates_fallback: false,
+        });
         true
     }
 }
 
+#[cfg(all(test, feature = "moire-dev"))]
+#[test]
+fn temporal_failure_only_demotes_a_fresh_spatial_retry() {
+    for temporal in [true, false] {
+        for stale in [true, false] {
+            assert_eq!(recover(4, temporal, stale), Recovery::Stop);
+            assert_eq!(recover(7, temporal, stale), Recovery::Invalidate);
+        }
+        assert_eq!(recover(8, temporal, true), Recovery::Invalidate);
+    }
+    assert_eq!(recover(8, true, false), Recovery::Spatial);
+    assert_eq!(recover(8, false, false), Recovery::Raster);
+}
 #[test]
 #[ignore = "uses an actual Metal queue"]
 fn suspend_stops_build_submissions_until_resumed_or_closed() {

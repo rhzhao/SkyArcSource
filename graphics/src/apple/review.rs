@@ -354,7 +354,7 @@ impl SampledFrame {
         }
     }
 
-    pub(super) fn save(self) {
+    pub(super) fn bytes(&self) -> Vec<u8> {
         let (w, h) = (self.texture.width(), self.texture.height());
         let mut data = vec![0u8; (w * h * 4) as usize];
         self.texture.get_bytes(
@@ -363,6 +363,10 @@ impl SampledFrame {
             MTLRegion::new_2d(0, 0, w, h),
             0,
         );
+        data
+    }
+    pub(super) fn save(self) {
+        let data = self.bytes();
         std::fs::write(self.path, data).unwrap();
     }
 }

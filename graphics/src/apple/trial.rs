@@ -41,6 +41,8 @@ struct Row {
     stamp: Arc<Mutex<Stamp>>,
 }
 pub(super) struct Trial {
+    #[cfg(feature = "moire-dev")]
+    temporal: (usize, usize),
     pub photos: bool,
     nora: Option<u8>,
     nora_throttle: f64,
@@ -107,6 +109,18 @@ fn nora_anchors_after_first_submission_even_after_a_retry() {
 }
 
 impl Trial {
+    // Only real-time, non-photographic Nora runs allow the FP16 target.
+    // The older photo path copies BGRA without conversion.
+    #[cfg(feature = "moire-dev")]
+    pub(super) fn live_timing(&self) -> bool {
+        self.nora.is_some() && !self.photos && !self.diagnostic
+    }
+    #[cfg(feature = "moire-dev")]
+    pub(super) fn record_temporal(&mut self, reset: bool) {
+        debug_assert!(self.live_timing());
+        self.temporal.0 += 1;
+        self.temporal.1 += usize::from(reset);
+    }
     pub(super) fn can_link(&self) -> bool {
         !self.photos && !self.diagnostic && self.end.is_none()
             && ready_for_link(self.nora, self.frames.len())
@@ -187,6 +201,8 @@ impl Trial {
         }
         eprintln!("Duo start mode={mode} run={label} legs={}", order.len());
         Some(Self {
+            #[cfg(feature = "moire-dev")]
+            temporal: (0, 0),
             photos,
             airframe,
             photo_weather,
@@ -554,6 +570,11 @@ impl Trial {
             return false;
         }
         super::stages::reset();
+        #[cfg(feature = "moire-dev")]
+        if self.live_timing() {
+            eprintln!("Dev Nora temporal={} resets={} submitted={}",
+                self.temporal.0, self.temporal.1, self.frames.len());
+        }
         match self.flush() {
             Ok(()) => eprintln!(
                 "Duo done rows={} interrupted={}",

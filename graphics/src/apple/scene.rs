@@ -162,6 +162,8 @@ impl LeafKey {
     }
 }
 pub(super) struct Scene {
+    #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+    t2_epoch: u64,
     pub(super) mist_test: MistTest,
     pub(super) full_mirror: bool,
     proof218: Option<sea_proof::Relief>,
@@ -227,6 +229,8 @@ pub(super) enum MistTest {
     Clear,
 }
 pub(super) struct Targets {
+    #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+    pub(super) t2: Option<super::t2::Trial>,
     image: Texture,
     depth: Texture,
     mirror: Texture,
@@ -243,6 +247,14 @@ fn mirror_size(size: [u32; 2]) -> [u32; 2] {
     size.map(|n| (n * 1536).div_ceil(longest).max(1))
 }
 impl Targets {
+    #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+    pub(super) fn t2_composite<'a>(&'a self,base:&TextureRef,original:&'a RenderPipelineStateRef)->&'a RenderPipelineStateRef {
+        self.t2.as_ref().map_or(original,|t| t.composite(base,original))
+    }
+    #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+    pub(super) fn install_t2(&mut self, d: &DeviceRef, output: [u32;2]) {
+        self.t2 = super::t2::Trial::install(d,self.size,output,&self.depth);
+    }
     pub fn new(d: &DeviceRef, size: [u32; 2]) -> Option<Self> {
         let mirror = mirror_size(size);
         let weather = size.map(|n| {
@@ -253,6 +265,8 @@ impl Targets {
             }
         });
         Some(Self {
+            #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+            t2: None,
             image: texture(d, size, COLOR, false)?,
             depth: texture(d, size, DEPTH, false)?,
             mirror: texture(d, mirror, COLOR, false)?,
@@ -624,7 +638,14 @@ impl Scene {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        #[cfg(feature = "moire-dev")]
+        let super::pipeline::DevPrograms { raster, hardware, daylight, clear_dusk } =
+            super::pipeline::DevPrograms::load(d, trace.is_some())?;
+        #[cfg(feature = "moire-dev")]
+        let rt = hardware.zip(trace);
+        #[cfg(not(feature = "moire-dev"))]
         let raster = Programs::new(d, false)?;
+        #[cfg(not(feature = "moire-dev"))]
         let rt = trace
             .map(|trace| Programs::new(d, true).map(|pipes| (pipes, trace)))
             .transpose()
@@ -653,6 +674,7 @@ impl Scene {
         } else {
             (None, None)
         };
+        #[cfg(not(feature = "moire-dev"))]
         let daylight = rt.as_ref().and_then(|_| {
             let start = Instant::now();
             let before = d.current_allocated_size();
@@ -669,6 +691,7 @@ impl Scene {
                 }
             }
         });
+        #[cfg(not(feature = "moire-dev"))]
         let clear_dusk = daylight.as_ref().and_then(|_| {
             let start = Instant::now();
             let before = d.current_allocated_size();
@@ -752,6 +775,8 @@ impl Scene {
             rebuilt_foliage: false,
             #[cfg(test)]
             selected_city: false,
+            #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+            t2_epoch: 0,
             first_city: Some(q.to_owned()),
         })
     }
@@ -760,6 +785,8 @@ impl Scene {
         self.effects.cancel_uploads(cmd);
     }
     pub fn invalidate_shadows(&mut self) {
+        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        { self.t2_epoch = self.t2_epoch.wrapping_add(1); }
         #[cfg(feature = "facade-history")]
         self.windows.clear();
         self.cell = None;
@@ -884,6 +911,32 @@ impl Scene {
         self.stream.advance(d, &self.land.tiles, p, drift, true);
         assert!(!self.stream.pending());
     }
+    #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+    pub(super) fn t2_ready(&self)->bool {
+        // A non-test Mac has no night-only fields. In the mobile-budget
+        // test the old town fallback lacks a temporal alpha contract.
+        #[cfg(any(target_os = "ios", test))]
+        let night = (self.nocturnal.as_ref().map(|p| p.t2b.is_some()), self.night_town.is_some());
+        #[cfg(not(any(target_os = "ios", test)))]
+        let night = (None, false);
+        super::t2::libraries_ready(
+            self.rt.as_ref().is_some_and(|(p,_)| p.t2b.is_some()),
+            self.daylight.as_ref().map(|p| p.t2b.is_some()),
+            self.clear_dusk.as_ref().map(|p| p.t2b.is_some()),
+            night,
+        )
+    }
+    #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+    pub(super) fn t2_output<'a>(
+        &self, cmd: &CommandBufferRef, t: &'a Targets, spatial: Option<&'a super::fx::Scaler>,
+    ) -> &'a TextureRef {
+        if let Some(trial) = &t.t2 {
+            if let Some(rgb) = trial.resolve(cmd,&t.image,&t.depth,&self.linear) {
+                return rgb;
+            }
+        }
+        spatial.map_or(&*t.color, |scaler| scaler.encode(cmd,&t.color))
+    }
     pub fn encode(
         &mut self,
         d: &DeviceRef,
@@ -938,9 +991,25 @@ impl Scene {
                 self.invalidate_shadows();
                 let settle = queue.new_command_buffer();
                 settle.set_label("Stabilize first Mac scene");
+                // Reuse the existing synchronous stabilization submission.
+                // No new scene draw, tick, history phase or command buffer.
+                #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+                let warm = t.t2.as_ref().filter(|tr| tr.start_warmup());
                 self.encode_snapshot(d, settle, t, v, session, false);
+                #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+                if let Some(trial) = warm {
+                    if trial.resolve(settle, &t.image, &t.depth, &self.linear).is_none() {
+                        begin_with_depth(settle, "Prime Temporal on reset", Some(&t.image),
+                            Some(&t.depth), false, true).end_encoding();
+                        trial.prime_centered(settle, &t.image, &t.depth);
+                    }
+                }
                 settle.commit();
                 settle.wait_until_completed();
+                #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+                if let Some(trial) = warm {
+                    trial.finish_warmup(settle.status() == MTLCommandBufferStatus::Completed);
+                }
                 settle.status()
             } else {
                 status
@@ -1029,6 +1098,44 @@ impl Scene {
         let range = |tile: &Tile, ratio: f32| {
             tile.center.distance_squared(absolute) <= (tile.reach * ratio + tile.radius).powi(2)
         };
+        let flight = self.flight294.as_ref().filter(|_| {
+            !map && !v.map && !v.preview && !quad && !arc49 && v.quality != 0
+        });
+        let prepare_city = |sides| flight.filter(|c| c.prepare(cmd, v.vp, t.size, sides, s.p, absolute, cutoff));
+        // Validate the center K14 cut before any jittered raster. None is
+        // a real fallback, never a request to re-dispatch this frame.
+        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        let t2 = t.t2.as_ref().filter(|tr| measured || tr.warming());
+        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        let ready = t2.is_some_and(|tr|tr.accepts(v,&u)) && pipes.t2b.is_some()
+            && hardware.is_some() && flight.is_some() && !cabin;
+        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        #[cfg(any(target_os="ios",test))]
+        let ready = ready && !(eligible_night && self.night_town.is_some());
+        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        let padded = if ready { super::t2::guard(v.vp,t.size) } else { v.vp };
+        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        let early = ready.then(|| prepare_city(planes(padded)));
+        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        let t2_uniforms = t2.and_then(|trial| {
+            let enabled = early.flatten().is_some() && hardware.is_some()
+                && !cabin && !v.pose.arc49 && !quad && !arc49 && !map;
+            trial.begin(v,&u,t.size,enabled,pipes as *const Programs as usize,self.t2_epoch)
+        });
+        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        let t2_active = t2_uniforms.is_some();
+        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        let clip = if t2_active { planes(padded) } else { clip };
+        let rim_view = v.vp;
+        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        let rim_view = if t2_active { padded } else { rim_view };
+        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        let mut leaf_event = 0u8;
+        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        let mut terrain = super::t2::Terrain::new();
+        let screen = &u;
+        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        let screen = t2_uniforms.as_ref().unwrap_or(screen);
         let proxy = if quad { &self.drone } else { &plane.proxy };
         let end = if s.act[3] > 0.01 {
             proxy.len
@@ -1040,7 +1147,7 @@ impl Scene {
         // The w flag is set only after foliage bookkeeping (xyz is its origin).
         let mist = if u.pulse[0].max(u.pulse[1]).max(u.aero[0]) > 0.007 {
             mist_crop(
-                v.vp * Mat4::from_quat(s.q),
+                Mat4::from_cols_array(&screen.vp) * Mat4::from_quat(s.q),
                 t.size,
                 u.pulse[0] + u.pulse[1] <= 0.005,
             )
@@ -1056,7 +1163,7 @@ impl Scene {
         });
         if let (Some(layer), Some(bounds)) = (shock, mist) {
             let e = pass("Condensation", Some(layer), None);
-            send(e, &u);
+            send(e, screen);
             self.inputs.bind(e);
             let [x, y, w, h] = layer_crop(bounds, t.size);
             e.set_scissor_rect(MTLScissorRect {
@@ -1069,7 +1176,7 @@ impl Scene {
             e.end_encoding();
         }
         let e = pass("Cloud volume", Some(&t.cloud), None);
-        send(e, &u);
+        send(e, screen);
         self.inputs.bind(e);
         triangle(e, &pipes.cloud, 3);
         e.end_encoding();
@@ -1152,6 +1259,21 @@ impl Scene {
                 }
             }
             if self.leaves.as_ref() != Some(&key) {
+                #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+                {
+                    // A snapped center changes filtering. A caster-set change
+                    // can reveal a new full-strength shadow within the reach.
+                    // Keep 2060 m scheduling churn from discarding all nearby
+                    // history. Include a 120 m center snap and a conservative
+                    // 48 m tree shadow along the current directional light.
+                    let reach = (1240. + 120. + 48. / u.sun[1].max(0.01)).min(2060.);
+                    let changed = self.leaves.as_ref().is_none_or(|old| {
+                        old.tiles != key.tiles && self.land.tiles.iter().any(|tile|
+                            old.contains(tile.id) != key.contains(tile.id)
+                            && tile.center.distance_squared(absolute) <= (reach + tile.radius).powi(2))
+                    });
+                    leaf_event = if changed { 4 } else { 1 };
+                }
                 #[cfg(test)]
                 { self.rebuilt_foliage = true; }
                 let e = pass("Foliage sunlight", None, Some(&self.foliage));
@@ -1191,8 +1313,16 @@ impl Scene {
             && self.proof218.as_ref().is_some_and(|r|r.hidden(v.vp, eye, absolute, cutoff));
         self.planar_encoded = u.atmosphere[3] > 0. && sea.peek().is_some() && !self.experiment218.hidden_sea;
         if self.planar_encoded {
-            let rev = u.mirror();
+            let rev = screen.mirror();
             let sides = planes(Mat4::from_cols_array(&rev.vp));
+            #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+            let sides = if t2_active {
+                // Mirrored jitter is defined in primary-input units. Pad by
+                // at least half a sample in both primary and mirror units.
+                let mirror = mirror_size(t.size);
+                let dim = [mirror[0].min(t.size[0]), mirror[1].min(t.size[1])];
+                planes(super::t2::guard(Mat4::from_cols_array(&u.mirror().vp),dim))
+            } else { sides };
             let e = pass(
                 "Planar reflection",
                 Some(&t.mirror),
@@ -1268,12 +1398,15 @@ impl Scene {
             triangle(e, &pipes.sky, 3);
             e.end_encoding();
         }
-        // The native View has no externally tracked eye. Only ordinary
-        // Arc07 flight views qualify. Other views draw the full source mesh.
-        let flight = self.flight294.as_ref().filter(|_| {
-            !map && !v.map && !v.preview && !quad && !arc49 && v.quality != 0
-        });
-        let selected = flight.filter(|c| c.prepare(cmd, v.vp, t.size, clip, s.p, absolute, cutoff));
+        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        let selected = early.unwrap_or_else(||prepare_city(clip));
+        #[cfg(not(all(feature="moire-dev", target_os="macos", not(feature="a1-bake"))))]
+        let selected = prepare_city(clip);
+        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        if let Some(j) = t2_uniforms {
+            u.vp = j.vp;
+            u.inv = j.inv;
+        }
         #[cfg(test)]
         { self.selected_city = selected.is_some(); }
         let window = flight.filter(|_| matches!(time, TimeOfDay::Dusk | TimeOfDay::Sunset)).map(|c|&c.glass);
@@ -1282,15 +1415,34 @@ impl Scene {
         #[cfg(feature = "facade-history")]
         let history = selected.is_some() && !cabin && hardware.is_some()
             && v.quality == 1 && self.windows.active() && u.size[3] == 0.;
+        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        let history = if t2_active {
+            // A temporal frame cannot feed the centered W4 history. Keep its
+            // storage and PSO ready for the next ineligible or fallback frame.
+            self.windows.clear();
+            false
+        } else {
+            history
+        };
         #[cfg(feature = "facade-history")]
         if history { u.canopy_origin[1] = 1.; }
         #[cfg(not(feature = "facade-history"))]
         let history = false;
+        let keep_depth = history;
+        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        let keep_depth = keep_depth || t2_active;
+        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        let pipes = if t2_active { pipes.t2b.as_deref().expect("validated T2b primary") } else { pipes };
         let e = begin_with_depth(cmd, "Survey and flight", Some(&t.image), Some(&t.depth),
-                                 measured, history);
+                                 measured, keep_depth);
         self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));
         e.set_depth_stencil_state(&self.opaque);
+        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        if t2_active {
+            // Read only by translucent PSOs. Opaque output never blends.
+            e.set_blend_color(0.,0.,0.,128./255.);
+        }
         let aircraft = !map && !(quad && v.camera == 0) && clip.iter().all(|a| a.w >= -15.);
         let body = if quad {
             proxy
@@ -1361,7 +1513,7 @@ impl Scene {
         for (id,m) in self.city.iter().enumerate() {
             if id==0 {
                 if flight.is_some_and(|c| c.rim.draw(
-                    e,m,town,pipes.pure35.as_ref().map(|p| &*p.main),v.vp,t.size,s.p,eye,
+                    e,m,town,pipes.pure35.as_ref().map(|p| &*p.main),rim_view,t.size,s.p,eye,
                     |t| visible(&clip,t),|t|range(t,detail),
                 )) {continue}
             } else if let Some(selected)=selected {
@@ -1410,10 +1562,14 @@ impl Scene {
             }
             if t.center.distance_squared(focus) < geometry::DETAIL.powi(2) {
                 if let Some(m) = self.stream.active.get(&t.id) {
+                    #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+                    if t2_active { terrain.mark(t.id,true); }
                     fine.push((t, m));
                     return false;
                 }
             }
+            #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+            if t2_active { terrain.mark(t.id,false); }
             true
         });
         e.set_render_pipeline_state(&pipes.land);
@@ -1494,6 +1650,13 @@ impl Scene {
             triangle(e, &pipes.glass, 6);
         }
         e.end_encoding();
+        // The paired t2_output prepares Temporal. Composition applies the grade.
+        // Ineligible frames stay centered and use the unmodified post pass.
+        #[cfg(all(feature="moire-dev", target_os="macos", not(feature="a1-bake")))]
+        if t2_active {
+            t2.unwrap().world(leaf_event,terrain,&self.land.tiles);
+            return;
+        }
         #[cfg(feature = "facade-history")]
         {
             if history && self.windows.resolve(d, cmd, v, &u, t.size, &t.image, &t.depth,

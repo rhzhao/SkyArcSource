@@ -115,7 +115,7 @@ pub(super) fn run() {
     }
     let events = EventLoop::new().expect("event loop");
     let mut host = Host::default();
-    if cfg!(feature = "a1-flight")
+    if cfg!(any(feature = "a1-flight", feature = "moire-dev"))
         || std::env::args_os().any(|arg| arg == "--metal-display-link")
     {
         host.display = Some(pacing::Driver::new(events.create_proxy()));
@@ -328,7 +328,7 @@ fn attributes() -> WindowAttributes {
             .with_inner_size(winit::dpi::PhysicalSize::new(2853u32,2007u32));
     }
     Window::default_attributes()
-        .with_title("SkyArc Apple")
+        .with_title(if cfg!(feature = "moire-dev") { "SkyArc Dev" } else { "SkyArc Apple" })
         .with_inner_size(LogicalSize::new(1280., 800.))
         .with_min_inner_size(LogicalSize::new(720., 420.))
 }
@@ -735,6 +735,13 @@ impl ApplicationHandler for Host {
                 self.next = now;
             }
             WindowEvent::Occluded(hidden) => {
+                #[cfg(all(feature = "moire-dev", target_os = "macos"))]
+                if self.hidden != hidden && !self.focused {
+                    // No active transition is emitted while unfocused.
+                    if let Some(c) = &mut self.client {
+                        c.gpu.reset_history();
+                    }
+                }
                 self.hidden = hidden;
                 self.lifecycle();
             }

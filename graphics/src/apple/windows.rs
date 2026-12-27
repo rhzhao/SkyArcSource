@@ -94,8 +94,11 @@ pub(super) fn configured_weight() -> Option<f32> {
 
 #[cfg(not(feature = "a1-flight"))]
 pub(super) fn configured_weight() -> Option<f32> {
-    std::env::var("SKYARC_WINDOW")
-        .ok()
+    let setting = std::env::var("SKYARC_WINDOW").ok();
+    if cfg!(feature = "moire-dev") && setting.is_none() {
+        return Some(0.70);
+    }
+    setting
         .and_then(|s| s.parse::<f32>().ok())
         .filter(|v| *v > 0. && *v <= 0.90)
 }
