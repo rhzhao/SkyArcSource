@@ -79,12 +79,13 @@ fn valid_label(s: &str) -> bool {
 // The two live routes deliberately accept no photo, stage, aircraft,
 // quality, weather or RT overrides. Check the entire argv before creating
 // any output. The executable name, if supplied, is not part of the options.
-fn live_args(args: &[String]) -> Option<(&str, u8, &str)> {
+fn live_args(args: &[String]) -> Option<(&str, u8, &str, Option<u8>)> {
     let mut it = args.iter().map(String::as_str).peekable();
     if it.peek().is_some_and(|s| !s.starts_with('-')) {
         it.next();
     }
     let (mut mode, mut period, mut label) = (None, None, None);
+    let mut block = None;
     let (mut balanced, mut link, mut experiment) = (false, false, false);
     while let Some(key) = it.next() {
         match key {
@@ -100,6 +101,12 @@ fn live_args(args: &[String]) -> Option<(&str, u8, &str)> {
                     _ => return None,
                 });
             }
+            "--v3-block" if block.is_none() => {
+                block = Some(match it.next()? {
+                    "1" => 1, "2" => 2, "3" => 3, "4" => 4, "5" => 5,
+                    _ => return None,
+                });
+            }
             "--run" if label.is_none() => label = Some(it.next().filter(|s| valid_label(s))?),
             "--quality" if !balanced && it.next()? == "1" => balanced = true,
             "--scene-display-link" if !link => link = true,
@@ -107,7 +114,9 @@ fn live_args(args: &[String]) -> Option<(&str, u8, &str)> {
             _ => return None,
         }
     }
-    (balanced && link).then_some((mode?, period?, label?))
+    let (mode, period) = (mode?, period?);
+    if block.is_some() && (mode != "timing" || period > 1 || experiment) { return None; }
+    (balanced && link).then_some((mode, period, label?, block))
 }
 
 #[test]
@@ -117,14 +126,14 @@ fn live_options_are_explicit_and_unambiguous() {
         for period in 0..=3 {
             let base = format!("SkyArc --quality 1 --duo {mode} --only-period {period} --run A-1 --scene-display-link");
             let valid = args(&base);
-            assert_eq!(live_args(&valid), Some((mode, period, "A-1")));
+            assert_eq!(live_args(&valid), Some((mode, period, "A-1", None)));
             for i in 1..valid.len() {
                 let mut missing = valid.clone();
                 missing.remove(i);
                 assert!(live_args(&missing).is_none());
             }
             let baseline = args(&format!("{base} --experiment218 A"));
-            assert_eq!(live_args(&baseline), Some((mode, period, "A-1")));
+            assert_eq!(live_args(&baseline), Some((mode, period, "A-1", None)));
             for extra in ["--duo timing", "--only-period 0", "--only-shot 2", "--photo-weather 1",
                 "--quality 1", "--scene-display-link", "--run A-2", "--experiment218 SEA",
                 "--rt-off", "--experiment218 A --experiment218 A", "--unrecognized"] {
@@ -141,7 +150,109 @@ fn live_options_are_explicit_and_unambiguous() {
     }
 }
 
+// B1 is a single independently launched slice of an intact survey.
+// Only the fourth leg starts mid-sweep when it becomes a process entry.
+struct SurveyBlock {
+    number: u8,
+    line: String,
+}
+
+fn survey_warm(block: Option<u8>, cursor: usize, i: usize) -> f32 {
+    if block == Some(2) && cursor == 0 && i == 3 { 2. } else { route::warm(i) }
+}
+
+fn select_block(order: &mut Vec<usize>, period: u8, block: u8, label: &str) -> Option<SurveyBlock> {
+    let base = usize::from(period) * LEGS.len();
+    if period > 1 || LEGS.len() != 14 || !order.iter().copied().eq(base..base + 14) {
+        return None;
+    }
+    let (start, end, duration_ms): (usize, usize, u32) = match block {
+        1 => (0, 3, 25_000),
+        2 => (3, 6, 22_000),
+        3 => (6, 9, 23_000),
+        4 => (9, 12, 21_000),
+        5 => (12, 14, 21_000),
+        _ => return None,
+    };
+    let slice = &order[start..end];
+    let seconds: f32 = slice.iter().enumerate().map(|(cursor, &n)| {
+        let i = n % LEGS.len();
+        survey_warm(Some(block), cursor, i) + LEGS[i].seconds
+    }).sum();
+    if seconds * 1000. != duration_ms as f32 { return None; }
+    let first = slice.first()? + 1;
+    let last = slice.last()? + 1;
+    *order = slice.to_vec();
+    let line = format!(
+        "V3BLOCK plan=B1 run={label} period={period} block={block} first={first} last={last} duration_ms={duration_ms}"
+    );
+    Some(SurveyBlock { number: block, line })
+}
+
+#[test]
+fn b1_requires_one_explicit_timing_request() {
+    let args = |s: &str| s.split_ascii_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    let base = "SkyArc --quality 1 --scene-display-link --duo timing --only-period 0 --run H-1";
+    let valid = format!("{base} --v3-block 2");
+    let full = args(&valid);
+    for i in 1..full.len() {
+        let mut missing = full.clone();
+        missing.remove(i);
+        assert!(live_args(&missing).is_none());
+    }
+    for suffix in ["--v3-block", "--v3-block 0", "--v3-block 6", "--v3-block 02",
+        "--v3-block +2", "--v3-block=2", "--v3-block 2 --v3-block 3",
+        "--v3-block 2 --experiment218 A", "--experiment218 A --v3-block 2",
+        "--v3-block 2 --only-shot 4", "--v3-block 2 --rt-off", "--v3-block 2 --v3-no-t2"] {
+        assert!(live_args(&args(&format!("{base} {suffix}"))).is_none());
+    }
+    for (from, to) in [("timing", "nora"), ("timing", "photos"), ("timing", "coast"),
+        ("period 0", "period 2"), ("period 0", "period 3"), ("quality 1", "quality 0"),
+        ("H-1", "../x")] {
+        assert!(live_args(&args(&valid.replace(from, to))).is_none());
+    }
+}
+
+#[test]
+fn b1_keeps_original_ids_local_leads_and_duration() {
+    for period in 0..=1u8 {
+        let base = usize::from(period) * 14;
+        for (block, lo, hi, ms) in [(1, 1, 3, 25000), (2, 4, 6, 22000), (3, 7, 9, 23000),
+            (4, 10, 12, 21000), (5, 13, 14, 21000)] {
+            let command = format!("--v3-block {block} --duo timing --run H-1 --only-period {period} --scene-display-link --quality 1");
+            let args = command.split_ascii_whitespace().map(str::to_owned).collect::<Vec<_>>();
+            assert_eq!(live_args(&args), Some(("timing", period, "H-1", Some(block))));
+            let mut order = (base..base + 14).collect();
+            let selected = select_block(&mut order, period, block, "H-1").unwrap();
+            assert_eq!(selected.number, block);
+            assert!(order.iter().copied().eq(base + lo - 1..base + hi));
+            assert_eq!(selected.line, format!(
+                "V3BLOCK plan=B1 run=H-1 period={period} block={block} first={} last={} duration_ms={ms}",
+                base + lo, base + hi
+            ));
+            for (cursor, n) in order.into_iter().enumerate() {
+                let i = n % 14;
+                let expected = if cursor == 0 || i >= 5 { 2. } else { 0. };
+                assert_eq!(survey_warm(Some(block), cursor, i), expected);
+                assert_eq!(survey_warm(None, cursor, i), route::warm(i));
+            }
+        }
+    }
+    assert_eq!(route::start(3) - survey_warm(Some(2), 0, 3), 21.);
+    assert_eq!(route::at(3, -2.).p, route::at(2, 4.).p);
+    let mut order: Vec<_> = (0..14).collect();
+    for (period, block) in [(1, 2), (2, 3), (0, 0), (0, 6)] {
+        assert!(select_block(&mut order, period, block, "H-1").is_none());
+    }
+    order.swap(0, 1);
+    assert!(select_block(&mut order, 0, 2, "H-1").is_none());
+    order.swap(0, 1);
+    order.pop();
+    assert!(select_block(&mut order, 0, 2, "H-1").is_none());
+}
+
 pub(super) struct Trial {
+    block: Option<SurveyBlock>,
     pub(super) actual: (&'static str, u8, u8, i64, i64, i64),
     pub photos: bool,
     nora: Option<u8>,
@@ -218,7 +329,7 @@ impl Trial {
         let live = matches!(mode, "nora" | "timing");
         // iPhoneOS test packages are Arc07-only. Legacy offline diagnostics
         // on macOS stay separate from the real-time submission path.
-        if cfg!(target_os = "ios") && !live {
+        if !live && (cfg!(target_os = "ios") || args.iter().any(|a| a.starts_with("--v3-block"))) {
             return None;
         }
         let validated = if live { Some(live_args(args)?) } else { None };
@@ -276,6 +387,11 @@ impl Trial {
         }
         if live && nora.is_none() && order.len() != LEGS.len() { return None; }
         let label = validated.map_or_else(|| arg("--run").filter(|s| valid_label(s)).unwrap_or(mode), |v| v.2);
+        let block = if let Some((_, period, _, Some(number))) = validated {
+            Some(select_block(&mut order, period, number, label)?)
+        } else {
+            None
+        };
         let path = PathBuf::from(std::env::var_os("HOME")?)
             .join("Documents/SkyTrials")
             .join(label);
@@ -289,10 +405,12 @@ impl Trial {
             return None;
         }
         eprintln!("Duo start mode={mode} run={label} legs={}", order.len());
-        if let Some((_, period, _)) = validated {
+        if let Some(plan) = &block { eprintln!("{}", plan.line); }
+        if let Some((_, period, _, _)) = validated {
             eprintln!("Duo clock=timer run={label} mode={mode} period={period}");
         }
         Some(Self {
+            block,
             actual: UNOBSERVED,
             live,
             mode: mode.to_owned(),
@@ -493,7 +611,7 @@ impl Trial {
             let i = n % LEGS.len();
             let l = &LEGS[i];
             self.period = (n / LEGS.len()) as u8;
-            let warm = route::warm(i);
+            let warm = survey_warm(self.block.as_ref().map(|b| b.number), self.cursor, i);
             let elapsed = self.elapsed(now) - self.leg_offset;
             let t = if self.photos || self.diagnostic {
                 l.photo
@@ -749,6 +867,7 @@ impl Trial {
     fn seal(&mut self, background: bool) {
         if std::mem::replace(&mut self.sealed, true) { return; }
         let export = Archive {
+            block_line: self.block.take().map(|b| b.line),
             path: self.path.clone(),
             nora: self.nora,
             telemetry: std::mem::take(&mut self.telemetry),
@@ -784,6 +903,7 @@ impl Trial {
 // The writer owns this run's records. A late callback can only finish its
 // own Stamp, never update an exported file or reach a later run.
 struct Archive {
+    block_line: Option<String>,
     path: PathBuf,
     nora: Option<u8>,
     telemetry: Vec<String>,
@@ -843,6 +963,9 @@ impl Archive {
                 writeln!(heat, "{elapsed:.6},{thermal},{low_power}")?;
             }
             heat.flush()?;
+            if let Some(line) = &self.block_line {
+                fs::write(self.path.join("block.txt"), format!("{line}\n"))?;
+            }
             // A complete marker refers only to files already flushed. A
             // partial export or a suspended process cannot masquerade as done.
             let temp = self.path.join("done.tmp");
