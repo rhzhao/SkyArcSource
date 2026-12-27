@@ -1,12 +1,16 @@
-//! Main-view facade selection from Dev 294's certified, packed district batches.
+//! Dev 295 r57coast. Main-view selection uses the final K19 Pack tables.
 //! The projection changes each frame. Only the source data and allocations persist.
-use super::{Cut, Reader};
+use super::{
+    storage::{Budget, BUDGETS},
+    Cut, Reader,
+};
 use crate::{apple::render, world::survey::FACADE_STRIDE};
 use metal::{
     Buffer, CommandBufferRef, ComputeCommandEncoderRef, ComputePipelineState, DeviceRef,
     MTLIndexType, MTLPrimitiveType, MTLSize, MTLStorageMode, RenderCommandEncoderRef,
 };
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const _: () = assert!(size_of::<Cut>() == 112);
 const LANES: u64 = 128;
@@ -14,6 +18,7 @@ const LANES: u64 = 128;
 pub(super) struct Engine {
     steps: [ComputePipelineState; 4],
     batches: [Batch; 2],
+    final_read: AtomicBool,
 }
 
 struct Batch {
@@ -30,21 +35,106 @@ struct Batch {
     dispatch: [u64; 4],
 }
 
-// Only used for unpublished immutable input or in a drained test submission.
+// Borrow the decoded shared inputs only before publication. Never use this
+// for GPU-written indices, argument buffers or scratch space.
+fn input_words(b: &Buffer) -> Result<&[u32], String> {
+    let len = b.length();
+    if b.storage_mode() != MTLStorageMode::Shared
+        || len == 0
+        || len % 4 != 0
+        || len > isize::MAX as u64
+    {
+        return Err("invalid immutable Pack buffer".into());
+    }
+    let ptr = b.contents().cast::<u32>();
+    if ptr.is_null() || !ptr.is_aligned() {
+        return Err("unmapped immutable Pack buffer".into());
+    }
+    // SAFETY: Reader::buffer initialized all len bytes. The caller holds
+    // the shared buffer alive and submits no work until the borrow ends.
+    Ok(unsafe { std::slice::from_raw_parts(ptr, (len / 4) as usize) })
+}
+
+// Reconcile the actual shader bindings before allocating a writable output.
+// These checks cover packed word addressing and the independent all-leaf
+// recovery cursor. The encoder validates every decoded corner; the executable
+// pins the digest of that stream, so no second copy of the mesh is needed.
+fn verify_tables(
+    records: &[u32],
+    receipts: &[u32],
+    rules: &[u32],
+    vertices: u32,
+    words: u32,
+    leaf: u32,
+) -> Result<(), String> {
+    let n = records.len() / 8;
+    let groups = rules.len() / 5;
+    if !(1..=262_140).contains(&n)
+        || records.len() != 8 * n
+        || receipts.len() != 5 * (n + 1)
+        || !(2..=2 + 2 * n).contains(&groups)
+        || rules.len() != 5 * groups
+        || rules[..10] != [0; 10]
+        || vertices == 0
+        || leaf == 0
+    {
+        return Err("invalid Pack table header".into());
+    }
+    let sound =
+        |s: &[u32]| s.iter().all(|&x| f32::from_bits(x).abs() <= 1e8) && f32::from_bits(s[3]) >= 0.;
+    for rule in rules[10..].chunks_exact(5) {
+        if !sound(rule) || f32::from_bits(rule[4]) <= 0. {
+            return Err("invalid Pack group".into());
+        }
+    }
+    // n <= 262140, so even 384 words or indices per record fit in u32.
+    let (mut cursor, mut output) = (0u32, 0u32);
+    for (i, rec) in records.chunks_exact(8).enumerate() {
+        let (own, parent, first, packed) = (rec[4], rec[5], rec[6], rec[7]);
+        let triangles = packed & 255;
+        if !sound(&rec[..4])
+            || own == 1
+            || parent == 0
+            || own.max(parent) as usize >= groups
+            || first != cursor
+            || !(1..=128).contains(&triangles)
+            || (packed >> 8 & !3) >= vertices
+            || receipts[5 * i..5 * i + 5] != [first, packed, output, own, parent]
+        {
+            return Err(format!("invalid Pack receipt {i}"));
+        }
+        cursor += match (packed >> 8) & 3 {
+            0 if packed == triangles => triangles * 3,
+            1 => (triangles * 3).div_ceil(2),
+            2 => triangles * 2,
+            _ => return Err(format!("invalid Pack encoding {i}")),
+        };
+        if own == 0 {
+            output += triangles * 3;
+        }
+    }
+    if cursor != words || output != leaf || receipts[5 * n..] != [words, vertices, leaf, 0, 1] {
+        return Err("invalid Pack recovery sentinel".into());
+    }
+    Ok(())
+}
+
+// Only after the GPU writers have completed and submissions have stopped.
 fn read_words<const N: usize>(b: &Buffer, first: u64) -> Result<[u32; N], String> {
     if b.storage_mode() != MTLStorageMode::Shared || first + N as u64 > b.length() / 4 {
-        return Err("city294: invalid shared buffer range".into());
+        return Err("r57coast: invalid shared buffer range".into());
     }
     let ptr = b.contents().cast::<u32>();
     if ptr.is_null() {
-        return Err("city294: unmapped shared buffer".into());
+        return Err("r57coast: unmapped shared buffer".into());
     }
     // SAFETY: the range is within the shared allocation and no writer is active.
     Ok(unsafe { ptr.add(first as usize).cast::<[u32; N]>().read_unaligned() })
 }
 
 impl Batch {
-    fn new(d: &DeviceRef, reader: &mut Reader, owner: usize) -> Result<Self, String> {
+    fn new(d: &DeviceRef, reader: &mut Reader, budget: &Budget) -> Result<Self, String> {
+        let owner = budget.owner;
         let load = |name: &str| reader.buffer(d, &format!("{name}{owner}"));
         let vertices = load("v")?;
         let words = load("words")?;
@@ -63,30 +153,35 @@ impl Batch {
             || rules.length() != 20 * groups
         {
             return Err(format!(
-                "city294 owner {owner}: invalid cluster table lengths"
+                "r57coast owner {owner}: invalid cluster table lengths"
             ));
         }
-        let [end, vertex_count, leaf, own, parent] = read_words(&receipts, 5 * n)?;
-        let capacity = u64::from(leaf);
-        if end == 0
-            || u64::from(end) > n * 384
-            || words.length() != 4 * u64::from(end)
-            || vertex_count == 0
-            || vertices.length() != FACADE_STRIDE * u64::from(vertex_count)
-            || capacity == 0
-            || capacity % 3 != 0
-            || capacity > n * 384
-            || (own, parent) != (0, 1)
+        let capacity = budget.leaf as u64 / 4;
+        if n != budget.clusters as u64
+            || groups != budget.groups as u64
+            || words.length() != budget.words as u64
+            || vertices.length() != budget.vertices as u64
+            || vertices.length() % FACADE_STRIDE != 0
+            || capacity * 4 > d.max_buffer_length()
         {
-            return Err(format!("city294 owner {owner}: invalid leaf receipt"));
+            return Err(format!("r57coast owner {owner}: invalid Pack budget"));
         }
+        verify_tables(
+            input_words(&records)?,
+            input_words(&receipts)?,
+            input_words(&rules)?,
+            (vertices.length() / FACADE_STRIDE) as u32,
+            (words.length() / 4) as u32,
+            capacity as u32,
+        )
+        .map_err(|why| format!("r57coast owner {owner}: {why}"))?;
         let block_count = n.div_ceil(LANES);
         let offsets = render::shared(d, 4 * (n + 1 + groups))?;
         let blocks = render::shared(d, 4 * (block_count + 1))?;
         let indices = render::shared(d, 4 * capacity)?;
         // Five indirect arguments, current status and four sticky diagnostics.
         // lod_scan overwrites the first six fields on every cut.
-        let args = render::buffer(d, &[0; 40]).ok_or("city294: indirect allocation failed")?;
+        let args = render::buffer(d, &[0; 40]).ok_or("r57coast: indirect allocation failed")?;
 
         // Naga's _mslBufferSizes stores byte lengths in declaration order for
         // runtime arrays only (bindings 0, 2, 3, 4, 5, 7, 8). All fit by the
@@ -143,9 +238,11 @@ impl Engine {
             let f = lib.get_function(name, None)?;
             let p = d
                 .new_compute_pipeline_state_with_function(&f)
-                .map_err(|err| format!("city294 {name}: {err}"))?;
+                .map_err(|err| format!("r57coast {name}: {err}"))?;
             if p.max_total_threads_per_threadgroup() < LANES {
-                return Err(format!("city294 {name} requires {LANES} threads per group"));
+                return Err(format!(
+                    "r57coast {name} requires {LANES} threads per group"
+                ));
             }
             Ok(p)
         };
@@ -156,7 +253,11 @@ impl Engine {
                 pipeline("lod_scan")?,
                 pipeline("lod_copy")?,
             ],
-            batches: [Batch::new(d, reader, 1)?, Batch::new(d, reader, 12)?],
+            batches: [
+                Batch::new(d, reader, &BUDGETS[0])?,
+                Batch::new(d, reader, &BUDGETS[1])?,
+            ],
+            final_read: AtomicBool::new(false),
         })
     }
 
@@ -164,12 +265,48 @@ impl Engine {
         match owner {
             1 => &self.batches[0],
             12 => &self.batches[1],
-            _ => unreachable!("city294: invalid batch owner {owner}"),
+            _ => unreachable!("r57coast: invalid batch owner {owner}"),
         }
     }
 
-    pub(super) fn vertices(&self, owner: usize) -> &Buffer {
-        &self.batch(owner).vertices
+    pub(super) fn cluster_counts(&self) -> [u32; 2] {
+        // sizes[0] comes from the records buffer passed to each dispatch.
+        self.batches.each_ref().map(|batch| batch.sizes[0] / 32)
+    }
+
+    pub(super) fn final_args(&self) -> Option<[[u32; 4]; 2]> {
+        // Renderer checks GPU completion. This guard only prevents reuse of
+        // the same generation, including a retry after a partial read failure.
+        if self.final_read.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        // Skip Draw and current status. Read recovered, rejected, flags, first.
+        Some([
+            read_words::<4>(&self.batches[0].args, 6).ok()?,
+            read_words::<4>(&self.batches[1].args, 6).ok()?,
+        ])
+    }
+
+    pub(super) fn original(
+        &self,
+        d: &DeviceRef,
+        reader: &Reader,
+        id: usize,
+        count: usize,
+    ) -> Result<(Buffer, Buffer), String> {
+        let owner = match id {
+            1..=11 => 1,
+            12..=22 => 12,
+            _ => return Err(format!("invalid original district {id}")),
+        };
+        let vertices = &self.batch(owner).vertices;
+        let limit = (vertices.length() / FACADE_STRIDE) as u32;
+        let indices = reader.buffer(d, &format!("i{id}"))?;
+        let ids = input_words(&indices)?;
+        if ids.len() != count || count % 3 != 0 || ids.iter().any(|&idx| idx >= limit) {
+            return Err(format!("invalid original indices for district {id}"));
+        }
+        Ok((vertices.clone(), indices))
     }
 
     // Encode before the consuming render pass on the same command buffer.
@@ -178,7 +315,7 @@ impl Engine {
     // setBytes snapshots the view so the CPU never rewrites in-flight data.
     pub(super) fn encode(&self, cmd: &CommandBufferRef, cut: &Cut) {
         let e = cmd.new_compute_command_encoder();
-        e.set_label("city294 facade selection");
+        e.set_label("r57coast K19 Pack facade selection");
         e.set_bytes(1, size_of::<Cut>() as u64, std::ptr::from_ref(cut).cast());
         for (step, pipeline) in self.steps.iter().enumerate() {
             e.set_compute_pipeline_state(pipeline);
@@ -213,7 +350,7 @@ impl Engine {
     #[cfg(test)]
     pub(super) fn checked_counts(&self, cmd: &CommandBufferRef) -> Result<[u32; 2], String> {
         if cmd.status() != metal::MTLCommandBufferStatus::Completed {
-            return Err(format!("city294: command status {:?}", cmd.status()));
+            return Err(format!("r57coast: command status {:?}", cmd.status()));
         }
         let mut counts = [0; 2];
         for (i, b) in self.batches.iter().enumerate() {
@@ -228,12 +365,44 @@ impl Engine {
                 || b.indices.length() != [43_556_436, 56_838_444][i]
             {
                 return Err(format!(
-                    "city294 owner {}: args={args:?}, offsets={total}, blocks={last}, capacity={} bytes",
+                    "r57coast owner {}: args={args:?}, offsets={total}, blocks={last}, capacity={} bytes",
                     [1, 12][i], b.indices.length()
                 ));
             }
             counts[i] = total;
         }
         Ok(counts)
+    }
+}
+
+#[cfg(test)]
+mod pack_tests {
+    use super::verify_tables;
+
+    #[test]
+    fn packed_sources_have_independent_recovery_cursors() {
+        // A short leaf, a 21-bit replacement, and an uncompressed leaf.
+        let records = [
+            0, 0, 0, 0, 0, 2, 0, 0x101, 0, 0, 0, 0, 2, 1, 2, 0x201, 0, 0, 0, 0, 0, 1, 4, 1,
+        ];
+        let receipts = [
+            0, 0x101, 0, 0, 2, 2, 0x201, 3, 2, 1, 4, 1, 3, 0, 1, 7, 3, 6, 0, 1,
+        ];
+        let mut rules = [0; 15];
+        rules[14] = 1f32.to_bits();
+        let valid = |r: &[u32], s: &[u32], g: &[u32]| verify_tables(r, s, g, 3, 7, 6).is_ok();
+        assert!(valid(&records, &receipts, &rules));
+        for i in 0..receipts.len() {
+            let mut stale = receipts;
+            stale[i] ^= 1;
+            assert!(!valid(&records, &stale, &rules));
+        }
+        assert!(!valid(&records[..16], &receipts, &rules));
+        assert!(!valid(&records, &receipts, &rules[..10]));
+        let mut bad = records;
+        bad[3] = f32::NAN.to_bits();
+        assert!(!valid(&bad, &receipts, &rules));
+        rules[14] = 0;
+        assert!(!valid(&records, &receipts, &rules));
     }
 }

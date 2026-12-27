@@ -323,7 +323,8 @@ pub(super) struct Renderer {
     completed: u64,
     errors: u64,
     revoked: bool,
-    // Only the explicit re-flight check attaches a presentation counter.
+    // Timed trials use their own per-drawable callbacks. Only the separate
+    // re-flight check needs this counter.
     presented: Option<Arc<AtomicU64>>,
     no_fx: bool,
 }
@@ -397,22 +398,38 @@ impl Renderer {
     pub(super) fn presented_frames(&self) -> u64 {
         self.presented.as_ref().map_or(0, |n| n.load(Ordering::Relaxed))
     }
+    pub(super) fn begin_reflight_stage(&mut self) -> u64 {
+        // Late presentations from earlier stages retain only the old counter.
+        let shown = self.presented_frames();
+        if self.presented.is_some() {
+            self.presented = Some(Arc::new(AtomicU64::new(shown)));
+        }
+        shown
+    }
     pub(super) fn submission_errors(&self) -> u64 {
         self.errors
     }
     pub(super) fn access_revoked(&self) -> bool {
         self.revoked
     }
-    pub(super) fn reset_history(&mut self) {
-        #[cfg(feature = "facade-history")]
-        if let Some(scene) = &mut self.scene {
-            scene.windows.clear();
+    /// Post-flight only. The timer stops calling poll during the callback
+    /// grace period, so an empty queue cannot be assumed after a timeout.
+    /// Retired failures are counted by poll. Check each remaining command
+    /// without waiting or encoding anything, then copy the two sticky reports.
+    pub(super) fn k14_after_completion(&self) -> Option<(u32, [[u32; 4]; 2])> {
+        if self.revoked
+            || self.failed
+            || self.errors != 0
+            || (self.completed == 0 && self.submitted.is_empty())
+            || self.submitted.iter().any(|cmd| cmd.status() != MTLCommandBufferStatus::Completed)
+        {
+            return None;
         }
+        self.scene.as_ref()?.k14_final_args()
     }
     pub fn foreground(&mut self, active: bool) {
         self.gate.set_active(active);
         if !active {
-            self.reset_history();
             if let Some(scene) = &self.scene {
                 scene.stop_early_uploads();
             }
@@ -439,9 +456,8 @@ impl Renderer {
                     };
                     self.errors += 1;
                     eprintln!("Metal submission error {code}");
-                    // MTLCommandBufferErrorAccessRevoked is terminal for this
-                    // process. Retrying cannot work and allocated a new surface
-                    // each tick on 301. Stop both the link and the timer path.
+                    // AccessRevoked is terminal for this process. Avoid a new
+                    // surface allocation and failing command every timer tick.
                     if code == 4 {
                         self.failed = true;
                         self.revoked = true;
@@ -464,7 +480,9 @@ impl Renderer {
                 slot.idle();
             }
         }
-        if self.revoked { return changed; }
+        if self.revoked {
+            return changed;
+        }
         changed |= self.ui.retry(&self.d);
         if self.scene.is_none() && !self.failed {
             match self.pending.try_recv() {
@@ -513,9 +531,6 @@ impl Renderer {
         buf.extend_from_slice(data);
         self.ui.pending = Some((size, buf));
     }
-    pub(super) fn has_frame_slot(&self) -> bool {
-        !self.revoked && self.submitted.len() < IN_FLIGHT
-    }
     pub fn draw(
         &mut self,
         out: [u32; 2],
@@ -523,9 +538,8 @@ impl Renderer {
         session: Option<&Session>,
         verify: bool,
         mut trial: Option<&mut super::trial::Trial>,
-        linked: Option<&MetalDrawableRef>,
     ) -> bool {
-        if !self.has_frame_slot() {
+        if self.revoked || self.submitted.len() >= IN_FLIGHT || out.contains(&0) {
             return false;
         }
         let max = if v.quality == 2 {
@@ -541,12 +555,8 @@ impl Renderer {
             .as_ref()
             .is_none_or(|s| s.output != out || s.input != input || s.wants_fx != wants_fx)
         {
-            if self.surface.as_ref().is_none_or(|s| s.output != out) {
-                self.layer
-                    .set_drawable_size(CGSize::new(out[0] as f64, out[1] as f64));
-            }
-            #[cfg(feature = "facade-history")]
-            if let Some(scene) = &mut self.scene { scene.windows.clear(); }
+            self.layer
+                .set_drawable_size(CGSize::new(out[0] as f64, out[1] as f64));
             self.surface = None;
             let fx = if wants_fx {
                 Scaler::new(&self.d, input, out)
@@ -572,26 +582,20 @@ impl Renderer {
                 fx,
             });
         }
-        // An in-flight display-link update can have the pre-rotation size.
-        // Do not mutate the world, encode or acquire a second drawable for it.
-        if linked.is_some_and(|d| {
-            let t = d.texture();
-            t.width() != out[0] as u64 || t.height() != out[1] as u64
-        }) {
-            return false;
-        }
         let s = self.surface.as_ref().unwrap();
 
         if let Some(t) = trial.as_mut().filter(|t| t.diagnostic) {
             t.start_diagnostic(&self.d);
         }
         let cmd = self.q.new_command_buffer();
-        if let Some(scene) = &mut self.scene {
+        let k14 = if let Some(scene) = &mut self.scene {
             v.rays &= !self.disable_rt;
             let before = std::time::Instant::now();
             scene.mist_test = trial.as_ref().map(|t| t.mist_test).unwrap_or_default();
             scene.full_mirror = trial.as_ref().is_some_and(|t| t.full_mirror);
-            scene.encode(
+            // Keep the original view for encoding. Record what this command
+            // bound in its main pass, including any RT fallback.
+            let (main_rt, k14) = scene.encode(
                 &self.d,
                 cmd,
                 &s.targets,
@@ -599,6 +603,7 @@ impl Renderer {
                 session,
                 trial.as_ref().is_some_and(|t| t.settle()),
             );
+            v.rays = main_rt;
             if let Some(t) = trial.as_mut() {
                 t.enc = before.elapsed().as_secs_f64() * 1e3;
                 let (n, bytes) = scene.uploaded();
@@ -607,7 +612,9 @@ impl Renderer {
                 t.nora_stats.2 = scene.planar_encoded;
                 t.sample218=scene.experiment218;
             }
+            k14
         } else {
+            v.rays = false;
             let pass = RenderPassDescriptor::new();
             let dst = pass.color_attachments().object_at(0).unwrap();
             dst.set_texture(Some(&s.targets.color));
@@ -615,14 +622,20 @@ impl Renderer {
             dst.set_store_action(MTLStoreAction::Store);
             dst.set_clear_color(MTLClearColor::new(0.012, 0.034, 0.052, 1.));
             cmd.new_render_command_encoder(pass).end_encoding();
-        }
+            Default::default()
+        };
         let fx =
             s.fx.as_ref()
                 .filter(|_| v.quality == 1 || (v.map && v.quality == 0 && !v.preview));
         // Hold a scarce drawable only for scaling and presentation. If
         // acquisition fails, the encoded shadow update was never submitted.
         let acquire = std::time::Instant::now();
-        let Some(drawable) = linked.or_else(|| self.layer.next_drawable()) else {
+        // Rotation may leave a drawable of the previous size queued. Drop it
+        // before observing or committing a frame with mismatched dimensions.
+        let Some(drawable) = self.layer.next_drawable().filter(|drawable| {
+            let texture = drawable.texture();
+            texture.width() == u64::from(out[0]) && texture.height() == u64::from(out[1])
+        }) else {
             if let Some(scene) = &mut self.scene {
                 scene.cancel_uploads(cmd);
                 scene.invalidate_shadows();
@@ -633,6 +646,9 @@ impl Renderer {
             t.wait = acquire.elapsed().as_secs_f64() * 1e3;
         }
         let base = fx.map_or(&*s.targets.color, |f| f.encode(cmd, &s.targets.color));
+        // Spatial returns its own texture. The native composite can still
+        // stretch an undersized input when the scaler could not be created.
+        let spatial = !std::ptr::eq(base, &*s.targets.color);
         let pass = RenderPassDescriptor::new();
         let dst = pass.color_attachments().object_at(0).unwrap();
         dst.set_texture(Some(drawable.texture()));
@@ -646,13 +662,15 @@ impl Renderer {
         enc.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
         enc.end_encoding();
         if let Some(t) = trial.as_mut() {
+            let path = if spatial { "Spatial" } else { "Native" };
+            t.actual = (path, 0, 0, -1, -1, -1);
             t.observe(
                 cmd,
                 drawable,
                 &self.d,
                 &v,
                 base,
-                fx.is_some(),
+                spatial,
                 input,
                 out,
                 self.scene.as_ref().is_some_and(Scene::streaming),
@@ -661,25 +679,22 @@ impl Renderer {
         if let Some(presented) = &self.presented {
             let count = presented.clone();
             let shown = block2::RcBlock::new(move |raw: *mut std::ffi::c_void| {
-                // The handler runs on Metal's thread, with only an atomic clone.
                 let displayed: f64 = unsafe { msg_send![raw.cast::<Object>(), presentedTime] };
                 if displayed.is_finite() && displayed > 0. {
                     count.fetch_add(1, Ordering::Relaxed);
                 }
             });
-            // SAFETY: the drawable copies the block and releases it after display.
+            // The drawable copies the block, which holds only this stage's
+            // counter. No renderer or UI state crosses to Metal's thread.
             unsafe {
                 let block: *mut Object = std::ptr::from_ref(&*shown).cast_mut().cast();
                 let _: () = msg_send![drawable, addPresentedHandler: block];
             }
         }
-        if linked.is_some() {
-            // CAMetalDisplayLink requires work committed before present.
-            cmd.commit();
-            drawable.present();
-        } else {
-            cmd.present_drawable(drawable);
-            cmd.commit();
+        cmd.present_drawable(drawable);
+        cmd.commit();
+        if let Some(t) = trial.as_mut() {
+            t.committed(k14);
         }
         // Track only committed work; a frame dropped for lack of a drawable
         // never reaches the GPU and must not pin the HUD texture.
@@ -699,7 +714,7 @@ impl Renderer {
                 "Apple frame period={} rt={} scale={} status={:?}",
                 v.period,
                 v.rays,
-                fx.is_some(),
+                spatial,
                 cmd.status()
             );
         }

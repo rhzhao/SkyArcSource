@@ -31,7 +31,7 @@ use winit::{
     window::{Window, WindowAttributes, WindowId},
 };
 
-use super::{pacing, Client};
+use super::Client;
 
 #[link(name = "QuartzCore", kind = "framework")]
 extern "C" {}
@@ -83,6 +83,20 @@ pub(super) fn throttle_click() {
 
 const FRAME: Duration = Duration::from_nanos(16_666_667);
 
+pub(super) fn report_clock() {
+    let platform = if cfg!(all(
+        target_os = "ios",
+        target_arch = "aarch64",
+        not(target_abi = "sim"),
+        not(target_abi = "macabi")
+    )) {
+        "iphoneos"
+    } else {
+        "other"
+    };
+    eprintln!("V3 host source=295 clock=timer interval_ns={} platform={platform}", FRAME.as_nanos());
+}
+
 const DOWN: u8 = 0;
 const MOVE: u8 = 1;
 const END: u8 = 2;
@@ -114,13 +128,7 @@ pub(super) fn run() {
         scene.register();
     }
     let events = EventLoop::new().expect("event loop");
-    let mut host = Host::default();
-    if cfg!(feature = "a1-flight")
-        || std::env::args_os().any(|arg| arg == "--metal-display-link")
-    {
-        host.display = Some(pacing::Driver::new(events.create_proxy()));
-    }
-    events.run_app(&mut host).expect("event loop");
+    events.run_app(&mut Host::default()).expect("event loop");
 }
 
 #[repr(C)]
@@ -388,47 +396,7 @@ impl Drop for Awake {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Frame {
-    Submitted,
-    Skipped,
-    WrongSize,
-}
-
-impl Frame {
-    fn timer_start(self, now: Instant) -> Instant {
-        if self == Self::Submitted {
-            now + FRAME
-        } else {
-            now
-        }
-    }
-}
-
-fn drawable_fits(view: [f32; 2], output: [u32; 2], texture: [u64; 2]) -> bool {
-    view.into_iter().all(|n| n.is_finite() && n >= 1.) && output.map(u64::from) == texture
-}
-
-#[test]
-fn reject_old_dpi_or_rotation_even_if_logical_width_is_unchanged() {
-    let view = [800., 400.];
-    assert!(drawable_fits(view, [1600, 800], [1600, 800]));
-    assert!(!drawable_fits(view, [1600, 800], [800, 400]));
-    assert!(!drawable_fits(view, [1600, 800], [800, 1600]));
-    assert!(!drawable_fits([800., 0.], [800, 1], [800, 1]));
-}
-
-#[test]
-fn handing_back_to_timer_waits_only_for_a_submitted_frame() {
-    let now = Instant::now();
-    assert_eq!(Frame::Submitted.timer_start(now), now + FRAME);
-    assert_eq!(Frame::Skipped.timer_start(now), now);
-    assert_eq!(Frame::WrongSize.timer_start(now), now);
-}
-
 struct Host {
-    // Stop consuming drawables before dropping the scene or the window.
-    display: Option<pacing::Driver>,
     // Fields drop in order: the client lets go of the layer before the window.
     client: Option<Client>,
     stage: Option<Stage>,
@@ -448,7 +416,6 @@ struct Host {
 impl Default for Host {
     fn default() -> Self {
         Self {
-            display: None,
             client: None,
             stage: None,
             awake: Default::default(),
@@ -467,69 +434,8 @@ impl Default for Host {
 }
 
 impl Host {
-    fn reset_timer(&mut self, next: Instant) {
-        self.next = next;
-        if let Some(client) = &mut self.client {
-            client.timeline.reset();
-        }
-    }
-
-    fn stop_display(&mut self, next: Instant) {
-        if let Some(driver) = &mut self.display {
-            let active = driver.active();
-            driver.stop();
-            if active {
-                self.reset_timer(next);
-            }
-        }
-    }
-
-    fn resizing(&mut self, now: Instant) {
-        self.stop_display(now);
-        if let Some(driver) = &mut self.display {
-            driver.resized(now);
-        }
-    }
-
-    fn display_deadline(&mut self, now: Instant) -> Option<Instant> {
-        if !self.active || !self.client.as_ref().is_some_and(Client::can_link) {
-            self.stop_display(now);
-            return None;
-        }
-        let driver = self.display.as_mut()?;
-        let was_active = driver.active();
-        let stage = self.stage.as_ref()?;
-        let Some((watchdog, update)) = driver.poll(&stage.layer, stage.view, now) else {
-            // A timeout invalidated an active link. Re-enter the timer once,
-            // preserving its deadlines on unrelated input or window events.
-            if was_active {
-                self.reset_timer(now);
-            }
-            return None;
-        };
-        if let Some(frame) = update {
-            let outcome = self.frame(Some(&frame));
-            if outcome == Frame::WrongSize {
-                drop(frame);
-                // The timer path will configure the layer for the new size.
-                self.resizing(now);
-                return None;
-            }
-            self.display
-                .as_mut()?
-                .finished(&frame, outcome == Frame::Submitted);
-            // Pause, trial completion or a crash can end flight inside tick.
-            if !self.client.as_ref().is_some_and(Client::can_link) {
-                drop(frame);
-                self.stop_display(outcome.timer_start(now));
-                return None;
-            }
-        }
-        Some(watchdog)
-    }
-
     fn drawing(&self) -> bool {
-        self.client.is_some() && self.running && !self.hidden
+        self.client.as_ref().is_some_and(|c| !c.v3_stopped) && self.running && !self.hidden
     }
 
     /// Apply a lifecycle change. A visible macOS window without focus is
@@ -546,7 +452,6 @@ impl Host {
         }
         self.active = active;
         if !active {
-            self.stop_display(Instant::now());
             self.release();
         }
         if let Some(c) = &mut self.client {
@@ -564,22 +469,17 @@ impl Host {
         release_keys(c, &mut self.keys);
     }
 
-    fn frame(&mut self, update: Option<&pacing::Update>) -> Frame {
+    fn frame(&mut self) {
         if !self.drawing() {
-            return Frame::Skipped;
+            return;
         }
         let (Some(c), Some(stage)) = (&mut self.client, &mut self.stage) else {
-            return Frame::Skipped;
+            return;
         };
         let (w, h, scale) = stage.fit();
-        // Layout or DPI may have changed between callback and dispatch.
-        // Reject before touching flight, trial, input or HUD state.
-        if let Some(drawable) = update.and_then(|u| u.drawable.as_ref()) {
-            let texture = drawable.texture();
-            let expected = c.output_size(w, h, scale);
-            if !drawable_fits([w, h], expected, [texture.width(), texture.height()]) {
-                return Frame::WrongSize;
-            }
+        c.v3_resize(w, h, scale);
+        if c.v3_stopped {
+            return;
         }
         if w >= 1. && h >= 1. {
             #[cfg(target_os = "ios")]
@@ -601,11 +501,8 @@ impl Host {
                     c.dirty = true;
                 }
             }
-            if c.tick(w, h, scale, update) {
-                return Frame::Submitted;
-            }
+            c.tick(w, h, scale);
         }
-        Frame::Skipped
     }
 
     fn pointer(&mut self, id: u64, phase: u8, x: f32, y: f32) {
@@ -711,28 +608,21 @@ impl ApplicationHandler for Host {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::RedrawRequested => {
                 // The iOS view draws from `about_to_wait`. See there.
-                if cfg!(target_os = "macos")
-                    && !self.display.as_ref().is_some_and(pacing::Driver::active)
-                {
-                    self.frame(None);
+                if cfg!(target_os = "macos") {
+                    self.frame()
                 }
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
-                let now = Instant::now();
                 if let Some(stage) = &mut self.stage {
-                    let previous = stage.placed;
-                    let (w, h, _) = stage.fit();
-                    if previous != stage.placed || matches!(e, WindowEvent::ScaleFactorChanged { .. })
-                    {
-                        self.resizing(now);
-                    }
+                    let (w, h, scale) = stage.fit();
                     // Events of this batch may still follow before the next
                     // frame. They must not reach buttons of the old layout.
                     if let Some(c) = &mut self.client {
+                        c.v3_resize(w, h, scale);
                         c.resized(w, h);
                     }
                 }
-                self.next = now;
+                self.next = Instant::now();
             }
             WindowEvent::Occluded(hidden) => {
                 self.hidden = hidden;
@@ -741,6 +631,13 @@ impl ApplicationHandler for Host {
             WindowEvent::Focused(on) if cfg!(target_os = "macos") => {
                 self.focused = on;
                 self.lifecycle();
+            }
+            WindowEvent::Focused(false) if cfg!(target_os = "ios") => {
+                // Joining the first window scene can briefly change the key
+                // window before there is a measured layout.
+                if let Some(c) = self.client.as_mut().filter(|c| c.v3_layout.is_some()) {
+                    c.v3_abort("inactive");
+                }
             }
             WindowEvent::Touch(t) => {
                 let Some(stage) = &self.stage else { return };
@@ -801,34 +698,20 @@ impl ApplicationHandler for Host {
         autoreleasepool(|| {
             self.sync_text_input();
             if !self.drawing() {
-                self.stop_display(Instant::now());
+                // A terminal test also parks the GPU gate and releases the
+                // host's idle assertion, even if UIKit stays foregrounded.
+                self.lifecycle();
                 el.set_control_flow(ControlFlow::Wait);
                 return;
             }
             let now = Instant::now();
-            if self.active {
-                if let Some(c) = self.client.as_mut() {
-                    if let Some(mut check) = c.reflight.take() {
-                        if check.step(c) {
-                            c.reflight = Some(check);
-                        }
-                    }
-                }
-            }
-            if self.display.is_some() {
-                if let Some(deadline) = self.display_deadline(now) {
-                    // The delegate wakes winit. Only arm a safety timeout.
-                    el.set_control_flow(ControlFlow::WaitUntil(deadline));
-                    return;
-                }
-            }
             if now >= self.next {
                 // Hold the cadence, but do not chase frames already missed.
                 self.next = (self.next + FRAME).max(now);
                 // A redraw request on iOS goes through drawRect:, which makes
                 // UIKit fill and upload a full-screen bitmap behind the layer.
                 #[cfg(target_os = "ios")]
-                self.frame(None);
+                self.frame();
                 #[cfg(target_os = "macos")]
                 if let Some(stage) = &self.stage {
                     stage.window.request_redraw();

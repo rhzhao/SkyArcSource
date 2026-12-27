@@ -1,12 +1,15 @@
 [package]
 name = "sky-arc"
-version = "0.10.88"
+version = "0.10.87"
 edition = "2021"
 publish = false
 
 [package.metadata.skyarc]
-dev_build = 294
-apple_build = 302
+dev_build = 295
+apple_build = 295
+a1_generation = "Arc07-295/K19-Pack/r57coast/Paired-Rim/Solid/1/0.10.87"
+a1_asset_dir = "Arc295K19"
+a1_index = "arc295k19.json"
 
 [dependencies]
 serde_json={version="1", optional=true}
@@ -50,9 +53,6 @@ naga={version="24",features=["wgsl-in","spv-out"]}
 default=["dev"]
 dev=["dep:wgpu","dep:pollster"]
 a1-bake=["apple-native"]
-facade-history=["apple-native"]
-# A1 301 enables the validated flight defaults on both Apple targets.
-a1-flight=["facade-history"]
 apple-native=["dep:naga","dep:block2","dep:serde_json","dep:serde"]
 # Tooling only. Rebuild the airport and outlying geometry against the
 # ungraded regional survey, without linking either city into the other.

@@ -79,10 +79,21 @@ impl Traffic {
         for (model, geo) in fleet.models.iter().zip(&self.shapes) {
             let start = poses.len();
             for car in &model.cars {
-                let Some((pos, rot)) = fleet.visible_pose(car, time, self.atlas, eye, limit, planes)
-                else {
+                let (pos, rot) = fleet.pose(car, time);
+                #[cfg(not(feature = "survey143"))]
+                if self
+                    .atlas
+                    .is_some_and(|mask| crate::world::kovik::zone(pos.x, pos.z) & mask != 0)
+                {
                     continue;
-                };
+                }
+                if pos.distance_squared(eye) > limit
+                    || planes
+                        .iter()
+                        .any(|plane| plane.truncate().dot(pos - eye) < -8.)
+                {
+                    continue;
+                }
                 let [r, g, b] = car.tint;
                 poses.push([
                     pos.x, pos.y, pos.z, rot.x, rot.y, rot.z, rot.w, r, g, b, geo.nose,

@@ -11,7 +11,8 @@ export CARGO_TARGET_DIR="$CARGO_TARGET_DIR/native-$source_id"
 unset IPHONEOS_DEPLOYMENT_TARGET
 out="${SKYARC_NATIVE_OUT:-$HOME/Applications/SkyArc-Apple}"
 case "${2:-}" in
- ""|--arc07-only) features=a1-flight;;
+ --arc49) echo "This source distribution contains Arc07." >&2; exit 2;;
+ ""|--arc07-only) features=apple-native;;
  *) echo 'usage: build-native.sh mac|sim|ios [--arc07-only]' >&2; exit 2;;
 esac
 args=(--release --locked -p sky-arc --no-default-features --features "$features" --bin sky-apple)
@@ -38,9 +39,41 @@ case "${1:-mac}" in
 esac
 : "${SKYARC_A1_PACK:?run the macOS a1-bake tool with a new output folder first}"
 test -s "$SKYARC_A1_PACK/index.json"
+# Independently validate the declared generation before Cargo and before publishing.
+check_pack() {
+  python3 - "$SKYARC_A1_PACK" "$1" <<'PACK'
+import json, pathlib, re, shutil, sys
+src=pathlib.Path(sys.argv[1])
+metadata=pathlib.Path('graphics/Cargo.toml').read_text()
+field=lambda key: re.search(r'^'+key+r' = "([^"]+)"$',metadata,re.M)[1]
+directory=field('a1_asset_dir')
+if not directory.isalnum() or field('a1_index')!=directory.lower()+'.json':
+    raise SystemExit("invalid A1 asset namespace")
+index=src/'index.json'
+if src.is_symlink() or index.is_symlink() or not index.is_file():
+    raise SystemExit("invalid A1 manifest")
+info=json.loads(index.read_bytes())
+parts=info["parts"]
+if info["generation"]!=field('a1_generation') or info["generation"].split('/')[-1]!=field('version'):
+    raise SystemExit('wrong A1 geometry generation')
+expected={'rim','glass'}|{f'i{i}' for i in range(1,23)}|{f'{p}{i}' for p in ('v','records','words','rules','receipts') for i in (1,12)}
+if set(parts)!=expected or set(info['sources'])!={str(i) for i in [*range(23),99]}:
+    raise SystemExit('incomplete A1 package')
+if {f.name for f in src.iterdir()}!={n+'.bin' for n in expected}|{'index.json'}:
+    raise SystemExit('unexpected A1 directory content')
+dst=pathlib.Path(sys.argv[2])/directory if sys.argv[2] else None
+if dst is not None: dst.mkdir()
+for name, part_meta in parts.items():
+    part=src/(name+'.bin')
+    if part.is_symlink() or not part.is_file() or part.stat().st_size!=part_meta['bytes']:
+        raise SystemExit(f'bad {part.name}')
+    if dst is not None: shutil.copyfile(part,dst/part.name)
+PACK
+}
+check_pack ""
 cargo build "${args[@]}"
 work=$(mktemp -d "$out/.build.XXXXXX")
-trap 'rm -rf "$work"' EXIT
+printf 'Retaining build staging at %s\n' "$work" >&2
 app="$work/SkyArc Apple.app"
 if [[ "$platform" == MacOSX ]]; then
   contents="$app/Contents"
@@ -75,19 +108,7 @@ with open(contents+'/Info.plist','wb') as f:plistlib.dump(p,f)
 PY
 res="$contents"
 if [[ "$platform" == MacOSX ]];then res="$contents/Resources";fi
-python3 - "$SKYARC_A1_PACK" "$res/Arc294" <<'PACK'
-import json, pathlib, shutil, sys
-src, dst=map(pathlib.Path,sys.argv[1:])
-info=json.loads((src/'index.json').read_bytes())
-parts=info["parts"]
-if len(parts)!=34 or len(info['sources'])!=24:raise SystemExit('incomplete 294 package')
-dst.mkdir()
-for name, metadata in parts.items():
-    if not name.isalnum():raise SystemExit('invalid part name')
-    part=src/(name+'.bin')
-    if part.is_symlink() or not part.is_file() or part.stat().st_size!=metadata['bytes']:raise SystemExit(f'bad {part.name}')
-    shutil.copyfile(part,dst/part.name)
-PACK
+check_pack "$res"
 if [[ "$platform" != iPhoneOS ]];then
  xattr -cr "$app"
  codesign --force --sign - "$app"
@@ -95,6 +116,6 @@ if [[ "$platform" != iPhoneOS ]];then
 fi
 dest="$out/$platform/SkyArc Apple.app"
 mkdir -p "$out/$platform"
-if [[ -d "$dest" ]];then mv "$dest" "$work/old.app";fi
+if [[ -e "$dest" || -L "$dest" ]];then echo "Choose a new output directory" >&2; exit 1;fi
 mv "$app" "$dest"
 echo "$dest"

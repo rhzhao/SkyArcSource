@@ -11,10 +11,37 @@ use std::{collections::BTreeMap, fs::File, io::Read, path::PathBuf};
 type Result<T> = std::result::Result<T, String>;
 const CHUNK: usize = 1 << 20;
 const LZ4: i32 = 0x100;
-const GENERATION: &str = concat!(
-    "Arc07-294/K14-Pack/Guard-10/Paired-Rim/Solid/1/",
-    env!("CARGO_PKG_VERSION")
-);
+pub(super) const GENERATION: &str = env!("SKYARC_A1_GENERATION");
+
+// Independent of the encoder. Each owner is an eleven-district stream.
+// The original page indices and the output capacity have the same extent
+// but belong to different allocations. Neither is the packed word stream.
+pub(super) struct Budget {
+    pub(super) owner: usize,
+    pub(super) vertices: usize,
+    pub(super) words: usize,
+    pub(super) leaf: usize,
+    pub(super) clusters: usize,
+    pub(super) groups: usize,
+}
+pub(super) const BUDGETS: [Budget; 2] = [
+    Budget {
+        owner: 1,
+        vertices: 102_148_512,
+        words: 48_395_592,
+        leaf: 43_556_436,
+        clusters: 77_889,
+        groups: 3_397,
+    },
+    Budget {
+        owner: 12,
+        vertices: 127_136_832,
+        words: 63_788_832,
+        leaf: 56_838_444,
+        clusters: 73_513,
+        groups: 4_450,
+    },
+];
 #[link(name = "compression")]
 extern "C" {
     #[cfg(all(feature = "a1-bake", target_os = "macos"))]
@@ -65,10 +92,36 @@ impl Index {
             || !self.parts.values().all(|p| {
                 p.size > 0
                     && p.size <= (256 << 20)
+                    && p.bytes >= 5 * p.size.div_ceil(CHUNK)
                     && p.bytes <= p.size + 4 * p.size.div_ceil(CHUNK)
             })
         {
             return Err("incomplete A1 geometry generation".into());
+        }
+        for b in &BUDGETS {
+            for (part, size) in [
+                ("v", b.vertices),
+                ("words", b.words),
+                ("records", b.clusters * 32),
+                ("receipts", (b.clusters + 1) * 20),
+                ("rules", b.groups * 20),
+            ] {
+                let key = format!("{part}{}", b.owner);
+                if self.parts[&key].size != size {
+                    return Err(format!("r57coast mismatched Pack table {key}"));
+                }
+            }
+            let mut original = 0;
+            for id in b.owner..b.owner + 11 {
+                let bytes = self.parts[&format!("i{id}")].size;
+                if bytes % 12 != 0 {
+                    return Err(format!("r57coast misaligned original page {id}"));
+                }
+                original += bytes;
+            }
+            if original != b.leaf {
+                return Err(format!("r57coast incomplete original owner {}", b.owner));
+            }
         }
         Ok(())
     }
@@ -202,17 +255,26 @@ impl Reader {
         let exe = std::env::current_exe().map_err(io)?;
         let base = exe.parent().ok_or("missing bundle")?;
         let dir = if cfg!(target_os = "ios") {
-            base.join("Arc294")
+            base.join(env!("SKYARC_A1_ASSET_DIR"))
         } else {
-            base.join("../Resources/Arc294")
+            base.join("../Resources").join(env!("SKYARC_A1_ASSET_DIR"))
         };
         #[cfg(all(test, target_os = "macos"))]
         let dir = std::env::var_os("SKYARC_A1_PACK")
             .map(PathBuf::from)
             .unwrap_or(dir);
-        let pinned = include_bytes!(concat!(env!("OUT_DIR"), "/arc294.json"));
+        let pinned = include_bytes!(concat!(env!("OUT_DIR"), "/arc295k19.json"));
         let index: Index = serde_json::from_slice(pinned).map_err(|e| e.to_string())?;
         index.validate()?;
+        // K19 preflight, before any district upload. Open/decode still checks
+        // the actual file length and content against the pinned digest.
+        for (key, part) in &index.parts {
+            let meta = std::fs::symlink_metadata(dir.join(format!("{key}.bin")))
+                .map_err(|e| format!("missing Pack part {key}: {e}"))?;
+            if !meta.is_file() || meta.len() != part.bytes as u64 {
+                return Err(format!("wrong Pack extent {key}"));
+            }
+        }
         Ok(Self { index, dir })
     }
     pub(super) fn verify(&self, id: usize, m: &Mesh) -> Result<()> {

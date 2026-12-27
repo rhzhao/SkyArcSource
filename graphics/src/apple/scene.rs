@@ -161,7 +161,30 @@ impl LeafKey {
         self.tiles[id / 64] & (1 << (id % 64)) != 0
     }
 }
+// Returned by value from the exact main pass which encoded this command.
+// No reference to an in-flight Metal buffer crosses into trial bookkeeping.
+#[derive(Clone, Copy, Default)]
+pub(super) enum K14Path {
+    #[default]
+    NoScene,
+    PackRejected,
+    PackDisabled,
+    OtherView,
+    CutRejected,
+    Selected,
+}
+#[derive(Clone, Copy, Default)]
+pub(super) struct K14Frame {
+    pub generation: u32,
+    pub clusters: [u32; 2],
+    pub path: K14Path,
+    pub owners: u8,
+    pub rim_rejected: bool,
+}
+
 pub(super) struct Scene {
+    k14_source: K14Frame,
+    k14_initialized: bool,
     pub(super) mist_test: MistTest,
     pub(super) full_mirror: bool,
     proof218: Option<sea_proof::Relief>,
@@ -170,10 +193,6 @@ pub(super) struct Scene {
     cover: super::mirror_crop::Cover,
     rects: Vec<[f32; 4]>,
     leaves: Option<LeafKey>,
-    #[cfg(test)]
-    pub(super) rebuilt_foliage: bool,
-    #[cfg(test)]
-    pub(super) selected_city: bool,
     // Held only until the first draw. iOS uses its presentation queue.
     first_city: Option<CommandQueue>,
     raster: Programs,
@@ -207,8 +226,6 @@ pub(super) struct Scene {
     opaque: DepthStencilState,
     alpha: DepthStencilState,
     shade: DepthStencilState,
-    #[cfg(feature = "facade-history")]
-    pub(super) windows: super::windows::History,
     linear: SamplerState,
     shadow: Texture,
     landing_depth: Option<Texture>,
@@ -271,16 +288,6 @@ fn begin_pass<'a>(
     depth: Option<&TextureRef>,
     measured: bool,
 ) -> &'a Encoder {
-    begin_with_depth(cmd, name, color, depth, measured, false)
-}
-fn begin_with_depth<'a>(
-    cmd: &'a CommandBufferRef,
-    name: &str,
-    color: Option<&TextureRef>,
-    depth: Option<&TextureRef>,
-    measured: bool,
-    keep_depth: bool,
-) -> &'a Encoder {
     let pass = RenderPassDescriptor::new();
     if let Some(t) = color {
         let c = pass.color_attachments().object_at(0).unwrap();
@@ -297,7 +304,7 @@ fn begin_with_depth<'a>(
         z.set_texture(Some(t));
         z.set_clear_depth(if color.is_some() { 0. } else { 1. });
         z.set_load_action(MTLLoadAction::Clear);
-        z.set_store_action(if color.is_some() && !keep_depth {
+        z.set_store_action(if color.is_some() {
             MTLStoreAction::DontCare
         } else {
             MTLStoreAction::Store
@@ -569,7 +576,7 @@ impl Scene {
         let start = Instant::now();
         let bake = Bake::Survey;
         let can_trace = ray::supported(d);
-        let super::city294::Prepared{flight:flight294,base:mut city,mut pages,mut builder,terrain,heights} =
+        let super::city294::Prepared{flight:flight294,pack_rejected,base:mut city,mut pages,mut builder,terrain,heights} =
             super::city294::Prepared::load(d,can_trace)?;
         let beacons = buffer(d, bytemuck::cast_slice(&city.lights));
         let avenues = buffer(d, bytemuck::cast_slice(&city.street_trees));
@@ -694,7 +701,25 @@ impl Scene {
             land.len / 3,
             start.elapsed()
         );
+        // Issue a token once per scene, even when a later build has identical
+        // record counts. An unpublished scene cannot contribute a trial row.
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT_GENERATION: AtomicU32 = AtomicU32::new(1);
+        let k14_source = K14Frame {
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+            clusters: flight294.as_ref().map_or([0; 2], |city| city.cluster_counts()),
+            path: if flight294.is_some() {
+                K14Path::OtherView
+            } else if pack_rejected {
+                K14Path::PackRejected
+            } else {
+                K14Path::PackDisabled
+            },
+            ..Default::default()
+        };
         Ok(Self {
+            k14_source,
+            k14_initialized: false,
             mist_test: MistTest::Normal,
             full_mirror: false,
             proof218: super::lab218::arm().sea().then(||sea_proof::Relief::new(heights)),
@@ -735,8 +760,6 @@ impl Scene {
             opaque: depth(d, true, true),
             alpha: depth(d, false, true),
             shade: depth(d, true, false),
-            #[cfg(feature = "facade-history")]
-            windows: super::windows::History::new(d),
             linear: d.new_sampler(&sampler),
             foliage: texture(d, [3072; 2], DEPTH, false).ok_or("foliage depth")?,
             shadow: texture(d, [512; 2], DEPTH, false).ok_or("jet depth")?,
@@ -748,10 +771,6 @@ impl Scene {
             vessel_depth: texture(d, [vessel_side; 2], DEPTH, false).ok_or("vessel depth")?,
             cell: None,
             leaves: None,
-            #[cfg(test)]
-            rebuilt_foliage: false,
-            #[cfg(test)]
-            selected_city: false,
             first_city: Some(q.to_owned()),
         })
     }
@@ -760,13 +779,20 @@ impl Scene {
         self.effects.cancel_uploads(cmd);
     }
     pub fn invalidate_shadows(&mut self) {
-        #[cfg(feature = "facade-history")]
-        self.windows.clear();
         self.cell = None;
         self.leaves = None;
     }
     pub fn supports_rt(&self) -> bool {
         self.rt.is_some()
+    }
+    // The renderer has verified completion of every display submission.
+    // Initialization uses separate, synchronous commands on this generation.
+    pub(super) fn k14_final_args(&self) -> Option<(u32, [[u32; 4]; 2])> {
+        if !self.k14_initialized || self.k14_source.generation == 0 {
+            return None;
+        }
+        let city = self.flight294.as_ref()?;
+        Some((self.k14_source.generation, city.final_args()?))
     }
     // The first fill is optional. On resume any remaining meshes are
     // transferred by the render thread under its normal per-frame budget.
@@ -803,7 +829,7 @@ impl Scene {
         }
         &self.shadow
     }
-    fn bind(&self, e: &Encoder, u: &Uniforms, targets: &Targets) {
+    fn bind(&self, e: &Encoder, u: &Uniforms, targets: &Targets) -> bool {
         send(e, u);
         self.inputs.bind(e);
         for (slot, t) in [
@@ -816,11 +842,12 @@ impl Scene {
         ] {
             e.set_fragment_texture(slot, Some(t));
         }
-        self.bind_rays(e, u);
+        self.bind_rays(e, u)
     }
-    fn bind_rays(&self, e: &Encoder, u: &Uniforms) {
+    fn bind_rays(&self, e: &Encoder, u: &Uniforms) -> bool {
         let mut sizes = [self.block_count as u32 * 16, 0, 0];
-        if let Some((_, accel)) = self.rt.as_ref().filter(|_| u.optics[0] > 0.5) {
+        let rays = self.rt.as_ref().filter(|_| u.optics[0] > 0.5);
+        if let Some((_, accel)) = rays {
             let quad = u.flap[3] > 0.5;
             let arc49 = false;
             accel.bind_for(e, quad, arc49);
@@ -829,6 +856,7 @@ impl Scene {
         // Naga's buffer size table follows the original runtime array declarations.
         e.set_fragment_bytes(20, 12, sizes.as_ptr().cast());
         e.set_vertex_bytes(20, 12, sizes.as_ptr().cast());
+        rays.is_some()
     }
     #[allow(clippy::too_many_arguments)]
     fn traffic(
@@ -848,13 +876,16 @@ impl Scene {
         poses.clear();
         poses.reserve(f.count);
         let mut groups = vec![];
-        let limit = cut.min(1350.).powi(2);
         for (model, geo) in f.models.iter().zip(cars) {
             let start = poses.len();
             for car in &model.cars {
-                let Some((pos, q)) = f.visible_pose(car, time, Some(127), eye, limit, clip) else {
+                let (pos, q) = f.pose(car, time);
+                if crate::world::kovik::zone(pos.x, pos.z) & 127 != 0
+                    || pos.distance_squared(eye) > cut.min(1350.).powi(2)
+                    || clip.iter().any(|p| p.truncate().dot(pos - eye) < -8.)
+                {
                     continue;
-                };
+                }
                 let [r, g, b] = car.tint;
                 poses.push([pos.x, pos.y, pos.z, q.x, q.y, q.z, q.w, r, g, b, geo.nose]);
             }
@@ -884,6 +915,8 @@ impl Scene {
         self.stream.advance(d, &self.land.tiles, p, drift, true);
         assert!(!self.stream.pending());
     }
+    /// Returns the RT binding and main-view geometry on this command. Initialization
+    /// commands have no drawable and never supply the trial observation.
     pub fn encode(
         &mut self,
         d: &DeviceRef,
@@ -892,7 +925,7 @@ impl Scene {
         v: &View,
         session: Option<&Session>,
         settle: bool,
-    ) {
+    ) -> (bool, K14Frame) {
         let (focus, drift) = v.pose.streaming_focus(v.camera, v.eye);
         self.stream.advance(d, &self.land.tiles, focus, drift, settle);
         self.settle_at = self.stream.pending().then_some((focus, drift));
@@ -946,12 +979,13 @@ impl Scene {
                 status
             };
             eprintln!("Scene initialization {status:?} {:?}", started.elapsed());
+            self.k14_initialized = status == MTLCommandBufferStatus::Completed;
             if status != MTLCommandBufferStatus::Completed {
                 self.invalidate_shadows();
                 eprintln!("Scene initialization failed, rebuilding shadows");
             }
         }
-        self.encode_snapshot(d, cmd, t, v, session, true);
+        self.encode_snapshot(d, cmd, t, v, session, true)
     }
 
     fn encode_snapshot(
@@ -962,7 +996,7 @@ impl Scene {
         v: &View,
         session: Option<&Session>,
         measured: bool,
-    ) {
+    ) -> (bool, K14Frame) {
         let pass = |name: &str, color: Option<&TextureRef>, depth: Option<&TextureRef>| {
             begin_pass(cmd, name, color, depth, measured)
         };
@@ -1134,8 +1168,6 @@ impl Scene {
             e.end_encoding();
             self.cell = Some(cell);
         }
-        #[cfg(test)]
-        { self.rebuilt_foliage = false; }
         if direct && quality >= 0 {
             let mut key = LeafKey {
                 center: u.leaf_center,
@@ -1152,8 +1184,6 @@ impl Scene {
                 }
             }
             if self.leaves.as_ref() != Some(&key) {
-                #[cfg(test)]
-                { self.rebuilt_foliage = true; }
                 let e = pass("Foliage sunlight", None, Some(&self.foliage));
                 e.set_depth_stencil_state(&self.shade);
                 send(e, &u);
@@ -1274,21 +1304,13 @@ impl Scene {
             !map && !v.map && !v.preview && !quad && !arc49 && v.quality != 0
         });
         let selected = flight.filter(|c| c.prepare(cmd, v.vp, t.size, clip, s.p, absolute, cutoff));
-        #[cfg(test)]
-        { self.selected_city = selected.is_some(); }
+        let mut k14 = self.k14_source;
+        if flight.is_some() {
+            k14.path = if selected.is_some() { K14Path::Selected } else { K14Path::CutRejected };
+        }
         let window = flight.filter(|_| matches!(time, TimeOfDay::Dusk | TimeOfDay::Sunset)).map(|c|&c.glass);
-        // Primary flight view only. xyzw = block count, opaque facade mask,
-        // survey flag, lighting switches. The mirror has already been encoded.
-        #[cfg(feature = "facade-history")]
-        let history = selected.is_some() && !cabin && hardware.is_some()
-            && v.quality == 1 && self.windows.active() && u.size[3] == 0.;
-        #[cfg(feature = "facade-history")]
-        if history { u.canopy_origin[1] = 1.; }
-        #[cfg(not(feature = "facade-history"))]
-        let history = false;
-        let e = begin_with_depth(cmd, "Survey and flight", Some(&t.image), Some(&t.depth),
-                                 measured, history);
-        self.bind(e, &u, t);
+        let e = pass("Survey and flight", Some(&t.image), Some(&t.depth));
+        let main_rt = self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));
         e.set_depth_stencil_state(&self.opaque);
         let aircraft = !map && !(quad && v.camera == 0) && clip.iter().all(|a| a.w >= -15.);
@@ -1364,11 +1386,13 @@ impl Scene {
                     e,m,town,pipes.pure35.as_ref().map(|p| &*p.main),v.vp,t.size,s.p,eye,
                     |t| visible(&clip,t),|t|range(t,detail),
                 )) {continue}
+                k14.rim_rejected = flight.is_some();
             } else if let Some(selected)=selected {
                 if matches!(id,1|12) {
                     e.set_render_pipeline_state(&pipes.k14);
                     if let Some(window)=window {window.district(e,&pipes.a3t,id)}
                     selected.draw(e,id);
+                    k14.owners |= if id == 1 { 1 } else { 2 };
                 }
                 continue
             }
@@ -1494,19 +1518,13 @@ impl Scene {
             triangle(e, &pipes.glass, 6);
         }
         e.end_encoding();
-        #[cfg(feature = "facade-history")]
-        {
-            if history && self.windows.resolve(d, cmd, v, &u, t.size, &t.image, &t.depth,
-                                                &t.color, &self.linear, measured) {
-                return;
-            }
-            self.windows.clear();
-        }
         let e = pass("Edge AA and grade", Some(&t.color), None);
         e.set_fragment_texture(0, Some(&t.image));
         e.set_fragment_sampler_state(0, Some(&self.linear));
         triangle(e, &pipes.post, 3);
         e.end_encoding();
+        // A hardware stage requires both the trace resources and an RT library.
+        (main_rt && self.experiment218.library != 0, k14)
     }
 }
 // Whole runs drawn with the fixed 3.5 pair: main image, planar reflection.

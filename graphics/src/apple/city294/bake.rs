@@ -1,8 +1,8 @@
-//! Host-only conversion of the frozen Dev 294 geometry. The two K14 owners,
+//! Host-only conversion of the frozen R57 geometry. The two Pack owners,
 //! the original draw streams, A3T and Rim share one source manifest. Never
 //! reuse a previous owner, or bake view-dependent visibility or lighting.
 use super::super::{glass294, rim294};
-use super::{capacity, k14_algorithm, loader, pack, rescue, Cluster, Data, Writer};
+use super::{capacity, k14_algorithm, loader, pack, r57, rescue, Cluster, Data, Writer};
 use crate::world::{
     self,
     lighting::Bake,
@@ -15,8 +15,9 @@ const PAGES: usize = 22;
 const BATCH: usize = 11;
 const STRIDE: usize = FACADE_STRIDE as usize;
 type Row = [u8; STRIDE];
-// Byte counts for the two certified Dev 294 owners, excluding the originals.
-const EXPECTED: [usize; 3] = [229_285_344, 113_259_004, 100_394_880];
+// R57 vertex, packed-word and all-leaf output byte counts. Verify both
+// batches independently so a shift across the boundary cannot go unnoticed.
+const EXPECTED: [usize; 3] = [229_285_344, 112_184_424, 100_394_880];
 
 pub(super) fn run(dst: &Path) -> Result<(), String> {
     let archive = loader::Archive::at(
@@ -64,7 +65,7 @@ pub(super) fn run(dst: &Path) -> Result<(), String> {
     result?;
     if pages != PAGES || totals != EXPECTED {
         return Err(format!(
-            "incomplete Dev 294 generation: {pages} districts, {totals:?} bytes"
+            "incomplete R57 generation: {pages} districts, {totals:?} bytes"
         ));
     }
     writer.put("glass", &glass.finish()?)?;
@@ -137,12 +138,8 @@ fn append(
         if c.parent_error == f32::INFINITY {
             c.parent_error = super::SENTINEL;
         }
-        if c.bounds.iter().any(|x| x.abs() > 1.0e8) {
-            return Err("invalid cluster bounds".into());
-        }
     }
-    loader::strict_spheres(&data.clusters)?;
-    capacity::capacity(&data.clusters)?;
+    r57::validate(&data, &original)?;
     {
         let prior = data.vertices.clone();
         let dag = data.indices.clone();
@@ -171,8 +168,19 @@ fn append(
             &original,
         )
         .map_err(|e| format!("original: {e}"))?;
+        // K19: B2 private normals must never enter the original stream,
+        // even if the selected representative has the same position.
+        if original.iter().any(|&i| {
+            let row = &packed[i as usize]; // checked by corners above
+            row[12] == 0x80 || row[14] == 0x80
+        }) {
+            return Err("K19 private normal in original stream".into());
+        }
     }
 
+    // A3T must observe the final ordered DAG and its post-split rules.
+    // An error aborts this entire generation before Writer::finish.
+    r57::apply(id, &mut data, &original)?;
     let base = group.vertices.len() / STRIDE;
     glass.page(
         id,
@@ -223,6 +231,17 @@ fn encode(writer: &mut Writer, owner: usize, data: Data) -> Result<[usize; 3], S
         source.words.len() * 4,
         leaf as usize * 4,
     ];
+    let expected = match owner {
+        1 => ([102_148_512, 48_395_592, 43_556_436], 77_889, 3_397),
+        12 => ([127_136_832, 63_788_832, 56_838_444], 73_513, 4_450),
+        _ => return Err("R57 unexpected owner".into()),
+    };
+    let actual = (sizes, plan.records.len(), plan.rules.len());
+    if actual != expected || plan.receipts.len() != plan.records.len() + 1 {
+        return Err(format!(
+            "R57 owner {owner} changed bytes, clusters or rules: {actual:?}"
+        ));
+    }
     for (key, bytes) in [
         ("v", data.vertices.as_slice()),
         ("words", bytemuck::cast_slice(&source.words)),
@@ -232,7 +251,11 @@ fn encode(writer: &mut Writer, owner: usize, data: Data) -> Result<[usize; 3], S
     ] {
         writer.put(&format!("{key}{owner}"), bytes)?;
     }
-    eprintln!("[A1 294] owner {owner} vertices/words/leaf bytes {sizes:?}");
+    eprintln!(
+        "[A1 R57] owner {owner} vertices/words/leaf bytes {sizes:?} clusters={} rules={}",
+        plan.records.len(),
+        plan.rules.len()
+    );
     Ok(sizes)
 }
 
@@ -279,7 +302,7 @@ fn verify_base(archive: &loader::Archive, city: &Mesh) -> Result<(), String> {
         || bytemuck::cast_slice::<_, u8>(&dev.vertices[first + DEV_V..])
             != bytemuck::cast_slice::<_, u8>(&city.vertices[first + A1_V..])
     {
-        return Err("mixed page differs from Dev 294 outside the Apple Survey lake".into());
+        return Err("mixed page differs from Dev R57 outside the Apple Survey lake".into());
     }
     // Every receiver and vessel beyond the lake follows its original range
     // with the same index translation. Earlier water ranges do not move.
@@ -304,7 +327,7 @@ fn verify_base(archive: &loader::Archive, city: &Mesh) -> Result<(), String> {
         return Err("mixed page scenery or vessel ranges changed".into());
     }
     eprintln!(
-        "[A1 294] verified Dev mixed page and Apple Survey lake: +{} vertices, +{} indices",
+        "[A1 R57] verified Dev mixed page and Apple Survey lake: +{} vertices, +{} indices",
         A1_V - DEV_V,
         A1_I - DEV_I
     );

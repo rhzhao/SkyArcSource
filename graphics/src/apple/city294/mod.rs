@@ -1,4 +1,5 @@
-//! A1 native presentation of the immutable Dev294 plan. Source identities
+//! Dev 295 r57coast. K19 Pack and its original draw streams form one
+//! unpublished candidate. The K14 vertex ABI is unchanged. Source identities
 //! qualify the entire generation before publication. All visibility queries
 //! and lighting decisions still use the frame being encoded.
 use super::{geometry::Geometry, glass294, rim294};
@@ -49,6 +50,9 @@ mod loader;
 #[path = "../../gpu/b261/pack.rs"]
 mod pack;
 #[cfg(all(feature = "a1-bake", target_os = "macos"))]
+#[path = "../../gpu/b261/r57.rs"]
+mod r57;
+#[cfg(all(feature = "a1-bake", target_os = "macos"))]
 #[allow(dead_code)]
 #[path = "../../gpu/b261/rescue.rs"]
 mod rescue;
@@ -67,6 +71,7 @@ pub(super) struct City {
 }
 pub(super) struct Prepared {
     pub(super) flight: Option<City>,
+    pub(super) pack_rejected: bool,
     pub(super) base: Mesh,
     pub(super) pages: Vec<Geometry>,
     pub(super) terrain: Mesh,
@@ -81,18 +86,30 @@ impl Prepared {
         if enabled {
             match Self::build(d, can_trace, true) {
                 Ok(data) => {
-                    eprintln!("SkyArc A1 Dev294 • 22 source pages • two K14 owners • Rim + Solid");
-                    return Ok(data);
+                    if let Some(city) = &data.flight {
+                        let [a, b] = city.cluster_counts();
+                        eprintln!("SkyArc A1 Dev295 [K19] ready generation={} pages=22 owners=1,12 clusters={a},{b}",
+                            storage::GENERATION);
+                        return Ok(data);
+                    }
+                    eprintln!("SkyArc A1 Dev295 [K19] rejected: missing Pack owners");
                 }
-                Err(why) => eprintln!("SkyArc A1 Dev294 • full source fallback: {why}"),
+                Err(why) => eprintln!("SkyArc A1 Dev295 [K19] rejected: {why}"),
             }
+        } else {
+            eprintln!("SkyArc A1 Dev295 [K19] disabled");
         }
         // No mixed generations. A rejected candidate has dropped every GPU
         // allocation and RT builder before a new full city can be published.
-        Self::build(d, can_trace, false)
+        let mut data = Self::build(d, can_trace, false)?;
+        data.pack_rejected = enabled;
+        eprintln!("SkyArc A1 Dev295 [K19] full source fallback ready");
+        Ok(data)
     }
     fn build(d: &DeviceRef, can_trace: bool, encoded: bool) -> Result<Self, String> {
         let mut input = if encoded {
+            // Reject an incomplete Pack before creating either owner's GPU
+            // buffers. No ordinary cluster plan can consume these remaps.
             let mut reader = Reader::open()?;
             let engine = compute::Engine::new(d, &mut reader)?;
             Some((reader, engine))
@@ -109,16 +126,18 @@ impl Prepared {
             }
             let id = pages.len() + 1;
             let make = || -> Result<Geometry, String> {
+                let pooled = if let Some((reader, engine)) = &mut input {
+                    reader.verify(id, &m)?;
+                    Some(engine.original(d, reader, id, m.indices.len())?)
+                } else {
+                    None
+                };
                 if let Some(b) = &mut builder {
                     b.add(&m, false)
                 }
-                if let Some((reader, engine)) = &mut input {
-                    reader.verify(id, &m)?;
-                    let owner = if id <= 11 { 1 } else { 12 };
-                    let indices = reader.buffer(d, &format!("i{id}"))?;
-                    Geometry::pooled(m, engine.vertices(owner).clone(), indices)
-                } else {
-                    Geometry::district(d, m)
+                match pooled {
+                    Some((v, i)) => Geometry::pooled(m, v, i),
+                    None => Geometry::district(d, m),
                 }
             };
             match make() {
@@ -154,6 +173,7 @@ impl Prepared {
         };
         Ok(Self {
             flight,
+            pack_rejected: false,
             base,
             pages,
             builder,
@@ -164,6 +184,14 @@ impl Prepared {
 }
 
 impl City {
+    pub(super) fn cluster_counts(&self) -> [u32; 2] {
+        self.engine.cluster_counts()
+    }
+    /// Only after the flight has stopped and every GPU submission completed.
+    /// Each generation can supply at most one snapshot, in owner order 1, 12.
+    pub(super) fn final_args(&self) -> Option<[[u32; 4]; 2]> {
+        self.engine.final_args()
+    }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare(
         &self,

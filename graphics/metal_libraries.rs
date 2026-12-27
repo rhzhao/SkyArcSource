@@ -1,7 +1,4 @@
 //! Offline target-specific Metal compilation for A1.
-#[cfg(feature = "facade-history")]
-#[path = "facade_history.rs"]
-mod facade_history;
 #[path = "cluster_shader294.rs"]
 mod cluster_shader294;
 #[path = "glass_shader294.rs"]
@@ -32,7 +29,7 @@ fn run(command: &mut Command) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-pub(super) fn build() {
+pub(super) fn build(index_name: &str, generation: &str) {
     let target = env::var("TARGET").unwrap();
     let (sdk, air) = match target.as_str() {
         "aarch64-apple-darwin" | "x86_64-apple-darwin" => ("macosx", "air64-apple-macos13.0"),
@@ -44,8 +41,6 @@ pub(super) fn build() {
     };
     println!("cargo:rerun-if-changed=metal_libraries.rs");
     for source in [
-        "facade_history.rs",
-        "src/apple/msl/facade_history.metal",
         "cluster_shader294.rs",
         "src/gpu/b261/packed.wgsl",
         "trail294.rs",
@@ -66,7 +61,7 @@ pub(super) fn build() {
     };
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     println!("cargo:rerun-if-env-changed=SKYARC_A1_PACK");
-    let pin = out.join("arc294.json");
+    let pin = out.join(index_name);
     if cfg!(feature = "a1-bake") {
         fs::write(pin, b"").unwrap();
     } else {
@@ -74,7 +69,12 @@ pub(super) fn build() {
             PathBuf::from(env::var_os("SKYARC_A1_PACK").expect("pre-encode A1 with a1-bake"))
                 .join("index.json");
         println!("cargo:rerun-if-changed={}", path.display());
-        fs::copy(&path, pin).expect("missing A1 static geometry");
+        // The encoder emits compact JSON with generation as the first field.
+        // Refuse stale identities even for direct cargo builds outside the packager.
+        let bytes = fs::read(&path).expect("missing A1 static geometry");
+        let prefix = format!(r#"{{"generation":"{generation}","#);
+        assert!(bytes.starts_with(prefix.as_bytes()), "wrong A1 geometry generation");
+        fs::write(pin, bytes).expect("write A1 geometry pin");
     }
     let apple = Path::new("src/apple");
     let msl = apple.join("msl");
@@ -109,13 +109,6 @@ pub(super) fn build() {
                 glass_shader294::extend(&key294::apply(&trail294::apply(&src)))
             }
             _ => fs::read_to_string(&src).unwrap(),
-        };
-        #[cfg(feature = "facade-history")]
-        let code = match name {
-            "apple" | "hardware" | "daylight" | "clear_dusk" | "nocturnal" | "night" =>
-                facade_history::mark(code),
-            "post" => code + "\n" + include_str!("src/apple/msl/facade_history.metal"),
-            _ => code,
         };
         fs::write(&compiled, code).unwrap();
         run(xcrun("metal")

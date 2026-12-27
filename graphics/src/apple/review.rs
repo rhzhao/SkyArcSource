@@ -310,19 +310,7 @@ impl SampledFrame {
         id: u32,
         frame: u32,
     ) -> Self {
-        Self::take_texture(d, cmd, &targets.color, folder, id, frame)
-    }
-
-    pub(super) fn take_texture(
-        d: &DeviceRef,
-        cmd: &CommandBufferRef,
-        source: &TextureRef,
-        folder: &Path,
-        id: u32,
-        frame: u32,
-    ) -> Self {
-        let (w, h) = (source.width(), source.height());
-        assert_eq!(source.pixel_format(), COLOR);
+        let [w, h] = targets.size.map(u64::from);
         let td = TextureDescriptor::new();
         td.set_width(w);
         td.set_height(h);
@@ -333,7 +321,7 @@ impl SampledFrame {
         let blit = cmd.new_blit_command_encoder();
         let o = MTLOrigin { x: 0, y: 0, z: 0 };
         blit.copy_from_texture(
-            source,
+            &targets.color,
             0,
             0,
             o,
