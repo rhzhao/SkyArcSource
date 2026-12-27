@@ -9,7 +9,7 @@ use super::{
     pipeline::{Programs, CLOUD, COLOR, DEPTH},
     ray,
     render::{buffer, texture, Gate, View},
-    trace::Trace,
+    trace::{Trace, TraceBuilder},
 };
 use crate::{
     period::TimeOfDay,
@@ -22,43 +22,6 @@ use std::{ops::Range, time::Instant};
 
 type Encoder = RenderCommandEncoderRef;
 const TRI: MTLPrimitiveType = MTLPrimitiveType::Triangle;
-
-// In the city mesh 3.52 encodes the actual low-rise shells on page zero.
-// There is no lower LOD behind them. Keep this band in the normal Arc07
-// view, including the direct fallback when the district cut is unavailable.
-// Frustum and weather culling are always independent of the range test.
-fn city_range(page: usize, reach: f32, flight07: bool, in_range: bool) -> bool {
-    in_range || (page == 0 && flight07 && reach == world::RESIDENTIAL_REACH)
-}
-
-// Some page-zero glazing is backed only by the 3.53 band. Keep its
-// source triangles under the same main-view policy as the extended Rim.
-// Other pages and mirrored views have independent range policies.
-fn page0_backing(page: usize, reach: f32, continuous_rim: bool) -> bool {
-    page == 0 && continuous_rim && reach == 10000.
-}
-
-#[test]
-fn page_zero_backing_follows_the_main_rim_switch_only() {
-    for page in [0, 1, 4, 12, 19, 22] {
-        for reach in [2500., 5000., 10000., f32::INFINITY] {
-            assert!(!page0_backing(page, reach, false));
-            assert_eq!(page0_backing(page, reach, true), page == 0 && reach == 10000.);
-        }
-    }
-}
-
-#[test]
-fn flight_keeps_only_the_residential_shell_band_beyond_its_old_edge() {
-    for reach in [2500., 5000., 10000., f32::INFINITY] {
-        for flight in [true, false] {
-            for page in 0..=22 {
-                assert!(city_range(page, reach, flight, true));
-                assert_eq!(city_range(page, reach, flight, false), page == 0 && reach == 5000. && flight);
-            }
-        }
-    }
-}
 
 // Build 189 D, ported as a complete hardware library. Select once, before
 // projection and reflection, so the entire command buffer uses one snapshot.
@@ -77,69 +40,6 @@ fn use_daylight(time: TimeOfDay, v: &View, flight: bool, hw: bool, u: &Uniforms)
 
 fn use_clear_dusk(daylight: bool, time: TimeOfDay, u: &Uniforms) -> bool {
     daylight && time == TimeOfDay::Dusk && u.climate[0] == 0. && u.atmosphere[0] == 0.
-}
-
-// Keep in step with graphics/clear305.rs. The daylight eclipse term,
-// wind, weather animation, lights and all receiver coordinates stay live.
-#[cfg(skyarc_t2)]
-fn clear_frame(time: TimeOfDay, daylight: bool, dusk: bool, u: &Uniforms) -> bool {
-    let (intensity, bits, purple) = match time {
-        TimeOfDay::Day if daylight && !dusk => (1., 0., 0.),
-        TimeOfDay::Dusk if daylight && dusk => (0.24, 0., 0.),
-        TimeOfDay::Sunset if !daylight && !dusk && u.atmosphere[2] == 0. => (0., 23., 1.),
-        _ => return false,
-    };
-    u.origin[3] == 0. && u.optics[0] == 1. && u.canopy_origin[1..] == [0., 0., bits]
-        && u.climate[0] == 0. && u.atmosphere[..2] == [0., purple]
-        && u.sun == time.sun().extend(intensity).to_array()
-}
-
-#[cfg(all(test, skyarc_t2))]
-#[test]
-fn clear_pair_requires_every_folded_input() {
-    use bytemuck::Zeroable;
-    for time in [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset, TimeOfDay::Night] {
-        let daylight = time.direct_sun();
-        let dusk = time == TimeOfDay::Dusk;
-        let mut u = Uniforms::zeroed();
-        u.optics[0] = 1.;
-        u.sun = time.sun().extend(time.look().intensity).to_array();
-        u.canopy_origin[3] = time.look().bits() as f32;
-        u.atmosphere[1] = time.look().purple_sky;
-        let allowed = |u: &Uniforms| clear_frame(time, daylight, dusk, u);
-        if time == TimeOfDay::Night {
-            assert!(!allowed(&u));
-            continue;
-        }
-        assert!(allowed(&u));
-        assert!(!allowed(&u.mirror()));
-        assert!(!clear_frame(time, !daylight, dusk, &u));
-        assert!(!clear_frame(time, daylight, !dusk, &u));
-        let mut eclipse = u;
-        eclipse.atmosphere[2] = 0.45;
-        assert_eq!(allowed(&eclipse), daylight);
-        // Dynamic wind, water reflection mix and live city input stay live.
-        let mut wind = u;
-        wind.climate[1..].copy_from_slice(&[1., -2., 3.]);
-        wind.atmosphere[3] = 0.72;
-        wind.canopy_origin[0] = 40.;
-        assert!(allowed(&wind));
-        for i in 0..12 {
-            let mut bad = u;
-            let field = match i {
-                0..=3 => &mut bad.sun[i],
-                4 => &mut bad.origin[3],
-                5 => &mut bad.optics[0],
-                6..=8 => &mut bad.canopy_origin[i - 5],
-                9 => &mut bad.climate[0],
-                _ => &mut bad.atmosphere[i - 10],
-            };
-            *field += 1.;
-            assert!(!allowed(&bad), "{time:?} field={i}");
-        }
-        u.atmosphere[0] = f32::NAN;
-        assert!(!allowed(&u));
-    }
 }
 
 #[test]
@@ -262,30 +162,14 @@ impl LeafKey {
     }
 }
 pub(super) struct Scene {
-    #[cfg(skyarc_t2)]
-    t2_epoch: u64,
     pub(super) mist_test: MistTest,
     pub(super) full_mirror: bool,
     proof218: Option<sea_proof::Relief>,
     pub(super) experiment218: super::lab218::Stats,
     pub(super) planar_encoded: bool,
-    #[cfg(all(test, skyarc_t2))]
-    pub(super) clear_pair: bool,
-    // Count page-zero residential sectors at the real visibility callback.
-    // No GPU readback, extra traversal or branch in a shipped build.
-    #[cfg(all(test, skyarc_t2))]
-    pub(super) housing: [usize; 5],
-    #[cfg(all(test, skyarc_t2))]
-    pub(super) force_standard: bool,
-    #[cfg(all(test, skyarc_t2))]
-    pub(super) invalid_rim_extent: bool,
     cover: super::mirror_crop::Cover,
     rects: Vec<[f32; 4]>,
     leaves: Option<LeafKey>,
-    #[cfg(test)]
-    pub(super) rebuilt_foliage: bool,
-    #[cfg(test)]
-    pub(super) selected_city: bool,
     // Held only until the first draw. iOS uses its presentation queue.
     first_city: Option<CommandQueue>,
     raster: Programs,
@@ -299,12 +183,10 @@ pub(super) struct Scene {
     inputs: Inputs,
     block_count: usize,
     city: Vec<Geometry>,
-    pub(super) flight294: Option<super::city294::City>,
     land: Geometry,
     stream: Stream,
     settle_at: Option<(Vec3, Vec3)>,
     avenues: Option<Buffer>,
-    trees294:super::trees294::Trees,
     beacons: Option<Buffer>,
     // JET03: Arc07 at 0, Arc49 at 1 (feature builds only). Each frame
     // selects one set for shadow, mirror, RT, main image and cockpit.
@@ -319,8 +201,6 @@ pub(super) struct Scene {
     opaque: DepthStencilState,
     alpha: DepthStencilState,
     shade: DepthStencilState,
-    #[cfg(feature = "facade-history")]
-    pub(super) windows: super::windows::History,
     linear: SamplerState,
     shadow: Texture,
     landing_depth: Option<Texture>,
@@ -339,8 +219,6 @@ pub(super) enum MistTest {
     Clear,
 }
 pub(super) struct Targets {
-    #[cfg(skyarc_t2)]
-    pub(super) t2: Option<super::t2::Trial>,
     image: Texture,
     depth: Texture,
     mirror: Texture,
@@ -357,14 +235,6 @@ fn mirror_size(size: [u32; 2]) -> [u32; 2] {
     size.map(|n| (n * 1536).div_ceil(longest).max(1))
 }
 impl Targets {
-    #[cfg(skyarc_t2)]
-    pub(super) fn t2_composite<'a>(&'a self,base:&TextureRef,original:&'a RenderPipelineStateRef)->&'a RenderPipelineStateRef {
-        self.t2.as_ref().map_or(original,|t| t.composite(base,original))
-    }
-    #[cfg(skyarc_t2)]
-    pub(super) fn install_t2(&mut self, d: &DeviceRef, output: [u32;2]) {
-        self.t2 = super::t2::Trial::install(d,self.size,output,&self.depth);
-    }
     pub fn new(d: &DeviceRef, size: [u32; 2]) -> Option<Self> {
         let mirror = mirror_size(size);
         let weather = size.map(|n| {
@@ -375,8 +245,6 @@ impl Targets {
             }
         });
         Some(Self {
-            #[cfg(skyarc_t2)]
-            t2: None,
             image: texture(d, size, COLOR, false)?,
             depth: texture(d, size, DEPTH, false)?,
             mirror: texture(d, mirror, COLOR, false)?,
@@ -395,16 +263,6 @@ fn begin_pass<'a>(
     depth: Option<&TextureRef>,
     measured: bool,
 ) -> &'a Encoder {
-    begin_with_depth(cmd, name, color, depth, measured, false)
-}
-fn begin_with_depth<'a>(
-    cmd: &'a CommandBufferRef,
-    name: &str,
-    color: Option<&TextureRef>,
-    depth: Option<&TextureRef>,
-    measured: bool,
-    keep_depth: bool,
-) -> &'a Encoder {
     let pass = RenderPassDescriptor::new();
     if let Some(t) = color {
         let c = pass.color_attachments().object_at(0).unwrap();
@@ -421,7 +279,7 @@ fn begin_with_depth<'a>(
         z.set_texture(Some(t));
         z.set_clear_depth(if color.is_some() { 0. } else { 1. });
         z.set_load_action(MTLLoadAction::Clear);
-        z.set_store_action(if color.is_some() && !keep_depth {
+        z.set_store_action(if color.is_some() {
             MTLStoreAction::DontCare
         } else {
             MTLStoreAction::Store
@@ -631,7 +489,7 @@ impl Scene {
         self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));
         for m in &self.city {
-            let which = if m.facade && self.flight294.is_some() { &pipes.k14 } else if m.facade { &pipes.facade } else { &pipes.town };
+            let which = if m.facade { &pipes.facade } else { &pipes.town };
             e.set_render_pipeline_state(which);
 
             for tile in &m.scenery {
@@ -650,8 +508,6 @@ impl Scene {
     }
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn use_reference(&mut self) {
-        #[cfg(skyarc_t2)]
-        if let Some((p, _)) = self.rt.as_mut() { p.clear = None; }
         self.daylight = None;
         self.clear_dusk = None;
         self.nocturnal = None;
@@ -677,12 +533,9 @@ impl Scene {
         std::mem::swap(&mut self.night_town, &mut other.1);
         self.invalidate_shadows();
     }
-    // Legacy non-temporal diagnostic. Never use it for a temporal comparison.
     // Take the fixed 3.5 pairs out, or put them back. Shadows do not use them.
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn swap_pure35(&mut self, held: &mut [Option<super::pipeline::Pure35>; 2]) {
-        #[cfg(skyarc_t2)]
-        assert!(!super::t2::requested(), "use the dedicated temporal replay");
         for (set, held) in [&mut self.daylight, &mut self.clear_dusk].into_iter().zip(held) {
             if let Some(p) = set {
                 std::mem::swap(&mut p.pure35, held);
@@ -692,15 +545,25 @@ impl Scene {
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn swap_experiment(&mut self, programs: &mut Programs) {
         std::mem::swap(&mut self.rt.as_mut().expect("hardware RT").0, programs);
-        self.invalidate_shadows();
     }
 
     pub fn build(d: &DeviceRef, q: &CommandQueueRef, gate: Gate) -> Result<Self, String> {
         let start = Instant::now();
         let bake = Bake::Survey;
         let can_trace = ray::supported(d);
-        let super::city294::Prepared{flight:flight294,base:mut city,mut pages,mut builder,terrain,heights} =
-            super::city294::Prepared::load(d,can_trace)?;
+        let mut builder = can_trace.then(|| TraceBuilder::new(d));
+        let mut city = world::map_settlements(true, bake, Some(127));
+        let mut pages = vec![];
+        world::kovik::districts(&mut city, |m| {
+            if let Some(b) = builder.as_mut() {
+                b.add(&m, false)
+            }
+            pages.push(Geometry::district(d, m));
+        });
+        let mut pages = pages.into_iter().collect::<Result<Vec<_>, _>>()?;
+        if let Some(b) = builder.as_mut() {
+            b.add(&city, false)
+        }
         let beacons = buffer(d, bytemuck::cast_slice(&city.lights));
         let avenues = buffer(d, bytemuck::cast_slice(&city.street_trees));
         let mut blocks = city.reflection_grid();
@@ -708,6 +571,7 @@ impl Scene {
         let vessels = std::mem::take(&mut city.vessels);
         let vessel_side = world::vessels::side(vessels.len());
         pages.insert(0, Geometry::city_base(d, city)?);
+        let (terrain, heights) = world::terrain_for(bake);
         if let Some(b) = builder.as_mut() {
             b.add(&terrain, true);
             b.sun_bounds(&mut blocks);
@@ -754,14 +618,7 @@ impl Scene {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        #[cfg(feature = "moire-dev")]
-        let super::pipeline::DevPrograms { raster, hardware, daylight, clear_dusk } =
-            super::pipeline::DevPrograms::load(d, trace.is_some())?;
-        #[cfg(feature = "moire-dev")]
-        let rt = hardware.zip(trace);
-        #[cfg(not(feature = "moire-dev"))]
         let raster = Programs::new(d, false)?;
-        #[cfg(not(feature = "moire-dev"))]
         let rt = trace
             .map(|trace| Programs::new(d, true).map(|pipes| (pipes, trace)))
             .transpose()
@@ -790,7 +647,6 @@ impl Scene {
         } else {
             (None, None)
         };
-        #[cfg(not(feature = "moire-dev"))]
         let daylight = rt.as_ref().and_then(|_| {
             let start = Instant::now();
             let before = d.current_allocated_size();
@@ -807,7 +663,6 @@ impl Scene {
                 }
             }
         });
-        #[cfg(not(feature = "moire-dev"))]
         let clear_dusk = daylight.as_ref().and_then(|_| {
             let start = Instant::now();
             let before = d.current_allocated_size();
@@ -833,21 +688,12 @@ impl Scene {
             land.len / 3,
             start.elapsed()
         );
-        #[allow(unused_mut)]
-        let mut scene = Self {
+        Ok(Self {
             mist_test: MistTest::Normal,
             full_mirror: false,
             proof218: super::lab218::arm().sea().then(||sea_proof::Relief::new(heights)),
             experiment218: Default::default(),
             planar_encoded: false,
-            #[cfg(all(test, skyarc_t2))]
-            clear_pair: false,
-            #[cfg(all(test, skyarc_t2))]
-            housing: [0; 5],
-            #[cfg(all(test, skyarc_t2))]
-            force_standard: false,
-            #[cfg(all(test, skyarc_t2))]
-            invalid_rim_extent: false,
             cover: super::mirror_crop::Cover::new(heights),
             rects: Vec::new(),
             raster,
@@ -860,9 +706,7 @@ impl Scene {
             night_town,
             inputs,
             block_count,
-            trees294:super::trees294::Trees::new(d)?,
             city: pages,
-            flight294,
             land,
             stream: geometry::stream(d, bake),
             settle_at: None,
@@ -883,8 +727,6 @@ impl Scene {
             opaque: depth(d, true, true),
             alpha: depth(d, false, true),
             shade: depth(d, true, false),
-            #[cfg(feature = "facade-history")]
-            windows: super::windows::History::new(d),
             linear: d.new_sampler(&sampler),
             foliage: texture(d, [3072; 2], DEPTH, false).ok_or("foliage depth")?,
             shadow: texture(d, [512; 2], DEPTH, false).ok_or("jet depth")?,
@@ -896,49 +738,14 @@ impl Scene {
             vessel_depth: texture(d, [vessel_side; 2], DEPTH, false).ok_or("vessel depth")?,
             cell: None,
             leaves: None,
-            #[cfg(test)]
-            rebuilt_foliage: false,
-            #[cfg(test)]
-            selected_city: false,
-            #[cfg(skyarc_t2)]
-            t2_epoch: 0,
             first_city: Some(q.to_owned()),
-        };
-        #[cfg(skyarc_t2)]
-        if scene.flight294.is_some() {
-            #[cfg(test)]
-            if std::env::var_os("SKYARC_HOLD_CLEAR").is_some() {
-                assert!(std::env::var_os("SKYARC_ASYNC_PIPES").is_some());
-                gate.set_active(false);
-            }
-            Programs::prepare_clear(d, gate, [
-                (TimeOfDay::Day, scene.daylight.as_mut()),
-                (TimeOfDay::Dusk, scene.clear_dusk.as_mut()),
-                (TimeOfDay::Sunset, scene.rt.as_mut().map(|p| &mut p.0)),
-            ]);
-        }
-        Ok(scene)
+        })
     }
-    #[cfg(all(test, skyarc_t2))]
-    pub(super) fn clear_probes(&self) -> impl Fn() -> bool {
-        let jobs: Vec<_> = [
-            (TimeOfDay::Day, self.daylight.as_ref()),
-            (TimeOfDay::Dusk, self.clear_dusk.as_ref()),
-            (TimeOfDay::Sunset, self.rt.as_ref().map(|p| &p.0)),
-        ].into_iter().filter_map(|(t,p)| p.map(|p| (t,p.clone()))).collect();
-        assert_eq!(jobs.len(), 3);
-        move || jobs.iter().all(|(time, p)| p.optimized(*time).is_some())
-    }
-
     pub fn cancel_uploads(&mut self, cmd: &CommandBufferRef) {
         self.car_upload.cancel(cmd);
         self.effects.cancel_uploads(cmd);
     }
     pub fn invalidate_shadows(&mut self) {
-        #[cfg(skyarc_t2)]
-        { self.t2_epoch = self.t2_epoch.wrapping_add(1); }
-        #[cfg(feature = "facade-history")]
-        self.windows.clear();
         self.cell = None;
         self.leaves = None;
     }
@@ -980,7 +787,7 @@ impl Scene {
         }
         &self.shadow
     }
-    fn bind(&self, e: &Encoder, u: &Uniforms, targets: &Targets) {
+    fn bind(&self, e: &Encoder, u: &Uniforms, targets: &Targets) -> bool {
         send(e, u);
         self.inputs.bind(e);
         for (slot, t) in [
@@ -993,11 +800,12 @@ impl Scene {
         ] {
             e.set_fragment_texture(slot, Some(t));
         }
-        self.bind_rays(e, u);
+        self.bind_rays(e, u)
     }
-    fn bind_rays(&self, e: &Encoder, u: &Uniforms) {
+    fn bind_rays(&self, e: &Encoder, u: &Uniforms) -> bool {
         let mut sizes = [self.block_count as u32 * 16, 0, 0];
-        if let Some((_, accel)) = self.rt.as_ref().filter(|_| u.optics[0] > 0.5) {
+        let rays = self.rt.as_ref().filter(|_| u.optics[0] > 0.5);
+        if let Some((_, accel)) = rays {
             let quad = u.flap[3] > 0.5;
             let arc49 = false;
             accel.bind_for(e, quad, arc49);
@@ -1006,6 +814,7 @@ impl Scene {
         // Naga's buffer size table follows the original runtime array declarations.
         e.set_fragment_bytes(20, 12, sizes.as_ptr().cast());
         e.set_vertex_bytes(20, 12, sizes.as_ptr().cast());
+        rays.is_some()
     }
     #[allow(clippy::too_many_arguments)]
     fn traffic(
@@ -1025,13 +834,16 @@ impl Scene {
         poses.clear();
         poses.reserve(f.count);
         let mut groups = vec![];
-        let limit = cut.min(1350.).powi(2);
         for (model, geo) in f.models.iter().zip(cars) {
             let start = poses.len();
             for car in &model.cars {
-                let Some((pos, q)) = f.visible_pose(car, time, Some(127), eye, limit, clip) else {
+                let (pos, q) = f.pose(car, time);
+                if crate::world::kovik::zone(pos.x, pos.z) & 127 != 0
+                    || pos.distance_squared(eye) > cut.min(1350.).powi(2)
+                    || clip.iter().any(|p| p.truncate().dot(pos - eye) < -8.)
+                {
                     continue;
-                };
+                }
                 let [r, g, b] = car.tint;
                 poses.push([pos.x, pos.y, pos.z, q.x, q.y, q.z, q.w, r, g, b, geo.nose]);
             }
@@ -1061,42 +873,8 @@ impl Scene {
         self.stream.advance(d, &self.land.tiles, p, drift, true);
         assert!(!self.stream.pending());
     }
-    #[cfg(skyarc_t2)]
-    pub(super) fn t2_ready(&self)->bool {
-        // A non-test Mac has no night-only fields. In the mobile-budget
-        // test the old town fallback lacks a temporal alpha contract.
-        #[cfg(any(target_os = "ios", test))]
-        let night = (self.nocturnal.as_ref().map(|p| p.t2b.is_some()), self.night_town.is_some());
-        #[cfg(not(any(target_os = "ios", test)))]
-        let night = (None, false);
-        super::t2::libraries_ready(
-            self.rt.as_ref().is_some_and(|(p,_)| p.t2b.is_some()),
-            self.daylight.as_ref().map(|p| p.t2b.is_some()),
-            self.clear_dusk.as_ref().map(|p| p.t2b.is_some()),
-            night,
-        )
-    }
-    #[cfg(skyarc_t2)]
-    pub(super) fn t2_output<'a>(
-        &self, cmd: &CommandBufferRef, t: &'a Targets, spatial: Option<&'a super::fx::Scaler>,
-    ) -> &'a TextureRef {
-        if let Some(trial) = &t.t2 {
-            if let Some(rgb) = trial.resolve(cmd,&t.image,&t.depth,&self.linear) {
-                return rgb;
-            }
-        }
-        spatial.map_or(&*t.color, |scaler| scaler.encode(cmd,&t.color))
-    }
-    // Reuse one existing initialization submission. A menu has no flight
-    // projection, so prime the scaler only with explicitly initialized inputs.
-    #[cfg(skyarc_t2)]
-    fn prime_temporal(&self, cmd: &CommandBufferRef, t: &Targets, trial: &super::t2::Trial) {
-        if trial.resolve(cmd, &t.image, &t.depth, &self.linear).is_none() {
-            begin_with_depth(cmd, "Prime Temporal on reset", Some(&t.image),
-                Some(&t.depth), false, true).end_encoding();
-            trial.prime_centered(cmd, &t.image, &t.depth);
-        }
-    }
+    /// Returns the RT binding of the main pass on this command. Initialization
+    /// commands have no drawable and never supply the trial observation.
     pub fn encode(
         &mut self,
         d: &DeviceRef,
@@ -1105,7 +883,7 @@ impl Scene {
         v: &View,
         session: Option<&Session>,
         settle: bool,
-    ) {
+    ) -> bool {
         let (focus, drift) = v.pose.streaming_focus(v.camera, v.eye);
         self.stream.advance(d, &self.land.tiles, focus, drift, settle);
         self.settle_at = self.stream.pending().then_some((focus, drift));
@@ -1115,8 +893,6 @@ impl Scene {
             let started = Instant::now();
             let before = queue.new_command_buffer();
             before.set_label("Initialize scene");
-            #[cfg(all(skyarc_t2, target_os = "ios"))]
-            let warm = t.t2.as_ref().filter(|tr| tr.start_warmup());
             // A scissored raster draw leaves first-use differences on A20 Pro.
             // Use exactly the upcoming frame's pipelines, including D/N.
             #[cfg(target_os = "ios")]
@@ -1142,17 +918,9 @@ impl Scene {
                 // snapshot. The clipped raster draws alone miss RT first use.
                 self.encode_snapshot(d, before, t, v, session, false);
             }
-            #[cfg(all(skyarc_t2, target_os = "ios"))]
-            if let Some(trial) = warm {
-                self.prime_temporal(before, t, trial);
-            }
             before.commit();
             before.wait_until_completed();
             let status = before.status();
-            #[cfg(all(skyarc_t2, target_os = "ios"))]
-            if let Some(trial) = warm {
-                trial.finish_warmup(status == MTLCommandBufferStatus::Completed);
-            }
             #[cfg(target_os = "macos")]
             let status = if status == MTLCommandBufferStatus::Completed {
                 // On M5 Pro a single pass can shift the transient to the
@@ -1161,21 +929,9 @@ impl Scene {
                 self.invalidate_shadows();
                 let settle = queue.new_command_buffer();
                 settle.set_label("Stabilize first Mac scene");
-                // Reuse the existing synchronous stabilization submission.
-                // No new scene draw, tick, history phase or command buffer.
-                #[cfg(skyarc_t2)]
-                let warm = t.t2.as_ref().filter(|tr| tr.start_warmup());
                 self.encode_snapshot(d, settle, t, v, session, false);
-                #[cfg(skyarc_t2)]
-                if let Some(trial) = warm {
-                    self.prime_temporal(settle, t, trial);
-                }
                 settle.commit();
                 settle.wait_until_completed();
-                #[cfg(skyarc_t2)]
-                if let Some(trial) = warm {
-                    trial.finish_warmup(settle.status() == MTLCommandBufferStatus::Completed);
-                }
                 settle.status()
             } else {
                 status
@@ -1186,7 +942,7 @@ impl Scene {
                 eprintln!("Scene initialization failed, rebuilding shadows");
             }
         }
-        self.encode_snapshot(d, cmd, t, v, session, true);
+        self.encode_snapshot(d, cmd, t, v, session, true)
     }
 
     fn encode_snapshot(
@@ -1197,7 +953,7 @@ impl Scene {
         v: &View,
         session: Option<&Session>,
         measured: bool,
-    ) {
+    ) -> bool {
         let pass = |name: &str, color: Option<&TextureRef>, depth: Option<&TextureRef>| {
             begin_pass(cmd, name, color, depth, measured)
         };
@@ -1264,65 +1020,6 @@ impl Scene {
         let range = |tile: &Tile, ratio: f32| {
             tile.center.distance_squared(absolute) <= (tile.reach * ratio + tile.radius).powi(2)
         };
-        let flight07 = !map && !v.map && !v.preview && !quad && !arc49 && !v.pose.arc49 && v.quality != 0;
-        #[cfg(any(test, all(feature = "moire-dev", target_os = "macos")))]
-        let flight07 = flight07 && !super::reference_304() && !super::reference_houses();
-        let flight = self.flight294.as_ref().filter(|_| {
-            !map && !v.map && !v.preview && !quad && !arc49 && v.quality != 0
-        });
-        #[cfg(all(test, skyarc_t2))]
-        let flight = flight.filter(|_| std::env::var_os("SKYARC_CITY_FALLBACK").is_none());
-        let prepare_city = |sides| flight.filter(|c| c.prepare(cmd, v.vp, t.size, sides, s.p, absolute, cutoff));
-        // Validate the center K14 cut before any jittered raster. None is
-        // a real fallback, never a request to re-dispatch this frame.
-        #[cfg(skyarc_t2)]
-        let t2 = t.t2.as_ref().filter(|tr| measured || tr.warming());
-        #[cfg(skyarc_t2)]
-        let ready = t2.is_some_and(|tr|tr.accepts(v,&u)) && pipes.t2b.is_some()
-            && hardware.is_some() && flight.is_some() && !cabin;
-        #[cfg(skyarc_t2)]
-        #[cfg(any(target_os="ios",test))]
-        let ready = ready && !(eligible_night && self.night_town.is_some());
-        #[cfg(skyarc_t2)]
-        let padded = if ready { super::t2::guard(v.vp,t.size) } else { v.vp };
-        #[cfg(skyarc_t2)]
-        let early = ready.then(|| prepare_city(planes(padded)));
-        let library = if hardware.is_none() { 0 } else if clear { 3 }
-            else if specialized { 2 } else { 1 };
-        #[cfg(any(target_os = "ios", test))]
-        let library = if eligible_night && self.nocturnal.is_some() { 4 } else { library };
-        // The two programs are compiled from this exact library with the
-        // same material, motion, jitter, exposure and reactive-mask contract.
-        // Only the *decision* to use that contract enters temporal history.
-        // A late compiler publication is not a change to the scene or lighting.
-        #[cfg(skyarc_t2)]
-        let clear_contract = !self.full_mirror && clear_frame(time, specialized, clear, &u);
-        #[cfg(skyarc_t2)]
-        let t2_uniforms = t2.and_then(|trial| {
-            let enabled = early.flatten().is_some() && hardware.is_some()
-                && !cabin && !v.pose.arc49 && !quad && !arc49 && !map;
-            let program = super::t2::Program { library, clear_contract };
-            trial.begin(v, &u, t.size, enabled, program, self.t2_epoch)
-        });
-        // Sample the pair once for both passes, after validating eligibility.
-        #[cfg(skyarc_t2)]
-        let pair = if t2_uniforms.is_some() && clear_contract { pipes.optimized(time) } else { None };
-        #[cfg(skyarc_t2)]
-        let t2_active = t2_uniforms.is_some();
-        #[cfg(all(test, skyarc_t2))]
-        { self.clear_pair = t2_active && pair.is_some(); }
-        #[cfg(skyarc_t2)]
-        let clip = if t2_active { planes(padded) } else { clip };
-        let rim_view = v.vp;
-        #[cfg(skyarc_t2)]
-        let rim_view = if t2_active { padded } else { rim_view };
-        #[cfg(skyarc_t2)]
-        let mut leaf_event = 0u8;
-        #[cfg(skyarc_t2)]
-        let mut terrain = super::t2::Terrain::new();
-        let screen = &u;
-        #[cfg(skyarc_t2)]
-        let screen = t2_uniforms.as_ref().unwrap_or(screen);
         let proxy = if quad { &self.drone } else { &plane.proxy };
         let end = if s.act[3] > 0.01 {
             proxy.len
@@ -1334,7 +1031,7 @@ impl Scene {
         // The w flag is set only after foliage bookkeeping (xyz is its origin).
         let mist = if u.pulse[0].max(u.pulse[1]).max(u.aero[0]) > 0.007 {
             mist_crop(
-                Mat4::from_cols_array(&screen.vp) * Mat4::from_quat(s.q),
+                v.vp * Mat4::from_quat(s.q),
                 t.size,
                 u.pulse[0] + u.pulse[1] <= 0.005,
             )
@@ -1350,7 +1047,7 @@ impl Scene {
         });
         if let (Some(layer), Some(bounds)) = (shock, mist) {
             let e = pass("Condensation", Some(layer), None);
-            send(e, screen);
+            send(e, &u);
             self.inputs.bind(e);
             let [x, y, w, h] = layer_crop(bounds, t.size);
             e.set_scissor_rect(MTLScissorRect {
@@ -1363,7 +1060,7 @@ impl Scene {
             e.end_encoding();
         }
         let e = pass("Cloud volume", Some(&t.cloud), None);
-        send(e, screen);
+        send(e, &u);
         self.inputs.bind(e);
         triangle(e, &pipes.cloud, 3);
         e.end_encoding();
@@ -1428,8 +1125,6 @@ impl Scene {
             e.end_encoding();
             self.cell = Some(cell);
         }
-        #[cfg(test)]
-        { self.rebuilt_foliage = false; }
         if direct && quality >= 0 {
             let mut key = LeafKey {
                 center: u.leaf_center,
@@ -1446,23 +1141,6 @@ impl Scene {
                 }
             }
             if self.leaves.as_ref() != Some(&key) {
-                #[cfg(skyarc_t2)]
-                {
-                    // A snapped center changes filtering. A caster-set change
-                    // can reveal a new full-strength shadow within the reach.
-                    // Keep 2060 m scheduling churn from discarding all nearby
-                    // history. Include a 120 m center snap and a conservative
-                    // 48 m tree shadow along the current directional light.
-                    let reach = (1240. + 120. + 48. / u.sun[1].max(0.01)).min(2060.);
-                    let changed = self.leaves.as_ref().is_none_or(|old| {
-                        old.tiles != key.tiles && self.land.tiles.iter().any(|tile|
-                            old.contains(tile.id) != key.contains(tile.id)
-                            && tile.center.distance_squared(absolute) <= (reach + tile.radius).powi(2))
-                    });
-                    leaf_event = if changed { 4 } else { 1 };
-                }
-                #[cfg(test)]
-                { self.rebuilt_foliage = true; }
                 let e = pass("Foliage sunlight", None, Some(&self.foliage));
                 e.set_depth_stencil_state(&self.shade);
                 send(e, &u);
@@ -1486,9 +1164,11 @@ impl Scene {
                 .peekable();
         // Match the tested 217 SEA guard. Never infer lake visibility from the planar pass.
         self.experiment218 = super::lab218::Stats::default();
-        #[cfg(skyarc_t2)]
-        { self.experiment218.clear_pair = pair.is_some(); }
-        self.experiment218.library = library;
+        self.experiment218.library = if self.rt.as_ref().is_some_and(|(p,_)|std::ptr::eq(p,pipes)) {1}
+            else if self.daylight.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) {2}
+            else if self.clear_dusk.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) {3} else {0};
+        #[cfg(any(target_os = "ios", test))]
+        if self.nocturnal.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) { self.experiment218.library=4; }
         self.experiment218.hidden_sea = self.proof218.is_some()
             && !self.full_mirror
             && !map && !v.map && !v.preview && !quad && !cabin && v.camera == 0
@@ -1498,20 +1178,8 @@ impl Scene {
             && self.proof218.as_ref().is_some_and(|r|r.hidden(v.vp, eye, absolute, cutoff));
         self.planar_encoded = u.atmosphere[3] > 0. && sea.peek().is_some() && !self.experiment218.hidden_sea;
         if self.planar_encoded {
-            let rev = screen.mirror();
-            #[cfg(skyarc_t2)]
-            let pipes = if t2_active && rev.origin[3] == 1. && rev.canopy_origin[1] == 0. {
-                pair.unwrap_or(pipes)
-            } else { pipes };
+            let rev = u.mirror();
             let sides = planes(Mat4::from_cols_array(&rev.vp));
-            #[cfg(skyarc_t2)]
-            let sides = if t2_active {
-                // Mirrored jitter is defined in primary-input units. Pad by
-                // at least half a sample in both primary and mirror units.
-                let mirror = mirror_size(t.size);
-                let dim = [mirror[0].min(t.size[0]), mirror[1].min(t.size[1])];
-                planes(super::t2::guard(Mat4::from_cols_array(&u.mirror().vp),dim))
-            } else { sides };
             let e = pass(
                 "Planar reflection",
                 Some(&t.mirror),
@@ -1545,9 +1213,7 @@ impl Scene {
             }
 
             for m in &self.city {
-                let (opaque, clipped) = if m.facade && self.flight294.is_some() {
-                    (&pipes.k14, &pipes.k14_clip)
-                } else if m.facade {
+                let (opaque, clipped) = if m.facade {
                     (&pipes.facade, &pipes.facade_mirror)
                 } else {
                     (&pipes.town, &pipes.mirror_land)
@@ -1587,51 +1253,10 @@ impl Scene {
             triangle(e, &pipes.sky, 3);
             e.end_encoding();
         }
-        #[cfg(skyarc_t2)]
-        let selected = early.unwrap_or_else(||prepare_city(clip));
-        #[cfg(not(skyarc_t2))]
-        let selected = prepare_city(clip);
-        #[cfg(skyarc_t2)]
-        if let Some(j) = t2_uniforms {
-            u.vp = j.vp;
-            u.inv = j.inv;
-        }
-        #[cfg(test)]
-        { self.selected_city = selected.is_some(); }
-        let window = flight.filter(|_| matches!(time, TimeOfDay::Dusk | TimeOfDay::Sunset)).map(|c|&c.glass);
-        // Primary flight view only. xyzw = block count, opaque facade mask,
-        // survey flag, lighting switches. The mirror has already been encoded.
-        #[cfg(feature = "facade-history")]
-        let history = selected.is_some() && !cabin && hardware.is_some()
-            && v.quality == 1 && self.windows.active() && u.size[3] == 0.;
-        #[cfg(skyarc_t2)]
-        let history = if t2_active {
-            // A temporal frame cannot feed the centered W4 history. Keep its
-            // storage and PSO ready for the next ineligible or fallback frame.
-            self.windows.clear();
-            false
-        } else {
-            history
-        };
-        #[cfg(feature = "facade-history")]
-        if history { u.canopy_origin[1] = 1.; }
-        #[cfg(not(feature = "facade-history"))]
-        let history = false;
-        let keep_depth = history;
-        #[cfg(skyarc_t2)]
-        let keep_depth = keep_depth || t2_active;
-        #[cfg(skyarc_t2)]
-        let pipes = if t2_active { pair.unwrap_or(pipes).t2b.as_deref().expect("validated T2b primary") } else { pipes };
-        let e = begin_with_depth(cmd, "Survey and flight", Some(&t.image), Some(&t.depth),
-                                 measured, keep_depth);
-        self.bind(e, &u, t);
+        let e = pass("Survey and flight", Some(&t.image), Some(&t.depth));
+        let main_rt = self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));
         e.set_depth_stencil_state(&self.opaque);
-        #[cfg(skyarc_t2)]
-        if t2_active {
-            // Read only by translucent PSOs. Opaque output never blends.
-            e.set_blend_color(0.,0.,0.,128./255.);
-        }
         let aircraft = !map && !(quad && v.camera == 0) && clip.iter().all(|a| a.w >= -15.);
         let body = if quad {
             proxy
@@ -1674,31 +1299,6 @@ impl Scene {
         } else {
             1.
         };
-        #[cfg(all(test, skyarc_t2))]
-        let counts = std::cell::Cell::new([0usize; 5]);
-        let continuous_rim = flight07 && cutoff > world::RESIDENTIAL_REACH
-            && flight.is_some_and(|city| city.rim.has_pairs());
-        // Only the validated Rim draw has far windows that need the long
-        // wall band. A declined encoder falls through to the regular list.
-        let primary = |page, t: &Tile, paired: bool| {
-            let near = range(t, detail);
-            let keep = city_range(page, t.reach, flight07, near)
-                || page0_backing(page, t.reach, paired);
-            #[cfg(all(test, skyarc_t2))]
-            if page == 0 {
-                let mut stats = counts.get();
-                if t.reach == world::RESIDENTIAL_REACH {
-                    stats[0] += 1;
-                    stats[1] += usize::from(near);
-                    stats[2] += usize::from(keep);
-                    if keep && !near { stats[3] += t.far.len() / 3; }
-                } else if keep && !near && t.reach == 10000. {
-                    stats[4] += 1;
-                }
-                counts.set(stats);
-            }
-            keep
-        };
         let town = &pipes.town;
         #[cfg(any(target_os = "ios", test))]
         let town = if eligible_night {
@@ -1712,9 +1312,9 @@ impl Scene {
             let stats=&mut self.experiment218;
             // Count conservative candidates only. All drawing, including
             // index bundling and primitive order, uses the baseline loop.
-            for (id, m) in self.city.iter().enumerate() {
+            for m in &self.city {
                 for (i,tile) in m.scenery.iter().enumerate() {
-                    if !visible(&clip,tile) || !primary(id, tile, continuous_rim) { continue; }
+                    if !visible(&clip,tile) || !range(tile,detail) { continue; }
                     stats.batches+=1;
                     stats.selected+=tile.far.len() as u64 / 3;
                     if m.occ.len()==m.scenery.len() && super::lab218::reject(&m.occ[i],s.p,&p6) {
@@ -1724,42 +1324,14 @@ impl Scene {
                 }
             }
         }
-        for (id,m) in self.city.iter().enumerate() {
-            if id==0 {
-                #[cfg(all(test, skyarc_t2))]
-                let use_rim = !self.force_standard;
-                #[cfg(not(all(test, skyarc_t2)))]
-                let use_rim = true;
-                #[cfg(all(test, skyarc_t2))]
-                counts.set([0; 5]); // exclude optional lab counters
-                let rim_size = t.size;
-                #[cfg(all(test, skyarc_t2))]
-                let rim_size = if self.invalid_rim_extent { [0, rim_size[1]] } else { rim_size };
-                if use_rim && flight.is_some_and(|c| c.rim.draw(
-                    e,m,town,pipes.pure35.as_ref().map(|p| &*p.main),rim_view,rim_size,s.p,eye,continuous_rim,
-                    |t| visible(&clip,t),|t| primary(id, t, continuous_rim),
-                )) {continue}
-            } else if let Some(selected)=selected {
-                if matches!(id,1|12) {
-                    e.set_render_pipeline_state(&pipes.k14);
-                    if let Some(window)=window {window.district(e,&pipes.a3t,id)}
-                    selected.draw(e,id);
-                }
-                continue
-            }
-            let shown = |t: &Tile| visible(&clip, t) && primary(id, t, false);
+        for m in &self.city {
+            let shown = |t: &Tile| visible(&clip, t) && range(t, detail);
             if let Some(p) = pipes.pure35.as_ref().filter(|_| !m.facade) {
                 mixed_subset(m, e, town, &p.main, shown);
                 continue;
             }
-            e.set_render_pipeline_state(if m.facade && self.flight294.is_some() { &pipes.k14 }
-                else if m.facade { &pipes.facade } else { town });
+            e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
             subset(m, e, &m.scenery, shown);
-        }
-        #[cfg(all(test, skyarc_t2))]
-        { self.housing = counts.get(); }
-        if let Some(window) = window {
-            window.draw(e,&pipes.a3t,&pipes.facade,&self.opaque,selected.is_some(),|t| visible(&clip,t),range);
         }
         let traffic = if map {
             None
@@ -1787,14 +1359,10 @@ impl Scene {
             }
             if t.center.distance_squared(focus) < geometry::DETAIL.powi(2) {
                 if let Some(m) = self.stream.active.get(&t.id) {
-                    #[cfg(skyarc_t2)]
-                    if t2_active { terrain.mark(t.id,true); }
                     fine.push((t, m));
                     return false;
                 }
             }
-            #[cfg(skyarc_t2)]
-            if t2_active { terrain.mark(t.id,false); }
             true
         });
         e.set_render_pipeline_state(&pipes.land);
@@ -1818,15 +1386,13 @@ impl Scene {
             e.draw_primitives_instanced(TRI, 0, 30, n);
             e.set_depth_stencil_state(&self.opaque);
         }
-        let trees294=flight.map(|_|&self.trees294);
         e.set_render_pipeline_state(&pipes.grove);
         if let Some(a) = &self.avenues {
             e.set_vertex_buffer(0, Some(a), 0);
-            if let Some(trees)=trees294 {trees.draw(e,0..24,a.length()/44)}
-            else {e.draw_primitives_instanced(TRI, 0, 24, a.length() / 44)}
+            e.draw_primitives_instanced(TRI, 0, 24, a.length() / 44);
         }
         for (tile, m) in fine {
-            m.grove(e, tile, absolute,trees294);
+            m.grove(e, tile, absolute);
         }
         e.set_depth_stencil_state(&self.alpha);
         triangle(e, &pipes.sky, 3);
@@ -1875,26 +1441,13 @@ impl Scene {
             triangle(e, &pipes.glass, 6);
         }
         e.end_encoding();
-        // The paired t2_output prepares Temporal. Composition applies the grade.
-        // Ineligible frames stay centered and use the unmodified post pass.
-        #[cfg(skyarc_t2)]
-        if t2_active {
-            t2.unwrap().world(leaf_event,terrain,&self.land.tiles);
-            return;
-        }
-        #[cfg(feature = "facade-history")]
-        {
-            if history && self.windows.resolve(d, cmd, v, &u, t.size, &t.image, &t.depth,
-                                                &t.color, &self.linear, measured) {
-                return;
-            }
-            self.windows.clear();
-        }
         let e = pass("Edge AA and grade", Some(&t.color), None);
         e.set_fragment_texture(0, Some(&t.image));
         e.set_fragment_sampler_state(0, Some(&self.linear));
         triangle(e, &pipes.post, 3);
         e.end_encoding();
+        // A hardware stage requires both the trace resources and an RT library.
+        main_rt && self.experiment218.library != 0
     }
 }
 // Whole runs drawn with the fixed 3.5 pair: main image, planar reflection.

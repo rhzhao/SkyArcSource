@@ -67,9 +67,6 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use std::ops::Range;
 
-/// Stable page metadata shared with pre-encoded low-rise shells (tag 3.52).
-pub(crate) const RESIDENTIAL_REACH: f32 = 5000.;
-
 #[repr(C)]
 #[derive(Pod, Zeroable, Clone, Copy)]
 pub struct Vertex {
@@ -383,7 +380,7 @@ impl Mesh {
             let start = self.indices.len();
             self.indices.extend(indices);
             self.sector(start, None, 0.);
-            self.scenery.last_mut().unwrap().reach = [f32::INFINITY, 2500., RESIDENTIAL_REACH, 10000.][detail];
+            self.scenery.last_mut().unwrap().reach = [f32::INFINITY, 2500., 5000., 10000.][detail];
         }
         for v in &mut self.vertices {
             if tag(v.part) > 0 {

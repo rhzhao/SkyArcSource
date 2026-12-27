@@ -38,7 +38,6 @@ pub(super) fn arm()->Arm { ACTIVE.get().copied().unwrap_or_default() }
 #[derive(Debug,Default,Clone,Copy)]
 pub(super) struct Stats {
     pub library: u8,
-    pub clear_pair: bool,
     pub hidden_sea: bool,
     pub batches: u32,
     pub rejected: u32,

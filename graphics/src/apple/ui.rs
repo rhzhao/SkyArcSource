@@ -895,11 +895,7 @@ fn menu(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
     c.text("天弧", Wt::Bold, 40.0, x, y + 22.0 * k, Al::L, INK);
     y += 62.0 * k;
     c.text(
-        if cfg!(feature = "moire-dev") {
-            concat!("SKYARC   /   DEV   ", env!("CARGO_PKG_VERSION"))
-        } else {
-            concat!("SKYARC   /   APPLE  A1   ", env!("CARGO_PKG_VERSION"))
-        },
+        concat!("SKYARC   /   APPLE  A1   ", env!("CARGO_PKG_VERSION")),
         Wt::Light,
         13.0,
         x + 2.0,

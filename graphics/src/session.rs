@@ -107,8 +107,6 @@ fn surface_animation_has_full_authority_and_bounded_mix() {
 pub struct Session {
     quad: Option<quad::Quad>,
     visual_stick: [[f32; 2]; 2],
-    #[cfg(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos"))]
-    puppet: bool,
     chase: [Quat; 2],
     tracking: [Quat; 2],
     pulse: crate::vapour::Pulse,
@@ -196,8 +194,6 @@ impl Session {
             throttle_target: None,
             flight,
             visual_stick: [[0.; 2]; 2],
-            #[cfg(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos"))]
-            puppet: false,
             chase: [Quat::IDENTITY; 2],
             tracking: [Quat::from_rotation_y(-scenario.start.launch.heading_deg.to_radians()); 2],
             scenario,
@@ -310,15 +306,6 @@ impl Session {
     pub fn tick(&mut self, input: PilotInput) {
         self.step_frame(input, |_| {});
     }
-    // The recorded tour supplies the aircraft state, including the control surfaces.
-    #[cfg(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos"))]
-    pub(crate) fn puppet(&mut self) {
-        self.puppet = true;
-    }
-    #[cfg(all(feature = "apple-native", test, target_os = "macos"))]
-    pub(crate) fn show_stick(&mut self, stick: [f32; 2]) {
-        self.visual_stick = [stick; 2];
-    }
     // Only the opt-in flight survey overrides the rendered trajectory. Run
     // the normal fixed-step integrator, and apply the pose before recording
     // chase, vapour and frame history. No changes to the simulation state.
@@ -355,17 +342,7 @@ impl Session {
             let goal = (input.axes[axis] as f32 + input.keys[axis] as f32).clamp(-1.,1.);
             *value += (goal - *value).clamp(-0.085,0.085);
         }
-        #[cfg(not(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos")))]
         let mut f = self.flight.step(input).expect("flight integration");
-        #[cfg(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos"))]
-        let mut f = if self.puppet {
-            // Keep fixed-step camera and vapour history without flying a hidden jet.
-            let mut frame = *self.cur();
-            frame.tick += 1;
-            frame
-        } else {
-            self.flight.step(input).expect("flight integration")
-        };
         render_pose(&mut f);
         if f.state[27] > 0.5 && !self.flight.parked() {
             self.wheel += f.extra[6] as f32 / 120.;

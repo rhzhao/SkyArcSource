@@ -1,12 +1,12 @@
 [package]
 name = "sky-arc"
-version = "0.10.91"
+version = "0.10.52"
 edition = "2021"
 publish = false
 
 [package.metadata.skyarc]
-dev_build = 305
-apple_build = 305
+dev_build = 259
+apple_build = 260
 
 [dependencies]
 serde_json={version="1", optional=true}
@@ -40,22 +40,13 @@ metal = "0.31"
 core-graphics-types = "0.1"
 foreign-types = "0.5"
 
-[build-dependencies]
-naga={version="24",features=["wgsl-in","msl-out"],optional=true}
-
 [dev-dependencies]
 naga={version="24",features=["wgsl-in","spv-out"]}
 
 [features]
 default=["dev"]
 dev=["dep:wgpu","dep:pollster"]
-a1-bake=["apple-native"]
-facade-history=["apple-native"]
-# Native A1 and Mac Dev share the temporal renderer, with separate controls.
-a1-flight=["facade-history"]
-# Standalone Mac development client with native rendering and a separate bundle ID.
-moire-dev=["facade-history"]
-apple-native=["dep:naga","dep:block2","dep:serde_json","dep:serde"]
+apple-native=["dep:block2","dep:serde_json","dep:serde"]
 # Tooling only. Rebuild the airport and outlying geometry against the
 # ungraded regional survey, without linking either city into the other.
 survey143 = ["sky-world/survey143","dev"]
@@ -69,8 +60,3 @@ required-features=["apple-native"]
 name="sky-arc"
 path="src/main.rs"
 required-features=["dev"]
-
-[[bin]]
-name="a1-bake"
-path="src/bake_main.rs"
-required-features=["a1-bake"]

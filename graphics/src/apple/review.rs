@@ -296,13 +296,13 @@ fn record(n: u8, idx: usize, cpu_ms: f64) {
 /// Optional readback run. Encode the copy before the next frame can touch the
 /// target, then read its own staging texture only once the command retires.
 /// Do not pool results from this diagnostic with the timing-only run.
-pub(super) struct SampledFrame {
+struct SampledFrame {
     texture: Texture,
     path: std::path::PathBuf,
 }
 
 impl SampledFrame {
-    pub(super) fn take(
+    fn take(
         d: &DeviceRef,
         cmd: &CommandBufferRef,
         targets: &Targets,
@@ -310,19 +310,7 @@ impl SampledFrame {
         id: u32,
         frame: u32,
     ) -> Self {
-        Self::take_texture(d, cmd, &targets.color, folder, id, frame)
-    }
-
-    pub(super) fn take_texture(
-        d: &DeviceRef,
-        cmd: &CommandBufferRef,
-        source: &TextureRef,
-        folder: &Path,
-        id: u32,
-        frame: u32,
-    ) -> Self {
-        let (w, h) = (source.width(), source.height());
-        assert_eq!(source.pixel_format(), COLOR);
+        let [w, h] = targets.size.map(u64::from);
         let td = TextureDescriptor::new();
         td.set_width(w);
         td.set_height(h);
@@ -333,7 +321,7 @@ impl SampledFrame {
         let blit = cmd.new_blit_command_encoder();
         let o = MTLOrigin { x: 0, y: 0, z: 0 };
         blit.copy_from_texture(
-            source,
+            &targets.color,
             0,
             0,
             o,
@@ -354,7 +342,7 @@ impl SampledFrame {
         }
     }
 
-    pub(super) fn bytes(&self) -> Vec<u8> {
+    fn save(self) {
         let (w, h) = (self.texture.width(), self.texture.height());
         let mut data = vec![0u8; (w * h * 4) as usize];
         self.texture.get_bytes(
@@ -363,10 +351,6 @@ impl SampledFrame {
             MTLRegion::new_2d(0, 0, w, h),
             0,
         );
-        data
-    }
-    pub(super) fn save(self) {
-        let data = self.bytes();
         std::fs::write(self.path, data).unwrap();
     }
 }
