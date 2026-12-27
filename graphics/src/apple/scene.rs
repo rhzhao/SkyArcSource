@@ -1283,6 +1283,9 @@ impl Scene {
         let flight07 = !map && !v.map && !v.preview && !quad && !arc49 && !v.pose.arc49 && v.quality != 0;
         #[cfg(any(test, all(feature = "moire-dev", target_os = "macos")))]
         let flight07 = flight07 && !super::reference_304() && !super::reference_houses();
+        // The residential range extension is independent of the flight294 cut.
+        let factor = super::trial::duo_factor();
+        let flight07 = flight07 && (factor & 1) != 0;
         let flight = self.flight294.as_ref().filter(|_| {
             !map && !v.map && !v.preview && !quad && !arc49 && v.quality != 0
         });
@@ -1322,7 +1325,9 @@ impl Scene {
         });
         // Sample the pair once for both passes, after validating eligibility.
         #[cfg(skyarc_t2)]
-        let pair = if t2_uniforms.is_some() && clear_contract { pipes.optimized(time) } else { None };
+        let pair = if t2_uniforms.is_some() && clear_contract && (factor & 2) != 0 {
+            pipes.optimized(time)
+        } else { None };
         #[cfg(skyarc_t2)]
         let t2_active = t2_uniforms.is_some();
         #[cfg(all(test, skyarc_t2))]

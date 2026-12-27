@@ -13,7 +13,7 @@ use std::{
     fs,
     io::{self, Write},
     path::PathBuf,
-    sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex},
+    sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -51,66 +51,77 @@ fn valid_label(s: &str) -> bool {
         && !s.starts_with('-')
 }
 
-// The three live routes deliberately accept no photo, stage, aircraft,
-// quality, weather or RT overrides. Check the entire argv before creating
-// any output. The executable name, if supplied, is not part of the options.
-fn live_args(args: &[String]) -> Option<(&str, u8, &str, bool)> {
+// F1 is one Coast305 run per process. A non-trial scene keeps both original
+// paths enabled. Latch that choice too, so a later client cannot change it.
+static DUO_FACTOR: OnceLock<u8> = OnceLock::new();
+
+pub(super) fn duo_factor() -> u8 {
+    *DUO_FACTOR.get_or_init(|| 3)
+}
+
+// Parse the complete launch before reserving a directory or publishing a factor.
+// The executable name, if supplied, is not part of the options.
+fn live_args(args: &[String]) -> Option<(u8, &str, u8)> {
     let mut it = args.iter().map(String::as_str).peekable();
     if it.peek().is_some_and(|s| !s.starts_with('-')) {
         it.next();
     }
-    let (mut mode, mut period, mut label) = (None, None, None);
-    let (mut balanced, mut link, mut control, mut experiment) = (false, false, false, false);
+    let (mut period, mut label, mut factor) = (None, None, None);
+    let (mut coast, mut balanced, mut link) = (false, false, false);
     while let Some(key) = it.next() {
         match key {
-            "--duo" if mode.is_none() => {
-                mode = Some(match it.next()? {
-                    m @ ("timing" | "coast" | "nora") => m,
-                    _ => return None,
-                });
-            }
-            "--only-period" if period.is_none() => {
-                period = Some(match it.next()? {
-                    "0" => 0, "1" => 1, "2" => 2, "3" => 3,
-                    _ => return None,
-                });
-            }
-            "--run" if label.is_none() => label = Some(it.next().filter(|s| valid_label(s))?),
+            "--duo" if !coast && it.next()? == "coast" => coast = true,
             "--quality" if !balanced && it.next()? == "1" => balanced = true,
             "--scene-display-link" if !link => link = true,
-            "--v3-no-t2" if !control => control = true,
-            "--experiment218" if !experiment && it.next()? == "A" => experiment = true,
+            "--run" if label.is_none() => label = Some(it.next().filter(|s| valid_label(s))?),
+            "--only-period" if period.is_none() => {
+                period = Some(match it.next()? {
+                    "0" => 0,
+                    "2" => 2,
+                    _ => return None,
+                });
+            }
+            "--v3-factor" if factor.is_none() => {
+                factor = Some(match it.next()? {
+                    "0" => 0,
+                    "1" => 1,
+                    "2" => 2,
+                    "3" => 3,
+                    _ => return None,
+                });
+            }
             _ => return None,
         }
     }
-    (balanced && link).then_some((mode?, period?, label?, control))
+    (coast && balanced && link).then_some((period?, label?, factor?))
 }
 
 #[test]
 fn live_options_are_explicit_and_unambiguous() {
     let args = |s: &str| s.split_ascii_whitespace().map(str::to_owned).collect::<Vec<_>>();
-    for mode in ["timing", "coast", "nora"] {
-        for period in 0..=3 {
-            let base = format!("SkyArc --quality 1 --duo {mode} --only-period {period} --run T-1 --scene-display-link");
+    for period in [0, 2] {
+        for factor in 0..=3 {
+            let base = format!("SkyArc --quality 1 --duo coast --only-period {period} --run F-1 --scene-display-link --v3-factor {factor}");
             let valid = args(&base);
-            assert_eq!(live_args(&valid), Some((mode, period, "T-1", false)));
+            assert_eq!(live_args(&valid), Some((period, "F-1", factor)));
+            assert_eq!(live_args(&valid[1..]), live_args(&valid));
             for i in 1..valid.len() {
                 let mut missing = valid.clone();
                 missing.remove(i);
                 assert!(live_args(&missing).is_none());
             }
-            let forced = args(&format!("{base} --experiment218 A --v3-no-t2"));
-            assert_eq!(live_args(&forced), Some((mode, period, "T-1", true)));
-            for extra in ["--duo timing", "--only-period 0", "--only-shot 2", "--photo-weather 1",
-                "--quality 1", "--scene-display-link", "--run T-2", "--experiment218 SEA",
-                "--rt-off", "--v3-no-t2 --v3-no-t2", "--unrecognized"] {
+            for extra in ["--duo coast", "--only-period 0", "--only-shot 2", "--photo-weather 1",
+                "--quality 1", "--scene-display-link", "--run F-2", "--experiment218 A",
+                "--rt-off", "--v3-no-t2", "--v3-factor 0", "--v3-ready", "--unrecognized"] {
                 assert!(live_args(&args(&format!("{base} {extra}"))).is_none());
             }
-            for invalid in ["--quality 2", "--only-period 4", "--duo stages", "--run ../T"] {
-                let key = invalid.split_once(' ').unwrap().0;
+            for invalid in ["--quality 2", "--only-period 1", "--only-period 3", "--only-period 00",
+                "--duo timing", "--duo nora", "--duo photos", "--run ../F", "--run -F",
+                "--v3-factor 4", "--v3-factor -1", "--v3-factor +1", "--v3-factor 03"] {
+                let (key, value) = invalid.split_once(' ').unwrap();
                 let mut wrong = valid.clone();
                 let i = wrong.iter().position(|v| v == key).unwrap();
-                wrong[i+1] = invalid.split_once(' ').unwrap().1.into();
+                wrong[i + 1] = value.into();
                 assert!(live_args(&wrong).is_none());
             }
         }
@@ -239,94 +250,28 @@ impl Trial {
     }
 
     pub fn new(args: &[String]) -> Option<Self> {
-        let arg = |flag: &str| {
-            args.windows(2)
-                .find(|p| p[0] == flag)
-                .map(|p| p[1].as_str())
-        };
-        let mode = arg("--duo")?;
-        let live = matches!(mode, "coast" | "nora" | "timing");
-        // iPhoneOS test packages are Arc07-only. Legacy offline diagnostics
-        // on macOS stay separate from the real-time submission path.
-        if cfg!(target_os = "ios") && !live {
+        let (period, label, factor) = live_args(args)?;
+        if DUO_FACTOR.get().is_some() {
             return None;
         }
-        let validated = if live { Some(live_args(args)?) } else { None };
-        let coast = mode == "coast";
-        let airframe = mode == "airframe" && cfg!(any());
-        let nora = if coast || matches!(mode, "nora" | "nora-photos" | "nora-stages") {
-            if args.iter().any(|a| matches!(a.as_str(), "--only-shot" | "--photo-weather" | "--mist-test" | "--full-mirror")) {
-                return None;
-            }
-            Some(arg("--only-period").unwrap_or("1").parse::<u8>().ok().filter(|&n| n <= 1 || live && n <= 3)?)
-        } else {
-            None
-        };
-        if nora.is_none() && !airframe && !matches!(
-            mode,
-            "photos" | "timing" | "stages" | "city" | "check" | "shock"
-        ) {
-            return None;
-        }
-        let photos = matches!(mode, "photos" | "nora-photos") || airframe;
-        let photo_weather = match arg("--photo-weather") {
-            None => 0,
-            Some(s) if photos => s.parse::<u8>().ok().filter(|&n| n <= 2)?,
-            _ => return None,
-        };
-        let mut order: Vec<_> = (0..4 * LEGS.len())
-            .filter(|i| match mode {
-                "airframe" => *i < AIRFRAME_SHOTS.len(),
-                "city" => matches!(i % LEGS.len(), 5 | 6),
-                "check" => *i == 0,
-                "shock" => (i + 1) % LEGS.len() == 0,
-                _ => true,
-            })
-            .collect();
-        if let Some(p) = arg("--only-period")
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&p| p < 4)
-        {
-            order.retain(|&i| {
-                if airframe {
-                    usize::from(AIRFRAME_SHOTS[i].1) == p
-                } else {
-                    i / LEGS.len() == p
-                }
-            });
-        }
-        if let Some(n) = arg("--only-shot")
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|n| (1..=4 * LEGS.len()).contains(n))
-        {
-            order.retain(|i| i + 1 == n);
-        }
-        if nora.is_some() { order = vec![0]; }
-        if order.is_empty() {
-            return None;
-        }
-        if live && !coast && nora.is_none() && order.len() != LEGS.len() { return None; }
-        let label = validated.map_or_else(|| arg("--run").filter(|s| valid_label(s)).unwrap_or(mode), |v| v.2);
         let path = PathBuf::from(std::env::var_os("HOME")?)
             .join("Documents/SkyTrials")
             .join(label);
-        let create = if live {
-            fs::create_dir_all(path.parent()?).and_then(|_| fs::create_dir(&path))
-        } else {
-            fs::create_dir_all(&path)
-        };
+        let create = fs::create_dir_all(path.parent()?).and_then(|_| fs::create_dir(&path));
         if let Err(e) = create {
             eprintln!("Duo directory: {e}");
             return None;
         }
-        eprintln!("Duo start mode={mode} run={label} legs={}", order.len());
+        DUO_FACTOR.set(factor).ok()?;
+        eprintln!("Duo start mode=coast run={label} legs=1");
+        eprintln!("V3FACTOR run={label} factor={factor} houses={} clear={}", factor & 1, (factor >> 1) & 1);
         Some(Self {
             rim_actual: "None",
             actual: UNOBSERVED,
-            coast,
-            live,
-            control: validated.is_some_and(|v| v.3),
-            mode: mode.to_owned(),
+            coast: true,
+            live: true,
+            control: false,
+            mode: "coast".to_owned(),
             aircraft: "unobserved",
             leg_offset: 0.,
             started: None,
@@ -339,28 +284,24 @@ impl Trial {
             heat_log: Vec::with_capacity(256),
             #[cfg(skyarc_t2)]
             temporal: (0, 0),
-            photos,
-            airframe,
-            photo_weather,
-            nora,
+            photos: false,
+            airframe: false,
+            photo_weather: 0,
+            nora: Some(period),
             nora_throttle: 0.,
             nora_stats: (0, 0, false),
             sample218: Default::default(),
             telemetry: vec![],
-            diagnostic: matches!(mode, "stages" | "nora-stages"),
-            full_mirror: args.iter().any(|a| a == "--full-mirror"),
-            mist_test: match arg("--mist-test") {
-                Some("clear") => super::scene::MistTest::Clear,
-                Some("direct") => super::scene::MistTest::Direct,
-                _ => super::scene::MistTest::Normal,
-            },
+            diagnostic: false,
+            full_mirror: false,
+            mist_test: super::scene::MistTest::Normal,
             repeat: 0,
             initialized: false,
-            order,
+            order: vec![0],
             cursor: 0,
             epoch: None,
             end: None,
-            period: validated.map_or(0, |v| v.1),
+            period,
             pose: route::at(0, 0.),
             path,
             frames: Vec::with_capacity(28000),
