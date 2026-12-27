@@ -22,6 +22,8 @@ mod mixsets;
 #[cfg(test)]
 use scene::runs;
 mod notes;
+mod pacing;
+mod reflight;
 mod lab218;
 mod pipeline;
 mod ray;
@@ -33,11 +35,16 @@ pub(crate) mod render;
 mod review;
 #[cfg(all(test,target_os="macos",not(feature="a1-bake")))]
 mod review294;
+#[cfg(all(test, target_os="macos", not(feature = "a1-bake")))]
+mod review299;
 mod route;
 mod scene;
 mod stages;
+#[cfg(feature = "facade-history")]
+mod windows;
 mod trace;
 mod trial;
+mod ready_v3;
 mod ui;
 use crate::session::Session;
 use camera::Camera;
@@ -294,8 +301,12 @@ struct Client {
     verify: bool,
     tour: Option<usize>,
     trial: Option<trial::Trial>,
+    v3_stopped: bool,
+    v3_layout: Option<(f32, f32, f32)>,
+    reflight: Option<reflight::Check>,
     start: Instant,
     last: Instant,
+    timeline: pacing::Timeline,
     last_hud: Instant,
     last_fps: Instant,
     frames: u32,
@@ -312,12 +323,17 @@ impl Client {
                 .and_then(|a| a[1].parse::<u8>().ok())
         };
         let trial = trial::Trial::new(&args);
+        let v3_stopped = trial.is_none() && args.iter().any(|s| s == "--duo");
+        if v3_stopped {
+            eprintln!("V3 invalid trial arguments or duplicate output; refusing to fly");
+        }
         lab218::init(&args, trial.is_some());
         let drone = trial.is_none() && args.iter().any(|s| s == "--drone");
         let arc49 = cfg!(any()) && !drone && trial.as_ref().map_or_else(
             || args.iter().any(|s| s == "--arc49"), |t| t.inspecting_arc49());
+        let reflight = reflight::Check::new(&args);
         let mut c = Self {
-            gpu: Renderer::new(layer).expect("Apple Metal renderer"),
+            gpu: Renderer::new(layer, reflight.is_some()).expect("Apple Metal renderer"),
             painter: instruments::Painter::default(),
             ui: Ui {
                 loading: true,
@@ -344,9 +360,13 @@ impl Client {
             rt: !args.iter().any(|s| s == "--rt-off"),
             verify: args.iter().any(|s| s == "--verify" || s == "--verify-tour"),
             trial,
+            v3_stopped,
+            v3_layout: None,
+            reflight,
             tour: args.iter().any(|s| s == "--verify-tour").then_some(0),
             start: now,
             last: now,
+            timeline: Default::default(),
             last_hud: now,
             last_fps: now,
             frames: 0,
@@ -366,7 +386,29 @@ impl Client {
         }
         c
     }
+    fn v3_abort(&mut self, reason: &'static str) {
+        ready_v3::interrupt();
+        if self.reflight.is_some() {
+            eprintln!("SkyArc reflight FAIL reason={reason}");
+            self.reflight = None;
+            self.v3_stopped = true;
+        }
+        if let Some(t) = &mut self.trial {
+            self.v3_stopped = true;
+            t.abort(reason);
+        }
+    }
+    fn v3_resize(&mut self, w: f32, h: f32, scale: f32) {
+        // Initial layout and repeated notifications are harmless. Keep an
+        // independent baseline even while the cool-down mode skips rendering.
+        if self.v3_layout.is_some_and(|l| l != (w, h, scale)) {
+            self.v3_abort("layout");
+        }
+    }
     fn active(&mut self, on: bool) {
+        if !on && self.active && self.v3_layout.is_some() {
+            self.v3_abort("inactive");
+        }
         self.active = on;
         self.frames = 0;
         self.last_fps = Instant::now();
@@ -374,11 +416,9 @@ impl Client {
             self.gpu.foreground(on);
         }
         self.last = Instant::now();
+        self.timeline.reset();
         self.dirty = true;
         if !on {
-            if let Some(t) = self.trial.as_mut() {
-                t.interrupt();
-            }
             self.keys.clear();
             self.release_controls();
         }
@@ -396,6 +436,7 @@ impl Client {
             Home | Map => {
                 self.release_controls();
                 self.session = None;
+                self.timeline = Default::default();
                 self.ui.mode = if a == Home { 0 } else { 1 };
                 self.ui.paused = false;
                 self.ui.flyout = 0;
@@ -529,10 +570,12 @@ impl Client {
                 }
             }
             Pause => {
+                self.gpu.reset_history();
                 if let Some(s) = self.session.as_mut() {
                     s.paused = !s.paused;
                     self.ui.paused = s.paused;
                     self.last = Instant::now();
+                    self.timeline.reset();
                     if s.paused {
                         self.release_controls()
                     }
@@ -575,6 +618,7 @@ impl Client {
     /// Shared start of every flight: release controls, close menus, keep
     /// weather and visibility across restarts.
     fn enter(&mut self, next: Session) {
+        self.gpu.reset_history();
         self.ui.drone = next.is_quad();
         self.ui.arc49 = next.is_arc49();
         eprintln!("SkyArc selected aircraft={}", if next.is_quad() { "Quad" } else if next.is_arc49() { "Arc49" } else { "Arc07" });
@@ -596,6 +640,7 @@ impl Client {
         self.ui.paused = false;
         self.orbit = Vec2::ZERO;
         self.last = Instant::now();
+        self.timeline = Default::default();
         self.preview = None;
         self.ui.message.clear();
     }
@@ -998,16 +1043,49 @@ impl Client {
         }
         i
     }
-    fn tick(&mut self, w: f32, h: f32, scale: f32) {
+    // Keep the timer during bootstrap, maps, paused flight and fixed-frame
+    // diagnostics. A resize first needs to configure the new drawable size.
+    fn can_link(&self) -> bool {
+        !self.v3_stopped && self.ui.mode == 2
+            && !self.ui.paused
+            && self.active
+            && self.gpu.ready()
+            && !self.gpu.failed
+            && self.session.is_some()
+            && !self.verify
+            && self.tour.is_none()
+            && self.size.x >= 1.
+            && self.size.y >= 1.
+            && self.trial.as_ref().is_none_or(trial::Trial::can_link)
+    }
+    fn output_size(&self, w: f32, h: f32, scale: f32) -> [u32; 2] {
+        // Cocoa rounds odd dimensions to whole backing points. Keep the test
+        // drawable at the requested phone size even if NSView adds a pixel.
+        #[cfg(target_os = "macos")]
+        if self.trial.is_some() && std::env::var_os("SKYARC_CHECK218_EXACT").is_some() {
+            return [2853, 2007];
+        }
+        [w, h].map(|x| (x * scale).round().clamp(1., 8192.) as u32)
+    }
+    fn tick(&mut self, w: f32, h: f32, scale: f32, update: Option<&pacing::Update>) -> bool {
         if w < 1. || h < 1. {
-            return;
+            return false;
         }
         if cfg!(target_os = "ios") && !self.active {
-            return;
+            return false;
+        }
+        self.v3_resize(w, h, scale);
+        self.v3_layout.get_or_insert((w, h, scale));
+        if self.v3_stopped {
+            return false;
         }
         let now = Instant::now();
-        let dt = (now - self.last).min(Duration::from_millis(100));
-        self.last = now;
+        if let Some(t) = &mut self.trial {
+            if !t.guard(now) {
+                self.v3_stopped = t.finished(now);
+                return false;
+            }
+        }
         if self.gpu.poll() {
             self.dirty = true;
             self.ui.loading = !self.gpu.ready();
@@ -1017,6 +1095,25 @@ impl Client {
                 self.message("场景初始化失败，请重新启动".into())
             }
         }
+        if ready_v3::tick(self.gpu.ready(), self.gpu.failed) {
+            return false;
+        }
+        if self.gpu.failed && self.trial.is_some() {
+            self.v3_abort("gpu-failed");
+            return false;
+        }
+        if self.gpu.access_revoked() { return false; }
+        // Admit display ticks before advancing the simulation. Reap completed
+        // work before admission, then let the next accepted frame cover any
+        // skipped time once, subject to the usual 100 ms simulation cap.
+        if update.is_some() && !self.gpu.has_frame_slot() {
+            if let Some(t) = &mut self.trial {
+                t.rejected();
+            }
+            return false;
+        }
+        let (dt, motion) = self.timeline.step(now, now - self.last, update.map(|u| u.presentation));
+        self.last = now;
         if self.toast.is_some_and(|t| t.elapsed().as_secs() > 3) {
             self.ui.message.clear();
             self.toast = None;
@@ -1089,30 +1186,26 @@ impl Client {
             && (self.active || self.tour.is_some())
             && self.gpu.ready();
         if !self.dirty && !self.redraw && !fly && !self.gpu.pump() {
-            return;
+            return false;
         }
         if let Some(t) = self.trial.as_mut().filter(|_| self.gpu.ready()) {
             let Some(s) = self.session.as_mut() else {
-                self.trial = None;
-                return;
+                self.v3_abort("session-lost");
+                return false;
             };
-            if !t.advance(s, now) {
-                if t.finished(now) {
-                    self.trial = None;
-                    self.action(Action::Home);
-                }
-                return;
+            let ready = t.advance(s, motion);
+            // Trial flight follows the same clock as live flight. CPU
+            // accounting, UI refresh, FPS and timeouts stay on wall time.
+            t.cpu = now;
+            if !ready {
+                // Leave the last frame idle while the host retrieves this run.
+                self.v3_stopped = t.finished(now);
+                return false;
             }
             self.ui.period = t.period;
         }
         let input = self.controls();
-        let out = [w, h].map(|x| (x * scale).round().clamp(1., 8192.) as u32);
-        // Cocoa rounds odd dimensions to whole backing points. Keep the test
-        // drawable at the requested phone size even if NSView adds a pixel.
-        #[cfg(target_os = "macos")]
-        let out = if self.trial.is_some() && std::env::var_os("SKYARC_CHECK218_EXACT").is_some() {
-            [2853, 2007]
-        } else { out };
+        let out = self.output_size(w, h, scale);
         let elapsed = self.start.elapsed().as_secs_f32();
         let mut v = View {
             pose: crate::session::Sample::map(self.cam.eye, elapsed),
@@ -1153,6 +1246,7 @@ impl Client {
                 }
                 if self.ui.paused != s.paused {
                     self.ui.paused = s.paused;
+                    self.timeline.reset();
                     self.dirty = true;
                 }
             }
@@ -1262,6 +1356,7 @@ impl Client {
             self.session.as_ref(),
             self.verify,
             self.trial.as_mut().filter(|_| fly),
+            update.and_then(|u| u.drawable.as_deref()),
         );
         if self.redraw && fly {
             if let Some(t) = self.trial.as_mut() {
@@ -1271,6 +1366,7 @@ impl Client {
         if !self.redraw {
             self.frames += 1
         }
+        !self.redraw
     }
 }
 
@@ -1639,7 +1735,7 @@ fn a_resize_drops_touches_and_old_buttons_at_once() {
             assert!(!s.paused && s.events.is_empty() && s.throttle_target == Some(0.7));
         }
         // The next frame lays out again and takes presses.
-        c.tick(800., 400., 1.);
+        c.tick(800., 400., 1., None);
         assert_eq!(c.size, Vec2::new(800., 400.));
         layout(&mut c);
         c.pointer(3, 0, 40., 40.);

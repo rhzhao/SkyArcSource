@@ -107,3 +107,32 @@ fn recorded_flight() {
         }
     });
 }
+
+/// Camera records for independent CPU checks of the Metal cut, without any image readback.
+#[test]
+#[ignore = "export the Arc07 replay for selector regression tests"]
+fn export_camera() {
+    let dir = PathBuf::from(std::env::var_os("SKYARC_REVIEW").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut out = std::io::BufWriter::new(std::fs::File::create(dir.join("pose.csv")).unwrap());
+    write!(out, "tick,period,px,py,pz,ex,ey,ez,cutoff").unwrap();
+    for i in 0..16 {
+        write!(out, ",m{i}").unwrap();
+    }
+    writeln!(out).unwrap();
+    let mut s = Session::new(10, true);
+    for tick in -(tour::LEAD * 30.) as i32..(tour::DURATION * 30.) as i32 {
+        tour::fly(&mut s, tick as f32 / 30.);
+        if tick < 0 && tick % 15 != 0 { continue; }
+        let f = s.sample();
+        assert!(!f.arc49);
+        let (e, vp) = tour::camera(&f, 2853. / 2007.);
+        let cut = if s.visibility_m() > 0. { 1.35 * s.visibility_m() } else { f32::INFINITY };
+        write!(out, "{tick},2").unwrap();
+        for v in f.p.to_array().into_iter().chain(e.to_array()).chain([cut]).chain(vp.to_cols_array()) {
+            write!(out, ",{v}").unwrap();
+        }
+        writeln!(out).unwrap();
+    }
+    out.flush().unwrap();
+}

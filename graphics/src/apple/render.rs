@@ -12,6 +12,7 @@ use metal::*;
 use objc::{msg_send, runtime::Object, sel, sel_impl};
 use std::collections::VecDeque;
 use std::sync::{
+    atomic::{AtomicU64, Ordering},
     mpsc::{self, Receiver},
     Arc, Condvar, Mutex,
 };
@@ -319,10 +320,15 @@ pub(super) struct Renderer {
     pub failed: bool,
     pub disable_rt: bool,
     submitted: VecDeque<CommandBuffer>,
+    completed: u64,
+    errors: u64,
+    revoked: bool,
+    // Only the explicit re-flight check attaches a presentation counter.
+    presented: Option<Arc<AtomicU64>>,
     no_fx: bool,
 }
 impl Renderer {
-    pub fn new(layer: MetalLayer) -> Result<Self, String> {
+    pub fn new(layer: MetalLayer, observe_present: bool) -> Result<Self, String> {
         let d = Device::system_default().ok_or("Metal unavailable")?;
         let q = d.new_command_queue();
         eprintln!("SkyArc Apple • native Metal • {}", d.name());
@@ -375,12 +381,38 @@ impl Renderer {
             failed: false,
             disable_rt: false,
             submitted: VecDeque::new(),
+            completed: 0,
+            errors: 0,
+            revoked: false,
+            presented: observe_present.then(|| Arc::new(AtomicU64::new(0))),
             no_fx: false,
         })
+    }
+    pub(super) fn completed_frames(&self) -> u64 {
+        self.completed
+    }
+    pub(super) fn pending_frames(&self) -> u64 {
+        self.submitted.len() as u64
+    }
+    pub(super) fn presented_frames(&self) -> u64 {
+        self.presented.as_ref().map_or(0, |n| n.load(Ordering::Relaxed))
+    }
+    pub(super) fn submission_errors(&self) -> u64 {
+        self.errors
+    }
+    pub(super) fn access_revoked(&self) -> bool {
+        self.revoked
+    }
+    pub(super) fn reset_history(&mut self) {
+        #[cfg(feature = "facade-history")]
+        if let Some(scene) = &mut self.scene {
+            scene.windows.clear();
+        }
     }
     pub fn foreground(&mut self, active: bool) {
         self.gate.set_active(active);
         if !active {
+            self.reset_history();
             if let Some(scene) = &self.scene {
                 scene.stop_early_uploads();
             }
@@ -405,7 +437,15 @@ impl Renderer {
                             msg_send![err, code]
                         }
                     };
+                    self.errors += 1;
                     eprintln!("Metal submission error {code}");
+                    // MTLCommandBufferErrorAccessRevoked is terminal for this
+                    // process. Retrying cannot work and allocated a new surface
+                    // each tick on 301. Stop both the link and the timer path.
+                    if code == 4 {
+                        self.failed = true;
+                        self.revoked = true;
+                    }
                     if code != 7 {
                         self.no_fx = true;
                         self.disable_rt = true;
@@ -416,7 +456,7 @@ impl Renderer {
                     self.surface = None;
                     changed = true;
                 }
-                MTLCommandBufferStatus::Completed => {}
+                MTLCommandBufferStatus::Completed => self.completed += 1,
                 _ => break,
             }
             self.submitted.pop_front();
@@ -424,6 +464,7 @@ impl Renderer {
                 slot.idle();
             }
         }
+        if self.revoked { return changed; }
         changed |= self.ui.retry(&self.d);
         if self.scene.is_none() && !self.failed {
             match self.pending.try_recv() {
@@ -472,6 +513,9 @@ impl Renderer {
         buf.extend_from_slice(data);
         self.ui.pending = Some((size, buf));
     }
+    pub(super) fn has_frame_slot(&self) -> bool {
+        !self.revoked && self.submitted.len() < IN_FLIGHT
+    }
     pub fn draw(
         &mut self,
         out: [u32; 2],
@@ -479,8 +523,9 @@ impl Renderer {
         session: Option<&Session>,
         verify: bool,
         mut trial: Option<&mut super::trial::Trial>,
+        linked: Option<&MetalDrawableRef>,
     ) -> bool {
-        if self.submitted.len() >= IN_FLIGHT {
+        if !self.has_frame_slot() {
             return false;
         }
         let max = if v.quality == 2 {
@@ -496,8 +541,12 @@ impl Renderer {
             .as_ref()
             .is_none_or(|s| s.output != out || s.input != input || s.wants_fx != wants_fx)
         {
-            self.layer
-                .set_drawable_size(CGSize::new(out[0] as f64, out[1] as f64));
+            if self.surface.as_ref().is_none_or(|s| s.output != out) {
+                self.layer
+                    .set_drawable_size(CGSize::new(out[0] as f64, out[1] as f64));
+            }
+            #[cfg(feature = "facade-history")]
+            if let Some(scene) = &mut self.scene { scene.windows.clear(); }
             self.surface = None;
             let fx = if wants_fx {
                 Scaler::new(&self.d, input, out)
@@ -523,18 +572,26 @@ impl Renderer {
                 fx,
             });
         }
+        // An in-flight display-link update can have the pre-rotation size.
+        // Do not mutate the world, encode or acquire a second drawable for it.
+        if linked.is_some_and(|d| {
+            let t = d.texture();
+            t.width() != out[0] as u64 || t.height() != out[1] as u64
+        }) {
+            return false;
+        }
         let s = self.surface.as_ref().unwrap();
 
         if let Some(t) = trial.as_mut().filter(|t| t.diagnostic) {
             t.start_diagnostic(&self.d);
         }
         let cmd = self.q.new_command_buffer();
-        if let Some(scene) = &mut self.scene {
+        let w4_input = if let Some(scene) = &mut self.scene {
             v.rays &= !self.disable_rt;
             let before = std::time::Instant::now();
             scene.mist_test = trial.as_ref().map(|t| t.mist_test).unwrap_or_default();
             scene.full_mirror = trial.as_ref().is_some_and(|t| t.full_mirror);
-            scene.encode(
+            let w4 = scene.encode(
                 &self.d,
                 cmd,
                 &s.targets,
@@ -550,6 +607,7 @@ impl Renderer {
                 t.nora_stats.2 = scene.planar_encoded;
                 t.sample218=scene.experiment218;
             }
+            w4
         } else {
             let pass = RenderPassDescriptor::new();
             let dst = pass.color_attachments().object_at(0).unwrap();
@@ -558,14 +616,15 @@ impl Renderer {
             dst.set_store_action(MTLStoreAction::Store);
             dst.set_clear_color(MTLClearColor::new(0.012, 0.034, 0.052, 1.));
             cmd.new_render_command_encoder(pass).end_encoding();
-        }
+            W4Input::Off
+        };
         let fx =
             s.fx.as_ref()
                 .filter(|_| v.quality == 1 || (v.map && v.quality == 0 && !v.preview));
         // Hold a scarce drawable only for scaling and presentation. If
         // acquisition fails, the encoded shadow update was never submitted.
         let acquire = std::time::Instant::now();
-        let Some(drawable) = self.layer.next_drawable() else {
+        let Some(drawable) = linked.or_else(|| self.layer.next_drawable()) else {
             if let Some(scene) = &mut self.scene {
                 scene.cancel_uploads(cmd);
                 scene.invalidate_shadows();
@@ -589,6 +648,9 @@ impl Renderer {
         enc.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
         enc.end_encoding();
         if let Some(t) = trial.as_mut() {
+            let path = trial_path(w4_input != W4Input::Off, !std::ptr::eq(base, &*s.targets.color));
+            // reset_actual is reserved for T2. W4 has its own submission counts.
+            t.actual = (path, 0, 0, -1, -1, -1);
             t.observe(
                 cmd,
                 drawable,
@@ -601,8 +663,33 @@ impl Renderer {
                 self.scene.as_ref().is_some_and(Scene::streaming),
             );
         }
-        cmd.present_drawable(drawable);
-        cmd.commit();
+        if let Some(presented) = &self.presented {
+            let count = presented.clone();
+            let shown = block2::RcBlock::new(move |raw: *mut std::ffi::c_void| {
+                // The handler runs on Metal's thread, with only an atomic clone.
+                let displayed: f64 = unsafe { msg_send![raw.cast::<Object>(), presentedTime] };
+                if displayed.is_finite() && displayed > 0. {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            // SAFETY: the drawable copies the block and releases it after display.
+            unsafe {
+                let block: *mut Object = std::ptr::from_ref(&*shown).cast_mut().cast();
+                let _: () = msg_send![drawable, addPresentedHandler: block];
+            }
+        }
+        if linked.is_some() {
+            // CAMetalDisplayLink requires work committed before present.
+            cmd.commit();
+            drawable.present();
+        } else {
+            cmd.present_drawable(drawable);
+            cmd.commit();
+        }
+        if let Some(t) = trial.as_mut() {
+            t.committed();
+            t.w4.record(w4_input);
+        }
         // Track only committed work; a frame dropped for lack of a drawable
         // never reaches the GPU and must not pin the HUD texture.
         self.ui.used_by(cmd);
@@ -628,6 +715,92 @@ impl Renderer {
         self.submitted.push_back(cmd.to_owned());
         true
     }
+}
+
+// One value per encoded command. Only a committed trial frame contributes
+// to the counts. A bound, weighted history need not pass every shader gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum W4Input {
+    Off,
+    Empty,
+    Rejected,
+    Reused,
+}
+
+#[derive(Default)]
+pub(super) struct W4Counts {
+    submitted: u32,
+    reused: u32,
+    empty: u32,
+    rejected: u32,
+    // One-based flight.csv data rows. Covers the ten expected cold starts
+    // and cuts without per-frame allocation or logging during the flight.
+    first_reset_rows: [u32; 16],
+}
+
+impl W4Counts {
+    fn record(&mut self, input: W4Input) {
+        self.submitted += 1;
+        match input {
+            W4Input::Off => return,
+            W4Input::Reused => {
+                self.reused += 1;
+                return;
+            }
+            W4Input::Empty => self.empty += 1,
+            W4Input::Rejected => self.rejected += 1,
+        }
+        let index = (self.empty + self.rejected - 1) as usize;
+        if let Some(row) = self.first_reset_rows.get_mut(index) {
+            *row = self.submitted;
+        }
+    }
+
+    pub(super) fn report(&self) {
+        let resets = self.empty + self.rejected;
+        let w4 = self.reused + resets;
+        let n = self.first_reset_rows.len().min(resets as usize);
+        eprintln!(
+            "Duo W4 submitted={} w4={w4} reused={} empty={} rejected={} resets={resets} off={} first_reset_rows={:?}",
+            self.submitted, self.reused, self.empty, self.rejected, self.submitted - w4,
+            &self.first_reset_rows[..n],
+        );
+    }
+}
+
+#[test]
+fn w4_counts_preserve_non_w4_rows_and_bound_the_reset_sample() {
+    use W4Input::*;
+    let mut counts = W4Counts::default();
+    for input in [Empty, Reused, Off, Empty, Rejected, Reused] {
+        counts.record(input);
+    }
+    assert_eq!((counts.submitted, counts.reused, counts.empty, counts.rejected), (6, 2, 2, 1));
+    assert_eq!(&counts.first_reset_rows[..3], &[1, 4, 5]);
+    let mut cleared = W4Counts::default();
+    for _ in 0..100 {
+        cleared.record(Empty);
+    }
+    assert_eq!((cleared.submitted, cleared.reused, cleared.empty), (100, 0, 100));
+    assert_eq!(cleared.first_reset_rows[15], 16);
+}
+
+// W4 resolves to targets.color and can feed Spatial. The existing fx
+// column reports that second stage independently, even on W4 frames.
+fn trial_path(w4: bool, scaled: bool) -> &'static str {
+    match (w4, scaled) {
+        (true, _) => "W4",
+        (false, true) => "Spatial",
+        (false, false) => "Native",
+    }
+}
+
+#[test]
+fn trial_path_follows_the_composite_and_successful_resolve() {
+    assert_eq!(trial_path(true, true), "W4");
+    assert_eq!(trial_path(true, false), "W4");
+    assert_eq!(trial_path(false, true), "Spatial");
+    assert_eq!(trial_path(false, false), "Native");
 }
 
 #[test]

@@ -8,7 +8,7 @@ use super::{
     mixsets,
     pipeline::{Programs, CLOUD, COLOR, DEPTH},
     ray,
-    render::{buffer, texture, Gate, View},
+    render::{buffer, texture, Gate, View, W4Input},
     trace::Trace,
 };
 use crate::{
@@ -170,6 +170,10 @@ pub(super) struct Scene {
     cover: super::mirror_crop::Cover,
     rects: Vec<[f32; 4]>,
     leaves: Option<LeafKey>,
+    #[cfg(test)]
+    pub(super) rebuilt_foliage: bool,
+    #[cfg(test)]
+    pub(super) selected_city: bool,
     // Held only until the first draw. iOS uses its presentation queue.
     first_city: Option<CommandQueue>,
     raster: Programs,
@@ -203,6 +207,8 @@ pub(super) struct Scene {
     opaque: DepthStencilState,
     alpha: DepthStencilState,
     shade: DepthStencilState,
+    #[cfg(feature = "facade-history")]
+    pub(super) windows: super::windows::History,
     linear: SamplerState,
     shadow: Texture,
     landing_depth: Option<Texture>,
@@ -265,6 +271,16 @@ fn begin_pass<'a>(
     depth: Option<&TextureRef>,
     measured: bool,
 ) -> &'a Encoder {
+    begin_with_depth(cmd, name, color, depth, measured, false)
+}
+fn begin_with_depth<'a>(
+    cmd: &'a CommandBufferRef,
+    name: &str,
+    color: Option<&TextureRef>,
+    depth: Option<&TextureRef>,
+    measured: bool,
+    keep_depth: bool,
+) -> &'a Encoder {
     let pass = RenderPassDescriptor::new();
     if let Some(t) = color {
         let c = pass.color_attachments().object_at(0).unwrap();
@@ -281,7 +297,7 @@ fn begin_pass<'a>(
         z.set_texture(Some(t));
         z.set_clear_depth(if color.is_some() { 0. } else { 1. });
         z.set_load_action(MTLLoadAction::Clear);
-        z.set_store_action(if color.is_some() {
+        z.set_store_action(if color.is_some() && !keep_depth {
             MTLStoreAction::DontCare
         } else {
             MTLStoreAction::Store
@@ -719,6 +735,8 @@ impl Scene {
             opaque: depth(d, true, true),
             alpha: depth(d, false, true),
             shade: depth(d, true, false),
+            #[cfg(feature = "facade-history")]
+            windows: super::windows::History::new(d),
             linear: d.new_sampler(&sampler),
             foliage: texture(d, [3072; 2], DEPTH, false).ok_or("foliage depth")?,
             shadow: texture(d, [512; 2], DEPTH, false).ok_or("jet depth")?,
@@ -730,6 +748,10 @@ impl Scene {
             vessel_depth: texture(d, [vessel_side; 2], DEPTH, false).ok_or("vessel depth")?,
             cell: None,
             leaves: None,
+            #[cfg(test)]
+            rebuilt_foliage: false,
+            #[cfg(test)]
+            selected_city: false,
             first_city: Some(q.to_owned()),
         })
     }
@@ -738,6 +760,8 @@ impl Scene {
         self.effects.cancel_uploads(cmd);
     }
     pub fn invalidate_shadows(&mut self) {
+        #[cfg(feature = "facade-history")]
+        self.windows.clear();
         self.cell = None;
         self.leaves = None;
     }
@@ -824,16 +848,13 @@ impl Scene {
         poses.clear();
         poses.reserve(f.count);
         let mut groups = vec![];
+        let limit = cut.min(1350.).powi(2);
         for (model, geo) in f.models.iter().zip(cars) {
             let start = poses.len();
             for car in &model.cars {
-                let (pos, q) = f.pose(car, time);
-                if crate::world::kovik::zone(pos.x, pos.z) & 127 != 0
-                    || pos.distance_squared(eye) > cut.min(1350.).powi(2)
-                    || clip.iter().any(|p| p.truncate().dot(pos - eye) < -8.)
-                {
+                let Some((pos, q)) = f.visible_pose(car, time, Some(127), eye, limit, clip) else {
                     continue;
-                }
+                };
                 let [r, g, b] = car.tint;
                 poses.push([pos.x, pos.y, pos.z, q.x, q.y, q.z, q.w, r, g, b, geo.nose]);
             }
@@ -863,6 +884,8 @@ impl Scene {
         self.stream.advance(d, &self.land.tiles, p, drift, true);
         assert!(!self.stream.pending());
     }
+    /// Report W4 only for the command intended for presentation. Return
+    /// values from priming draws are discarded, never reused for a later row.
     pub fn encode(
         &mut self,
         d: &DeviceRef,
@@ -871,7 +894,7 @@ impl Scene {
         v: &View,
         session: Option<&Session>,
         settle: bool,
-    ) {
+    ) -> W4Input {
         let (focus, drift) = v.pose.streaming_focus(v.camera, v.eye);
         self.stream.advance(d, &self.land.tiles, focus, drift, settle);
         self.settle_at = self.stream.pending().then_some((focus, drift));
@@ -930,7 +953,7 @@ impl Scene {
                 eprintln!("Scene initialization failed, rebuilding shadows");
             }
         }
-        self.encode_snapshot(d, cmd, t, v, session, true);
+        self.encode_snapshot(d, cmd, t, v, session, true)
     }
 
     fn encode_snapshot(
@@ -941,7 +964,7 @@ impl Scene {
         v: &View,
         session: Option<&Session>,
         measured: bool,
-    ) {
+    ) -> W4Input {
         let pass = |name: &str, color: Option<&TextureRef>, depth: Option<&TextureRef>| {
             begin_pass(cmd, name, color, depth, measured)
         };
@@ -1113,6 +1136,8 @@ impl Scene {
             e.end_encoding();
             self.cell = Some(cell);
         }
+        #[cfg(test)]
+        { self.rebuilt_foliage = false; }
         if direct && quality >= 0 {
             let mut key = LeafKey {
                 center: u.leaf_center,
@@ -1129,6 +1154,8 @@ impl Scene {
                 }
             }
             if self.leaves.as_ref() != Some(&key) {
+                #[cfg(test)]
+                { self.rebuilt_foliage = true; }
                 let e = pass("Foliage sunlight", None, Some(&self.foliage));
                 e.set_depth_stencil_state(&self.shade);
                 send(e, &u);
@@ -1249,8 +1276,20 @@ impl Scene {
             !map && !v.map && !v.preview && !quad && !arc49 && v.quality != 0
         });
         let selected = flight.filter(|c| c.prepare(cmd, v.vp, t.size, clip, s.p, absolute, cutoff));
+        #[cfg(test)]
+        { self.selected_city = selected.is_some(); }
         let window = flight.filter(|_| matches!(time, TimeOfDay::Dusk | TimeOfDay::Sunset)).map(|c|&c.glass);
-        let e = pass("Survey and flight", Some(&t.image), Some(&t.depth));
+        // Primary flight view only. xyzw = block count, opaque facade mask,
+        // survey flag, lighting switches. The mirror has already been encoded.
+        #[cfg(feature = "facade-history")]
+        let history = selected.is_some() && !cabin && hardware.is_some()
+            && v.quality == 1 && self.windows.active() && u.size[3] == 0.;
+        #[cfg(feature = "facade-history")]
+        if history { u.canopy_origin[1] = 1.; }
+        #[cfg(not(feature = "facade-history"))]
+        let history = false;
+        let e = begin_with_depth(cmd, "Survey and flight", Some(&t.image), Some(&t.depth),
+                                 measured, history);
         self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));
         e.set_depth_stencil_state(&self.opaque);
@@ -1457,11 +1496,23 @@ impl Scene {
             triangle(e, &pipes.glass, 6);
         }
         e.end_encoding();
+        #[cfg(feature = "facade-history")]
+        {
+            if history {
+                let w4 = self.windows.resolve(d, cmd, v, &u, t.size, &t.image, &t.depth,
+                                              &t.color, &self.linear, measured);
+                if w4 != W4Input::Off {
+                    return w4;
+                }
+            }
+            self.windows.clear();
+        }
         let e = pass("Edge AA and grade", Some(&t.color), None);
         e.set_fragment_texture(0, Some(&t.image));
         e.set_fragment_sampler_state(0, Some(&self.linear));
         triangle(e, &pipes.post, 3);
         e.end_encoding();
+        W4Input::Off
     }
 }
 // Whole runs drawn with the fixed 3.5 pair: main image, planar reflection.
