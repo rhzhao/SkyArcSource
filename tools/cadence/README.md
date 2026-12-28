@@ -12,3 +12,18 @@
 - [Apple 原生记录诊断](apple_cadence/README.md)覆盖 iOS A1 和原生 Mac。获取应用缓存的静止快照后，将同一批次的滚动文件一并交给工具。请同时查看回执覆盖率、末尾缺报与时段变化。
 - [桌面 Dev wgpu 记录诊断](wgpu_cadence.md)处理应用侧提交返回和输入时标。此路径没有实际显示回执，请保留这个限制。
 - 在此目录可运行 `python3 -B -S -m unittest discover` 和 `(cd apple_cadence && python3 -B -S -m unittest discover -s tests)`。性能改动仍需用目标设备的运行记录核实。
+
+### 采集目录和证据边界
+
+- iOS 的根目录为应用容器内的 `Library/Caches/SkyFramePacing/`。在 364 的配置下，带自动刷新调度的飞行写入 `flight-v2/`，常规配置写入 `rate-v2/`。两者各有 8 个循环文件 `frames-v2-0.csv` 至 `frames-v2-7.csv`，每个约 8 MiB。系统允许清理缓存。
+- Mac 使用 `SKYARC_CADENCE_DIR` 指定的根目录。默认优先使用已经挂载的 `/Volumes/SkyArcStorage/Diagnostics/FrameCadence`，无该卷时原生路径使用 `~/Library/Caches/org.skyarc.flightlab/FrameCadence`，wgpu 使用 `~/Library/Caches/org.skyarc.dev/FrameCadence`。原生子目录为 `A1` 或 `Dev-Apple`，滚动方式同 iOS。wgpu 子目录为 `Dev-wgpu`，4 个约 8 MiB 的 `frames-v3-*.csv`。wgpu 的 `--smoke` 和 `--soak` 模式仅在明确指定有效目录时采集。
+- 异步写入和有界缓存用于控制开销。突然中止、队列积压或轮转会造成缺口。飞行结束后对整批数据做稳定快照，按会话、片段、提交号和时标核对，勿按槽号推断顺序。只在连续、有效的记录之间计算直接间隔。跨缺测的区间单列，禁止当作单帧卡顿。呈现时标、回调到达时间和调度器读取时间含义不同。请求的刷新率也不代表屏幕最终采用值。
+
+在本目录执行以下命令，输入为一批已有快照，输出使用新目录。新机型按实际机体选择筛选条件。
+
+```sh
+python3 -IBS apple_cadence/diagnose.py /path/to/SkyFramePacing/flight-v2 --arc07 --out /path/to/new-report
+python3 -IBS wgpu_cadence.py /path/to/Dev-wgpu --json > /path/to/dev-report.json
+```
+
+2026-12-28 回归涵盖 318 项原生分析测试、64 项桌面分析测试，以及 138 份旧采集的重读。归档内 210,225 个实显间隔有 207,285 个直接间隔。桌面写入夹具只验证记录链路。评估新版本仍要保留普通飞行、重飞、连续航线的原始实测，与仅含提交的离屏计时分开。
