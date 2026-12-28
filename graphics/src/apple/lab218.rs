@@ -138,6 +138,7 @@ impl DayReceipt {
         self.job != 0 && self.view.enabled() && self.encoded()
             && self.mixed && self.planar && self.reflected
             && (self.job > last.job || (self.job == last.job && !last.first && !last.invalid
+                && !last.failed && (last.source == DayView::Off || last.source == self.view)
                 && last.samples < 8 && last.seen >= last.next))
     }
 

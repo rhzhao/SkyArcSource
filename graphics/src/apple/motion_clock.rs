@@ -164,6 +164,36 @@ mod tests {
     }
 
     #[test]
+    fn conserved_late_wall_keeps_phase_and_restarts_rate() {
+        let mut f = Filter::default();
+        let mode = Mode::Conserved;
+        let seed = Duration::from_nanos(16_666_667);
+        let longer = Duration::from_nanos(33_333_333);
+        assert_eq!(f.apply(seed, seed, mode), seed);
+        assert!(f.apply(longer, longer, mode) < longer);
+        let phase = f.offset();
+        assert!(phase > 0.);
+
+        // Simulate an already admitted target delta. These calls do not
+        // exercise the platform-specific watchdog in Timeline::follow.
+        let mut expected = f.conserved;
+        expected.forget_rate();
+        assert_ne!(f.conserved, expected);
+        let raw = Duration::from_nanos(83_333_333);
+        for wall in [MAX_STEP, Duration::from_micros(100_500), Duration::from_micros(149_999)] {
+            assert_eq!(f.apply(raw, wall, mode), raw);
+            assert_eq!(f.offset(), phase);
+            assert_eq!(f.conserved, expected);
+        }
+
+        let admitted = MAX_STEP - Duration::from_nanos(1);
+        let next = expected.step(raw);
+        assert_ne!(next, raw);
+        assert_eq!(f.apply(raw, admitted, mode), next);
+        assert_eq!(f.conserved, expected);
+    }
+
+    #[test]
     fn regular_link_unchanged() {
         for rate in [16_666_667, 20_833_333, 25_000_000, 33_333_333, 41_666_667] {
             let mut f = Filter::default();
