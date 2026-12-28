@@ -767,6 +767,8 @@ struct Log {
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     town_columns: bool,
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    al7_columns: bool,
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     slot_columns: bool,
     session: u64,
     root: Option<PathBuf>,
@@ -828,6 +830,11 @@ impl Log {
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
         let header = town.unwrap_or(header);
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        let al7 = (root.is_none() && extra.is_none() && town.is_none() && super::j_al7::arm().is_some())
+            .then_some(cadence_header!(",town_eligible,town_library,town_twin,town_mixed,town_owners,town_masked,town_pure,ls_arm,ls_valid,ls_primary,ls_mirror,ls_crowns,ls_pre,ls_shaded,ls_mask_tiles,ls_shade_tiles,ls_same,ls_mixed_draw,ls_epoch,ls_publication,ls_cx,ls_cy,ls_cz,ls_pages,ls_added,ls_removed,ls_reloaded,ls_raw,ls_light,ls_event,ls_path,ls_ready,ls_private,ls_restore,ls_clear_only,ls_invalidated,ls_dropped,use_rate"));
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        let header = al7.unwrap_or(header);
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
         let slot = (root.is_none() && extra.is_none() && town.is_none()
             && std::env::args_os().any(|arg| arg == "--j-slot"))
             .then_some(cadence_header!(",slot_mode,slot_tick_ms,slot_callbacks,slot_skipped,slot_hold_ms,use_rate"));
@@ -845,7 +852,9 @@ impl Log {
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             aq_columns: extra.is_some(),
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
-            town_columns: town.is_some(),
+            town_columns: town.is_some() || al7.is_some(),
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            al7_columns: al7.is_some(),
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             slot_columns: slot.is_some(),
             prev: Prior {
@@ -1030,6 +1039,15 @@ impl Log {
                 // attempts, non-submit events and any later Home redraws.
                 let t = if f.submit != 0 && f.event == "submitted" { f.town } else { Default::default() };
                 emit!(t.eligible as u8, t.library, t.twin as u8, t.mixed as u8, t.owners, t.masked, t.pure);
+                if self.al7_columns {
+                    let r = t.al7;
+                    emit!(r.arm, r.valid as u8, r.primary as u8, r.mirror as u8, r.crowns as u8,
+                        r.pre, r.shaded, r.mask_tiles, r.shade_tiles, r.same as u8, r.mixed_draw as u8,
+                        r.epoch, r.publication, r.center[0], r.center[1], r.center[2],
+                        r.pages, r.added, r.removed, r.reloaded, r.raw as u8, r.light as u8, r.event,
+                        r.path, r.ready as u8, r.private as u8, r.restore as u8, r.clear_only as u8,
+                        r.invalidated, r.dropped);
+                }
             } else if self.slot_columns {
                 let s = f.slot;
                 emit!(s.arm as u8);

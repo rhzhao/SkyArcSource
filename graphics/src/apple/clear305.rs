@@ -41,6 +41,11 @@ static DAY_CITY: OnceLock<City> = OnceLock::new();
 // cannot silently turn this into a different comparison.
 #[cfg(feature = "jitter-lab")]
 fn townleaf_route(args: &[String]) -> bool {
+    #[cfg(skyarc_t2)]
+    if args.iter().any(|k| k == "--j-still") {
+        use super::super::j_al7;
+        return j_al7::route(args) == Some(j_al7::Arm::LS);
+    }
     let count = |k: &str| args.iter().filter(|v| v.as_str() == k).count();
     let live = count("--j-live") == 1;
     let label = |s: &str| !s.is_empty() && s.len() <= 48 && !s.starts_with('-')
@@ -230,7 +235,17 @@ fn townleaf_is_a_single_timed_day_arm() {
     for route in [&nora, &live, &tracked] {
         assert_eq!(check(route, true), City::TownLeaf);
         assert_eq!(check(route, false), City::Base);
-        for bad in ["--j-leaf audit", "--j-leaf-snap 48", "--j-still strips", "--j-ga3",
+        #[cfg(skyarc_t2)]
+        {
+            let ls = format!("{route} --j-still strips");
+            assert_eq!(check(&ls, true), City::TownLeaf);
+            assert_eq!(check(&ls, false), City::Base);
+            for extra in ["--j-still strips", "--j-leaf cone", "--j-stages", "--townleaf305",
+                          "--j-slot both", "--j-aq", "--unknown", "strips"] {
+                assert_eq!(check(&format!("{ls} {extra}"), true), City::Base);
+            }
+        }
+        for bad in ["--j-leaf audit", "--j-leaf-snap 48", "--j-still invalid", "--j-ga3",
                     "--j-aq", "--j-aq-wall", "--j-stages", "--j-stages-sim", "--only-period 0",
                     "--j-clock conserved", "--j-clock locked", "--j-agl", "--j-track", "--rt-off",
                     "--quality 1", "--j-no-trace", "--no-cadence", "--no-frame-log", "--arc49",
@@ -276,6 +291,9 @@ impl Programs {
             // j_leaf::init has already checked the actual Trial and T2 mode.
             let eligible = !combo || (t2::configured() && t2::mode() == t2::Mode::T2
                 && (!args.iter().any(|s| s == "--j-leaf") || super::super::j_leaf::enabled()));
+            #[cfg(skyarc_t2)]
+            let eligible = eligible && (!combo || !args.iter().any(|s| s == "--j-still")
+                || super::super::j_still::enabled());
             choose_day_city(args, timed_run && eligible)
         });
         if let Some((period, want)) = PERIOD_TOWN.get_or_init(|| {

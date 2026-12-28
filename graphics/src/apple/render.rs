@@ -1017,6 +1017,9 @@ impl Renderer {
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
             if let Some(scene) = &self.scene {
                 f.town = scene.experiment218.town;
+                // This is the actual drawable resolve. An encoded T2 primary
+                // does not prove that the compositor accepted the same frame.
+                f.town.al7.valid &= temporal;
             }
             f.observe(cmd, drawable);
         }

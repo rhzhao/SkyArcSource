@@ -62,6 +62,8 @@ mod j_leaf;
 #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
 mod j_still;
 #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+mod j_al7;
+#[cfg(all(skyarc_t2, feature = "jitter-lab"))]
 mod j_still_pass;
 #[cfg(all(feature = "jitter-lab", skyarc_t2))]
 mod j_leaf_snap;
@@ -377,6 +379,11 @@ impl Client {
             &args,
             live305.is_some() || trial.as_ref().is_some_and(trial::Trial::live_timing),
         );
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        j_al7::init(&args, live305.is_some() && trial.is_none(),
+            trial.as_ref().is_some_and(trial::Trial::live_timing),
+            label.is_some() && t2::configured() && t2::mode() == t2::Mode::T2,
+            pipeline::Programs::townleaf_requested(), j_still::enabled());
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         let ga3 = ga3::Run::new(
             &args, live305.is_some() && trial.is_none(),

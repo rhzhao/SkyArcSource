@@ -27,6 +27,12 @@ fn requested(args: &[String], live: bool, nora: bool, configured: bool) -> bool 
         return false;
     }
     let count = |k: &str| args.iter().filter(|v| v.as_str() == k).count();
+    // LS and the matching S clock/camera control share the complete grammar.
+    // Lone S diagnostics keep their existing stage-probe support.
+    if count("--townleaf305") != 0 || count("--j-clock") != 0 || count("--j-track") != 0 {
+        return live == (count("--j-live") == 1)
+            && super::j_al7::route(args).is_some_and(super::j_al7::Arm::still);
+    }
     let label = |s: &str| {
         !s.is_empty()
             && s.len() <= 48
@@ -441,7 +447,7 @@ impl Tall {
     pub(super) fn unsupported() -> Self {
         Self::Direct(NEXT.fetch_add(1, Ordering::Relaxed))
     }
-    fn serial(self) -> u64 {
+    pub(super) fn serial(self) -> u64 {
         match self {
             Self::Unknown => u64::MAX,
             Self::Empty => 0,
@@ -535,6 +541,24 @@ impl Planner {
         };
         self.totals.add(c);
         self.markers[bucket].add(c);
+    }
+    // Copied before commit. Only the writer of a committed frame may emit it.
+    pub(super) fn receipt(&self, r: &mut super::j_al7::Receipt) {
+        let Some(c) = self.pending else { r.valid = false; return; };
+        r.ready = c.eligible == 1;
+        r.restore = c.restore == 1;
+        r.private = self.resolved;
+        r.invalidated = self.invalidated;
+        r.dropped = self.dropped;
+        r.clear_only = c.clear_only == 1;
+        r.valid &= c.raw == u64::from(r.raw) && c.light == u64::from(r.light)
+            && c.reload == u64::from(r.reloaded > 0)
+            && c.hit == u64::from(r.path == 1)
+            && c.original + c.full + c.partial + c.resolve_only + c.hit == 1;
+        if c.full == 1 { r.path = 3; }
+        if c.partial == 1 { r.path = 4; }
+        if c.resolve_only == 1 { r.path = 5; }
+        r.valid &= (r.path < 3 || r.private) && (r.ready || !r.private);
     }
     pub(super) fn report(&self) {
         eprintln!(

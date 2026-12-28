@@ -358,6 +358,8 @@ pub(super) struct Scene {
     leaf_lab: Option<super::j_leaf::Cache<{ world::TILE_COUNT.div_ceil(64) }>>,
     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
     still: Option<super::j_still_pass::Still>,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    al7: Option<super::j_al7::Tracker>,
     #[cfg(all(feature = "jitter-lab", skyarc_t2))]
     pub(super) leaf_snap: Option<super::j_leaf_snap::Run>,
     #[cfg(test)]
@@ -975,6 +977,8 @@ impl Scene {
             ga3: None,
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
             townleaf: None,
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            al7: super::j_al7::arm().map(|_| super::j_al7::Tracker::new(world::TILE_COUNT)),
             planar_encoded: false,
             #[cfg(all(test, skyarc_t2))]
             clear_pair: false,
@@ -1491,6 +1495,26 @@ impl Scene {
         // Sample the pair once for both passes, after validating eligibility.
         #[cfg(skyarc_t2)]
         let pair = if t2_uniforms.is_some() && clear_contract { pipes.optimized(time) } else { None };
+        // LS uses both halves of this precise snapshot or neither. Do not
+        // reread a PSO slot after a late publication on the loader thread.
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let al7_arm = super::j_al7::arm();
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let joint = al7_arm == Some(super::j_al7::Arm::LS);
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let pair = pair.filter(|p| !joint || {
+            self.townleaf.is_some() && super::j_still::enabled() && flight07
+                && session.is_some() && library == 2 && specialized && time == TimeOfDay::Day
+                && v.camera == 0 && v.quality == 1 && hardware.is_some()
+                && u.climate[0] == 0. && u.atmosphere[0] == 0.
+                && self.foliage.width() == 3072 && self.foliage.height() == 3072
+                && super::j_still::window(u.leaf_center).is_some()
+                && self.still.as_ref().is_some_and(|s| u.sun[..3] == s.sun())
+                && p.t2b.as_deref().is_some_and(|q| q.town_twin && q.pure35.is_some()
+                    && matches!(q.leaf305.as_ref(), Some((_, true))))
+        });
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let mut al7 = super::j_al7::Receipt::default();
         #[cfg(all(skyarc_day_proof, not(skyarc_day_townleaf)))]
         let day_job = if pair.is_some() && time == TimeOfDay::Day { pipes.day_job() } else { 0 };
         // Keep the job even when its pair was late for the current frame.
@@ -1710,6 +1734,7 @@ impl Scene {
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
             let still_decision = self.still.as_mut().map(|still| {
                 let eligible = measured && super::j_still::enabled() && t2_active && flight07
+                    && (!joint || pair.is_some())
                     && v.camera == 0 && v.quality == 1 && time == TimeOfDay::Day
                     && specialized && clear_contract && hardware.is_some() && u.sun[..3] == still.sun()
                     && self.foliage.width() == 3072 && self.foliage.height() == 3072;
@@ -1809,6 +1834,21 @@ impl Scene {
                     }
                 }
             }
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            if let (Some(tracker), Some(arm)) = (self.al7.as_mut(), al7_arm) {
+                // Include the synchronous warm-up generation. Only measured
+                // submissions get a row in cadence.
+                al7.arm = arm as u8;
+                let stream = &self.stream.active;
+                tracker.observe(&mut al7, self.leaves.as_ref().map(|k| k.tiles.as_slice()),
+                    &key.tiles, key.center, u.sun, raw_changed, draw_foliage, leaf_event, self.t2_epoch,
+                    |id| stream[&id].still.serial());
+                if measured {
+                    if let Some(still) = &self.still { still.planner.receipt(&mut al7); }
+                    al7.valid &= arm.still() == self.still.is_some()
+                        && key.center == screen.leaf_center && u.sun == screen.sun;
+                }
+            }
             // Either path has filled the map for exactly this key.
             if draw_foliage {
                 self.leaves = Some(key);
@@ -1840,6 +1880,11 @@ impl Scene {
             let pipes = if t2_active && rev.origin[3] == 1. && rev.canopy_origin[1] == 0. {
                 pair.unwrap_or(pipes)
             } else { pipes };
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            if measured && al7_arm.is_some() {
+                al7.mirror = pair.is_some_and(|p| std::ptr::eq(p, pipes));
+                al7.valid &= rev.leaf_center == screen.leaf_center && rev.sun == screen.sun;
+            }
             let sides = planes(Mat4::from_cols_array(&rev.vp));
             #[cfg(skyarc_t2)]
             let sides = if t2_active {
@@ -1990,6 +2035,15 @@ impl Scene {
         let leaf = pipes.leaf305.as_ref(); // only ever set on the T2 primary
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         let mut receipt = self.townleaf.as_mut().filter(|_| measured);
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let mut mask_ids = (measured && al7_arm.is_some_and(|a| a.town()))
+            .then(|| [0u64; world::TILE_COUNT.div_ceil(64)]);
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if measured && al7_arm.is_some() {
+            al7.primary = pair.and_then(|p| p.t2b.as_deref()).is_some_and(|p| std::ptr::eq(p, pipes));
+            al7.crowns = matches!(leaf, Some((_, true)));
+            al7.same = true;
+        }
         #[cfg(skyarc_day_townleaf)]
         let day_scope = self.day_initial && day_job != 0 && flight07 && selected.is_some() && session.is_some()
             && t2_active && clear_contract && library == 2 && v.camera == 0 && v.quality == 1
@@ -2024,6 +2078,12 @@ impl Scene {
                     if let Some(m) = self.stream.active.get(&t.id) {
                         m.grove(e, t, absolute, trees294);
                         if let Some(f) = receipt.as_deref_mut() { f.mask_tiles += 1; }
+                        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                        if let Some(ids) = mask_ids.as_mut() {
+                            let bit = 1u64 << (t.id % 64);
+                            al7.same &= ids[t.id / 64] & bit == 0;
+                            ids[t.id / 64] |= bit;
+                        }
                     }
                 }
             }
@@ -2191,7 +2251,7 @@ impl Scene {
             };
         }
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        if measured && session.is_some() && Programs::town_columns() {
+        if measured && session.is_some() && (Programs::town_columns() || al7_arm.is_some()) {
             audit.eligible = t2_active && flight07 && selected.is_some() && clear_contract
                 && v.camera == 0 && v.quality == 1 && hardware.is_some() && !self.full_mirror;
             audit.library = library;
@@ -2302,7 +2362,18 @@ impl Scene {
             f.shaded = self.avenues.as_ref().map_or(0, |a| a.length() / 44);
             f.shade_tiles = fine.len();
         }
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if measured && al7_arm.is_some() {
+            al7.shaded = self.avenues.as_ref().map_or(0, |a| a.length() / 44);
+            al7.shade_tiles = fine.len();
+        }
         for (tile, m) in fine {
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            if let Some(ids) = mask_ids.as_mut() {
+                let bit = 1u64 << (tile.id % 64);
+                al7.same &= ids[tile.id / 64] & bit != 0;
+                ids[tile.id / 64] &= !bit;
+            }
             m.grove(e, tile, absolute,trees294);
         }
         #[cfg(skyarc_day_townleaf)]
@@ -2321,6 +2392,26 @@ impl Scene {
                 && selected.is_some() && window.is_none() && v.camera == 0 && v.quality == 1
                 && pipes.town_twin && pipes.pure35.is_some() && matches!(leaf, Some((_, true)))
                 && u.climate[0] == 0. && u.atmosphere[0] == 0.;
+            al7.pre = f.pre;
+            al7.mask_tiles = f.mask_tiles;
+            al7.mixed_draw = f.mixed;
+            al7.valid &= f.eligible && f.owners == audit.owners && f.shaded == al7.shaded
+                && f.shade_tiles == al7.shade_tiles;
+        }
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if measured && session.is_some() {
+            if let Some(arm) = al7_arm {
+                al7.same &= mask_ids.is_none_or(|ids| ids.iter().all(|v| *v == 0));
+                al7.valid &= audit.eligible && library == 2 && window.is_none()
+                    && u.climate[0] == 0. && u.atmosphere[0] == 0.
+                    && arm.town() == audit.twin && arm.town() == al7.crowns
+                    && arm.still() == al7.ready && al7.primary
+                    && (!self.planar_encoded || al7.mirror)
+                    && audit.owners == 3 && audit.masked == 0 && al7.shaded > 0
+                    && al7.same && (!arm.town() || al7.pre == al7.shaded
+                        && al7.mask_tiles == al7.shade_tiles);
+                self.experiment218.town.al7 = al7;
+            }
         }
         e.set_depth_stencil_state(&self.alpha);
         triangle(e, &pipes.sky, 3);

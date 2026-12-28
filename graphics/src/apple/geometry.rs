@@ -153,8 +153,14 @@ impl Geometry {
         } else { super::j_leaf::Bounds::unsupported() };
         // Publish the page stamp with the same immutable records as the VBO.
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        let still = if !streamed || !super::j_still::enabled() || city || facade {
+        let still = if !streamed || city || facade {
             Default::default()
+        } else if !super::j_still::enabled() {
+            // A and L also need a distinct stamp for an immutable upload.
+            // No new bounds scan and no change to their draw decisions.
+            if super::j_al7::arm().is_some_and(|a| !a.still()) {
+                super::j_still::Tall::unsupported()
+            } else { Default::default() }
         } else if m.tiles.is_empty() && m.scenery.is_empty() {
             m.vertices.get(m.glass_start as usize..).map(|stems| super::j_still::Tall::scan(
                 crate::period::TimeOfDay::Day.sun().into(),

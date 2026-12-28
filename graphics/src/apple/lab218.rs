@@ -51,6 +51,7 @@ pub(super) struct Town {
     pub owners: u8,
     pub masked: u8,
     pub pure: u32,
+    pub al7: super::j_al7::Receipt,
 }
 
 #[cfg(skyarc_day_proof)]
