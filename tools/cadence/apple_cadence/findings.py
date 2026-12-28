@@ -3,13 +3,14 @@ from collections import Counter
 from statistics import median
 
 from intake import receipt
-from metrics import (camera_body, camera_ready, camera_residuals, continuous, frame, pairs, predict,
+from metrics import (CLOCK_TOL_S, camera_body, camera_ready, camera_residuals, continuous, frame, pairs, predict,
                      submitted_phase, values)
 
 LABEL = {
     "receipt_zero": "已收回执，未呈现",
     "receipt_missing": "呈现回执不完整",
-    "gpu_unknown": "GPU 完成信息不全或时序无效",
+    "gpu_unknown": "GPU 完成信息不全或时标待核",
+    "callback_order": "回调与呈现时标次序，仅描述",
     "wait_invalid": "取帧等待时序无效",
     "phase": "步长与相位账有偏差",
     "bridge": "跨未呈现或重试的可见空档",
@@ -54,13 +55,22 @@ def submission_events(leg):
     """Preserve first/last zero and callback failures independently of usable edge count."""
     previous = None
     for r in leg.rows:
+        order = {}
         record = dict(right=r.submission, attempt=r.attempt, sim_s=r.sim_s,
-                      t_s=round(r.begin_s-leg.rows[0].begin_s, 8), session_s=r.elapsed_ms/1000., **frame(r))
+                      t_s=round(r.begin_s-leg.rows[0].begin_s, 8), session_s=r.elapsed_ms/1000., **frame(r, order))
         status = receipt(r)
         if status != "shown":
             yield event(leg, "receipt_zero" if status == "zero" else "receipt_missing", record)
+        elif (r.present_cb_s+CLOCK_TOL_S < r.present_s or
+              (record["gpu_ms"] is not None and r.complete_cb_s > r.present_s+CLOCK_TOL_S)):
+            # Completion and presentation callbacks are scheduled separately.
+            # A late completion callback alone says nothing about GPU end order.
+            yield event(leg, "callback_order", record,
+                        present_cb_minus_present_ms=(r.present_cb_s-r.present_s)*1000.,
+                        complete_cb_minus_present_ms=(r.complete_cb_s-r.present_s)*1000.
+                        if record["gpu_ms"] is not None else None)
         if record["gpu_ms"] is None:
-            yield event(leg, "gpu_unknown", record)
+            yield event(leg, "gpu_unknown", record, **order)
         if record["invalid_wait"]:
             yield event(leg, "wait_invalid", record)
         if previous:

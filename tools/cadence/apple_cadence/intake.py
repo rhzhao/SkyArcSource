@@ -258,6 +258,58 @@ def snapshots(paths, limit):
     return files, info
 
 
+def recording_source(r):
+    # Host can reject a drawable before tick sets the script source. Only
+    # this unsubmitted, still-default layout record lacks a source witness.
+    if (r.event == "layout_drawable" and not r.submission and r.input_source == 0
+            and (r.marker, r.live, r.aircraft, r.clock, r.camera_fix, r.received, r.completed) == (0,)*7
+            and (r.target_s or 0.) > (r.callback_s or 0.) > 0.):
+        return None
+    # Preserve distinct future byte codes without assigning them a meaning.
+    return r.input_source if r.input_source in range(256) else -1
+
+
+def retain(group, n, row, audit):
+    # None is a quarantined conflict. A duplicate snapshot must never revive it.
+    if n not in group or row is None:
+        group[n] = row
+    elif group[n] == row:
+        audit["duplicates"] += 1
+    else:
+        group[n] = None
+
+
+def resolve_sources(merged, mixed, audit):
+    """A process-local wall-clock ID alone cannot identify a detached snapshot."""
+    for base, parts in mixed.items():
+        # Native writers keep one source. A mixed snapshot cannot independently
+        # claim every overlapping attempt or choose among two plausible writers.
+        sources = set().union(*parts.values())
+        candidates = (base._replace(source=s) for s in sources if s >= 0)
+        clean = [k for k in candidates if k in merged]
+        if len(clean) > 1:
+            raise InputIssue("混合来源的快照可能属于多个录制来源，请分别核对原始记录。")
+        keys = list(parts) + clean
+        anchor = keys[-1]
+        group = merged[anchor]
+        # Each suspect file must match a retained row in the single clean source.
+        # With no clean source, require a shared row across all suspect copies.
+        common = group
+        for key in keys[:-1]:
+            same = {n for n, r in merged[key].items() if r is not None and n in common and group[n] == r}
+            if not same:
+                raise InputIssue("来源不一致，缺少完全相同的重叠尝试，请分别核对原始记录。")
+            if not clean:
+                common = same
+        merged.pop(anchor)
+        for key in keys[:-1]:
+            for n, r in merged.pop(key).items():
+                retain(group, n, r, audit)
+        merged[base] = group
+    if mixed:
+        audit["mixed_source_sessions"] = len(mixed)
+
+
 def load(paths, limits=Limits()):
     """Merge identical overlaps once. Any conflicting attempt is permanently quarantined."""
     if not paths:
@@ -271,7 +323,7 @@ def load(paths, limits=Limits()):
                  boundaries=Counter(), duplicates=0, conflicts=0, reused_submissions=0, reversed_input=0,
                  missing_attempts=0, invalid_rows=0, unterminated_tails=0)
     audit["experiment_issues"] = Counter()
-    merged, previous = {}, {}
+    merged, previous, mixed = {}, {}, {}
     total_bytes = 0
     for i, path in enumerate(paths, 1):
         local = Counter()
@@ -299,26 +351,30 @@ def load(paths, limits=Limits()):
                 sources = {}
                 for r in records:
                     identity = (r.session_ns or 0, r.build, r.version)
-                    src = r.input_source if r.input_source in range(6) else -1
-                    sources.setdefault(identity, set()).add(src)
+                    sources.setdefault(identity, set()).add(recording_source(r))
                 for identity, seen in sources.items():
-                    if 0 in seen and 5 in seen:
-                        raise InputIssue("同一文件的同会话混用了常规和重飞来源，请核对原始记录。")
-                    sources[identity] = next(iter(seen)) if len(seen) == 1 else -1
+                    if 5 in seen and len(seen) > 1:
+                        raise InputIssue("同一文件的同会话混用了重飞和其他来源，请核对原始记录。")
+                    # Reflight overwrites even layout records. Check it before
+                    # ignoring an otherwise unassigned layout source.
+                    seen.discard(None)
+                    if not seen:
+                        seen.add(0)
+                    base = Recording(*identity, ring, local["protocol"], -1)
+                    if identity[0] and (len(seen) > 1 or -1 in seen):
+                        # Keep each suspect file separate until overlap can be verified.
+                        key = base._replace(source=-i-1)
+                        mixed.setdefault(base, {})[key] = seen
+                    else:
+                        key = base._replace(source=next(iter(seen)))
+                    sources[identity] = key
                 for r in records:
-                    identity = (r.session_ns or 0, r.build, r.version)
-                    key = Recording(*identity, ring, local["protocol"], sources[identity])
+                    key = sources[(r.session_ns or 0, r.build, r.version)]
                     ordered = merged.setdefault(key, {})
                     if r.attempt < previous.get(key, 0):
                         audit["reversed_input"] += 1
                     previous[key] = r.attempt
-                    if r.attempt not in ordered:
-                        ordered[r.attempt] = r
-                    elif ordered[r.attempt] == r:
-                        audit["duplicates"] += 1
-                    elif ordered[r.attempt] is not None:
-                        audit["conflicts"] += 1
-                        ordered[r.attempt] = None
+                    retain(ordered, r.attempt, r, audit)
                 del records, sources
                 if before != signature(fp):
                     raise InputIssue(f"第 {i} 份输入在读取时发生变化。请提供一组稳定快照。")
@@ -332,8 +388,10 @@ def load(paths, limits=Limits()):
         audit["unterminated_tails"] += local["unterminated_tail"]
         local.pop("protocol", None)
         audit["files"].append(dict(file=i, **local))
+    resolve_sources(merged, mixed, audit)
     # A numeric submission can belong to only one attempt per recording.
     for group in merged.values():
+        audit["conflicts"] += sum(r is None for r in group.values())
         counts = Counter(r.submission for r in group.values() if r and r.submission)
         for n, r in group.items():
             if r and counts[r.submission] > 1:
@@ -449,9 +507,11 @@ def legs(merged, audit, arc07=False):
                      dropped_max=max(r.dropped for r in rows), last_event=rows[-1].event,
                      non_submission=Counter(), excluded=Counter(), boundaries=Counter(),
                      eligible=0, submitted=0)
+        if key.session and key.source == -1:
+            entry["mixed_source"] = True
         if flight:
             entry["flight_ring"] = key.origin == "flight-v2"
-            entry["flight"] = experiments.flight_audit(rows, attempt_cut)
+            entry["flight"] = experiments.flight_audit(rows)
         if all(r.input_source == 5 for r in rows):
             entry["reflight"] = experiments.reflight_audit(rows, flight)
         # Cumulative errors can predate the retained prefix. Never sum repeated totals.

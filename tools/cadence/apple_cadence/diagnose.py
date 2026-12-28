@@ -142,6 +142,9 @@ def analyze(paths, arc07=False, limits=Limits()):
     audit["filter"] = "arc07_balanced_rt_t2_view0" if arc07 else "all_live"
     audit["dropped_sessions"] = sum(s["dropped_max"] > 0 for s in audit["sessions"])
     audit["event_counts"] = Counter(e["kind"] for e in events)
+    orders = Counter(e["clock_order"] for e in events if "clock_order" in e)
+    if orders:
+        audit["clock_order"] = orders
     if any("slot_switch_n" in r for r in runs):
         totals = ("slot_pref_60_n", "slot_pref_120_n", "slot_switch_n", "slot_state_n", "slot_cross_direct_n")
         controllers = {}
@@ -159,6 +162,8 @@ def analyze(paths, arc07=False, limits=Limits()):
     partial = any(audit[k] for k in ("empty_files", "invalid_rows", "unterminated_tails", "missing_attempts",
                                      "conflicts", "reused_submissions", "missing", "prefix_unknown", "dropped_sessions",
                                      "gpu_unavailable", "invalid_wait", "clock_breaks", "experiment_issues"))
+    if audit.get("mixed_source_sessions"):
+        partial = True
     if audit.get("gpu_fault_sessions") or any(audit["non_submission"].get(k) for k in INTERRUPTED):
         partial = True
     if any(audit["excluded"][k] for k in ("unknown_config", "invalid_clock")):
@@ -216,6 +221,8 @@ def intro(report):
         unconfirmed = sum(len(x["day_without_active"] or []) for x in reflights)
         if unconfirmed:
             result.append(f"有 {unconfirmed} 个带普通票据的重飞日间阶段未见活动提交。")
+    if a.get("mixed_source_sessions"):
+        result.append(f"来源混用或缺失的会话 {a['mixed_source_sessions']} 个，已按来源切段。请核对原始快照。")
     if a.get("gpu_fault_sessions"):
         result.append(f"有 GPU 失败或累计错误的会话 {a['gpu_fault_sessions']} 个。"
                       "累计值可能包含记录起点之前的错误。")
@@ -234,6 +241,15 @@ def intro(report):
         result.append(f"有 {a['event_counts']['tail']} 段以零回执结束，尾部无闭合间隔，不计入最长间隔和最慢一秒。")
     if a["invalid_wait"] or a["gpu_unavailable"]:
         result.append(f"无效取帧等待 {a['invalid_wait']}，GPU 计时不可用 {a['gpu_unavailable']}，相关计量已留空。")
+    orders = a.get("clock_order", {})
+    if orders.get("commit_before_begin"):
+        result.append(f"提交时标早于本次开始 {orders['commit_before_begin']} 次，已排除相关耗时。")
+    if orders.get("present_before_gpu_end"):
+        result.append(f"呈现时标早于 GPU 结束时标 {orders['present_before_gpu_end']} 次。"
+                      "保留呈现间隔，GPU 时序待核，不能据此认定故障。")
+    if a["event_counts"].get("callback_order"):
+        result.append(f"呈现回调早于呈现时标或完成回调晚于呈现时标 {a['event_counts']['callback_order']} 次。"
+                      "回调顺序单独记录，不据此排除 GPU 计时。")
     if a["empty_files"]:
         result.append(f"空文件或仅有表头 {a['empty_files']} 份，未据此推算遗漏时长。")
     if a["excluded"]:
@@ -256,7 +272,8 @@ RANK = {"stall": "p_ms", "tail": "zeros", "rate": "accumulated_ms", "same_sim": 
         "camera": "look_residual", "motion": "err_ms", "repeat": "cycles", "travel": "travel_minus_sim_ms",
         "bridge": "p_ms", "cadence": "excess_ms", "receipt_missing": "right",
         "roll": "up_residual", "eye": "eye_residual",
-        "gpu_unknown": "right", "wait_invalid": "right", "receipt_zero": "right", "bands": "cycles"}
+        "gpu_unknown": "right", "wait_invalid": "right", "receipt_zero": "right", "bands": "cycles",
+        "callback_order": "right"}
 
 
 def highlights(report, n):
@@ -275,6 +292,15 @@ def highlights(report, n):
 
 
 def detail(e):
+    if e.get("clock_order") == "present_before_gpu_end":
+        return f"GPU 结束时标晚于呈现 {fmt(e['gpu_end_minus_present_ms'], 5)} ms"
+    if e.get("clock_order") == "commit_before_begin":
+        return f"提交时标早于开始 {fmt(-e['commit_minus_begin_ms'], 5)} ms"
+    if e.get("clock_order") == "commit_after_present":
+        return "提交时标晚于呈现"
+    if e["kind"] == "callback_order":
+        return (f"相对呈现时标，呈现回调 {fmt(e['present_cb_minus_present_ms'], 5)} ms，"
+                f"完成回调 {fmt(e['complete_cb_minus_present_ms'], 5)} ms")
     if "period_ms" in e:
         phase = {"short":"短步", "long":"长步"}.get(e.get("anchor_phase"))
         anchor = f"（{phase}起算）" if "partner_right" in e else ""

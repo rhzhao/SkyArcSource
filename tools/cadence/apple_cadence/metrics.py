@@ -7,6 +7,7 @@ from experiments import policy_counts
 from intake import link, receipt
 
 HZ = 120.
+CLOCK_TOL_S = 2.e-8  # CA timestamps are printed to 10 ns.
 COLD = ((0., .2, "0-0.2s"), (.2, .5, "0.2-0.5s"), (.5, 1., "0.5-1s"),
         (1., float("inf"), "after1s"))
 
@@ -109,20 +110,32 @@ def turn(u, v):
     return scale(axis, (2. if is_quat else 1.) * math.degrees(math.atan2(n, dot)) / n)
 
 
-def frame(r):
+def frame(r, order=None):
+    """Optionally record clock-order evidence for the submission event only."""
     gpu_ok = (r.status == 4 and (r.session_ns is None or r.completed == 1)
               and (r.complete_cb_s or 0.) > 0.)
-    # CA timestamps are printed to 10 ns. Reject work outside the submission
-    # timeline while keeping any valid display observation independent.
-    tol = 2.e-8
+    tol = CLOCK_TOL_S
     start = r.commit_s or r.begin_s
     shown = receipt(r) == "shown"
-    late_commit = shown and start > r.present_s+tol
-    gpu_ok = (gpu_ok and not late_commit and (r.gpu_start_s or 0.)+tol >= start
+    early_commit = start+tol < r.begin_s
+    bad_commit = early_commit or (shown and start > r.present_s+tol)
+    gpu_ok = (gpu_ok and not bad_commit and (r.gpu_start_s or 0.)+tol >= start
               and (r.gpu_end_s or 0.) <= r.complete_cb_s+tol)
     span = duration(r.gpu_end_s, r.gpu_start_s) if gpu_ok else None
+    if bad_commit and order is not None:
+        order.update(clock_order="commit_before_begin" if early_commit else "commit_after_present",
+                     commit_minus_begin_ms=(start-r.begin_s)*1000.)
+    if shown and (r.gpu_end_s or 0.) > r.present_s+tol:
+        # An observed presentation is independent evidence. Keep the reported
+        # duration for review, but do not attribute work or bridge G across it.
+        if order is not None and not bad_commit:
+            order.update(clock_order="present_before_gpu_end", reported_gpu_ms=span,
+                         gpu_end_minus_present_ms=(r.gpu_end_s-r.present_s)*1000.,
+                         gpu_start_minus_present_ms=(r.gpu_start_s-r.present_s)*1000.
+                         if (r.gpu_start_s or 0.) > 0 else None)
+        span = None
     wait = duration(r.acquired_s, r.acquire_s)
-    invalid_wait = bool(late_commit or (r.acquired_s and r.acquire_s and
+    invalid_wait = bool(bad_commit or (r.acquired_s and r.acquire_s and
                         (wait is None or r.acquire_s+tol < r.begin_s
                          or (r.commit_s and r.acquired_s > r.commit_s+tol)
                          or (shown and r.acquired_s > r.present_s+tol))))
@@ -138,7 +151,7 @@ def frame(r):
                 gpu_queue_ms=duration(r.gpu_start_s, r.commit_s) if span is not None else None,
                 delivery_ms=duration(r.present_s, r.gpu_end_s) if shown and span is not None else None,
                 callback_lag_ms=duration(r.present_s, r.callback_s) if shown else None,
-                commit_lag_ms=duration(r.present_s, r.commit_s) if shown else None,
+                commit_lag_ms=duration(r.present_s, r.commit_s) if shown and not bad_commit else None,
                 hud_ms=nonnegative(r.hud_ms), uploads=nonnegative(r.uploads),
                 upload_bytes=nonnegative(r.bytes), stream=nonnegative(r.stream),
                 poll_ms=nonnegative(r.poll_ms), queued=nonnegative(r.queued))

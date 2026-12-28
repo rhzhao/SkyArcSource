@@ -39,4 +39,7 @@ python3 -B -S -m unittest discover -s tests -v
 十六、报告单列直接 S−P、位移时长−P 与位移时长−S 的误差。速度过低或位置、速度不完整时不补值。调度、档位、间隔变化和负载同现不能单独说明原因。
 十七、trial_interrupted、changed_flight、app_exit、gpu_failed 保留原事件名并切段，另核完整性。
 
+十八、同会话混用重飞和其他来源会拒收。其他混源快照需有一致重叠才能与对应来源合并，来源和接入条件见 PROTOCOL.md。
+十九、clock_order 标注提交或 GPU 的可疑时标次序。callback_order 只说明回调到达与呈现时标的先后，不能单凭它判定 GPU 故障。
+
 summary.json 汇总所有结果，windows.csv 记录分窗样本，associations.csv 比较事件和对照样本的 CPU、GPU、等待、上传、流送与 HUD 同现率。GPU 完成间隔和交付等待可分解呈现时长，不能当成独立致因。仅凭这些记录不能证明场景对象与效果同代、缓存失效正确、迟写已隔离、资源复用安全或实际视觉体验。完整判据、单位和可用范围见 README.md。

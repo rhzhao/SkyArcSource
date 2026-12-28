@@ -254,7 +254,7 @@ def reflight_audit(rows, flight):
                                     if v == 0 and submitted[k] and not active[k]] if flight else None)
 
 
-def flight_audit(rows, cut):
+def flight_audit(rows):
     """All retained attempts, before the live/vehicle filter. Never reconstruct the reason for mode 0."""
     source = rows[0].input_source
     consistent = source in (0,5) and all(r.input_source == source for r in rows)
@@ -267,11 +267,13 @@ def flight_audit(rows, cut):
     for i, r in enumerate(rows):
         x = r.experiment
         if not x.issue and x.slot.slot_mode and i:
-            # Attaching to an already occupied link preserves its counters. Only
-            # an uninterrupted inactive -> active pair proves a fresh controller.
+            # A segment boundary alone can preserve an active link. An observed
+            # inactive -> active pair, however, requires a fresh controller even
+            # across a boundary. Link callback counts can already be nonzero.
             prev = rows[i-1]
             y = prev.experiment
-            if (not y.issue and not y.slot.slot_mode and not cut(prev, r)
+            if (not y.issue and not y.slot.slot_mode and r.input_source == prev.input_source
+                    and r.attempt == prev.attempt+1 and r.dropped == prev.dropped
                     and x.policy != Policy(60, 0, 0)):
                 x = Sample(x.family, x.family+"/unknown", None, None, None, "flight_attach")
                 rows[i] = r._replace(experiment=x)
