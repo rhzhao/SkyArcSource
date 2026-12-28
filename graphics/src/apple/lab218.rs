@@ -204,6 +204,37 @@ impl DayReceipt {
     }
 }
 
+// Immutable CPU encoder facts for the same command as the cadence stamp.
+// Keep both tree cohorts. A zero tile count is legal, but proves no streamed trees.
+#[cfg(skyarc_day_townleaf)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct CanopyReceipt {
+    pub job: u64,
+    pub view: DayView,
+    pub fresh: bool,
+    pub ready: bool,
+    pub owners: u8,
+    pub mixed: bool,
+    pub reflected: bool,
+    pub crowns: CrownDraws,
+}
+
+#[cfg(skyarc_day_townleaf)]
+impl DayReceipt {
+    pub(super) fn canopy(self, last: &DayProgress) -> CanopyReceipt {
+        if self.job == 0 || self.job < last.job || !self.view.enabled() || !self.encoded()
+            || (self.job == last.job && (last.source != self.view || last.outside || last.failed
+                || last.invalid || last.fallback || last.partial))
+        { return CanopyReceipt::default(); }
+        let ready = self.job == last.job && last.first && self.planar && self.mirror
+            && self.mixed && self.reflected && self.crowns.mask_tiles != 0 && self.crowns.mask_instances != 0;
+        CanopyReceipt {
+            job: self.job, view: self.view, fresh: self.job > last.job, ready,
+            owners: self.owners, mixed: self.mixed, reflected: self.reflected, crowns: self.crowns,
+        }
+    }
+}
+
 #[derive(Debug,Default,Clone,Copy)]
 pub(super) struct Stats {
     #[cfg(skyarc_day_proof)]

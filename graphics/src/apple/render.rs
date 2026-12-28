@@ -1081,6 +1081,8 @@ impl Renderer {
                 // does not prove that the compositor accepted the same frame.
                 f.town.al7.valid &= temporal;
             }
+            #[cfg(skyarc_day_townleaf)]
+            { f.canopy = day.canopy(&self.last_day_job); }
             f.observe(cmd, drawable);
         }
         // A pre-acquired iOS drawable still uses presentDrawable on the command buffer.

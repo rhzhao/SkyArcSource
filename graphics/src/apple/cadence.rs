@@ -172,6 +172,8 @@ pub(super) struct Frame {
     pub bytes: u64,
     pub planar: bool,
     pub clear: bool,
+    #[cfg(skyarc_day_townleaf)]
+    pub(super) canopy: super::lab218::CanopyReceipt,
     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
     pub town: super::lab218::Town,
     pub batches: u32,
@@ -979,6 +981,8 @@ struct Log {
     bytes: u64,
     prev: Prior,
     origin: f64,
+    #[cfg(skyarc_day_townleaf)]
+    canopy: CanopyWindow,
 }
 fn create_trial(dir: &Path) -> io::Result<File> {
     let fresh = |p| OpenOptions::new().create_new(true).write(true).open(p);
@@ -1101,6 +1105,8 @@ impl Log {
                 ..Prior::default()
             },
             origin: 0.,
+            #[cfg(skyarc_day_townleaf)]
+            canopy: CanopyWindow::default(),
         })
     }
     fn page(&mut self, rows: Vec<Frame>, through: &AtomicU64) -> io::Result<()> {
@@ -1110,6 +1116,8 @@ impl Log {
                 self.bytes = HEADER.len() as u64;
             }
         }
+        #[cfg(skyarc_day_townleaf)]
+        let mut canopy = None;
         for f in rows {
             let mut p = f64::NAN;
             let mut shown = f64::NAN;
@@ -1338,11 +1346,82 @@ impl Log {
                     && f.clear;
                 probe.record(home, key, code, target, f.planar);
             }
+            #[cfg(skyarc_day_townleaf)]
+            if canopy.is_none() {
+                canopy = self.canopy.record(&f, self.session, code, done, shown, p);
+            }
         }
         self.out.flush()?;
+        #[cfg(skyarc_day_townleaf)]
+        if let Some(line) = canopy { eprintln!("{line}"); }
         self.bytes = self.out.get_ref().metadata()?.len();
 
         Ok(())
+    }
+}
+
+// Kept only by the existing asynchronous cadence writer. K14 uses indirect
+// draws: the mask proves both calls, never their GPU-produced index counts.
+#[cfg(skyarc_day_townleaf)]
+#[derive(Default)]
+struct CanopyWindow {
+    job: u64,
+    first_tick: u32,
+    tick: u32,
+    segment: u64,
+    submitted: u64,
+    source: u8,
+    closed: bool,
+}
+
+#[cfg(skyarc_day_townleaf)]
+impl CanopyWindow {
+    fn record(&mut self, f: &Frame, session: u64, code: u64, done: f64, shown: f64, p: f64) -> Option<String> {
+        if self.closed || f.submit == 0 { return None; }
+        // A cut, retired job or failed command closes this writer's window.
+        // Never reopen it on a later flight with the same process-local job.
+        self.closed = true;
+        let proof = &f.canopy;
+        let scope = match (f.source, f.route, f.clock, f.camera, f.marker) {
+            (0, 0, 4, 1, 0) => super::lab218::DayView::Hand,
+            (1, 10, 0, 0, 0) => super::lab218::DayView::Nora,
+            (4, 10, 0, 0, 1..=14) => super::lab218::DayView::Tour258,
+            _ => return None,
+        };
+        if code != 4 || !valid(done) || f.errors != 0 || f.dropped != 0 || f.event != "submitted"
+            || !f.live || f.jet != 7 || f.view != 0 || f.quality != 1 || f.period != 0
+            || f.weather != 0 || !f.rt || !f.temporal || !f.clear || proof.job == 0 || proof.view != scope
+            || self.submitted.checked_add(1) != Some(f.submit) || f.tick < self.tick
+        { return None; }
+        if f.submit == 1 {
+            if !proof.fresh || !f.reset || f.target != 0. { return None; }
+            self.job = proof.job;
+            self.first_tick = f.tick;
+            self.source = f.source;
+            self.segment = f.segment.checked_add(1)?;
+        } else if proof.job != self.job || self.segment != f.segment || self.source != f.source
+            || !valid(f.target) || !valid(f.callback)
+        { return None; }
+        self.tick = f.tick;
+        self.submitted = f.submit;
+        // Wait for more than two simulated seconds at the existing 120 Hz.
+        // No new callback, GPU work, readback, display request or wait.
+        if f.tick.saturating_sub(self.first_tick) <= 240 || !proof.ready || f.reset || !f.planar
+            || !valid(shown) || !valid(p) || p < f.begin || shown < f.begin
+        {
+            self.closed = false;
+            return None;
+        }
+        let c = proof.crowns;
+        Some(format!(concat!(
+            "SkyArc A1 Canopy build={} job={} variant={} event=presented session_ns={} ",
+            "source={} view={} seq={} attempt={} segment={} tick={} phase={} present_s={:.8} ",
+            "indirect_owners={} mixed_draw={} reflected={} pre={} shade={} ",
+            "fine_pre={} fine_shade={} stems_pre={} stems_shade={}"
+        ), env!("SKYARC_APPLE_BUILD"), proof.job, env!("SKYARC_DAY_PROGRAM"), session,
+           f.source, scope as u8, f.submit, f.serial, f.segment, f.tick, f.phase, p,
+           proof.owners, u8::from(proof.mixed), u8::from(proof.reflected), c.pre, c.shaded,
+           c.mask_tiles, c.shade_tiles, c.mask_instances, c.shade_instances))
     }
 }
 
@@ -1445,6 +1524,8 @@ mod io_tests {
                 ..Default::default()
             },
             origin: 0.,
+            #[cfg(skyarc_day_townleaf)]
+            canopy: CanopyWindow::default(),
         };
         let record = |id, ts: f64, sim: f64| {
             let s = Arc::new(Stamp::default());
@@ -1798,6 +1879,8 @@ mod io_tests {
                 ..Prior::default()
             },
             origin: 0.,
+            #[cfg(skyarc_day_townleaf)]
+            canopy: CanopyWindow::default(),
         }
     }
 
