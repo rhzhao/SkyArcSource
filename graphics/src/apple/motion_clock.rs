@@ -2,6 +2,8 @@
 //! Do not derive motion from a deadline or retroactively edit a simulated tick.
 use std::time::Duration;
 
+pub(super) const MAX_STEP: Duration = Duration::from_millis(100);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub(super) enum Mode {
@@ -32,6 +34,12 @@ impl Filter {
     }
     pub fn apply(&mut self, raw: Duration, wall: Duration, mode: Mode) -> Duration {
         if mode == Mode::Conserved {
+            // The target interval is usable even though the callback was late.
+            // Keep the previous long-stall rule for the estimate and phase.
+            if wall >= MAX_STEP {
+                self.forget_rate();
+                return raw;
+            }
             if self.last != mode { *self = Self { last: mode, ..Default::default() }; }
             return self.conserved.step(raw);
         }

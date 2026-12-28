@@ -58,7 +58,7 @@ const WATCHDOG: Duration = Duration::from_millis(150);
 #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
 const RATE_FINE: RateRange = RateRange { minimum: 30., maximum: 120., preferred: 120. };
 const RESIZE_SETTLE: Duration = Duration::from_millis(120);
-const MAX_STEP: Duration = Duration::from_millis(100);
+use super::motion_clock::MAX_STEP;
 
 // QuartzCore accepts exactly 1.0 or 2.0 frames, even though the ABI is float.
 // Only read this override when the host enables the display link.
@@ -95,7 +95,7 @@ pub(super) struct Timeline {
     motion: Option<Instant>,
     filter: super::motion_clock::Filter,
     pub raw_ms: f64,
-    // A target interval entered Filter::apply. The output may still equal raw.
+    // A target interval entered Filter::apply. A late callback can pass it through unchanged.
     pub use_rate: bool,
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     last_issue: Option<Instant>,
@@ -129,7 +129,15 @@ impl Timeline {
         let mut use_rate=false;
         if let (Some(t), Some(previous)) = (target, self.target) {
             let delta = t - previous;
-            if dt < MAX_STEP && delta > 0. {
+            // The 100 ms cap bounds the simulation step, not callback jitter.
+            // A pause or link hand-off already cleared the target anchor. Keep
+            // a separate stall guard even if a fresh ticket beats the watchdog.
+            let stall = if cfg!(target_os = "ios") && mode == super::motion_clock::Mode::Conserved {
+                WATCHDOG
+            } else {
+                MAX_STEP
+            };
+            if wall < stall && delta > 0. {
                 if mode == super::motion_clock::Mode::Conserved {
                     // Compare at the same precision as the simulation. A nominal
                     // 100 ms delta can straddle the f64 cutoff at different uptimes.
@@ -711,6 +719,57 @@ mod tests {
                 assert_eq!(step, Duration::from_millis(want));
             }
         }
+    }
+
+    #[test]
+    fn conserved_late_wall_interval_preserves_valid_ios_targets_only() {
+        use super::super::motion_clock::Mode::{Conserved, Target};
+        let start = Instant::now();
+        let ios = cfg!(target_os = "ios");
+        for wall in [99, 100, 101, 115, 149, 150, 151, 425] {
+            let elapsed = Duration::from_millis(wall);
+            for ns in [83_333_333, 100_000_000, 100_000_001] {
+                let mut t = Timeline::default();
+                t.follow(start, Duration::ZERO, Some(100.), Conserved);
+                let d = Duration::from_nanos(ns);
+                let (step, at) = t.follow(start + elapsed, elapsed, Some(100. + d.as_secs_f64()), Conserved);
+                let usable = d <= MAX_STEP && elapsed < if ios { WATCHDOG } else { MAX_STEP };
+                assert_eq!(t.use_rate, usable);
+                assert_eq!(step, if usable { d } else { elapsed.min(MAX_STEP) });
+                assert_eq!(at, start + step);
+                t.reset();
+                t.follow(start + elapsed, elapsed, Some(100.15), Conserved);
+                assert!(!t.use_rate);
+            }
+            let mut legacy = Timeline::default();
+            legacy.follow(start, Duration::ZERO, Some(100.), Target);
+            legacy.follow(start + elapsed, elapsed, Some(100.08), Target);
+            assert_eq!(legacy.use_rate, elapsed < MAX_STEP);
+        }
+    }
+
+    #[test]
+    fn conserved_late_target_preserves_phase_and_restarts_the_estimate() {
+        use super::super::motion_clock::Mode::Conserved;
+        let mut t = Timeline::default();
+        let mut now = Instant::now();
+        t.follow(now, Duration::ZERO, Some(100.), Conserved);
+        for (ms, stamp) in [(17, 100.017), (33, 100.050)] {
+            let d = Duration::from_millis(ms);
+            now += d;
+            t.follow(now, d, Some(stamp), Conserved);
+        }
+        let phase = t.offset();
+        assert_ne!(phase, 0.);
+        let late = Duration::from_millis(101);
+        now += late;
+        let (step, _) = t.follow(now, late, Some(100.140), Conserved);
+        let expected = if cfg!(target_os = "ios") { Duration::from_millis(90) } else { MAX_STEP };
+        assert_eq!(step, expected);
+        assert_eq!(t.offset(), phase);
+        let fast = Duration::from_millis(17);
+        let (next, _) = t.follow(now + fast, fast, Some(100.157), Conserved);
+        assert!(next > fast && next < Duration::from_millis(20));
     }
 
     #[test]
