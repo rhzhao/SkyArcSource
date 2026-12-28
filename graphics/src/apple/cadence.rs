@@ -52,12 +52,20 @@ impl Drop for CloseWriter<'_> {
 }
 const SLOT_BYTES: u64 = 8 * 1024 * 1024;
 const SLOTS: usize = 8;
-const HEADER:&str=concat!(
+// Append diagnostics after all existing columns, including optional lab fields.
+macro_rules! cadence_header {
+    ($tail:literal) => { concat!(
     "skyarc_v2,build,segment,attempt,submission,event,dropped,marker,live,aircraft,route,view,period,weather,quality,rt,t2,reset,phase,w,h,out_w,out_h,thermal,low_power,",
     "target_s,callback_s,frame_s,begin_s,poll_end_s,sim_end_s,prepare_s,acquire_s,acquired_s,commit_s,cpu_end_s,gpu_start_s,gpu_end_s,complete_cb_s,present_s,present_cb_s,status,",
     "elapsed_ms,interval_ms,jitter_ms,step_error_ms,wait_ms,work_ms,gpu_ms,delivery_ms,queued,wall_ms,step_ms,tick,blend,sim_s,x,y,z,vx,vy,vz,eye_x,eye_y,eye_z,look_x,look_y,look_z,up_x,up_y,up_z,",
-    "qx,qy,qz,qw,agl,input_serial,input_s,pitch,roll,yaw,lever,hud,hud_ms,safe_area,dirty,stream,uploads,bytes,planar,clear_pair,batches,triangles,replaced,stale,late,allocated_bytes,session_ns,host_ms,queue_pre,poll_ms,prior_tick,gpu_errors,late_current,clock,phase_ms,camera_fix,keys0,keys1,keys2,brake,airbrake,throttle_rate,raw_ms,history,received,completed,hud_pending,input_source\n"
-);
+    "qx,qy,qz,qw,agl,input_serial,input_s,pitch,roll,yaw,lever,hud,hud_ms,safe_area,dirty,stream,uploads,bytes,planar,clear_pair,batches,triangles,replaced,stale,late,allocated_bytes,session_ns,host_ms,queue_pre,poll_ms,prior_tick,gpu_errors,late_current,clock,phase_ms,camera_fix,keys0,keys1,keys2,brake,airbrake,throttle_rate,raw_ms,history,received,completed,hud_pending,input_source",
+    $tail, "\n"
+    ) };
+}
+#[cfg(target_os = "ios")]
+const HEADER: &str = cadence_header!(",use_rate");
+#[cfg(not(target_os = "ios"))]
+const HEADER: &str = cadence_header!("");
 #[derive(Default)]
 struct Stamp {
     gpu_start: AtomicU64,
@@ -150,6 +158,7 @@ pub(super) struct Frame {
     pub history: bool,
     pub pending: bool,
     pub source: u8,
+    pub use_rate: bool,
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     aq: super::aq::Times,
     stamp: Option<Arc<Stamp>>,
@@ -787,20 +796,31 @@ impl Log {
             if !root.symlink_metadata()?.is_dir() {
                 return Err(io::Error::other("pacing directory"));
             }
+            // Rotation only owns slots with an exact header match. Keep the
+            // old ring intact, even when all eight names are already occupied.
+            #[cfg(target_os = "ios")]
+            let root = {
+                let dir = root.join("rate-v2");
+                fs::create_dir_all(&dir)?;
+                if !dir.symlink_metadata()?.is_dir() {
+                    return Err(io::Error::other("rate directory"));
+                }
+                dir
+            };
             let f = open_slot(&root)?;
             (Some(root), f)
         };
         let header = HEADER;
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
         let extra = (root.is_none() && matches!(super::aq::policy(&std::env::args().collect::<Vec<_>>()), Ok(Some(_))))
-            .then(|| format!("{},aq_mode,aq_admit_s,aq_request_s,aq_get_s,aq_ready_s,aq_delivered_s,aq_trigger_deadline_s,aq_last_callback_s,aq_last_target_s,aq_last_deadline_s,aq_observed,aq_trigger_wall_ms,aq_trigger_expired,aq_last_expired\n", HEADER.trim_end()));
+            .then_some(cadence_header!(",aq_mode,aq_admit_s,aq_request_s,aq_get_s,aq_ready_s,aq_delivered_s,aq_trigger_deadline_s,aq_last_callback_s,aq_last_target_s,aq_last_deadline_s,aq_observed,aq_trigger_wall_ms,aq_trigger_expired,aq_last_expired,use_rate"));
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
-        let header = extra.as_deref().unwrap_or(header);
+        let header = extra.unwrap_or(header);
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
         let town = (root.is_none() && extra.is_none() && super::pipeline::Programs::town_columns())
-            .then(|| format!("{},town_eligible,town_library,town_twin,town_mixed,town_owners,town_masked,town_pure\n", HEADER.trim_end()));
+            .then_some(cadence_header!(",town_eligible,town_library,town_twin,town_mixed,town_owners,town_masked,town_pure,use_rate"));
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
-        let header = town.as_deref().unwrap_or(header);
+        let header = town.unwrap_or(header);
         if root.is_none() {
             out.write_all(header.as_bytes())?;
             out.flush()?
@@ -988,26 +1008,27 @@ impl Log {
                 valid(done) as u8,
                 f.pending as u8
             );
+            #[cfg(target_os = "ios")]
+            emit!(f.source);
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             if self.town_columns {
                 // The writer belongs to the sealed run. Ignore pre-acquire
                 // attempts, non-submit events and any later Home redraws.
                 let t = if f.submit != 0 && f.event == "submitted" { f.town } else { Default::default() };
-                emit!(f.source, t.eligible as u8, t.library, t.twin as u8, t.mixed as u8, t.owners, t.masked);
-                writeln!(x, "{}", t.pure)?;
+                emit!(t.eligible as u8, t.library, t.twin as u8, t.mixed as u8, t.owners, t.masked, t.pure);
             } else if self.aq_columns {
                 let t = f.aq;
-                emit!(f.source, t.policy);
+                emit!(t.policy);
                 time!(t.admitted, t.request, t.get, t.ready, t.delivered, t.first_deadline,
                       t.last_callback, t.last_target, t.last_deadline);
                 emit!(t.observed);
                 time!(t.original_wall_ms);
                 emit!((valid(t.first_deadline) && t.delivered >= t.first_deadline) as u8);
-                writeln!(x, "{}", (valid(t.last_deadline) && t.delivered >= t.last_deadline) as u8)?;
-            } else {
-                writeln!(x, "{}", f.source)?;
+                emit!((valid(t.last_deadline) && t.delivered >= t.last_deadline) as u8);
             }
-            #[cfg(not(all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+            #[cfg(target_os = "ios")]
+            writeln!(x, "{}", f.use_rate as u8)?;
+            #[cfg(not(target_os = "ios"))]
             writeln!(x, "{}", f.source)?;
             #[cfg(feature = "jitter-lab")]
             if let Some(probe) = f.probe.as_ref().filter(|_| f.submit != 0) {

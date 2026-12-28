@@ -91,6 +91,8 @@ pub(super) struct Timeline {
     motion: Option<Instant>,
     filter: super::motion_clock::Filter,
     pub raw_ms: f64,
+    // A target interval entered Filter::apply. The output may still equal raw.
+    pub use_rate: bool,
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     last_issue: Option<Instant>,
 }
@@ -102,6 +104,7 @@ impl Timeline {
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
         { self.last_issue = None; }
         self.target = None;
+        self.use_rate = false;
         self.filter = Default::default();
     }
 
@@ -139,6 +142,7 @@ impl Timeline {
             }
         }
         self.target = target;
+        self.use_rate = use_rate;
         self.raw_ms=dt.as_secs_f64()*1e3;
         if use_rate {
             dt=self.filter.apply(dt,wall,mode);
@@ -170,6 +174,7 @@ pub(super) struct Plan {
     step: Duration,
     motion: Instant,
     target: f64,
+    use_rate: bool,
 }
 
 #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
@@ -179,7 +184,7 @@ impl Timeline {
         let mut next = Self { target: self.target, motion: self.motion, ..Self::default() };
         let wall = issued.saturating_duration_since(self.last_issue.unwrap_or(last));
         let (step, motion) = next.follow(issued, wall, Some(target), super::motion_clock::Mode::Target);
-        Plan { issued, wall, step, motion, target }
+        Plan { issued, wall, step, motion, target, use_rate: next.use_rate }
     }
 
     pub(super) fn admit(&mut self, now: Instant, wall: Duration, tick: Option<&Update>,
@@ -189,6 +194,7 @@ impl Timeline {
                 self.last_issue = Some(p.issued);
                 self.target = Some(p.target);
                 self.motion = Some(p.motion);
+                self.use_rate = p.use_rate;
                 self.raw_ms = p.step.as_secs_f64() * 1e3;
                 self.filter = Default::default();
                 return (p.step, p.motion);

@@ -1246,6 +1246,7 @@ impl Client {
         if let Some(f) = &mut trace {
             f.step = dt.as_secs_f64() * 1e3;
             f.raw=self.timeline.raw_ms; f.phase_ms=self.timeline.offset(); f.clock=timing.mode as u8;
+            f.use_rate = self.timeline.use_rate;
         }
         self.last = now;
         if self.toast.is_some_and(|t| t.elapsed().as_secs() > 3) {
