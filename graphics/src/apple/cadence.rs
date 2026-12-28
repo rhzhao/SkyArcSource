@@ -1394,13 +1394,19 @@ impl CanopyWindow {
             || self.submitted.checked_add(1) != Some(f.submit) || f.tick < self.tick
         { return None; }
         if f.submit == 1 {
-            if !proof.fresh || !f.reset || f.target != 0. { return None; }
+            if !proof.fresh || !f.reset { return None; }
+            // Live play may already have a display link. A scripted route
+            // must still start with its timer and change the segment once.
+            self.segment = if f.target == 0. && f.callback == 0. {
+                f.segment.checked_add(1)?
+            } else if f.source == 0 && valid(f.target) && valid(f.callback) {
+                f.segment
+            } else { return None; };
             self.job = proof.job;
             self.first_tick = f.tick;
             self.source = f.source;
-            self.segment = f.segment.checked_add(1)?;
         } else if proof.job != self.job || self.segment != f.segment || self.source != f.source
-            || !valid(f.target) || !valid(f.callback)
+            || !valid(f.target) || !valid(f.callback) || f.history
         { return None; }
         self.tick = f.tick;
         self.submitted = f.submit;
