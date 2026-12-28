@@ -989,6 +989,10 @@ impl Scene {
         self.effects.cancel_uploads(cmd);
     }
     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) fn submit_leaf_lab(&mut self, marker: Option<u8>, temporal: bool) {
+        if let Some(lab) = self.leaf_lab.as_mut() { lab.submit(marker, temporal); }
+    }
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
     pub(super) fn finish_leaf_lab(&mut self) {
         if let Some(lab) = self.leaf_lab.take() {
             lab.report();
@@ -1377,19 +1381,26 @@ impl Scene {
         // T2 has confirmed this frame. Publish one center to the depth pass,
         // temporal receiver copy and mirror before any encoder reads either.
         #[cfg(all(feature = "jitter-lab", skyarc_t2))]
-        let (leaf_plan, t2_uniforms) = {
+        let (leaf_plan, t2_uniforms, leaf_scope) = {
             let mut temporal = t2_uniforms;
+            // Keep caster membership canonical on a transient T2, camera or
+            // program bypass. Outside the opted-in Day profile use the stock key.
+            let scope = self.leaf_snap.is_some() && flight07 && v.quality == 1
+                && time == TimeOfDay::Day && hardware.is_some()
+                && super::t2::mode() == super::t2::Mode::T2;
             let plan = self.leaf_snap.as_mut().and_then(|run| {
-                let eligible = t2_active && flight07 && v.camera == 0 && v.quality == 1
-                    && time == TimeOfDay::Day && clear_contract && hardware.is_some()
-                    && super::t2::mode() == super::t2::Mode::T2;
-                run.plan(eligible, measured, time.sun(), absolute, u.leaf_center)
+                let eligible = scope && v.camera == 0 && clear_contract && t2_active;
+                let plan = run.plan(eligible, measured, time.sun(), absolute, u.leaf_center);
+                if measured && plan.is_none() {
+                    run.bypass_reason(scope, v.camera == 0, clear_contract, t2_active);
+                }
+                plan
             });
             if let (Some(plan), Some(jittered)) = (&plan, &mut temporal) {
                 u.leaf_center = plan.center;
                 jittered.leaf_center = plan.center;
             }
-            (plan, temporal)
+            (plan, temporal, scope)
         };
         #[cfg(all(test, skyarc_t2))]
         { self.clear_pair = t2_active && pair.is_some(); }
@@ -1520,10 +1531,13 @@ impl Scene {
                 time,
                 tiles: [0; world::TILE_COUNT.div_ceil(64)],
             };
+            let trees_only = clear;
+            #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+            let trees_only = trees_only || leaf_scope;
             let original = |key: &mut LeafKey| {
                 for tile in &self.land.tiles {
                     if tile.center.distance_squared(absolute) <= (tile.radius + 2060.).powi(2)
-                        && self.stream.active.get(&tile.id).is_some_and(|g| !clear || g.has_trees())
+                        && self.stream.active.get(&tile.id).is_some_and(|g| !trees_only || g.has_trees())
                     {
                         key.mark(tile.id);
                     }
@@ -1546,7 +1560,7 @@ impl Scene {
             let plan = self.leaf_lab.as_mut().map(|lab| {
                 let same = self.leaves.as_ref().is_some_and(|old| old.center == key.center
                     && old.specialized == specialized && old.clear == clear && old.time == time);
-                let view = (super::j_leaf::enabled() && flight07 && v.camera == 0 && v.quality == 1 && hardware.is_some()
+                let view = (measured && super::j_leaf::enabled() && flight07 && v.camera == 0 && v.quality == 1 && hardware.is_some()
                     && t2_active && time == TimeOfDay::Day && specialized && clear_contract
                     && Vec3::from_slice(&u.sun) == Vec3::new(0.63, 0.92, 0.42).normalize()
                     && self.foliage.width() == 3072 && self.foliage.height() == 3072)
@@ -1556,14 +1570,17 @@ impl Scene {
                     });
                 // Receivers include visible groves outside the caster scheduler.
                 let verified = self.stream.active.values().all(|g| g.leaf_bounds.known());
-                lab.plan(measured, u.sun, view, verified, raw_changed, same, &key.tiles, |id|
+                lab.plan(measured, u.sun, view, verified, same, &key.tiles, |id|
                     self.stream.active.get(&id).map(|g| g.leaf_bounds).unwrap_or_default())
             });
             let draw_foliage = raw_changed;
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
             let draw_foliage = plan.as_ref().map_or(draw_foliage, |p| p.redraw);
-            // Raw transitions still notify T2, even on a proven irrelevant tile change.
-            if raw_changed {
+            // Publish only the actual caster set. A skipped raw transition changes
+            // neither the depth attachment nor the leaf confidence of this frame.
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            if let Some(p) = &plan { key.tiles = p.pages; }
+            if draw_foliage {
                 #[cfg(skyarc_t2)]
                 {
                     // A snapped center changes filtering. A caster-set change
@@ -1578,7 +1595,15 @@ impl Scene {
                             && tile.center.distance_squared(absolute) <= (reach + tile.radius).powi(2))
                     });
                     leaf_event = if changed { 4 } else { 1 };
+                    #[cfg(feature = "jitter-lab")]
+                    if plan.as_ref().is_some_and(|p| p.strong) { leaf_event = 4; }
                 }
+            }
+            #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+            if let Some(run) = self.leaf_snap.as_mut().filter(|_| measured) {
+                let delta = self.leaves.as_ref().map(|old|
+                    (old.center != key.center, old.tiles != key.tiles));
+                run.decision(audit.is_some(), t2_active, leaf_event, delta);
             }
             if draw_foliage {
                 #[cfg(test)]
@@ -1600,16 +1625,10 @@ impl Scene {
                 }
                 for tile in &self.land.tiles {
                     if key.contains(tile.id) {
-                        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-                        if plan.as_ref().is_some_and(|p| p.pages[tile.id / 64] & (1 << (tile.id % 64)) == 0) {
-                            continue;
-                        }
                         self.stream.active[&tile.id].shadow_grove(e);
                     }
                 }
                 e.end_encoding();
-            }
-            if raw_changed {
                 self.leaves = Some(key);
             }
             #[cfg(all(feature = "jitter-lab", skyarc_t2))]

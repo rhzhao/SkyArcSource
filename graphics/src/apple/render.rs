@@ -637,6 +637,8 @@ impl Renderer {
                     self.scene = Some(s);
                     #[cfg(all(feature = "jitter-lab", skyarc_t2))]
                     if let Some(scene) = &mut self.scene {
+                        // A stopped lab can still arrive inside a background Scene.
+                        if !super::j_leaf::enabled() { scene.finish_leaf_lab(); }
                         scene.leaf_snap = self.pending_leaf_snap.take();
                     }
                     #[cfg(target_os = "ios")]
@@ -707,8 +709,10 @@ impl Renderer {
         linked: Option<&MetalDrawableRef>,
         mut trace: Option<&mut super::cadence::Frame>,
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        ga3_marker: Option<u8>,
+        lab_marker: Option<u8>,
     ) -> bool {
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let ga3_marker = lab_marker.filter(|_| self.ga3.is_some());
         if !self.has_frame_slot() {
             if let Some(f) = &mut trace { f.event = "slot_after_step"; }
             return false;
@@ -964,6 +968,8 @@ impl Renderer {
         // Track only committed work; a frame dropped for lack of a drawable
         // never reaches the GPU and must not pin the HUD texture.
         self.ui.used_by(cmd);
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if let Some(scene) = self.scene.as_mut() { scene.submit_leaf_lab(lab_marker, temporal); }
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         if let (Some(run), Some(marker)) = (&mut self.ga3, ga3_marker) {
             if let Some(frame) = self.scene.as_mut().and_then(|s| s.ga3.take()) {

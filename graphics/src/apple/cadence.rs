@@ -263,6 +263,8 @@ pub(super) struct Recorder {
     submits: u64,
     #[cfg(feature = "jitter-lab")]
     stage_run: Option<Arc<super::j_stages::Run>>,
+    #[cfg(feature = "jitter-lab")]
+    stage_bucket: u64,
     segment: u64,
     dropped: u64,
     therm: (isize, i8),
@@ -441,6 +443,12 @@ impl Recorder {
             self.submission_end = Some(frame.end);
             self.submits += 1;
             frame.submit = self.submits;
+            // A failed acquire never consumes an anchor. A long hitch never
+            // triggers catch-up work for skipped simulation buckets.
+            #[cfg(feature = "jitter-lab")]
+            if frame.probe.is_some() {
+                self.stage_bucket = super::j_stages::sim_bucket(frame.sim);
+            }
             let key = (
                 frame.target > 0.,
                 frame.jet,
@@ -575,6 +583,14 @@ impl Recorder {
                 || rx.recv_timeout(Duration::from_millis(ms)).is_err()
             {
                 eprintln!("SkyArc cadence flush incomplete");
+            }
+        }
+    }
+    #[cfg(feature = "jitter-lab")]
+    pub(super) fn stage_at_pose(&self, f: &mut Frame) {
+        if let Some(run) = &self.stage_run {
+            if f.probe.is_none() {
+                f.probe = run.select_sim(self.submits, f.marker, f.sim, self.stage_bucket);
             }
         }
     }

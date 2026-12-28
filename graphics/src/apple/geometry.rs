@@ -138,13 +138,13 @@ impl Geometry {
             store(d, &m.vertices)?
         };
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        let leaf_bounds = if super::j_leaf::enabled() && !city && !facade
-            && m.tiles.is_empty() && m.scenery.is_empty()
-        {
+        let leaf_bounds = if !super::j_leaf::enabled() || city || facade {
+            Default::default()
+        } else if m.tiles.is_empty() && m.scenery.is_empty() {
             m.vertices.get(m.glass_start as usize..).map(|tail| super::j_leaf::Bounds::scan(
                 tail.iter().map(|v| (v.p, v.n, v.paint[0], v.part))
-            )).unwrap_or_default()
-        } else { Default::default() };
+            )).unwrap_or_else(super::j_leaf::Bounds::unsupported)
+        } else { super::j_leaf::Bounds::unsupported() };
         drop(m.vertices);
         let (i, index_type) = if small {
             (pack(d, &m.indices, |&i| i as u16)?, MTLIndexType::UInt16)

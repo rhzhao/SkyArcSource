@@ -1,4 +1,4 @@
-//! AL2. Timed Arc07 day flights only. No timer or background shadow builder.
+//! AL3. Timed Arc07 day flights only. No timer or background shadow builder.
 //! Keep the raw flight mask as a safety net and an audit of the 341 decision.
 use super::frame;
 use crate::world::{Tile, TILE_COUNT};
@@ -61,9 +61,18 @@ fn requested(args: &[String], live: bool, nora: bool) -> Option<u8> {
     match value("--j-leaf-snap") {
         None | Some("48") => Some(48),
         Some(next) if next.starts_with("--") => Some(48),
+        Some("12") => Some(12),
         Some("72") => Some(72),
         Some("120") => Some(120),
         _ => None,
+    }
+}
+
+fn depth_step(step: u8) -> u8 {
+    if step == 12 {
+        12
+    } else {
+        step / 2 + 12
     }
 }
 
@@ -76,20 +85,37 @@ pub(super) struct Plan {
 }
 impl Plan {
     fn new(step: u8, sun: Vec3, eye: Vec3, original: [f32; 4]) -> Option<Self> {
+        if !matches!(step, 12 | 48 | 72 | 120)
+            || !sun.is_finite()
+            || !eye.is_finite()
+            || !original.iter().all(|x| x.is_finite())
+        {
+            return None;
+        }
+        // Exact control: use the original XY and Z plus the original live
+        // sphere. No aligned padding, even at the inclusive 2060 m boundary.
+        if step == 12 {
+            return Some(Self {
+                center: original,
+                original,
+                eye,
+                hub: eye,
+                pad: 0.,
+            });
+        }
+        let depth = f32::from(depth_step(step));
         let step = f32::from(step);
         let mut center = frame::leaf_center(sun, eye, step);
         // XY keeps the 12 m lattice. Never move the sunward clipping plane
         // inward. Snapping Z upwards from the original 12 m key to s/2+12
         // bounds its shift by s/2, just like XY. The opposite plane remains
         // well behind the 1240 m receiver range (2048 - 66 > 1240).
-        let depth = step * 0.5 + 12.;
         center[2] = (original[2] / depth).ceil() * depth;
         let right = sun.cross(Vec3::Y).normalize();
         let hub = right * center[0] + right.cross(sun) * center[1] + sun * center[2];
         // sqrt(3)*step/2 plus the old depth rounding (<= 6 m) and slack.
         let pad = step * 0.867 + 8.;
-        if !eye.is_finite()
-            || !hub.is_finite()
+        if !hub.is_finite()
             || center[2] < original[2]
             || !center[..3]
                 .iter()
@@ -116,6 +142,7 @@ impl Plan {
         let mut s = Selection {
             original: self.original,
             raw: ZERO,
+            control: ZERO,
             tiles: ZERO,
             empty: 0,
             extra: 0,
@@ -123,8 +150,11 @@ impl Plan {
         };
         for tile in tiles {
             let raw = tile.center.distance_squared(self.eye) <= (tile.radius + 2060.).powi(2);
-            let aligned =
-                tile.center.distance_squared(self.hub) <= (tile.radius + 2060. + self.pad).powi(2);
+            let aligned = if self.pad == 0. {
+                raw
+            } else {
+                tile.center.distance_squared(self.hub) <= (tile.radius + 2060. + self.pad).powi(2)
+            };
             if !raw && !aligned {
                 continue;
             }
@@ -136,6 +166,9 @@ impl Plan {
             let bit = 1u64 << (tile.id % 64);
             if raw {
                 s.raw[tile.id / 64] |= bit;
+                if has_trees {
+                    s.control[tile.id / 64] |= bit;
+                }
             }
             if has_trees {
                 s.tiles[tile.id / 64] |= bit;
@@ -153,6 +186,7 @@ pub(super) struct Selection {
     pub(super) tiles: Mask,
     original: [f32; 4],
     raw: Mask,
+    control: Mask,
     empty: u32,
     extra: u32,
     guard: u32,
@@ -164,7 +198,14 @@ pub(super) struct Selection {
 pub(super) struct Run {
     label: String,
     step: u8,
-    previous: Option<([f32; 4], Mask)>,
+    previous: Option<([f32; 4], Mask, Mask)>,
+    cold: u32,
+    control_build: u32,
+    empty_only: u32,
+    gates: [u32; 5],
+    fallback: [u32; 5],
+    fallback_t2: [u32; 5],
+    rebuild_cause: [u32; 5],
     warm: u32,
     bypass: u32,
     invalid: u32,
@@ -188,12 +229,12 @@ impl Run {
             return None;
         }
         let (Some(step), Some(label)) = (requested(args, live, nora), label) else {
-            eprintln!("SkyArc j-leaf-snap SKIP expected timed day live or nora [48|72|120]");
+            eprintln!("SkyArc j-leaf-snap SKIP expected timed day live or nora [12|48|72|120]");
             return None;
         };
         eprintln!(
             "SkyArc j-leaf-snap start run={label} xy_m={step} z_m={}",
-            step / 2 + 12
+            depth_step(step)
         );
         Some(Self {
             label: label.into(),
@@ -218,6 +259,44 @@ impl Run {
         }
         plan
     }
+    // First failing gate. Includes encodes that skip the foliage block.
+    pub(super) fn bypass_reason(&mut self, scope: bool, camera: bool, clear: bool, temporal: bool) {
+        let gate = if !scope {
+            0
+        } else if !camera {
+            1
+        } else if !clear {
+            2
+        } else if !temporal {
+            3
+        } else {
+            4
+        };
+        self.gates[gate] += 1;
+    }
+    // CPU decisions only. None means no prior depth key. The pair says
+    // whether the actual center and actual caster set changed this frame.
+    pub(super) fn decision(
+        &mut self,
+        eligible: bool,
+        temporal: bool,
+        event: u8,
+        delta: Option<(bool, bool)>,
+    ) {
+        if !eligible {
+            self.fallback[event as usize] += 1;
+            self.fallback_t2[event as usize] += u32::from(temporal);
+        } else if event != 0 {
+            let reason = match delta {
+                None => 0,
+                Some((true, false)) => 1,
+                Some((false, true)) => 2,
+                Some((true, true)) => 3,
+                Some((false, false)) => 4,
+            };
+            self.rebuild_cause[reason] += 1;
+        }
+    }
     pub(super) fn invalidate(&mut self) {
         self.previous = None;
         self.invalid += 1;
@@ -226,14 +305,24 @@ impl Run {
         self.dropped += 1;
     }
     pub(super) fn record(&mut self, s: Selection, event: u8, measured: bool) {
-        let raw = self
-            .previous
-            .replace((s.original, s.raw))
-            .is_none_or(|old| old != (s.original, s.raw));
+        let previous = self.previous.replace((s.original, s.raw, s.control));
         if !measured {
             self.warm += 1;
             return;
         }
+        // Parallel CPU reference keys, never used to veto the true event.
+        let (raw, control) = match previous {
+            Some((center, old_raw, old_control)) => (
+                center != s.original || old_raw != s.raw,
+                center != s.original || old_control != s.control,
+            ),
+            None => {
+                self.cold += 1;
+                (true, true)
+            }
+        };
+        self.control_build += u32::from(control);
+        self.empty_only += u32::from(raw && !control);
         self.events[event as usize] += 1;
         self.raw_build += u32::from(raw);
         self.raw_only += u32::from(raw && event == 0);
@@ -247,8 +336,18 @@ impl Run {
             "SkyArc j-leaf-snap end run={} why={} xy_m={} z_m={} warm={} eligible_encodes={} ",
             "bypass={} hit={} event1={} event4={} raw_build={} raw_only={} snap_only={} ",
             "empty_tile_frames={} extra_tile_frames={} guard_tile_frames={} invalidations={} no_drawable={}"
-        ),self.label,reason,self.step,self.step/2+12,self.warm,self.events.iter().sum::<u32>(),
+        ),self.label,reason,self.step,depth_step(self.step),self.warm,self.events.iter().sum::<u32>(),
             self.bypass,self.events[0],self.events[1],self.events[4],self.raw_build,self.raw_only,self.snap_only,
             self.empty,self.extra,self.guard,self.invalid,self.dropped);
+        let [scope, camera, contract, inactive, guard] = self.gates;
+        let [init, center, tiles, both, metadata] = self.rebuild_cause;
+        eprintln!(concat!(
+            "SkyArc j-leaf-snap detail run={} ref_cold={} control12_build={} empty_only={} ",
+            "init={} center_only={} tiles_only={} both={} metadata_only={} ",
+            "outside={} camera={} contract={} inactive={} guard={} ",
+            "fallback_hit={} fallback_e1={} fallback_e4={} fallback_t2_hit={} fallback_t2_e1={} fallback_t2_e4={}"
+        ),self.label,self.cold,self.control_build,self.empty_only,init,center,tiles,both,metadata,
+            scope,camera,contract,inactive,guard,self.fallback[0],self.fallback[1],self.fallback[4],
+            self.fallback_t2[0],self.fallback_t2[1],self.fallback_t2[4]);
     }
 }

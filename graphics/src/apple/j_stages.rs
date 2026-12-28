@@ -20,8 +20,18 @@ const HEADER: &str = concat!(
 
 pub(super) struct Run {
     label: String,
+    dense: bool,
     disabled: AtomicBool,
     file: OnceLock<File>,
+}
+
+pub(super) fn sim_bucket(sim: f64) -> u64 {
+    // The same full precision interpolated time is emitted as sim_s.
+    if sim.is_finite() && sim >= 1. { (sim * 5.) as u64 } else { 0 }
+}
+
+fn sim_due(submits: u64, marker: u8, sim: f64, prior: u64) -> bool {
+    submits != 0 && matches!(marker, 1..=4) && sim_bucket(sim) > prior
 }
 
 impl Run {
@@ -29,19 +39,26 @@ impl Run {
         let count = |key: &str| args.iter().filter(|a| a.as_str() == key).count();
         if count("--j-stages") == 0 { return None; }
         // Recorder already requires a validated live label and enabled tracing.
-        if count("--j-stages") != 1 || count("--j-live") != 1
+        if count("--j-stages") != 1 || count("--j-live") != 1 || count("--j-stages-sim") > 1
             || count("--duo") != 0 || !cfg!(skyarc_t2) || label.is_none() {
             eprintln!("SkyArc j-stages SKIP requires one --j-stages and a T2 --j-live run");
             return None;
         }
         let label = label?.to_owned();
-        eprintln!("SkyArc j-stages diagnostic only run={label} every=37");
-        Some(Arc::new(Self { label, disabled: AtomicBool::new(false), file: OnceLock::new() }))
+        let dense = count("--j-stages-sim") == 1;
+        let schedule = if dense { "sim_ms=200 start_ms=1000" } else { "every=37" };
+        eprintln!("SkyArc j-stages diagnostic only run={label} {schedule}");
+        Some(Arc::new(Self { label, dense, disabled: AtomicBool::new(false), file: OnceLock::new() }))
     }
 
     pub(super) fn select(self: &Arc<Self>, submits: u64, marker: u8) -> Option<Arc<Probe>> {
-        // Coprime to T2's 16 phases. Zero is the first submission, not warm-up.
-        (matches!(marker, 1..=4) && submits % 37 == 0 && !self.disabled.load(Ordering::Relaxed))
+        // Legacy mode includes the first submitted frame. The offline audit excludes it.
+        (!self.dense && matches!(marker, 1..=4) && submits % 37 == 0 && !self.disabled.load(Ordering::Relaxed))
+            .then(|| Arc::new(Probe { run: self.clone(), sample: OnceLock::new() }))
+    }
+
+    pub(super) fn select_sim(self: &Arc<Self>, submits: u64, marker: u8, sim: f64, prior: u64) -> Option<Arc<Probe>> {
+        (self.dense && sim_due(submits, marker, sim, prior) && !self.disabled.load(Ordering::Relaxed))
             .then(|| Arc::new(Probe { run: self.clone(), sample: OnceLock::new() }))
     }
 

@@ -1,5 +1,5 @@
 //! AL: Day-only, opt-in foliage pass restriction. No Metal or frame history state here.
-//! The original LeafKey remains the authoritative T2 event source.
+//! Scene owns the encoded LeafKey. Keep the baseline mask separate from drawn casters.
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     OnceLock,
@@ -15,22 +15,29 @@ pub(super) enum Mode {
 static STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static MODE: OnceLock<Option<Mode>> = OnceLock::new();
 
-fn choose(args: &[String], live: bool, nora: bool) -> Option<Mode> {
+fn choose(args: &[String], live: bool, nora: bool, configured: bool) -> Option<Mode> {
     let count = |s: &str| args.iter().filter(|a| a.as_str() == s).count();
     let val = |s: &str| args.windows(2).find(|p| p[0] == s).map(|p| p[1].as_str());
-    if count("--j-leaf") != 1
+    if !configured
+        || count("--j-leaf") != 1
         || count("--only-period") != 1
         || val("--only-period") != Some("0")
         || count("--quality") > 1
         || (count("--quality") == 1 && val("--quality") != Some("1"))
         || live == nora
         || !(if live {
-            count("--fly") == 1 && count("--j-live") == 1 && count("--duo") == 0
+            count("--fly") == 1
+                && count("--j-live") == 1
+                && count("--duo") == 0
+                && count("--j-stick") <= 1
+                && count("--j-stages") <= 1
         } else {
             count("--duo") == 1
                 && val("--duo") == Some("nora")
                 && count("--j-live") == 0
                 && count("--fly") == 0
+                && count("--j-stick") == 0
+                && count("--j-stages") == 0
         })
         || args.iter().any(|a| {
             matches!(
@@ -60,6 +67,10 @@ fn choose(args: &[String], live: bool, nora: bool) -> Option<Mode> {
                     | "--j-clock"
                     | "--j-track"
                     | "--j-agl"
+                    | "--j-no-trace"
+                    | "--no-frame-log"
+                    | "--no-cadence"
+                    | "--j-aq"
             )
         })
     {
@@ -74,17 +85,17 @@ fn choose(args: &[String], live: bool, nora: bool) -> Option<Mode> {
     }
 }
 
-pub(super) fn init(args: &[String], live: bool, nora: bool) {
-    let selected = MODE.get_or_init(|| choose(args, live, nora));
+pub(super) fn init(args: &[String], live: bool, nora: bool, configured: bool) {
+    let selected = MODE.get_or_init(|| choose(args, live, nora, configured));
     if args.iter().any(|a| a == "--j-leaf") {
         eprintln!("SkyArc j-leaf selected={selected:?}");
     }
 }
 pub(super) fn enabled() -> bool {
-    matches!(MODE.get(), Some(Some(_))) && !STOPPED.load(Ordering::Relaxed)
+    matches!(MODE.get(), Some(Some(_))) && !STOPPED.load(Ordering::Acquire)
 }
 pub(super) fn stop() {
-    STOPPED.store(true, Ordering::Relaxed);
+    STOPPED.store(true, Ordering::Release);
 }
 
 // Records are constructed from the *actual* unquantized 44-byte tree tail
@@ -93,6 +104,7 @@ pub(super) fn stop() {
 pub(super) enum Bounds {
     #[default]
     Unknown,
+    Unsupported(u64),
     Empty,
     Cards {
         lo: [f32; 3],
@@ -102,6 +114,16 @@ pub(super) enum Bounds {
 }
 static NEXT: AtomicU64 = AtomicU64::new(1);
 impl Bounds {
+    pub(super) fn unsupported() -> Self {
+        Self::Unsupported(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+    fn serial(self) -> u64 {
+        match self {
+            Self::Empty => 0,
+            Self::Unknown => u64::MAX,
+            Self::Unsupported(generation) | Self::Cards { generation, .. } => generation,
+        }
+    }
     pub(super) fn scan(stems: impl Iterator<Item = ([f32; 3], [f32; 3], f32, f32)>) -> Self {
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
@@ -113,7 +135,7 @@ impl Bounds {
                 || !(0.25..=48.).contains(&h)
                 || !(0.05 * h..=32.).contains(&r)
             {
-                return Self::Unknown;
+                return Self::unsupported();
             }
             // The elevation card is within radius r. Any yaw of the
             // horizontal square fits sqrt(2)*r. Include both, plus slack.
@@ -136,7 +158,7 @@ impl Bounds {
         }
     }
     pub(super) fn known(self) -> bool {
-        !matches!(self, Self::Unknown)
+        !matches!(self, Self::Unknown | Self::Unsupported(_))
     }
 }
 const HALF: i32 = 1536;
@@ -275,44 +297,78 @@ impl Domain {
     }
 }
 
-#[derive(Default, Debug)]
-struct Counts {
-    warm: u64,
-    frames: u64,
-    eligible: u64,
-    raw: u64,
-    center_or_program: u64,
-    tile_only: u64,
-    predicted: u64,
-    encoded: u64,
-    avoided: u64,
-    additional: u64,
-    escaped: u64,
-    restore: u64,
-    light_changed: u64,
-    unknown: u64,
-    invalidated: u64,
-    reloaded: u64,
-    candidates: u64,
-    empty: u64,
-    outside: u64,
-    scissored: u64,
+// Per-frame data stays local until the matching command buffer is committed.
+macro_rules! counters {
+    ($($name:ident),+ $(,)?) => {
+        #[derive(Default, Debug, Clone, Copy)]
+        struct Counts { $( $name: u64, )+ }
+        impl Counts {
+            fn add(&mut self, frame: Self) { $( self.$name += frame.$name; )+ }
+        }
+    }
 }
+counters!(
+    frames,
+    temporal,
+    fallback,
+    eligible,
+    raw,
+    center_or_program,
+    tile_only,
+    predicted,
+    predicted_scissor,
+    encoded,
+    scissored,
+    avoided,
+    additional,
+    escaped,
+    restore,
+    light_changed,
+    unknown,
+    reloaded,
+    relevant_reload,
+    candidates,
+    empty,
+    outside,
+);
 pub(super) struct Plan<const N: usize> {
     pub redraw: bool,
     pub pages: [u64; N],
     pub scissor: Option<[u32; 4]>,
+    pub strong: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Coverage {
+    Full,
+    Partial(Rect),
+}
+#[derive(Clone, Copy)]
+struct Held<const N: usize> {
+    coverage: Coverage,
+    pages: [u64; N],
 }
 pub(super) struct Cache<const N: usize> {
     mode: Mode,
     last_light: Option<[f32; 4]>,
     streets: bool,
-    held: Option<(Rect, [u64; N])>,
+    // In Audit, held models the hypothetical pass. Scene always owns
+    // the actual key, and the actual map is always full in Audit.
+    held: Option<Held<N>>,
+    last_raw: Option<[u64; N]>,
     versions: Vec<u64>,
+    pending: Option<Counts>,
     counts: Counts,
+    by_marker: [Counts; 7],
+    warm: u64,
+    invalidated: u64,
+    dropped: u64,
 }
 impl<const N: usize> Cache<N> {
     pub(super) fn create(streets: Bounds) -> Option<Self> {
+        if !enabled() {
+            return None;
+        }
         Some(Self::new((*MODE.get()?)?, streets.known()))
     }
     fn new(mode: Mode, streets: bool) -> Self {
@@ -321,17 +377,51 @@ impl<const N: usize> Cache<N> {
             last_light: None,
             streets,
             held: None,
+            last_raw: None,
             versions: vec![0; N * 64],
+            pending: None,
             counts: Counts::default(),
+            by_marker: [Counts::default(); 7],
+            warm: 0,
+            invalidated: 0,
+            dropped: 0,
         }
     }
     pub(super) fn invalidate(&mut self) {
         self.held = None;
         self.last_light = None;
-        self.counts.invalidated += 1;
+        self.last_raw = None;
+        self.invalidated += 1;
+        self.dropped += u64::from(self.pending.take().is_some());
+    }
+    pub(super) fn submit(&mut self, marker: Option<u8>, temporal: bool) {
+        let Some(mut frame) = self.pending.take() else {
+            return;
+        };
+        frame.temporal = u64::from(temporal);
+        frame.fallback = u64::from(!temporal);
+        // Keep live layout refreshes out of the paired intervals.
+        let bucket = match marker {
+            Some(i @ 0..=4) => usize::from(i),
+            Some(i) if i & 0x80 != 0 => 5,
+            _ => 6,
+        };
+        self.counts.add(frame);
+        self.by_marker[bucket].add(frame);
     }
     pub(super) fn report(&self) {
-        eprintln!("SkyArc j-leaf {:?} CPU encode {:?}", self.mode, self.counts);
+        eprintln!(
+            "SkyArc j-leaf {:?} commit {:?} warm={} invalidated={} dropped={}",
+            self.mode, self.counts, self.warm, self.invalidated, self.dropped
+        );
+        for (name, c) in ["nora", "1", "2", "3", "4", "refresh", "unmarked"]
+            .into_iter()
+            .zip(&self.by_marker)
+        {
+            if c.frames != 0 {
+                eprintln!("SkyArc j-leaf {:?} marker={} {:?}", self.mode, name, c);
+            }
+        }
     }
     pub(super) fn plan(
         &mut self,
@@ -339,140 +429,134 @@ impl<const N: usize> Cache<N> {
         light: [f32; 4],
         view: Option<View>,
         receivers_known: bool,
-        raw_changed: bool,
         same_projection: bool,
         raw: &[u64; N],
         bounds: impl Fn(usize) -> Bounds,
     ) -> Plan<N> {
-        let c = &mut self.counts;
-        let tick = u64::from(measured);
-        // A new direction or intensity invalidates even an unchanged period.
+        let mut c = Counts::default();
         let light_changed = self
             .last_light
             .replace(light)
             .is_some_and(|old| old != light);
-        c.light_changed += u64::from(light_changed) * tick;
-        c.warm += 1 - tick;
-        c.frames += tick;
-        if raw_changed {
-            c.raw += tick;
-            if same_projection {
-                c.tile_only += tick
-            } else {
-                c.center_or_program += tick
-            }
-        }
+        let raw_changed = !same_projection || self.last_raw.as_ref() != Some(raw);
+        c.frames = 1;
+        c.light_changed = u64::from(light_changed);
+        c.raw = u64::from(raw_changed);
+        c.tile_only = u64::from(raw_changed && same_projection);
+        c.center_or_program = u64::from(!same_projection);
         let cone = self.mode != Mode::Pages;
         let prune = self.mode != Mode::Cone;
         let audit = self.mode == Mode::Audit;
         let domain = view
-            .filter(|_| self.streets && receivers_known)
+            .filter(|_| measured && self.streets && receivers_known)
             .and_then(|v| v.domain(cone));
-        let mut decision = None;
-        if let Some(d) = domain {
-            let held = self
-                .held
-                .as_ref()
-                .filter(|_| same_projection && !light_changed);
-            let fits = held.filter(|(r, _)| r.contains(d.needed));
-            if held.is_some() && fits.is_none() {
-                c.escaped += tick;
-            }
-            let area = fits.map_or_else(|| d.needed.guarded(), |(r, _)| *r);
-            let mut pages = *raw;
-            let mut valid = true;
-            let mut reloaded = false;
-            for (w, &bits) in raw.iter().enumerate() {
-                let mut remaining = bits;
-                while remaining != 0 {
-                    let bit = remaining.trailing_zeros() as usize;
-                    remaining &= remaining - 1;
-                    let id = w * 64 + bit;
-                    c.candidates += tick;
-                    match bounds(id) {
-                        Bounds::Unknown => {
-                            valid = false;
-                        }
-                        Bounds::Empty => {
-                            if prune {
-                                pages[w] &= !(1 << bit);
-                                c.empty += tick;
-                            } else {
-                                if fits.is_some_and(|(_, old)| old[w] & (1 << bit) != 0)
-                                    && self.versions[id] != 0
-                                {
-                                    reloaded = true;
-                                }
-                                self.versions[id] = 0;
-                            }
-                        }
-                        Bounds::Cards { lo, hi, generation } => {
-                            if prune && !d.overlaps(area, lo, hi) {
-                                pages[w] &= !(1 << bit);
-                                c.outside += tick;
-                                continue;
-                            }
-                            if fits.is_some_and(|(_, old)| old[w] & (1 << bit) != 0)
-                                && self.versions[id] != generation
-                            {
-                                reloaded = true;
-                            }
-                            self.versions[id] = generation;
-                        }
-                    }
-                }
-            }
-            if valid {
-                c.eligible += tick;
-                if reloaded {
-                    c.reloaded += tick;
-                }
-                let redraw = reloaded || fits.is_none_or(|(_, old)| *old != pages);
-                if redraw {
-                    self.held = Some((area, pages));
-                    if cone {
-                        c.scissored += tick;
-                    }
-                }
-                decision = Some(Plan {
-                    redraw,
-                    pages,
-                    scissor: cone.then(|| area.scissor()),
-                });
-            }
-        }
-        let mut result = decision.unwrap_or_else(|| {
-            let was_partial = self.held.take().is_some();
-            if was_partial {
-                c.restore += tick;
-            }
-            if view.is_some() {
-                c.unknown += tick;
-            }
-            Plan {
-                redraw: raw_changed || light_changed || was_partial || view.is_some(),
-                pages: *raw,
-                scissor: None,
-            }
+        let mut valid = domain.is_some();
+        let mut pages = *raw;
+        let stable = same_projection && !light_changed;
+        let previous = self.held.filter(|_| stable);
+        let partial = previous.and_then(|h| match h.coverage {
+            Coverage::Partial(r) => Some(r),
+            Coverage::Full => None,
         });
-        if result.redraw {
-            c.predicted += tick;
+        let area = domain.as_ref().map(|d| {
+            let fits = partial.filter(|r| r.contains(d.needed));
+            c.escaped = u64::from(partial.is_some() && fits.is_none());
+            fits.unwrap_or_else(|| d.needed.guarded())
+        });
+        // Scan raw residents even on a full fallback. A same-ID upload is
+        // observable across a snap, a view transition and a metadata failure.
+        let mut changed = [0u64; N];
+        for (w, &bits) in raw.iter().enumerate() {
+            let mut remaining = bits;
+            while remaining != 0 {
+                let bit = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                let id = w * 64 + bit;
+                let mask = 1u64 << bit;
+                let b = bounds(id);
+                c.candidates += 1;
+                if self.last_raw.as_ref().is_some_and(|r| r[w] & mask != 0)
+                    && self.versions[id] != b.serial()
+                {
+                    changed[w] |= mask;
+                }
+                self.versions[id] = b.serial();
+                valid &= b.known();
+                if let (true, Some(d), Some(area)) = (prune, domain.as_ref(), area) {
+                    match b {
+                        Bounds::Empty => {
+                            pages[w] &= !mask;
+                            c.empty += 1;
+                        }
+                        Bounds::Cards { lo, hi, .. } if !d.overlaps(area, lo, hi) => {
+                            pages[w] &= !mask;
+                            c.outside += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
-        if raw_changed && !result.redraw {
-            c.avoided += tick;
+        let reloaded = changed.iter().any(|w| *w != 0);
+        let full_dirty = raw_changed || light_changed || reloaded;
+        let keep_full = !full_dirty && previous.is_some_and(|h| h.coverage == Coverage::Full);
+        let coverage = match area {
+            Some(r) if valid && !keep_full => Coverage::Partial(r),
+            _ => {
+                pages = *raw;
+                c.empty = 0;
+                c.outside = 0;
+                c.escaped = 0;
+                Coverage::Full
+            }
+        };
+        // A newly relevant upload and a previously drawn upload becoming
+        // irrelevant both invalidate the old generation. Two rejected
+        // generations never invalidate a partial map.
+        let relevant = (0..N).any(|w| {
+            let old = self.held.as_ref().map_or(0, |h| h.pages[w]);
+            changed[w] & (old | pages[w]) != 0
+        });
+        let redraw =
+            relevant || previous.is_none_or(|h| h.coverage != coverage || h.pages != pages);
+        let scissor = match coverage {
+            Coverage::Partial(r) if redraw && cone => Some(r.scissor()),
+            _ => None,
+        };
+        c.eligible = u64::from(valid);
+        c.unknown = u64::from(view.is_some() && !valid);
+        c.restore = u64::from(partial.is_some() && coverage == Coverage::Full);
+        c.reloaded = u64::from(reloaded);
+        c.relevant_reload = u64::from(relevant);
+        c.predicted = u64::from(redraw);
+        c.predicted_scissor = u64::from(scissor.is_some());
+        c.avoided = u64::from(raw_changed && !redraw);
+        c.additional = u64::from(!raw_changed && redraw);
+        self.last_raw = Some(*raw);
+        if redraw {
+            self.held = Some(Held { coverage, pages });
         }
-        if !raw_changed && result.redraw {
-            c.additional += tick;
-        }
-        if audit {
-            result = Plan {
-                redraw: raw_changed,
+        let result = if audit {
+            Plan {
+                redraw: full_dirty,
                 pages: *raw,
                 scissor: None,
-            };
-        }
-        if result.redraw {
-            c.encoded += tick;
+                strong: light_changed || reloaded,
+            }
+        } else {
+            Plan {
+                redraw,
+                pages,
+                scissor,
+                strong: light_changed || relevant,
+            }
+        };
+        if measured {
+            c.encoded = u64::from(result.redraw);
+            c.scissored = u64::from(result.scissor.is_some());
+            self.pending = Some(c);
+        } else {
+            self.warm += 1;
         }
         result
     }
