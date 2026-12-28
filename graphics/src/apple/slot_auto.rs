@@ -491,6 +491,95 @@ mod auto_tests {
         }
     }
 
+    #[cfg(feature = "jitter-lab")]
+    #[test]
+    fn load_recovery_survives_refusal_power_and_lost_receipts() {
+        use super::super::slot305::Arm;
+        for (event, reason) in [
+            ("grant", 5),
+            ("power", 6),
+            ("history", 7),
+            ("epoch", 7),
+            ("missing", 7),
+        ] {
+            let mut r = Rig::new();
+            r.ctl = Control::lab(Arm::AutoLoad);
+            r.load();
+            for _ in 0..26 {
+                r.push(26.25, 26.25);
+            }
+            assert_eq!(r.ctl.mode, Mode { preferred: 60, changes: 2, reason: 4 });
+            // A regular grant ends downshift grace. The next intermediate
+            // grant must actually reach reason 5, not the grace branch.
+            r.push(25., 25.);
+            match event {
+                "grant" => r.tick(25., 25., 12.5, true, false),
+                "power" => r.tick(25., 25., 16.668, false, false),
+                "history" => r.tick(25., 25., 16.668, true, true),
+                "epoch" => {
+                    r.epoch += 1;
+                    r.push(25., 25.);
+                }
+                "missing" => r.ctl.update(16.668, None),
+                _ => unreachable!(),
+            }
+            assert_eq!(r.ctl.mode, Mode { preferred: 60, changes: 2, reason }, "{event}");
+            assert!(r.ctl.pending.is_empty());
+            // Satisfies the usual pressure and edge checks beyond even
+            // the power cooldown. Recovery must still require <24 ms.
+            for i in 0..144 {
+                r.push(if i % 2 == 0 { 21. } else { 29. }, 25.);
+                assert_eq!(r.ctl.mode.preferred, 60, "{event} after {i}");
+            }
+            assert_eq!(r.ctl.mode.reason, 0);
+            assert!(matches!(r.ctl.band, LoadBand::Recovering));
+            r.load();
+            assert_eq!(r.ctl.mode, Mode { preferred: 120, changes: 3, reason: 1 });
+            assert!(matches!(r.ctl.band, LoadBand::Tracking));
+        }
+    }
+
+    #[cfg(feature = "jitter-lab")]
+    #[test]
+    fn load_comparisons_are_inclusive_on_exit_and_strict_on_reentry() {
+        // Use exact binary fractions in milliseconds, avoiding subtraction
+        // of two large absolute timestamps right at a comparison boundary.
+        let mut w = Window { count: WINDOW, ..Default::default() };
+        for (p, g, expected) in [(26., 26., 4), (25.875, 26., 0), (26., 25.875, 0)] {
+            w.intervals.fill((p, g));
+            assert_eq!(w.action(true, false, 26., 26.), expected);
+            assert_eq!(w.action(true, false, 29., 26.), 0);
+        }
+        for (p, g, expected) in [(24., 23., 0), (23., 24., 0), (23.875, 23.875, 1)] {
+            for (i, pair) in w.intervals.iter_mut().enumerate() {
+                *pair = (p + if i % 2 == 0 { 4. } else { -4. }, g);
+            }
+            assert_eq!(w.action(false, false, 26., 24.), expected);
+            assert_eq!(w.action(false, false, 26., 26.), 1);
+        }
+    }
+
+    #[cfg(feature = "jitter-lab")]
+    #[test]
+    fn load_recovery_blocks_a_single_bounce_but_allows_new_pressure() {
+        // Characterize feedback from each requested rate. Do not infer
+        // real-device exposure from this synthetic closed-loop stream.
+        for (low, high, expected) in [(25.5, 26.1, 2), (23.8, 26.2, 4)] {
+            let mut r = Rig::new();
+            r.ctl = Control::lab(super::super::slot305::Arm::AutoLoad);
+            let mut changed = Vec::new();
+            for n in 1..=120 {
+                let before = r.ctl.mode.preferred;
+                let mean = if before == 60 { low } else { high };
+                r.push(mean + if n % 2 == 1 { 4.2 } else { -4.2 }, mean);
+                if before != r.ctl.mode.preferred {
+                    changed.push((n, r.ctl.mode.reason));
+                }
+            }
+            assert_eq!(changed, [(26, 1), (52, 4), (90, 1), (116, 4)][..expected]);
+        }
+    }
+
     #[test]
     fn steady_stream_and_isolated_miss_stay_coarse() {
         for fps in [60., 55., 48., 30., 24.] {
