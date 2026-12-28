@@ -15,7 +15,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from experiments import summary as experiment_summary, ticket_info
-from findings import LABEL, associations, findings
+from findings import LABEL, SHORT_COUNTS, associations, findings, short_presentations
 from intake import INTERRUPTED, InputIssue, Limits, legs, load, receipt
 from metrics import (CLOCK_TOL_S, edges, frame, policy_timings, rate_counts, submitted_phase,
                      summarize, windows)
@@ -32,6 +32,9 @@ def assess(leg):
     """Create public records by explicit selection. Never serialize a source Row."""
     es = edges(leg)
     events = findings(leg, es)
+    timings = policy_timings(leg, es)
+    short, observations = short_presentations(leg, es, events)
+    events.extend(observations)
     starts = {}
     for e in events:
         if e["kind"] in ("bands","repeat"):
@@ -73,7 +76,7 @@ def assess(leg):
                   invalid_wait=sum(e["kind"] == "wait_invalid" for e in events),
                   phase_n=sum(submitted_phase(a, b) is not None for a, b in zip(rows, rows[1:])),
                   phase_flags=sum(e["kind"] == "phase" for e in events),
-                  **experiment_summary(rows, leg.changes), **policy_timings(leg, es),
+                  **experiment_summary(rows, leg.changes), **timings,
                   **rate_counts(rows), **summarize(es, starts))
     events.extend(leg.changes.values())
     tail = next((e for e in events if e["kind"] == "tail"), {})
@@ -118,6 +121,7 @@ def assess(leg):
     if result["timing"] == "timer":
         limitations.append("无显示链接目标，定时驱动或启动阶段")
     result["limits"] = "、".join(limitations)
+    result.update(short)
     return (result, [dict(**keys, **w) for w in windows(leg, es, starts)], events,
             [dict(**keys, **row) for row in associations(es)])
 
@@ -136,7 +140,7 @@ def analyze(paths, arc07=False, limits=Limits()):
     events.sort(key=lambda e: (int(e["session"][1:]), e["attempt"], e["kind"]))
     for key in ("submitted", "shown", "missing", "zero", "intervals", "bridges", "gpu_unavailable", "invalid_wait",
                 "bands_n", "repeat_n", "recurrent_n", "bands_ge100_n", "repeat_ge100_n",
-                "ge100_n", "ge100_direct_n", "ge100_bridge_n", "ge100_stall_n", *rate_counts([])):
+                "ge100_n", "ge100_direct_n", "ge100_bridge_n", "ge100_stall_n", *rate_counts([]), *SHORT_COUNTS):
         audit[key] = sum(r[key] for r in runs)
     audit["prefix_unknown"] = sum(s["prefix_unknown"] for s in audit["sessions"])
     audit["clock_breaks"] = sum(audit["boundaries"][key] for key in
@@ -431,9 +435,71 @@ def display_notes(report, top):
     return lines
 
 
+SHORT_LABEL = dict(isolated="孤立", alternating="短交替内", uniform="局部等间隔",
+                   band="稳定节奏内", group="相邻短帧", edge="邻拍不足")
+UP_LABEL = dict(first="首升", repeat="再升", start_high="段首已在高档",
+                unobserved="未见连续升档", unknown="偏好不可核")
+
+
+def short_notes(report, top):
+    """Independent display budget. Never displace a switch, train or stall."""
+    a = report["audit"]
+    total = a["short_detail_n"]
+    lines = [f"短帧按 P < 14.5 ms 计。直接 {a['short_direct_n']} 个，其中约 8.33 ms 有 {a['short_8_n']} 个，"
+             f"约 12.50 ms 有 {a['short_12_n']} 个，其他 {a['short_other_n']} 个。另有桥接 {a['short_bridge_n']} 个。",
+             f"孤立 {a['short_isolated_n']}，短交替内 {a['short_alternating_n']}，已有稳定节奏内 {a['short_band_n']}，"
+             f"局部等间隔 {a['short_uniform_n']}，其余相邻短帧 {a['short_group_n']}，邻拍不足 {a['short_edge_n']}。"
+             "稳定高帧可产生短间隔。这里不判定顿挫、系统刷新率或原因。"]
+
+    def ratio(n, checked):
+        return f"{n}/{checked}" if checked else "—"
+
+    first = ratio(a["short_first_anchor_n"], a["short_first_anchor_checked_n"])
+    repeat = ratio(a["short_repeat_anchor_n"], a["short_repeat_anchor_checked_n"])
+    if a["short_old_n"] or a["short_first_anchor_checked_n"] or a["short_repeat_anchor_checked_n"]:
+        lines.append(f"升档前末票 N 的短帧数与可测数，首升 {first}，再升 {repeat}。"
+                     f"关联旧票短帧 {a['short_old_n']} 张，其中在途时序可核 {a['short_inflight_checked_n']} 张，"
+                     f"确认首升在途 {a['short_first_inflight_n']} 张、再升在途 {a['short_repeat_inflight_n']} 张。"
+                     "以首张偏好 120 Hz 的票据回调为参照。回调无法定位偏好设置时刻。")
+    if not total:
+        return lines
+    squeeze = ratio(a["short_squeeze_n"], a["short_squeeze_checked_n"])
+    lines.append(f"单列明细 {total} 条，前 P 可测 {a['short_previous_n']} 条，G 可测 {a['short_g_n']} 条，"
+                 f"等待变化可测 {a['short_delta_delivery_n']} 条。两侧 P 都至少长 4 ms 的挤压形态 "
+                 f"{squeeze}。分母为明细中两侧都可测的条数。"
+                 "G 为相邻 GPU 完成间隔，D 为 GPU 完成到实际呈现的等待，ΔD 取本票减前票。")
+    if not top:
+        return lines
+    labels = {r["run"]:r["input_label"] for r in report["runs"]}
+
+    def priority(e):
+        old = e.get("up_offset", 1) <= 0
+        return (not old, old and e["up_context"] != "first", old and e["up_offset"] != 0,
+                e["short_squeeze"] is not True, e["p_ms"])
+
+    samples = [e for e in report["events"] if e["kind"] == "short_present"]
+    for e in sorted(samples, key=priority)[:top]:
+        up = UP_LABEL[e["up_context"]]
+        if "up_offset" in e:
+            offset = e["up_offset"]
+            up += f"新票 #{e['up_right']}（尝试 {e['up_attempt']}），本票在 N" + (f"{offset:+d}" if offset else "")
+            if offset <= 0:
+                verdict = {True:"已在途", False:"未在途", None:"在途待核"}[e["up_inflight"]]
+                up += (f"，相对新票回调，CPU 结束 {fmt(e.get('up_cpu_end_minus_callback_ms'), 5)} ms，"
+                       f"呈现 {fmt(e['up_display_minus_callback_ms'], 5)} ms，{verdict}")
+        hz = f"，偏好 {e['slot_pref_hz']} Hz" if "slot_pref_hz" in e else ""
+        lines.append(f"{e['session']} {e['run']} {labels[e['run']]} #{e['right']}（尝试 {e['attempt']}）"
+                     f"呈现 {fmt(e['display_s'], 5)} 秒，{SHORT_LABEL[e['short_context']]}{hz}。"
+                     f"前 P {fmt(e['previous_p_ms'], 5)}，P {fmt(e['p_ms'], 5)}，后 P {fmt(e['next_p_ms'], 5)}，"
+                     f"G {fmt(e['g_ms'], 5)}，S {fmt(e['s_ms'], 5)}，D {fmt(e['previous_delivery_ms'], 5)}"
+                     f"→{fmt(e['delivery_ms'], 5)}，ΔD {fmt(e['delta_delivery_ms'], 5)} ms。{up}。")
+    return lines
+
+
 def text_report(report, top):
     lines = intro(report)
     lines.extend(display_notes(report, top))
+    lines.extend(short_notes(report, top))
     long_runs = sorted((r for r in report["runs"] if r["intervals"]),
                        key=lambda r: -r["observed_s"])
     local = {}
@@ -554,6 +620,22 @@ def markdown(report, top):
     notes = display_notes(report, top)
     if notes:
         lines.extend(["## 短时交替与换档对照", "", *("- "+line for line in notes), ""])
+    lines.extend(["## 直接短帧与升档前在途票", "", *("- "+s for s in short_notes(report, top)), "",
+                  "各段独立计数。局部等间隔和稳定节奏只在升档旧票处另列明细。"
+                  "桥接不作直接对照，缺测处截断。完整明细见 events.csv 的 short_present。", ""])
+    table(lines, ["段", "直接 P", "短 P", "约 8.33", "约 12.50", "短桥接", "孤立", "短交替内", "稳定节奏内",
+                  "局部等间隔", "相邻短帧", "邻拍不足", "明细", "挤压", "两侧可测"],
+          [[r[k] for k in ("run", "direct_n", "short_direct_n", "short_8_n", "short_12_n", "short_bridge_n",
+                            "short_isolated_n", "short_alternating_n", "short_band_n", "short_uniform_n",
+                            "short_group_n", "short_edge_n", "short_detail_n", "short_squeeze_n", "short_squeeze_checked_n")]
+           for r in runs])
+    if adaptive:
+        table(lines, ["段", "段首偏好 Hz", "首升 N 可测", "其中短帧", "再升 N 可测", "其中短帧",
+                      "旧票短帧", "在途可核", "首升在途短", "再升在途短"],
+              [[r[k] for k in ("run", "slot_pref_first_hz", "short_first_anchor_checked_n", "short_first_anchor_n",
+                                "short_repeat_anchor_checked_n", "short_repeat_anchor_n", "short_old_n",
+                                "short_inflight_checked_n", "short_first_inflight_n", "short_repeat_inflight_n")]
+               for r in adaptive])
     lines.extend(["## 呈现与推进", "",
                   "长停顿需相对同段局部参考显著延长，常态低帧率和规律档位另计。"
                   "短段没有足够基线时，零个候选不能证明运行平稳。额外慢帧不含已归入长停顿的样本。"
@@ -647,8 +729,15 @@ def markdown(report, top):
 
 def save_table(path, rows, initial):
     fields = dict.fromkeys(initial)
+    # Preserve the original dynamic column order before appending new fields.
+    extra = {}
     for row in rows:
-        fields.update(dict.fromkeys(row))
+        target = extra if row.get("kind") == "short_present" else fields
+        target.update(dict.fromkeys(row))
+    for key in SHORT_COUNTS:
+        if key in fields:
+            extra[key] = fields.pop(key)
+    fields.update(extra)
     fields = list(fields)
     with private_output(path) as fp:
         writer = csv.DictWriter(fp, fieldnames=fields)

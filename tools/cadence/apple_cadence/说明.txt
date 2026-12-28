@@ -44,5 +44,7 @@ python3 -B -S -m unittest discover -s tests -v
 二十、请保留来源列的原生写法。rate-v2 只接受 0，flight-v2 和 SkyReflight 分别核对 0 和 5。出现 00、05 等写法时，其他文件不能补证。已隔离的提交号不能用异常行补回。通过核查的相同计时只统计一次，未归属仍按输入行数统计。
 二十一、short_alternation 定位约 12.5 与 25 ms 连续交替至少三个直接呈现间隔的片段。检查左端票与各右端票，按 first_switch_attempt 查同段 slot_switch。前票实显相对新票显示链接回调的时间差为 previous_display_minus_callback_ms。旧票可能在该回调后才显示。回调无法确定修改偏好的执行时刻，票据也无法证明系统实际刷新率或用户手感。
 二十二、长串只展示前九拍，计数覆盖整串。换档对照区分串内换档、回调后仍有串中旧票呈现、左锚刚用新偏好三种情况。old_after_callback_truncated 为真时，旧票数是可证下界。稳定节奏中的同类交替见 nested_alternations，偏好不可核的组数另列。
+二十三、在 summary.csv 按段核对 short_direct_n。直接实显 P 小于 14.5 ms 的短间隔分开统计孤立、交替、稳定节奏、局部等间隔、邻拍不足和相邻短帧。短桥接另计。稳定高帧可以有许多短间隔，不能据此判定顿挫。
+二十四、在 events.csv 查 short_present。前、本、后 P 及同票 S、G、GPU 完成到实显的等待变化分开列出。up_offset 为 0 表示升档前末张旧票，up_inflight 为真表示新票回调时确认仍在途。偏好变化、实际刷新和因果关系需另验。
 
 summary.json 汇总所有结果，windows.csv 记录分窗样本，associations.csv 比较事件和对照样本的 CPU、GPU、等待、上传、流送与 HUD 同现率。GPU 完成间隔和交付等待可分解呈现时长，不能当成独立致因。仅凭这些记录不能证明场景对象与效果同代、缓存失效正确、迟写已隔离、资源复用安全或实际视觉体验。完整判据、单位和可用范围见 README.md。

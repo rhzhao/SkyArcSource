@@ -149,6 +149,26 @@ python3 -B -S -m unittest discover -s tests -v
 
 显示链接回调、入场票据、渲染提交与实际呈现分别计时。旧偏好的提交可能晚于新票回调才呈现。仅凭这些记录不能确定修改请求的执行时刻、系统实际刷新率、交替原因或使用者感受。
 
+## 直接短帧与升档前在途票
+
+先在 `summary.csv` 按段看 `short_direct_n`，再查 `events.csv` 的 `short_present`。终端和 Markdown 独立列例，优先展示首升前末票。令 `--top 0` 可只看计数，机器结果仍含明细。JSON 的 `audit` 跨段计数只用于核对总量。比较时要分开普通、重飞与试验来源。
+
+- 短帧取直接 P 严格小于 14.5 ms。按 10 ns 单位比较，与 8.334 或 12.501 ms 相差严格小于 0.350 ms 的分别记 `short_8_n`、`short_12_n`，其余为 `short_other_n`。短桥接另计 `short_bridge_n`，沿用 `bridge` 事件。重试、零回执、缺回执和分段中止直接间隔对照。没有直接 P 时不补值。
+- 每个直接短 P 按下列优先顺序只分一类，段计数为 `short_类别_n`。例中 `short_context` 给出类别，`short_tier` 为 `8`、`12` 或 `other`。这些阈值供定位复查，不能用来估计真实刷新率或判定用户感到顿挫。
+
+| 类别 | 判据 |
+|---|---|
+| `alternating` | 属于单列的 12.5 与 25 ms 短交替，按其中的短 P 数计 |
+| `band` | 与已有稳定周期中对应拍的实测时长、档位吻合，核对方式及首尾延伸沿用上一节 |
+| `uniform` | 含本拍的至少一组三个连续直接短 P 极差小于 0.700 ms，涵盖稳定高帧率 |
+| `edge` | 缺少前或后一个直接 P |
+| `isolated` | 前后两个直接 P 都至少 14.5 ms |
+| `group` | 两侧都可测，至少一侧也是短帧 |
+
+`band` 和 `uniform` 只在升档旧票处附明细。其余各类保留全部明细。每条以右端 `right` 和 `attempt` 定位，`previous_p_ms`、`p_ms`、`next_p_ms` 依次为前、本、后 P。当前 P 同时比前后 P 短至少 4 ms 时 `short_squeeze` 为真，缺任一侧则留空。挤压与上述分类可以重叠。明细数、两侧可测数及满足数分别见 `short_detail_n`、`short_squeeze_checked_n` 与 `short_squeeze_n`。
+
+`s_ms` 是同一对提交的仿真时刻差，`g_ms` 是 GPU 完成间隔。若两端等待 `previous_delivery_ms` 与 `delivery_ms` 以及 G 可用，`delta_delivery_ms` 取本票等待减前票等待。即使上一间隔缺失，本间隔左端仍可有实测等待。前 P、G、等待变化各自的可测明细数为 `short_previous_n`、`short_g_n`、`short_delta_delivery_n`。P = G + ΔD 是时间分解。首升、再升、段首已在高档及未观察到连续升档的区分见[原生回执协议](PROTOCOL.md#短帧与升档边界)。
+
 ## 同现与证据边界
 
 `associations.csv` 在同段 0.5 秒后、存在双侧基线的直接间隔上，对比 `at_event/event_n` 和 `elsewhere/other_n`。两组各至少 5 个有效样本，`sufficient` 才为真。这只标记分母大小，没有因果或显著性含义。每个信号分开处理缺失。CPU 工作比局部基线高 3 ms、GPU 时长、GPU 结束间隔、GPU 排队、取帧等待或交付等待高 4 ms、轮询或 HUD 高 1 ms 即计入。资源上传和流送分别看当前与前一直接间隔。上传计数无法说明哪个场景对象导致停顿。

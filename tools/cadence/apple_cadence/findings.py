@@ -25,6 +25,7 @@ LABEL = {
     "eye": "相机相对位置局部阶跃",
     "repeat": "连续短周期候选",
     "bands": "重复呈现档位，仅描述",
+    "short_present": "直接短呈现间隔，仅描述",
     "short_alternation": "约 12.5 与 25 ms 的直接呈现交替",
     "tail": "段尾零回执，实际间隔未闭合",
     "rate": "整段推进速率偏离",
@@ -578,9 +579,8 @@ def short_spans(levels):
         previous = level
 
 
-def steady_levels(block, levels, bands, spans):
-    """Only fold whole measured spans matching the phase of an existing train."""
-    covered = {}
+def band_phases(block, levels, bands, alternating=False):
+    """Evaluate unrounded phase matches within this direct block."""
     origin = block[0]["right"]
     for band in bands:
         width = band.get("band_steps")
@@ -591,7 +591,7 @@ def steady_levels(block, levels, bands, spans):
         # the distinction between 0.34999 and 0.35000 ms from a bin center.
         phases = [median(e["p_ms"] for e in block[lo+k:hi:width]) for k in range(width)]
         pattern = [short_level(p) for p in phases]
-        if 1 not in pattern or 2 not in pattern:
+        if alternating and (1 not in pattern or 2 not in pattern):
             continue
 
         def matches(i):
@@ -613,6 +613,13 @@ def steady_levels(block, levels, bands, spans):
             start -= 1
         while end < upper and matches(end) and matches(end+1):
             end += 1
+        yield band, start, end, matches
+
+
+def steady_levels(block, levels, bands, spans):
+    """Only fold whole measured spans matching the phase of an existing train."""
+    covered = {}
+    for band, start, end, matches in band_phases(block, levels, bands, alternating=True):
         for n in range(bisect_left(spans, (start,)), len(spans)):
             a, b = spans[n]
             if b > end+1:
@@ -662,6 +669,145 @@ def short_alternations(leg, block, bands):
                     for i in range(first["index"], last["index"]+1)
                     if rows[i].experiment.policy.changes != policy.changes)
         yield event(leg, "short_alternation", first, **info)
+
+
+# Compare reported 10 ns ticks. Thresholds describe spacing, not perceived stalls.
+SHORT_COUNTS = """short_direct_n short_bridge_n short_8_n short_12_n short_other_n
+short_uniform_n short_band_n short_alternating_n short_isolated_n short_group_n short_edge_n
+short_squeeze_n short_squeeze_checked_n short_detail_n short_previous_n short_g_n short_delta_delivery_n
+short_old_n short_inflight_checked_n short_first_anchor_checked_n short_repeat_anchor_checked_n
+short_first_anchor_n short_repeat_anchor_n short_first_inflight_n short_repeat_inflight_n""".split()
+SHORT_LIMIT = 1_450_000
+SHORT_PUBLIC = """left right attempt t_s session_s display_s sim_s p_ms g_ms s_ms delivery_ms""".split()
+
+
+def up_context(row, up, rows):
+    """Only a measured, direct 60→120 change can link an old or new ticket."""
+    first = rows[0]
+    policy = row.experiment.policy if row.experiment else None
+    if not policy or not policy.pref_hz:
+        return dict(up_context="unknown")
+    if not up:
+        high = policy.pref_hz == 120 and first.experiment.policy.changes == policy.changes
+        return dict(up_context="start_high" if high else "unobserved")
+    stage = "first" if up["slot_changes"] == 1 else "repeat"
+    offset = row.submission - up["left"]
+    info = dict(up_context=stage, up_offset=offset, up_attempt=up["attempt"], up_right=up["right"])
+    if offset > 0:
+        return info
+    # commit_s precedes cmd.commit(). cpu_end_s follows submission. If the
+    # callback falls inside this bracket, the order cannot be recovered.
+    new = rows[up["right"]-first.submission]
+    cb = new.callback_s
+    lag = round(row.present_s-cb, 8)
+    info.update(up_display_minus_callback_ms=round(lag*1000., 5), up_inflight=None)
+    if (row.commit_s and row.cpu_end_s and row.begin_s <= row.commit_s <= row.cpu_end_s <= new.begin_s
+            and row.commit_s <= row.present_s):
+        end = round(row.cpu_end_s-cb, 8)
+        info["up_cpu_end_minus_callback_ms"] = round(end*1000., 5)
+        if lag > CLOCK_TOL_S and end < -CLOCK_TOL_S:
+            info["up_inflight"] = True
+        elif lag < -CLOCK_TOL_S or round(row.commit_s-cb, 8) > CLOCK_TOL_S:
+            info["up_inflight"] = False
+    return info
+
+
+def short_presentations(leg, es, events):
+    """Partition short direct P. Keep bursts and confirmed preference boundaries visible."""
+    counts = dict.fromkeys(SHORT_COUNTS, 0)
+    counts["short_bridge_n"] = sum(not e["direct"] and round(e["p_ms"]*100_000) < SHORT_LIMIT for e in es)
+    bands = {e["right"]:e for e in events if e.get("band_steps")}
+    alternations = {i for e in events if e["kind"] == "short_alternation"
+                    for i in range(e["right"], e["end_right"]+1)}
+    old = {}
+    for change in leg.changes.values():
+        if "switch_callback_s" in change and change["slot_pref_hz"] == 120:
+            # Include N even if it presented before the callback. Only
+            # switch_displays' contiguous measured suffix can extend past N.
+            stage = "first" if change["slot_changes"] == 1 else "repeat"
+            counts["short_"+stage+"_anchor_checked_n"] += change["previous_p_ms"] is not None
+            start = change["first_old_after_callback"] or change["left"]
+            old.update(dict.fromkeys(range(start, change["left"]+1), change))
+    details = []
+    rows = leg.rows
+    for block in continuous(es):
+        ticks = [round(e["p_ms"]*100_000) for e in block]
+        if min(ticks) >= SHORT_LIMIT:
+            continue
+        measured = bytearray(len(block))
+        if bands:
+            trains = [bands[e["right"]] for e in block if e["right"] in bands]
+            if trains:
+                levels = [short_level(e["p_ms"]) for e in block]
+                for _, lo, hi, matches in band_phases(block, levels, trains):
+                    for n in range(lo, hi+1):
+                        if ticks[n] < SHORT_LIMIT and matches(n):
+                            measured[n] = 1
+        # A locally uniform rate needs a three-interval witness, including
+        # the sample itself. Do not mistake sustained 80/90/120 fps for dips.
+        uniform = bytearray(len(block))
+        for n in range(2, len(block)):
+            if ticks[n] >= SHORT_LIMIT:
+                continue
+            p = ticks[n-2:n+1]
+            if max(p) < SHORT_LIMIT and max(p)-min(p) < 70_000:
+                uniform[n-2:n+1] = b"\1\1\1"
+        active = None
+        for i, e in enumerate(block):
+            change = leg.changes.get(e["attempt"])
+            if change and "switch_callback_s" in change:
+                active = change if change["slot_pref_hz"] == 120 else None
+            t = ticks[i]
+            if t >= SHORT_LIMIT:
+                continue
+            before = ticks[i-1] if i else None
+            after = ticks[i+1] if i+1 < len(ticks) else None
+            right = e["right"]
+            if right in alternations:
+                context = "alternating"
+            elif measured[i]:
+                context = "band"
+            elif uniform[i]:
+                context = "uniform"
+            elif before is None or after is None:
+                context = "edge"
+            elif min(before, after) >= SHORT_LIMIT:
+                context = "isolated"
+            else:
+                context = "group"
+            tier = "8" if abs(t-833_400) < 35_000 else "12" if short_level(e["p_ms"]) == 1 else "other"
+            counts["short_direct_n"] += 1
+            counts["short_"+tier+"_n"] += 1
+            counts["short_"+context+"_n"] += 1
+            if context in ("band", "uniform") and right not in old:
+                continue
+            idx = e["index"]
+            row = rows[idx]
+            prev_d = block[i-1]["delivery_ms"] if i else frame(rows[idx-1])["delivery_ms"]
+            d, g = e["delivery_ms"], e["g_ms"]
+            delta = round(d-prev_d, 5) if None not in (d, prev_d, g) else None
+            squeeze = min(before, after)-t >= 400_000 if None not in (before, after) else None
+            up = up_context(row, old.get(right, active), rows)
+            if up.get("up_offset") == 0:
+                counts["short_"+up["up_context"]+"_anchor_n"] += 1
+            counts["short_old_n"] += "up_inflight" in up
+            counts["short_inflight_checked_n"] += up.get("up_inflight") is not None
+            if up.get("up_inflight"):
+                counts["short_"+up["up_context"]+"_inflight_n"] += 1
+            counts["short_squeeze_checked_n"] += squeeze is not None
+            counts["short_squeeze_n"] += squeeze is True
+            counts["short_detail_n"] += 1
+            counts["short_previous_n"] += before is not None
+            counts["short_g_n"] += g is not None
+            counts["short_delta_delivery_n"] += delta is not None
+            details.append(event(leg, "short_present", {k:e[k] for k in SHORT_PUBLIC},
+                input_source=row.input_source, reflight_stage=leg.condition.get("reflight_stage"),
+                experiment=row.experiment.name if row.experiment else None,
+                short_context=context, short_tier=tier, short_squeeze=squeeze,
+                previous_p_ms=before/100_000 if before is not None else None,
+                next_p_ms=after/100_000 if after is not None else None,
+                previous_delivery_ms=prev_d, delta_delivery_ms=delta, **up))
+    return counts, details
 
 
 def periodic(leg, es):

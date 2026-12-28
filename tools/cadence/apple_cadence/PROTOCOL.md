@@ -83,6 +83,16 @@ AS7 在降档后可以保留短暂的较短票据而不改退出码。重启时�
 - 从新票本身起，到偏好再变或连续记录中断为止，首次跨度满足该偏好范围的提交、尝试及跨度见 `first_matched_tick_right`、`first_matched_tick_attempt`、`first_matched_tick_ms`。120 Hz 用 7 至 10 ms 开区间，60 Hz 用 14.667 至 18.667 ms 闭区间。没有匹配时留空。票据跨度取显示链接目标与时间戳之差，只描述本票。
 - 对 `short_alternation`，常规的 `attempt`、`display_s`、`sim_s`、`slot_pref_hz`、`slot_tick_ms` 对应第一个 P 的右端。首个左端与最终右端另有 `left_attempt`、`end_attempt`，以及带 `left_`、`end_` 前缀的呈现和仿真时刻。自适应信息有效时，`left_pref_hz`、`left_tick_ms` 属于左端票，`alternation_pref_hz`、`alternation_tick_ms` 依次对应 `alternation_example_ms` 的右端票，均以空格分隔。换档数覆盖整串，含第一对两端的变化，同档原因变更不计。
 
+## 短帧与升档边界
+
+仅在同段直接间隔内按实测票据对照。令 N 为 60→120 Hz 之前最后一张 60 Hz 偏好提交，新票的尝试号、提交号为 `up_attempt`、`up_right`。若 N 自身缺左侧直接间隔，其 P 不可测。跨重试、零回执、换段或断档时不沿用升档关联。
+
+- `short_present` 的 `up_context` 取 `first` 或 `repeat` 时，已看到直接 60→120。累计切换从 0 到 1 为首升，更大的奇数为再升。缺前缀后首次看到的变化也可能是再升。`up_offset` 是当前提交号减 N。0 为 N，负数限于同一连续旧档内实显晚于新票回调超过 20 ns 的前序旧票，正数限于随后连续的 120 Hz 偏好提交。正数只作定位，不能推断影响持续了多少帧。
+- 其余 `up_context` 分为 `start_high`（本段首票已带同一高档状态）、`unobserved`（票据可核但无可用的连续升档对照）、`unknown`（无有效偏好）。不从票据跨度、回调次数、段号或实际 P 推测变化。
+- 旧票再核 `up_inflight`。相对于新票回调，旧票 CPU 完成及实显的毫秒差见 `up_cpu_end_minus_callback_ms` 和 `up_display_minus_callback_ms`。`commit_s` 在提交调用前，`cpu_end_s` 在提交后。要求旧票开始 ≤ 提交前时标 ≤ CPU 完成 ≤ 新票开始，提交前时标不晚于实显。旧票 CPU 完成早于回调超过 20 ns 且实显晚于回调超过 20 ns 才计确认在途。旧票实显早于回调或提交前时标晚于回调超过 20 ns 计否。先后不明、时序无效或缺记录均留空。这里观察的是回调时是否已提交且尚未实显，不识别设置偏好时刻、触发反馈或在途工作阶段。
+- `short_first_anchor_checked_n` 与 `short_repeat_anchor_checked_n` 分别计有直接 P 的首升和再升 N，对应的短帧数是 `short_first_anchor_n` 与 `short_repeat_anchor_n`。`short_old_n` 计关联旧票短帧，`short_inflight_checked_n` 计其中先后可核的张数。`short_first_inflight_n` 和 `short_repeat_inflight_n` 只计已确认在途的短帧。一处升档可覆盖多张旧票。缺乏时序依据时，已确认数为零不代表没有在途。
+- 不增加采集字段。输出只保留时差、相对时间和已有的匿名定位与分组字段，不复制原始行、媒体时钟原值、会话标识、路径或外部输入。临界值受上一节列出的媒体时钟精度限制。
+
 ## 显式重飞
 
 命名记录为 `SkyReflight/<run>/cadence.csv`。写入时的 `input_source=5` 与 Tour258 的 4 分开。按会话、构建、`segment` 和 `marker` 切分，阶段 10 和 12 属于暂停前后。不能要求观察到的所有阶段连续编号。
