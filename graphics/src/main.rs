@@ -502,12 +502,14 @@ impl Game {
         // The loop may close before matching a pending surface error.
         if frame.is_err() { self.b261_ready = false; }
         let acquired = Instant::now();
-        // Count acquisition timeouts before any close or reconfigure can
+        // Count failed acquisitions before any close or reconfigure can
         // discard the result. Retrying still follows the ordinary path.
         #[cfg(not(feature = "apple-native"))]
-        if matches!(&frame, Err(wgpu::SurfaceError::Timeout)) {
-            if let Some(log) = &mut self.cadence {
-                log.events.timeouts += 1;
+        if let (Err(error), Some(log)) = (&frame, &mut self.cadence) {
+            match error {
+                wgpu::SurfaceError::Timeout => log.events.timeouts += 1,
+                wgpu::SurfaceError::OutOfMemory => {}
+                _ => log.events.recoveries += 1,
             }
         }
         if stop.requested() { return false; }
@@ -527,7 +529,7 @@ impl Game {
         let d = self.d.as_mut().unwrap();
         if d.period != self.opt.time_of_day || d.dim != d.wanted || d.hidden {
             #[cfg(not(feature = "apple-native"))]
-            if let Some(log) = &mut self.cadence {
+            if let (Ok(_), Some(log)) = (&frame, &mut self.cadence) {
                 log.events.discarded += 1;
             }
             return true;
@@ -547,10 +549,6 @@ impl Game {
             Err(wgpu::SurfaceError::OutOfMemory) => panic!("surface out of memory"),
             Err(wgpu::SurfaceError::Timeout) => return true,
             Err(_) => {
-                #[cfg(not(feature = "apple-native"))]
-                if let Some(log) = &mut self.cadence {
-                    log.events.recoveries += 1;
-                }
                 if !flight_limit::drain(&d.gpu, "recover", self.smoke) {
                     self.gpu_stalled = true;
                     return false;
@@ -798,8 +796,12 @@ impl Game {
             }
         }
         #[cfg(not(feature = "apple-native"))]
-        if let (WindowEvent::Focused(focused), Some(log)) = (&e, &mut self.cadence) {
-            log.events.focus(*focused);
+        if let Some(log) = &mut self.cadence {
+            match &e {
+                WindowEvent::Focused(focused) => log.events.focus(*focused),
+                WindowEvent::Occluded(hidden) => log.events.occlude(*hidden),
+                _ => {}
+            }
         }
         match e {
             WindowEvent::Occluded(hidden) if self.soak.is_none() && !self.smoke => {
@@ -936,49 +938,43 @@ impl ApplicationHandler<Notice> for Host {
                     // Complete GPU shutdown outside stack unwinding, even if a
                     // surface or the render loop failed. Preserve the failure.
                     let flight = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        #[cfg(not(feature = "apple-native"))]
+                        if let Some(monitor) = monitor {
+                            let mode = gpu.config.as_ref()
+                                .map(|cfg| format!("{:?}", cfg.present_mode))
+                                .unwrap_or_default();
+                            game.cadence = dev_cadence::Recorder::start(
+                                env!("CARGO_PKG_VERSION"),
+                                env!("SKYARC_DEV_BUILD"),
+                                monitor,
+                                &gpu.name,
+                                &mode,
+                            );
+                        }
                         frame_scope(|| game.open(window, gpu, dim, start, &stop));
                         if !stop.requested() && !game.gpu_stalled && output.send_event(Notice::Show).is_ok() {
-                            #[cfg(not(feature = "apple-native"))]
-                            if let Some(monitor) = monitor {
-                                if let Some(d) = &game.d {
-                                    let mode = d.gpu.config.as_ref()
-                                        .map(|cfg| format!("{:?}", cfg.present_mode))
-                                        .unwrap_or_default();
-                                    game.cadence = dev_cadence::Recorder::start(
-                                        env!("CARGO_PKG_VERSION"),
-                                        env!("SKYARC_DEV_BUILD"),
-                                        monitor,
-                                        &d.gpu.name,
-                                        &mode,
-                                    );
-                                }
-                            }
                             game.run(&rx, &output, &stop);
                         }
                     }));
                     // The renderer may have to be retained. Keep the logger
                     // outside ManuallyDrop so its bounded drain still runs.
                     #[cfg(not(feature = "apple-native"))]
-                    let _cadence_tail = game.cadence.take().map(|mut log| {
-                        let reason = if flight.is_err() {
-                            "flight_panic"
-                        } else if game.gpu_stalled {
-                            "gpu_stalled"
-                        } else if stop.abandoned() {
-                            "abandoned"
-                        } else {
-                            "loop_end"
-                        };
+                    let mut cadence_tail = game.cadence.take().map(|mut log| {
                         let aircraft = if game.s.is_quad() { "Quad" }
                             else if game.s.is_arc49() { "Arc49" } else { "Arc07" };
-                        let stats = if reason == "loop_end" {
+                        // Seal a known failure before drain. A normal exit
+                        // needs the outcome of shutdown before it can be named.
+                        let stats = if flight.is_ok() && !game.gpu_stalled && !stop.abandoned() {
                             game.d.as_ref().and_then(|d| d.renderer.as_ref())
                                 .map(|renderer| renderer.stats()).unwrap_or_default()
                         } else {
+                            let reason = if flight.is_err() { "flight_panic" }
+                                else if game.gpu_stalled { "gpu_stalled" }
+                                else { "abandoned" };
+                            log.finish(reason, aircraft, String::new());
                             String::new()
                         };
-                        log.finish(reason, aircraft, stats);
-                        log
+                        (log, aircraft, stats)
                     });
                     // No display existed yet if renderer creation itself failed.
                     if game.d.is_none() {
@@ -990,7 +986,13 @@ impl ApplicationHandler<Notice> for Host {
                     // Keep the session alive if the final poll itself panics.
                     // Metal draw commands can use unretained resource references.
                     let game = std::mem::ManuallyDrop::new(game);
-                    if stop.abandoned() { return false; }
+                    if stop.abandoned() {
+                        #[cfg(not(feature = "apple-native"))]
+                        if let Some((log, aircraft, _)) = &mut cadence_tail {
+                            log.finish("abandoned", *aircraft, String::new());
+                        }
+                        return false;
+                    }
                     let clean = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         frame_scope(|| {
                             let d = game.d.as_ref().unwrap();
@@ -1022,6 +1024,15 @@ impl ApplicationHandler<Notice> for Host {
                             ok
                         })
                     }));
+                    #[cfg(not(feature = "apple-native"))]
+                    if let Some((mut log, aircraft, stats)) = cadence_tail {
+                        let reason = match &clean {
+                            Ok(true) => "loop_end",
+                            Ok(false) => "shutdown_incomplete",
+                            Err(_) => "shutdown_panic",
+                        };
+                        log.finish(reason, aircraft, stats);
+                    }
                     // Preserve the original failure even if cleanup also failed.
                     match (flight, clean) {
                         (Err(first), Err(secondary)) => {

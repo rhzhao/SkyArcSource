@@ -131,12 +131,30 @@ pub struct Events {
     pub discarded: u64,
     unfocused: bool,
     focus_changed: bool,
+    occluded: bool,
 }
 
 impl Events {
     pub fn focus(&mut self, focused: bool) {
         self.focus_changed |= self.unfocused == focused;
         self.unfocused = !focused;
+    }
+
+    pub fn occlude(&mut self, hidden: bool) {
+        if self.occluded != hidden {
+            self.idle = "occluded";
+            self.occluded = hidden;
+        }
+    }
+
+    fn idle_reason(&self) -> &'static str {
+        if self.occluded {
+            "occluded"
+        } else if self.unfocused && self.idle.is_empty() {
+            "unfocused"
+        } else {
+            self.idle
+        }
     }
 }
 
@@ -242,8 +260,8 @@ impl Recorder {
         })
     }
 
-    // Let the tail drain concurrently with normal GPU retirement. Even an
-    // abandoned renderer can then leave its last samples to the writer.
+    // First reason wins. A known failure may seal the log before shutdown,
+    // even when the renderer must be retained.
     pub fn finish(&mut self, reason: &'static str, aircraft: &'static str, stats: String) {
         if let Some(tx) = self.tail.take() {
             let _ = tx.try_send(Exit {
@@ -276,6 +294,7 @@ impl Recorder {
             Ok(()) => {
                 self.events = Events {
                     unfocused: self.events.unfocused,
+                    occluded: self.events.occluded,
                     ..Events::default()
                 }
             }
@@ -332,6 +351,7 @@ impl History {
             _ if e.recoveries > 0 => "surface_recovery",
             _ if e.focus_changed && e.unfocused => "focus_lost",
             _ if e.focus_changed => "focus_regained",
+            _ if e.occluded && !e.idle.is_empty() => "occluded",
             _ if e.reloaded => "restart",
             _ if startup => "startup",
             _ if !reconfigure.is_empty() => "reconfigure",
@@ -363,7 +383,7 @@ impl History {
         if let Some(p) = prev {
             let raw = returned.saturating_sub(ns(p.times[4]));
             write!(row, "{raw},{},", submitted.saturating_sub(ns(p.times[3])))?;
-            if boundary.is_empty() && !s.paused && !e.unfocused && raw != 0 {
+            if boundary.is_empty() && !s.paused && !e.unfocused && !e.occluded && raw != 0 {
                 interval = Some(raw);
             }
         } else {
@@ -426,7 +446,7 @@ impl History {
             s.dim[1],
             prime,
             e.reloaded,
-            if e.unfocused && e.idle.is_empty() { "unfocused" } else { e.idle },
+            e.idle_reason(),
             e.timeouts,
             e.recoveries,
             e.discarded,
@@ -465,11 +485,7 @@ fn exit_row(run: &Run, history: &History, end: Exit) -> String {
             "boundary" => row.push_str(end.reason),
             "queue_dropped" => write!(row, "{lost}").unwrap(),
             "aircraft" => row.push_str(end.aircraft),
-            "idle" => row.push_str(if e.unfocused && e.idle.is_empty() {
-                "unfocused"
-            } else {
-                e.idle
-            }),
+            "idle" => row.push_str(e.idle_reason()),
             "surface_timeouts" => write!(row, "{}", e.timeouts).unwrap(),
             "surface_recoveries" => write!(row, "{}", e.recoveries).unwrap(),
             "discarded_drawables" => write!(row, "{}", e.discarded).unwrap(),
@@ -517,11 +533,13 @@ fn default_root() -> io::Result<PathBuf> {
 #[cfg(target_os = "macos")]
 fn mounted(volume: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let (Ok(dir), Ok(parent)) = (volume.symlink_metadata(), Path::new("/Volumes").metadata())
-    else {
+    let (Ok(dir), Ok(parent)) = (
+        volume.symlink_metadata(),
+        Path::new("/Volumes").symlink_metadata(),
+    ) else {
         return false;
     };
-    dir.is_dir() && dir.dev() != parent.dev()
+    parent.is_dir() && dir.is_dir() && dir.dev() != parent.dev()
 }
 
 fn output_dir() -> io::Result<PathBuf> {
@@ -539,16 +557,69 @@ fn valid_root(root: &Path) -> bool {
             .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
+#[cfg(target_os = "macos")]
+fn physical_root(root: PathBuf) -> io::Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let project = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.parent() == Some(Path::new("/Users")))
+        .map(|p| p.join("Documents/Me Projects/SkyArcEngine"));
+    let (alias, target, system) = if root.starts_with("/tmp") {
+        (Path::new("/tmp"), Path::new("/private/tmp"), true)
+    } else if root.starts_with("/var/folders") {
+        (Path::new("/var"), Path::new("/private/var"), true)
+    } else if let Some(alias) = project.as_deref().filter(|p| root.starts_with(p)) {
+        (
+            alias,
+            Path::new("/Volumes/SkyArcStorage/Workspace/SkyArcEngine"),
+            false,
+        )
+    } else {
+        return Ok(root);
+    };
+    // Only these existing links are aliases. Never follow arbitrary parents
+    // in the logical prefix or below the physical mount.
+    let device = Path::new("/").metadata()?.dev();
+    for parent in alias.ancestors().skip(1) {
+        let info = parent.symlink_metadata()?;
+        if !info.is_dir() || info.dev() != device {
+            return Err(io::Error::other("invalid cadence alias parent"));
+        }
+    }
+    let info = alias.symlink_metadata()?;
+    if !info.is_symlink() {
+        return Ok(root);
+    }
+    let link = fs::read_link(alias)?;
+    if (system && info.uid() != 0)
+        || !(link == target || system && link == target.strip_prefix("/").unwrap())
+        || !target.symlink_metadata()?.is_dir()
+    {
+        return Err(io::Error::other("invalid cadence alias"));
+    }
+    Ok(target.join(root.strip_prefix(alias).unwrap()))
+}
+
 fn recording_dir(root: PathBuf) -> io::Result<PathBuf> {
     if !valid_root(&root) {
         return Err(io::Error::other(
             "cadence root must be an absolute path without '..'",
         ));
     }
+    #[cfg(target_os = "macos")]
+    let root = physical_root(root)?;
     let dir = root.join("Dev-wgpu");
     // Validate each existing parent before creating its child. Never
     // create a missing volume or follow a pre-existing symbolic link.
     let mut path = dir.ancestors().last().unwrap().to_path_buf();
+    #[cfg(target_os = "macos")]
+    if root
+        .iter()
+        .nth(1)
+        .is_some_and(|v| v.eq_ignore_ascii_case("volumes") && v != "Volumes")
+    {
+        return Err(io::Error::other("invalid volume prefix"));
+    }
     #[cfg(target_os = "macos")]
     if let Ok(relative) = root.strip_prefix("/Volumes") {
         path = Path::new("/Volumes").join(
@@ -561,15 +632,30 @@ fn recording_dir(root: PathBuf) -> io::Result<PathBuf> {
             return Err(io::Error::other("cadence volume unavailable"));
         }
     }
+    #[cfg(target_os = "macos")]
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(target_os = "macos")]
+    let device = path.symlink_metadata()?.dev();
     for child in dir.strip_prefix(&path).unwrap().iter() {
         path.push(child);
-        match fs::create_dir(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        let info = match path.symlink_metadata() {
+            Ok(info) => info,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match fs::create_dir(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
+                path.symlink_metadata()?
+            }
             Err(e) => return Err(e),
-        }
-        if !path.symlink_metadata()?.is_dir() {
+        };
+        if !info.is_dir() {
             return Err(io::Error::other("invalid cadence directory"));
+        }
+        #[cfg(target_os = "macos")]
+        if info.dev() != device {
+            return Err(io::Error::other("unexpected cadence mount"));
         }
     }
     Ok(dir)
@@ -648,6 +734,16 @@ fn write_frames(
         let Ok(end) = terminal.try_recv() else {
             return Ok(());
         };
+        if end.seq == 0
+            && end.reason == "loop_end"
+            && end.events.timeouts == 0
+            && end.events.recoveries == 0
+            && end.events.discarded == 0
+        {
+            // A clean close before the first return has no cadence evidence.
+            // Do not evict a historical slot just to record it.
+            return Ok(());
+        }
         Some(end)
     } else {
         None
@@ -883,8 +979,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root =
-            env::temp_dir().join(format!("dev-cadence-{name}-{nonce}-{}", std::process::id()));
+        let root = env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("dev-cadence-{name}-{nonce}-{}", std::process::id()));
         recording_dir(root).unwrap()
     }
 
@@ -1311,6 +1409,86 @@ mod tests {
     }
 
     #[test]
+    fn zero_frame_close_only_claims_a_slot_for_an_error() {
+        for (reason, timeouts, save) in [
+            ("loop_end", 0, false),
+            ("loop_end", 1, true),
+            ("shutdown_incomplete", 0, true),
+            ("shutdown_panic", 0, true),
+        ] {
+            let dir = scratch("early");
+            let (tx, terminal) = mpsc::sync_channel(1);
+            tx.send(Exit {
+                at: Instant::now(),
+                seq: 0,
+                reason,
+                aircraft: "Arc07",
+                events: Events {
+                    timeouts,
+                    ..Events::default()
+                },
+                stats: String::new(),
+            })
+            .unwrap();
+            let (frames, rx) = mpsc::channel();
+            drop(frames);
+            write_frames(
+                rx,
+                terminal,
+                run(),
+                || {
+                    assert!(save);
+                    Ok(dir.clone())
+                },
+                FILE_LIMIT,
+            )
+            .unwrap();
+            assert_eq!(fs::read_dir(dir).unwrap().count(), usize::from(save));
+        }
+    }
+
+    #[test]
+    fn occlusion_excludes_automated_returns_until_resume() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut log = Recorder {
+            monitor: Monitor::default(),
+            tx: Some(tx),
+            done: mpsc::channel().1,
+            tail: None,
+            seq: 0,
+            events: Events::default(),
+        };
+        let (r, mut h) = (run(), History::default());
+        for n in 1..=7 {
+            let f = sample(&r, n, n * 20_000);
+            log.events.occlude(n == 4 || n == 5);
+            log.frame(f.times, f.scene);
+            let row = record(&mut h, &r, rx.try_recv().unwrap());
+            if (4..=6).contains(&n) {
+                assert_eq!(row["raw_return_gap_ns"], "20000000");
+                assert_eq!(row["idle"], "occluded");
+                assert!(row["active_interval_ns"].is_empty());
+                assert_eq!(row["boundary"], ["occluded", "", "resume"][n as usize - 4]);
+            } else if n >= 3 {
+                assert_eq!(row["active_interval_ns"], "20000000");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_fixed_macos_aliases_expand_before_child_checks() {
+        for path in ["/tmp", "/var/folders"] {
+            let dir = PathBuf::from(path);
+            assert_eq!(
+                physical_root(dir.clone()).unwrap(),
+                dir.canonicalize().unwrap()
+            );
+        }
+        assert!(recording_dir(PathBuf::from("/volumes/SkyArc-NoSuchMount-for-tests")).is_err());
+    }
+
+    #[test]
     fn terminal_channel_survives_frame_backpressure_or_no_successful_frame() {
         for sent in [0, 4] {
             let dir = scratch("terminal");
@@ -1333,6 +1511,7 @@ mod tests {
             recorder.events.timeouts = 1;
             recorder.events.recoveries = 2;
             recorder.finish("gpu_stalled", "Arc07", String::new());
+            recorder.finish("shutdown_incomplete", "Arc07", String::new());
             write_frames(rx, terminal, r, || Ok(dir.clone()), FILE_LIMIT).unwrap();
             let raw = fs::read_to_string(dir.join(format!("{SLOT_PREFIX}0.csv"))).unwrap();
             assert_eq!(raw.lines().count(), if sent > 0 { 3 } else { 2 });

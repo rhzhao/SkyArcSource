@@ -69,16 +69,49 @@ def note(audit, kind, where=""):
 
 
 def check_path(path):
-    """Reject pre-existing symbolic links and Windows directory junctions."""
+    """Check ancestors before use, expanding only fixed macOS mount aliases."""
     full = path.absolute()
+    if ".." in full.parts:
+        raise OSError("parent traversal")
+    device = None
+    mac = sys.platform == "darwin"
     for component in reversed([full, *full.parents]):
+        volume = mac and len(component.parts) == 3 and component.parts[1].lower() == "volumes"
         try:
             info = component.lstat()
         except FileNotFoundError:
+            if volume:
+                raise OSError("missing volume")
             continue
+        if mac and stat.S_ISLNK(info.st_mode):
+            # No general resolve() on an untrusted parent. Recheck the whole
+            # physical path, including anything below an approved alias.
+            link = component.readlink()
+            if (info.st_uid == 0 and (component == Path("/tmp")
+                    or component == Path("/var") and Path("/var/folders") in (full, *full.parents))):
+                target = Path("/private") / component.name
+                if link not in (target, target.relative_to("/")):
+                    raise OSError("unexpected system link")
+            elif (Path.home().parent == Path("/Users")
+                  and component == Path.home() / "Documents/Me Projects/SkyArcEngine"):
+                target = Path("/Volumes/SkyArcStorage/Workspace/SkyArcEngine")
+                if link != target:
+                    raise OSError("unexpected project link")
+            else:
+                raise OSError("linked path")
+            checked = check_path(target / full.relative_to(component))
+            if not target.is_dir():
+                raise OSError("missing link target")
+            return checked
         if stat.S_ISLNK(info.st_mode) or (getattr(info, "st_file_attributes", 0)
                                         & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
             raise OSError("linked path")
+        if mac and device is not None and (info.st_dev != device) != volume:
+            raise OSError("missing or unexpected mount")
+        device = info.st_dev
+    if mac and len(full.parts) == 2 and full.name.lower() == "volumes":
+        raise OSError("missing volume")
+    return full
 
 
 def inputs(paths, audit):
@@ -86,7 +119,7 @@ def inputs(paths, audit):
     for arg in paths:
         p = Path(arg)
         try:
-            check_path(p)
+            p = check_path(p)
             if p.is_dir():
                 check_path(p / "Dev-wgpu")
                 folder = p / "Dev-wgpu" if (p / "Dev-wgpu").is_dir() else p
@@ -101,7 +134,7 @@ def inputs(paths, audit):
             continue
         for f in files:
             try:
-                if f.is_symlink() or not f.is_file():
+                if not check_path(f).is_file():
                     raise OSError
                 key = f.resolve()
             except (OSError, RuntimeError):
@@ -138,7 +171,7 @@ def parse(line, fields):
             for col in ("run_unix_ns", "pid", "frame", "segment", "exit_ns", *COUNTS):
                 integer(row[col])
             if (not row["boundary"] or integer(row["queue_dropped"]) > integer(row["frame"])
-                    or any(row[k] for k in fields[12:30])):
+                    or any(row[k] for k in fields[9:32] + fields[33:47] + fields[51:53])):
                 raise ValueError("exit fields")
             return row, "\x1f".join(values[1:])
     if values[0] != "cpu_present_return" or row.get("exit_ns") or row.get("stream_stats"):
@@ -177,7 +210,12 @@ def read_slots(paths, audit):
     # Store one compact CSV payload per key. A conflicting frame is quarantined,
     # never chosen by file order, timestamp of the file or slot number.
     groups = defaultdict(dict)
-    explicit = {Path(arg) for arg in paths}
+    explicit = set()
+    for arg in paths:
+        try:
+            explicit.add(check_path(Path(arg)))
+        except OSError:
+            pass  # inputs() reports each rejected argument.
     for p in inputs(paths, audit):
         try:
             with p.open("rb") as src:
@@ -198,10 +236,9 @@ def read_slots(paths, audit):
                         note(audit, "invalid_row", f"{p.name}#{i}")
                         continue
                     if row["aircraft"] != "Arc07":
-                        if row.get("exit_ns"):
-                            continue
-                        audit["other_aircraft_rows"] += 1
-                        payload = OTHER
+                        if not row.get("exit_ns"):
+                            audit["other_aircraft_rows"] += 1
+                            payload = OTHER
                     key = (int(row["run_unix_ns"]), int(row["pid"]), schema,
                            row["version"], row["build"], row["os"], row.get("run_order"))
                     n = -1 if row.get("exit_ns") else int(row["frame"])
@@ -232,8 +269,8 @@ def distribution(ns):
     if not a:
         return None
     n = len(a)
-    result = {"mean": ms(sum(a) / n), "max": ms(a[-1])}
-    for q in (50, 95, 99):
+    result = {"mean": ms(sum(a) / n), "min": ms(a[0]), "max": ms(a[-1])}
+    for q in (1, 50, 95, 99):
         result[f"p{q}"] = ms(a[(n * q + 99) // 100 - 1])
     return result
 
@@ -255,7 +292,7 @@ def worst_second(samples):
     return best
 
 
-def periodic(values):
+def periodic(values, trim=None):
     """Shortest repeated shape, in a local block. Filter out drift and trivial noise."""
     med = statistics.median
     floor = max(0.75 * MS, 0.05 * med(values))
@@ -277,16 +314,24 @@ def periodic(values):
             blocks.append([a - centre for a in x])
         template = [med(col) for col in zip(*blocks)]
         amplitude = max(template) - min(template)
-        if amplitude < max(floor, 3 * spread):
+        # A phase change larger than the whole template is not a local
+        # trend. In particular, a low/low/high/high rhythm is not period 2.
+        if amplitude < max(floor, 3 * spread) or abs(drift) >= amplitude:
             continue
         # A small signal needs stronger support, especially when looking for
         # many short repeats in a long, otherwise noisy capture.
-        weak = amplitude < 2 * MS
+        phases = [med(values[i:size:period]) for i in range(period)]
+        weak = min(amplitude, max(phases) - min(phases)) < 2 * MS
         tolerance = max(0.08 * MS, 0.1 * amplitude) if weak else max(0.35 * MS, 0.15 * amplitude)
-        matches = sum(all(abs(a - b) <= tolerance for a, b in zip(block, template))
-                      for block in blocks)
+        good = [all(abs(a - b) <= tolerance for a, b in zip(block, template))
+                for block in blocks]
+        matches = sum(good)
         if matches >= max(4, math.ceil(cycles * (0.9 if weak else 0.8))):
-            phases = [med(values[i:size:period]) for i in range(period)]
+            # Do not claim a neighbouring mode just because most of a long
+            # block matches. Keep isolated edge outliers for phase comparison.
+            if trim is not None:
+                trim.extend(k * period if k >= 2 else 0
+                            for k in (good.index(True), good[::-1].index(True)))
             return {"period_frames": period, "cycles": cycles, "matched_cycles": matches,
                     "amplitude_ms": ms(amplitude), "phase_step_mad_ms": ms(spread),
                     "phase_medians_ms": [ms(a) for a in phases], "cycle_ms": ms(sum(phases))}
@@ -305,7 +350,8 @@ def periodic_blocks(samples, lengths=None):
         block = lengths[start:stop]
         if len(block) < 8 or max(block) - min(block) < 0.75 * MS:
             return
-        model = periodic(block)
+        trim = []
+        model = periodic(block, trim)
         if model is None:
             if len(block) >= 16:
                 middle = (start + stop) // 2
@@ -319,6 +365,9 @@ def periodic_blocks(samples, lengths=None):
                         if periodic(block[offset:offset + size]):
                             detect(start + offset, start + offset + size)
                             return
+            return
+        if any(trim):
+            detect(start + trim[0], stop - trim[1])
             return
         p = model["period_frames"]
         stop = start + model["cycles"] * p
@@ -335,10 +384,16 @@ def periodic_blocks(samples, lengths=None):
     for half in (30, 15, 12):
         for centre in range(half, len(samples) - half + 1, min(half // 2, 15)):
             lo, hi = centre - half, centre + half
-            if any(per_sample[lo:hi]):
+            if per_sample[centre]:
+                continue
+            while lo < centre and per_sample[lo]:
+                lo += 1
+            while hi > centre and per_sample[hi-1]:
+                hi -= 1
+            if hi - lo < 8 or any(per_sample[lo:hi]):
                 continue
             block = lengths[lo:hi]
-            if max(block) - min(block) >= 6 * MS:
+            if max(block) - min(block) >= 2 * MS:
                 detect(lo, hi)
     patterns.sort(key=lambda p: p["first_frame"])
     # Compare compatible edge samples to like phases without counting
@@ -366,32 +421,39 @@ def burst_bases(samples, steps, budget):
     """Look outside a consecutive slow group so it cannot mask its own cost."""
     i = 0
     result = {}
+    floor = 2 * budget - 1  # allow 1 ns rounding for a two-slot interval
     while i < len(samples):
-        if steps[i][0] != 1 or samples[i].dt < 3 * budget:
+        if samples[i].dt < floor:
             i += 1
             continue
         start = i
-        while i < len(samples) and steps[i] == steps[start] and samples[i].dt >= 3 * budget:
+        while i < len(samples) and samples[i].dt >= floor:
             i += 1
         if i - start < 2:
             continue
-        peers = [samples[j].dt for j in (*range(max(0, start-8), start),
-                                         *range(i, min(len(samples), i+8))) if steps[j] == steps[start]]
-        if len(peers) < 3:
+        # Consecutive slow phases in a regular cycle are expected. A whole
+        # cycle (or more) suddenly running slow must face outside references.
+        if i - start < steps[start][0] and steps[start] == steps[i-1]:
             continue
-        base = statistics.median(peers)
-        spread = statistics.median(abs(v - base) for v in peers)
-        threshold = max(3 * budget, 2 * base, base + 4 * spread)
+        peers = [samples[j].dt for j in (*range(max(0, start-8), start),
+                                         *range(i, min(len(samples), i+8)))]
+        if len(peers) < 2:
+            continue
+        # Use the upper quartile to avoid folding a regular slow phase into
+        # the burst or letting two alternating rates inflate a pooled MAD.
+        base = sorted(peers)[3 * len(peers) // 4]
+        threshold = max(floor, 1.5 * base, base + 4 * MS)
         for j in range(start, i):
             if samples[j].dt >= threshold:
                 result[j] = base, threshold
     return result
 
 
-def slow_intervals(samples, steps, budget):
+def slow_intervals(samples, steps, budget, bursts=None):
     """Check excess above a leave-one-out median, comparing like phases only."""
     med = statistics.median
-    bursts = burst_bases(samples, steps, budget)
+    if bursts is None:
+        bursts = burst_bases(samples, steps, budget)
     for i, point in enumerate(samples):
         stride, _ = steps[i]
         peers = [samples[j].dt for k in range(-8, 9)
@@ -447,6 +509,20 @@ def window_report(samples, run_id, index, segment, scene, reference, events):
     lengths = [a.dt for a in samples]
     elapsed = sum(lengths)
     steps, patterns = periodic_blocks(samples)
+    bursts = burst_bases(samples, steps, budget)
+    if any(steps[i][0] > 1 for i in bursts):
+        # Refit only continuous portions outside the burst. Its own phase
+        # structure must not become a baseline for either side.
+        patterns = []
+        start = 0
+        for stop in [*bursts, len(samples)]:
+            if start < stop:
+                local, models = periodic_blocks(samples[start:stop])
+                steps[start:stop] = [(p, a + start) for p, a in local]
+                patterns.extend(models)
+            if stop < len(samples):
+                steps[stop] = 1, stop
+            start = stop + 1
     sim = [s.sim_ns for s in samples]
     _, motion = periodic_blocks(samples, sim)
     for name, models in (("cadence", patterns), ("motion", motion)):
@@ -454,7 +530,7 @@ def window_report(samples, run_id, index, segment, scene, reference, events):
             sample = samples[pattern["first_frame"] - first.n]
             events.append(dict(pattern, kind=name, run_id=run_id, window_id=key,
                                frame=sample.n, time_s=sec(sample.end), tick=sample.tick))
-    slow = list(slow_intervals(samples, steps, budget))
+    slow = list(slow_intervals(samples, steps, budget, bursts))
     for event in slow:
         events.append(dict(event, run_id=run_id, window_id=key))
     phases = {name: distribution(a.phases[i] for a in samples) for i, name in enumerate(PHASES)}
@@ -605,6 +681,9 @@ def analyse_run(key, rows, run_id, report):
             why = why or "no_update"
         if not active:
             why = why or "not_active"
+        if not why and pose_ticks(r) < pose_ticks(previous):
+            note(audit, "pose_regression", f"{run_id}#{n}")
+            why = "pose_regression"
 
         if not why:
             phases = tuple(int(r[k + "_ns"] or -1) for k in PHASES)
@@ -624,7 +703,7 @@ def analyse_run(key, rows, run_id, report):
         if why:
             finish()
             transitions[why] += 1
-            if r["boundary"] or why not in ("paused", "unfocused", "not_active") or info.get("gap_frames"):
+            if r["boundary"] or why not in ("paused", "unfocused", "occluded", "not_active") or info.get("gap_frames"):
                 events.append(dict(info, kind="boundary", reason=why,
                                    raw_gap_ms=ms(raw) if r["raw_return_gap_ns"] else None,
                                    idle=r["idle"], reconfigure=r.get("reconfigure", "")))
@@ -645,16 +724,35 @@ def analyse_run(key, rows, run_id, report):
     finish()
     win = windows[window_start:]
     exit_reason = None
+    other_exit = False
     if terminal:
         r = dict(zip(SCHEMAS[schema], terminal.split("\x1f")))
+        other_exit = r["aircraft"] != "Arc07"
+        if other_exit and first_n is None:
+            return
+        n = int(r["frame"])
+        if n < max(rows, default=0) or (last_n and int(r["exit_ns"]) < prior_end):
+            note(audit, "inconsistent_exit", f"{run_id}#{n}")
+            terminal = None
+            other_exit = False
+    if terminal:
         exit_reason = r["boundary"]
         if not device:
             device = {k: r[k] for k in DEVICE}
         pending = {k: int(r[k]) for k in COUNTS}
         counts.update(pending)
-        events.append(dict(kind="exit", run_id=run_id, frame=int(r["frame"]),
+        gap = n - (last_n or 0) - other
+        queued = pending["queue_dropped"]
+        if gap:
+            counts["gap_frames"] += gap
+            counts["gap_events"] += 1
+        if gap != queued:
+            note(audit, "missing_tail_records" if gap > queued else "queue_count_mismatch",
+                 f"{run_id}#{n}")
+        events.append(dict(kind="exit", run_id=run_id, frame=n, other_aircraft_exit=other_exit,
+                           gap_frames=gap, unattributed_missing=max(0, gap - queued),
                            reason=exit_reason, time_s=sec(int(r["exit_ns"])), idle=r["idle"],
-                           stream_stats=r["stream_stats"] or None, **pending))
+                           stream_stats=None if other_exit else r["stream_stats"] or None, **pending))
     if first_n is None and not terminal:
         return
     comparable = len(configs) == 1
@@ -662,7 +760,7 @@ def analyse_run(key, rows, run_id, report):
         run_id=run_id, run_unix_ns=str(stamp), pid=pid, version=version, build=build,
         os=os_name, input_schema=schema, aircraft="Arc07", rows=counts["rows"],
         first_frame=first_n, last_frame=last_n, unavailable_prefix=prefix,
-        run_order=order, exit_reason=exit_reason, device=device,
+        run_order=order, exit_reason=exit_reason, other_aircraft_exit=other_exit, device=device,
         other_aircraft_frames=counts["other_aircraft_frames"],
         clock_rounding_adjusted=counts["clock_rounding_adjusted"],
         windows=len(win), mixed_settings=len(configs) > 1, configurations=len(configs),
@@ -728,10 +826,12 @@ def summary(report, top):
         device = " / ".join(value for value in r["device"].values() if value)
         identity = f"设备与呈现请求 {device}。" if device else ""
         exit_status = r["exit_reason"] or "未记录"
+        if r["other_aircraft_exit"]:
+            exit_status += "（其他机型退出，计数含会话末尾待写事件）"
         return (f"{r['run_id']} · {r['version']} 构建 {r['build']} / {r['os']} / PID {r['pid']}，"
                 f"{frames}，有效 {r['active_intervals']} 个间隔共 "
                 f"{r['active_s']:.3f} s，{rate}。开头不可见 {r['unavailable_prefix']} 帧，"
-                f"段间缺号 {r['gap_frames']}，队列漏记 {r['queue_dropped']}，两者可能重合。"
+                f"段间及末尾缺号 {r['gap_frames']}，队列漏记 {r['queue_dropped']}，两者可能重合。"
                 f"其他机型已知帧号 {r['other_aircraft_frames']}。{identity}循环退出标记 {exit_status}。"
                 f"超时 {r['surface_timeouts']}，恢复 {r['surface_recoveries']}，"
                 f"弃用输出目标 {r['discarded_drawables']}，参考切换 {r['reference_changes']}，"
@@ -834,8 +934,7 @@ def write_csv(path, records, first_keys):
 
 
 def export(report, directory):
-    root = Path(directory)
-    check_path(root)
+    root = check_path(Path(directory))
     root.mkdir(exist_ok=True)
     targets = [root / name for name in ("summary.json", "summary.csv", "events.csv", "report.md")]
     if any(p.exists() or p.is_symlink() for p in targets):
