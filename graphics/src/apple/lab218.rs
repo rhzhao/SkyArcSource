@@ -132,14 +132,16 @@ impl DayReceipt {
             && (!self.planar || self.mirror)
     }
 
-    // At most one readback is in flight. Retry a legal empty district on
-    // later samples, exponentially spaced and bounded even on a long flight.
+    // One readback in flight. Back off to one request per 513 or more
+    // eligible submissions. Forty attempts bound each job to 3200 copied
+    // bytes without exhausting the whole allowance during the initial turn.
     pub(super) fn wants_sample(self, last: &DayProgress) -> bool {
         self.job != 0 && self.view.enabled() && self.encoded()
             && self.mixed && self.planar && self.reflected
             && (self.job > last.job || (self.job == last.job && !last.first && !last.invalid
-                && !last.failed && (last.source == DayView::Off || last.source == self.view)
-                && last.samples < 8 && last.seen >= last.next))
+                && !last.failed && !last.outside
+                && (last.source == DayView::Off || last.source == self.view)
+                && last.samples < 40 && last.seen >= last.next))
     }
 
     fn event(self, success: bool, counts: Option<Option<[u32; 2]>>,
@@ -152,6 +154,7 @@ impl DayReceipt {
         if !success {
             return (!std::mem::replace(&mut last.failed, true)).then_some("gpu_failed");
         }
+        if last.failed || last.outside { return None; }
         if last.source == DayView::Off && self.view.enabled() { last.source = self.view; }
         if !self.view.enabled() || last.source != self.view {
             return (!std::mem::replace(&mut last.outside, true)).then_some("left_scope");
@@ -172,7 +175,7 @@ impl DayReceipt {
                 return Some("first_complete");
             }
             last.samples += 1;
-            last.next = last.seen.saturating_add(1 << last.samples);
+            last.next = last.seen.saturating_add(1 << last.samples.min(9));
         }
         // A legitimate empty view cannot prove a draw. Let a later complete
         // submission establish coverage without hiding the initial limitation.

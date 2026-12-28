@@ -1537,10 +1537,15 @@ impl Scene {
         });
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         let mut al7 = super::j_al7::Receipt::default();
-        // Retain the job on an early base frame so later publication cannot
-        // turn fallback into positive evidence for this command.
+        // A Day job identifies this scene even while a frame uses raster or
+        // another RT library. Observe that exit without enabling its program.
+        // Read immutable job IDs only, never poll the ready slot a second time.
         #[cfg(skyarc_day_proof)]
-        let day_job = if time == TimeOfDay::Day { pipes.day_job() } else { 0 };
+        let day_job = if time == TimeOfDay::Day {
+            self.daylight.as_ref().map_or(0, Programs::day_job)
+        } else { 0 };
+        #[cfg(skyarc_day_proof)]
+        let day_bound = day_job != 0 && pipes.day_job() == day_job;
         #[cfg(skyarc_t2)]
         let t2_active = t2_uniforms.is_some();
         // T2 has confirmed this frame. Publish one center to the depth pass,
@@ -1910,7 +1915,7 @@ impl Scene {
             }
             #[cfg(skyarc_day_proof)]
             {
-                day_mirror = measured && day_job != 0 && pipes.pure35.is_some()
+                day_mirror = measured && day_bound && pipes.pure35.is_some()
                     && pair.is_some_and(|p| std::ptr::eq(p, pipes));
             }
             let sides = planes(Mat4::from_cols_array(&rev.vp));
@@ -2076,7 +2081,7 @@ impl Scene {
             al7.same = true;
         }
         #[cfg(skyarc_day_proof)]
-        let day_scope = self.day_view.enabled() && day_job != 0 && flight07 && selected.is_some()
+        let day_scope = self.day_view.enabled() && day_bound && flight07 && selected.is_some()
             && session.is_some() && t2_active && clear_contract && library == 2 && v.camera == 0
             && v.quality == 1 && hardware.is_some() && window.is_none();
         #[cfg(skyarc_day_proof)]
@@ -2418,7 +2423,7 @@ impl Scene {
             }
         }
         #[cfg(skyarc_day_proof)]
-        if measured && day_job != 0 && flight07 && session.is_some() && v.quality == 1 {
+        if measured && day_job != 0 && session.is_some() {
             self.experiment218.day = super::lab218::DayReceipt {
                 job: day_job,
                 view: if day_scope || !self.day_view.enabled() { self.day_view }
