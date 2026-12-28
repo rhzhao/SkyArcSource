@@ -835,7 +835,7 @@ impl Log {
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
         let header = al7.unwrap_or(header);
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
-        let slot = (root.is_none() && extra.is_none() && town.is_none()
+        let slot = (root.is_none() && extra.is_none() && town.is_none() && al7.is_none()
             && std::env::args_os().any(|arg| arg == "--j-slot"))
             .then_some(cadence_header!(",slot_mode,slot_tick_ms,slot_callbacks,slot_skipped,slot_hold_ms,use_rate"));
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
@@ -1175,6 +1175,8 @@ mod io_tests {
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             town_columns: false,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            al7_columns: false,
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             slot_columns: false,
             out: BufWriter::new(File::create(&path).unwrap()),
             bytes: 0,
@@ -1463,6 +1465,8 @@ mod io_tests {
             aq_columns: false,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             town_columns: false,
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            al7_columns: false,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             slot_columns: false,
             out: BufWriter::new(File::create(path).unwrap()),

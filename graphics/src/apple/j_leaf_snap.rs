@@ -332,7 +332,11 @@ impl Run {
         self.pending = Pending::default();
         self.invalid += 1;
     }
+    pub(super) fn warm_completed(&mut self) {
+        self.warm += u32::from(std::mem::take(&mut self.pending.warm));
+    }
     pub(super) fn dropped(&mut self) {
+        self.previous = None;
         self.pending = Pending::default();
         self.dropped += 1;
     }
@@ -357,7 +361,6 @@ impl Run {
     }
     pub(super) fn submit(&mut self) {
         let p = std::mem::take(&mut self.pending);
-        self.warm += u32::from(p.warm);
         if let Some(gate) = p.gate {
             self.bypass += 1;
             self.gates[gate] += 1;

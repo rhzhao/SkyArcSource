@@ -452,9 +452,7 @@ impl Client {
         if !on { if let Some(r) = self.live305.as_mut() { r.interrupt(); } }
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         if !on && transition {
-            self.gpu.finish_ga3("suspended");
-            self.gpu.finish_leaf_snap("suspended");
-            self.gpu.finish_leaf_lab();
+            self.gpu.abort_labs("suspended");
         }
         self.active = on;
         self.frames = 0;
@@ -489,12 +487,14 @@ impl Client {
         self.toast = Some(Instant::now());
         self.dirty = true
     }
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    fn abort_diagnostics(&mut self, reason: &str) {
+        if let Some(r) = &mut self.live305 { r.interrupt(); }
+        if let Some(t) = self.trial.as_mut().filter(|t| t.live_timing()) { t.interrupt(); }
+        self.gpu.abort_labs(reason);
+    }
     fn action(&mut self, a: Action) {
         use Action::*;
-        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        if self.session.is_some() && matches!(a, Reset | Replay | Route(_) | Fly | Start) {
-            self.gpu.abort_still("changed_flight");
-        }
         if matches!(a, Home | Map | Aircraft(_) | Station(_) | Instruments | Track | Recenter |
             View | Pause | ZoomIn | ZoomOut | RT | Period(_) | Weather(_) | Visibility(_) |
             Quality | SetQuality(_) | Takeover) { self.cadence.boundary(); }
@@ -510,11 +510,7 @@ impl Client {
         match a {
             Home | Map => {
                 #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-                {
-                    self.gpu.finish_townleaf("home_or_map");
-                    self.gpu.finish_leaf_snap("home_or_map");
-                    self.gpu.finish_leaf_lab();
-                }
+                self.abort_diagnostics("home_or_map");
                 self.release_controls();
                 self.session = None;
                 self.timeline = Default::default();
@@ -699,6 +695,9 @@ impl Client {
     /// Shared start of every flight: release controls, close menus, keep
     /// weather and visibility across restarts.
     fn enter(&mut self, next: Session) {
+        // Reset, Replay, Route, Fly and Start converge here, including nested actions.
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if self.session.is_some() { self.abort_diagnostics("changed_flight"); }
         self.cadence.boundary();
         self.gpu.reset_history();
         self.ui.drone = next.is_quad();
@@ -1173,13 +1172,14 @@ impl Client {
             self.frames = 0;
             if self.gpu.failed {
                 #[cfg(all(feature = "jitter-lab", skyarc_t2))]
-                {
-                    self.gpu.finish_townleaf("gpu_failed");
-                    self.gpu.finish_leaf_snap("gpu_failed");
-                    self.gpu.finish_leaf_lab();
-                }
+                self.abort_diagnostics("gpu_failed");
                 self.message("场景初始化失败，请重新启动".into())
             }
+        }
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if self.gpu.submission_errors() != errors {
+            // A recoverable Metal error still invalidates this timing run.
+            if let Some(t) = self.trial.as_mut().filter(|t| t.live_timing()) { t.interrupt(); }
         }
         let polled = pacing::seconds();
         if self.gpu.submission_errors()!=errors || self.size!=Vec2::new(w,h) || scale!=self.scale {
@@ -1319,10 +1319,8 @@ impl Client {
         if let Some(t) = self.trial.as_mut().filter(|_| self.gpu.ready()) {
             let Some(s) = self.session.as_mut() else {
                 #[cfg(all(feature = "jitter-lab", skyarc_t2))]
-                { self.gpu.finish_leaf_snap("no_session"); self.gpu.finish_leaf_lab(); }
+                self.gpu.abort_labs("no_session");
                 self.cadence.finish(trace,"no_session");
-                #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-                self.gpu.finish_ga3("no_session");
                 if t.tour258_timing() {
                     self.options = Default::default();
                     self.cadence = cadence::Recorder::new(&[], None);
@@ -1335,11 +1333,19 @@ impl Client {
             // accounting, UI refresh, FPS and timeouts stay on wall time.
             t.cpu = now;
             if !ready {
-                #[cfg(all(feature = "jitter-lab", skyarc_t2))]
-                { self.gpu.finish_leaf_snap("trial_end"); self.gpu.finish_leaf_lab(); }
-                self.cadence.finish(trace,"trial_end");
                 #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-                self.gpu.finish_ga3("nora_end");
+                let event = if t.interrupted_timing() {
+                    self.gpu.abort_labs("nora_interrupted");
+                    "nora_interrupted"
+                } else {
+                    self.gpu.finish_leaf_snap("trial_end");
+                    self.gpu.finish_leaf_lab();
+                    self.gpu.finish_ga3("nora_end");
+                    "trial_end"
+                };
+                #[cfg(not(all(skyarc_t2, feature = "jitter-lab")))]
+                let event = "trial_end";
+                self.cadence.finish(trace,event);
                 if t.finished(now) {
                     self.cadence.seal();
                     if t.tour258_timing() {
@@ -1375,11 +1381,9 @@ impl Client {
                 }
                 Event::Fail(why) => {
                     #[cfg(all(feature = "jitter-lab", skyarc_t2))]
-                    { self.gpu.finish_leaf_snap("live_fail"); self.gpu.finish_leaf_lab(); }
+                    self.gpu.abort_labs("live_fail");
                     self.cadence.finish(trace,"live_fail");
                     self.cadence.seal();
-                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-                    self.gpu.finish_ga3("live_fail");
                     eprintln!("SkyArc j-live failed {} {why}", r.label);
                     self.action(Action::Home);
                     return false;

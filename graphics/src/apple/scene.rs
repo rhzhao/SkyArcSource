@@ -1117,6 +1117,17 @@ impl Scene {
     }
     pub fn invalidate_shadows(&mut self) {
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if let Some(run) = &mut self.leaf_snap { run.invalidate(); }
+        self.clear_shadow_keys();
+    }
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) fn missed_drawable(&mut self) {
+        if let Some(run) = &mut self.leaf_snap { run.dropped(); }
+        self.clear_shadow_keys();
+    }
+    #[inline]
+    fn clear_shadow_keys(&mut self) {
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         if let Some(still) = &mut self.still { still.planner.invalidate(); }
         #[cfg(skyarc_t2)]
         { self.t2_epoch = self.t2_epoch.wrapping_add(1); }
@@ -1126,8 +1137,6 @@ impl Scene {
         self.leaves = None;
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         if let Some(lab) = self.leaf_lab.as_mut() { lab.invalidate(); }
-        #[cfg(all(feature = "jitter-lab", skyarc_t2))]
-        if let Some(run) = &mut self.leaf_snap { run.invalidate(); }
     }
     pub fn supports_rt(&self) -> bool {
         self.rt.is_some()
@@ -1336,6 +1345,10 @@ impl Scene {
             before.commit();
             before.wait_until_completed();
             let status = before.status();
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            if status == MTLCommandBufferStatus::Completed {
+                if let Some(run) = &mut self.leaf_snap { run.warm_completed(); }
+            }
             #[cfg(all(skyarc_t2, target_os = "ios"))]
             if let Some(trial) = warm {
                 trial.finish_warmup(status == MTLCommandBufferStatus::Completed);
@@ -1362,6 +1375,10 @@ impl Scene {
                 #[cfg(skyarc_t2)]
                 if let Some(trial) = warm {
                     trial.finish_warmup(settle.status() == MTLCommandBufferStatus::Completed);
+                }
+                #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                if settle.status() == MTLCommandBufferStatus::Completed {
+                    if let Some(run) = &mut self.leaf_snap { run.warm_completed(); }
                 }
                 settle.status()
             } else {

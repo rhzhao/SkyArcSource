@@ -36,10 +36,16 @@ impl Arm {
     // Called only by the scripted pilot. Never persist an arm in global state.
     // Keep ordinary launches and unrelated diagnostic arguments untouched.
     pub(super) fn parse(args: &[String]) -> Option<Self> {
-        let count = |key: &str| args.iter().filter(|s| *s == key).count();
-        if count("--j-slot") == 0 {
+        if !args.iter().any(|k| k == "--j-slot") {
             return Some(Self::Off);
         }
+        Self::dedicated(args)
+    }
+
+    // A dedicated package also needs an unmodified pilot control. Only the
+    // arm flag may be omitted. Keep the same clock, route and camera.
+    pub(super) fn dedicated(args: &[String]) -> Option<Self> {
+        let count = |key: &str| args.iter().filter(|s| *s == key).count();
         if [
             "--fly",
             "--quality",
@@ -47,7 +53,6 @@ impl Arm {
             "--only-period",
             "--j-clock",
             "--j-track",
-            "--j-slot",
         ]
         .iter()
         .any(|k| count(k) != 1)
@@ -58,7 +63,7 @@ impl Arm {
         if it.peek().is_some_and(|v| !v.starts_with('-')) {
             it.next();
         }
-        let mut result = None;
+        let mut result = Some(Self::Off);
         while let Some(k) = it.next() {
             if count(k) != 1 {
                 return None;
@@ -113,6 +118,19 @@ mod tests {
         Arm::parse(&s.split_whitespace().map(String::from).collect::<Vec<_>>())
     }
     const BASE: &str = "app --quality 1 --scene-display-link --fly --j-live r1 --only-period 0 --j-clock conserved --j-track";
+
+    #[test]
+    fn dedicated_off_uses_the_same_pilot() {
+        let run = |line: &str| Arm::dedicated(&line.split_whitespace().map(String::from).collect::<Vec<_>>());
+        assert_eq!(run(BASE), Some(Arm::Off));
+        assert_eq!(run(&format!("{BASE} --j-stick")), Some(Arm::Off));
+        for bad in ["--j-slot", "--j-slot off", "--townleaf305", "--j-still strips",
+                    "--j-stages", "--j-aq", "--j-slot both --j-slot link"] {
+            assert_eq!(run(&format!("{BASE} --j-stick {bad}")), None);
+        }
+        assert_eq!(run("app --duo nora --only-period 0 --run r1"), None);
+        assert_eq!(run(&BASE.replace("--j-track", "")), None);
+    }
 
     #[test]
     fn explicitly_named_pilot_only() {
