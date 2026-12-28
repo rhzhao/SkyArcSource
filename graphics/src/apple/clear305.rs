@@ -256,6 +256,8 @@ fn townleaf_is_a_single_timed_day_arm() {
 pub(in crate::apple) struct Slot {
     time: TimeOfDay,
     ready: Arc<Pair>,
+    #[cfg(skyarc_day_proof)]
+    day_job: u64,
 }
 
 impl Programs {
@@ -300,6 +302,13 @@ impl Programs {
         PERIOD_TOWN.get().is_some_and(Option::is_some)
     }
 
+    // Process-local build jobs only. Do not expose addresses or device identifiers.
+    #[cfg(skyarc_day_proof)]
+    pub(in crate::apple) fn day_log(job: u64, event: &str, main: bool, mirror: bool) {
+        eprintln!("SkyArc A1 Day build={} job={job} variant={} event={event} mixed_main={} mixed_mirror={}",
+            env!("SKYARC_APPLE_BUILD"), env!("SKYARC_DAY_PROGRAM"), u8::from(main), u8::from(mirror));
+    }
+
     // Queue once on the scene loader, after all base programs are valid.
     // One worker bounds transient library memory. It owns no scene and only
     // weak destinations, so a late job can never replace a newer scene's pair.
@@ -313,14 +322,33 @@ impl Programs {
         {
             return;
         }
+        #[cfg(skyarc_day_proof)]
+        let day_job = {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        };
+        #[cfg(skyarc_day_proof)]
+        let mut day_queued = false;
         let mut jobs = Vec::new();
         for (time, base) in sets {
             let Some(base) = base.filter(|p| p.t2b.is_some() && p.clear.is_none()) else {
+                #[cfg(skyarc_day_proof)]
+                if time == TimeOfDay::Day { Self::day_log(day_job, "unavailable", false, false); }
                 continue;
             };
+            #[cfg(skyarc_day_proof)]
+            if time == TimeOfDay::Day {
+                day_queued = true;
+                Self::day_log(day_job, "queued", false, false);
+            }
             let ready = Arc::new(Pair::new());
             jobs.push((time, base.clone(), Arc::downgrade(&ready)));
-            base.clear = Some(Slot { time, ready });
+            base.clear = Some(Slot {
+                time, ready,
+                #[cfg(skyarc_day_proof)]
+                day_job: if time == TimeOfDay::Day { day_job } else { 0 },
+            });
         }
         if jobs.is_empty() {
             return;
@@ -340,6 +368,8 @@ impl Programs {
                         .ok_or_else(|| "scene retired".to_string())
                 };
                 if permit().is_err() {
+                    #[cfg(skyarc_day_proof)]
+                    if period == TimeOfDay::Day { Self::day_log(day_job, "retired", false, false); }
                     continue;
                 }
                 objc::rc::autoreleasepool(|| {
@@ -371,6 +401,8 @@ impl Programs {
                         Ok(pair) => {
                             // Keep ownership outside the lock until a slot is
                             // reachable. Even a rejected pair owns Metal objects.
+                            #[cfg(skyarc_day_proof)]
+                            let mixed = (pair.t2b.as_ref().is_some_and(|p| p.pure35.is_some()), pair.pure35.is_some());
                             let mut candidate = Some(pair);
                             let published = gate.while_active(alive, || {
                                 target.upgrade().map(|cell| {
@@ -378,6 +410,16 @@ impl Programs {
                                     (cell, result)
                                 })
                             });
+                            #[cfg(skyarc_day_proof)]
+                            if period == TimeOfDay::Day {
+                                let event = match &published {
+                                    Some(Some((_, Ok(())))) if mixed == (true, true) => "published",
+                                    Some(Some((_, Ok(())))) => "partial",
+                                    Some(Some(_)) => "duplicate",
+                                    _ => "retired",
+                                };
+                                Self::day_log(day_job, event, mixed.0, mixed.1);
+                            }
                             if matches!(published, Some(Some((_, Ok(()))))) {
                                 eprintln!(
                                     "Arc07 clear {period:?} RT pair ready {:?}",
@@ -396,7 +438,14 @@ impl Programs {
                                 }
                             }
                         }
-                        Err(e) => eprintln!("Arc07 clear {period:?} using base RT pair: {e}"),
+                        Err(e) => {
+                            #[cfg(skyarc_day_proof)]
+                            if period == TimeOfDay::Day {
+                                let event = if e == "scene retired" { "retired" } else { "failed" };
+                                Self::day_log(day_job, event, false, false);
+                            }
+                            eprintln!("Arc07 clear {period:?} using base RT pair: {e}");
+                        }
                     }
                 });
             }
@@ -412,8 +461,17 @@ impl Programs {
             .name("SkyArc clear PSOs".into())
             .spawn(work)
         {
+            #[cfg(skyarc_day_proof)]
+            if day_queued { Self::day_log(day_job, "worker_failed", false, false); }
             eprintln!("Arc07 using base RT pipelines: {e}");
         }
+    }
+
+    // Use only with the pair already sampled for this frame. Never poll
+    // readiness a second time after the worker could have filled the slot.
+    #[cfg(skyarc_day_proof)]
+    pub(in crate::apple) fn day_job(&self) -> u64 {
+        self.clear.as_ref().map_or(0, |s| s.day_job)
     }
 
     pub(in crate::apple) fn optimized(&self, time: TimeOfDay) -> Option<&Self> {

@@ -53,8 +53,35 @@ pub(super) struct Town {
     pub pure: u32,
 }
 
+#[cfg(skyarc_day_proof)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct DayReceipt {
+    pub job: u64,
+    pub owners: u8,
+    pub main: bool,
+    pub mirror: bool,
+}
+
+#[cfg(skyarc_day_proof)]
+impl DayReceipt {
+    pub(super) fn retire(self, success: bool, last: &mut u64) {
+        if self.job == 0 || (success && self.job <= *last) { return; }
+        let event = if !success {
+            "gpu_failed"
+        } else if self.owners != 3 || !self.main || !self.mirror {
+            "partial_complete"
+        } else { "first_complete" };
+        if success { *last = self.job; }
+        eprintln!("SkyArc A1 Day build={} job={} variant={} event={event} mixed_main={} mixed_mirror={} owners={}",
+            env!("SKYARC_APPLE_BUILD"), self.job, env!("SKYARC_DAY_PROGRAM"),
+            u8::from(self.main), u8::from(self.mirror), self.owners);
+    }
+}
+
 #[derive(Debug,Default,Clone,Copy)]
 pub(super) struct Stats {
+    #[cfg(skyarc_day_proof)]
+    pub day: DayReceipt,
     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
     pub town: Town,
     pub library: u8,

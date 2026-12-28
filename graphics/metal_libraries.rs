@@ -37,6 +37,7 @@ fn run(command: &mut Command) -> String {
 }
 
 pub(super) fn build(temporal: bool) {
+    println!("cargo:rustc-check-cfg=cfg(skyarc_day_proof)");
     let target = env::var("TARGET").unwrap();
     let (sdk, air) = match target.as_str() {
         "aarch64-apple-darwin" | "x86_64-apple-darwin" => ("macosx", "air64-apple-macos13.0"),
@@ -143,6 +144,25 @@ pub(super) fn build(temporal: bool) {
             _ => code,
         };
         let code=code+&extra;
+        // Label the generated program that actually goes to Metal. Keep
+        // rollback and non-device builds separate. Unknown mixes fail closed.
+        #[cfg(all(feature = "a1-flight", not(any(feature = "a1-bake", feature = "jitter-lab"))))]
+        if name == "day_primary" && target == "aarch64-apple-ios" {
+            let variant = match (
+                code.matches("= o3_landscape(").count(),
+                code.contains("inline O3Town o3_forward("),
+                code.contains("t2b_leaf_mask_fs("),
+            ) {
+                (0, false, false) => "base",
+                (2, true, false) => "town",
+                _ => panic!("unverified ordinary Day program"),
+            };
+            assert!(!code.contains("simd_is_helper_thread") && !code.contains("o3_unread"));
+            let rollback = env::var("SKYARC_A1_DAY_TOWN").as_deref() == Ok("0");
+            assert_eq!(variant == "base", rollback, "Day policy and generated program disagree");
+            println!("cargo:rustc-cfg=skyarc_day_proof");
+            println!("cargo:rustc-env=SKYARC_DAY_PROGRAM={variant}");
+        }
         fs::write(&compiled, code).unwrap();
         let mut metal=xcrun("metal");
         run(metal.args([

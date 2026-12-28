@@ -1027,6 +1027,8 @@ impl Scene {
             t2_epoch: 0,
             first_city: Some(q.to_owned()),
         };
+        #[cfg(skyarc_day_proof)]
+        if scene.flight294.is_none() { Programs::day_log(0, "no_city", false, false); }
         #[cfg(skyarc_t2)]
         if scene.flight294.is_some() {
             #[cfg(test)]
@@ -1463,6 +1465,8 @@ impl Scene {
         // Sample the pair once for both passes, after validating eligibility.
         #[cfg(skyarc_t2)]
         let pair = if t2_uniforms.is_some() && clear_contract { pipes.optimized(time) } else { None };
+        #[cfg(skyarc_day_proof)]
+        let day_job = if pair.is_some() && time == TimeOfDay::Day { pipes.day_job() } else { 0 };
         #[cfg(skyarc_t2)]
         let t2_active = t2_uniforms.is_some();
         // T2 has confirmed this frame. Publish one center to the depth pass,
@@ -2077,6 +2081,8 @@ impl Scene {
         }
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         let mut audit = super::lab218::Town::default();
+        #[cfg(skyarc_day_proof)]
+        let mut day_owners = 0u8;
         for (id,m) in self.city.iter().enumerate() {
             if id==0 {
                 #[cfg(all(test, skyarc_t2))]
@@ -2106,6 +2112,8 @@ impl Scene {
                         );
                     }
                     selected.draw(e,id);
+                    #[cfg(skyarc_day_proof)]
+                    { day_owners |= if id == 1 { 1 } else { 2 }; }
                     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
                     {
                         let bit = if id == 1 { 1 } else { 2 };
@@ -2131,6 +2139,15 @@ impl Scene {
             e.set_render_pipeline_state(if m.facade && self.flight294.is_some() { &pipes.k14 }
                 else if m.facade { &pipes.facade } else { town });
             subset(m, e, &m.scenery, shown);
+        }
+        #[cfg(skyarc_day_proof)]
+        if day_job != 0 && measured && session.is_some() && flight07 && selected.is_some()
+            && t2_active && clear_contract && v.quality == 1 && v.camera == 0 && library == 2
+        {
+            self.experiment218.day = super::lab218::DayReceipt {
+                job: day_job, owners: day_owners, main: pipes.pure35.is_some(),
+                mirror: pair.is_some_and(|p| p.pure35.is_some()),
+            };
         }
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         if measured && session.is_some() && Programs::town_columns() {

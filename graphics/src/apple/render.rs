@@ -365,6 +365,8 @@ impl Hud {
 // belong to a surface that has already been replaced after a resize.
 struct Submitted {
     cmd: CommandBuffer,
+    #[cfg(skyarc_day_proof)]
+    day: super::lab218::DayReceipt,
     #[cfg(skyarc_t2)]
     temporal: bool,
     // Queued before the first failed Temporal command was retired. It
@@ -421,6 +423,8 @@ pub(super) struct Renderer {
     pub failed: bool,
     pub disable_rt: bool,
     submitted: VecDeque<Submitted>,
+    #[cfg(skyarc_day_proof)]
+    last_day_job: u64,
     #[cfg(skyarc_t2)]
     t2_rejected: bool,
     // Submitted Temporal frames and history resets within the current
@@ -525,6 +529,8 @@ impl Renderer {
             failed: false,
             disable_rt: false,
             submitted: VecDeque::new(),
+            #[cfg(skyarc_day_proof)]
+            last_day_job: 0,
             #[cfg(skyarc_t2)]
             t2_rejected: false,
             #[cfg(skyarc_t2)]
@@ -606,6 +612,8 @@ impl Renderer {
                         }
                     };
                     self.errors += 1;
+                    #[cfg(skyarc_day_proof)]
+                    frame.day.retire(false, &mut self.last_day_job);
                     eprintln!("Metal submission error {code}");
                     #[cfg(skyarc_t2)]
                     let recovery = recover(code, frame.temporal, frame.predates_fallback);
@@ -641,7 +649,11 @@ impl Renderer {
                     self.surface = None;
                     changed = true;
                 }
-                MTLCommandBufferStatus::Completed => self.completed += 1,
+                MTLCommandBufferStatus::Completed => {
+                    #[cfg(skyarc_day_proof)]
+                    if !frame.predates_fallback { frame.day.retire(true, &mut self.last_day_job); }
+                    self.completed += 1;
+                }
                 _ => break,
             }
             self.submitted.pop_front();
@@ -1053,6 +1065,9 @@ impl Renderer {
         }
         self.submitted.push_back(Submitted {
             cmd: cmd.to_owned(),
+            #[cfg(skyarc_day_proof)]
+            day: self.scene.as_ref().filter(|_| temporal)
+                .map(|s| s.experiment218.day).unwrap_or_default(),
             #[cfg(skyarc_t2)]
             temporal,
             #[cfg(skyarc_t2)]
