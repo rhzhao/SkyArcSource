@@ -409,7 +409,7 @@ pub(super) struct Renderer {
     #[cfg(skyarc_t2)]
     t2_rejected: bool,
     // Submitted Temporal frames and history resets within the current
-    // --check-reflight step. Normal flight has no presentation observer.
+    // --check-reflight step. The flight recorder has its own receipts.
     #[cfg(skyarc_t2)]
     pub(super) reflight_temporal: (u64, u64),
     completed: u64,
@@ -656,8 +656,10 @@ impl Renderer {
         verify: bool,
         mut trial: Option<&mut super::trial::Trial>,
         linked: Option<&MetalDrawableRef>,
+        mut trace: Option<&mut super::cadence::Frame>,
     ) -> bool {
         if !self.has_frame_slot() {
+            if let Some(f) = &mut trace { f.event = "slot_after_step"; }
             return false;
         }
         let max = if v.quality == 2 {
@@ -738,6 +740,10 @@ impl Renderer {
             t.start_diagnostic(&self.d);
         }
         let cmd = self.q.new_command_buffer();
+        if let Some(f) = &mut trace {
+            f.prepare = super::pacing::seconds();
+            f.input = input; f.output = out; f.event = "pre_acquire";
+        }
         if let Some(scene) = &mut self.scene {
             v.rays &= !self.disable_rt;
             let before = std::time::Instant::now();
@@ -781,16 +787,28 @@ impl Renderer {
                 .filter(|_| v.quality == 1 || (v.map && v.quality == 0 && !v.preview));
         // Hold a scarce drawable only for scaling and presentation. If
         // acquisition fails, the encoded shadow update was never submitted.
+        if let Some(f) = &mut trace {
+            f.rt = v.rays;
+            if let Some(scene) = &self.scene {
+                (f.uploads, f.bytes) = scene.uploaded();
+                f.planar = scene.planar_encoded; f.streaming = scene.streaming();
+                let stats = scene.experiment218;
+                f.clear = stats.clear_pair; f.triangles = stats.selected; f.batches = stats.batches;
+            }
+            f.acquire = super::pacing::seconds(); f.event = "no_drawable";
+        }
         let acquire = std::time::Instant::now();
         let Some(drawable) = linked.or_else(|| self.layer.next_drawable()) else {
             #[cfg(skyarc_t2)]
             self.restart_t2();
+            if let Some(f) = &mut trace { f.acquired = super::pacing::seconds(); }
             if let Some(scene) = &mut self.scene {
                 scene.cancel_uploads(cmd);
                 scene.invalidate_shadows();
             }
             return false;
         };
+        if let Some(f) = &mut trace { f.acquired = super::pacing::seconds(); }
         if let Some(t) = trial.as_mut() {
             t.wait = acquire.elapsed().as_secs_f64() * 1e3;
         }
@@ -856,6 +874,17 @@ impl Renderer {
                 let block: *mut Object = std::ptr::from_ref(&*shown).cast_mut().cast();
                 let _: () = msg_send![drawable, addPresentedHandler: block];
             }
+        }
+        if let Some(f) = trace {
+            #[cfg(skyarc_t2)]
+            if temporal {
+                f.temporal = true;
+                let t = s.targets.t2.as_ref().unwrap();
+                f.reset = t.resolved_with_reset();
+                f.phase = t.resolved_phase();
+            }
+            f.allocated = self.d.current_allocated_size();
+            f.observe(cmd, drawable);
         }
         if linked.is_some() {
             // CAMetalDisplayLink requires work committed before present.

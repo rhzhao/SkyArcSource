@@ -571,6 +571,8 @@ impl Host {
         let (Some(c), Some(stage)) = (&mut self.client, &mut self.stage) else {
             return Frame::Skipped;
         };
+        c.cadence.host = pacing::seconds();
+        c.cadence.safe = 0;
         let (w, h, scale) = stage.fit();
         // Layout or DPI may have changed between callback and dispatch.
         // Reject before touching flight, trial, input or HUD state.
@@ -591,8 +593,10 @@ impl Host {
                     || Instant::now() >= stage.region_check)
             {
                 stage.region_check = Instant::now() + Duration::from_millis(250);
+                c.cadence.safe = 1;
                 let next = stage.flight_regions();
                 if c.ui.regions.as_ref() != Some(&next) {
+                    c.cadence.safe = 2;
                     c.release_controls();
                     c.hits.clear();
                     #[cfg(target_abi = "sim")]

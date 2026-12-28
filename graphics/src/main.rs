@@ -3,6 +3,8 @@ use sky_arc::{capture, gpu, hud, session};
 mod window_test;
 mod flight_limit;
 mod direct;
+#[cfg(not(feature = "apple-native"))]
+mod dev_cadence;
 use gpu::{FlightRenderer, Gpu, Settings};
 use session::Session;
 use sky_sim::{Event, PilotInput, Profile};
@@ -137,6 +139,8 @@ struct Game {
     soak: Option<window_test::WindowTest>,
     frames: u32,
     intervals: Vec<u128>,
+    #[cfg(not(feature = "apple-native"))]
+    cadence: Option<dev_cadence::Recorder>,
 }
 impl Game {
     fn new(args: &[String]) -> Self {
@@ -200,6 +204,8 @@ impl Game {
             soak,
             frames: 0,
             intervals: Vec::new(),
+            #[cfg(not(feature = "apple-native"))]
+            cadence: None,
         }
     }
     fn input(&self) -> PilotInput {
@@ -235,6 +241,10 @@ impl Game {
     }
     fn reload(&mut self, next: Session) {
         self.s.reload(next);
+        #[cfg(not(feature = "apple-native"))]
+        if let Some(log) = &mut self.cadence {
+            log.events.reloaded = true;
+        }
         self.keys.clear();
         self.drag = false;
         // A new vehicle can have a different spawn even at the same preset.
@@ -489,6 +499,10 @@ impl Game {
 
         let d = self.d.as_mut().unwrap();
         if d.period != self.opt.time_of_day || d.dim != d.wanted || d.hidden {
+            #[cfg(not(feature = "apple-native"))]
+            if let Some(log) = &mut self.cadence {
+                log.events.discarded += 1;
+            }
             return true;
         }
         let destination = (self.s.demo, if self.opt.camera >= 8 { self.opt.camera } else { 0 });
@@ -499,8 +513,18 @@ impl Game {
         let frame = match frame {
             Ok(v) => v,
             Err(wgpu::SurfaceError::OutOfMemory) => panic!("surface out of memory"),
-            Err(wgpu::SurfaceError::Timeout) => return true,
+            Err(wgpu::SurfaceError::Timeout) => {
+                #[cfg(not(feature = "apple-native"))]
+                if let Some(log) = &mut self.cadence {
+                    log.events.timeouts += 1;
+                }
+                return true;
+            }
             Err(_) => {
+                #[cfg(not(feature = "apple-native"))]
+                if let Some(log) = &mut self.cadence {
+                    log.events.recoveries += 1;
+                }
                 if !flight_limit::drain(&d.gpu, "recover", self.smoke) {
                     self.gpu_stalled = true;
                     return false;
@@ -516,6 +540,8 @@ impl Game {
         }
         // The first drawable can block while the OS attaches the Metal layer.
         // Show step 1 through that handoff. Start real time at the next present.
+        #[cfg(not(feature = "apple-native"))]
+        let update_elapsed = (self.frames >= 2 && !loading).then(|| now - d.last);
         if self.frames >= 2 && !loading {
             self.s.update(now - d.last, input);
         }
@@ -541,9 +567,44 @@ impl Game {
         #[cfg(not(target_os = "macos"))]
         d.window.pre_present_notify();
         frame.present();
+        #[cfg(not(feature = "apple-native"))]
+        let returned = self.cadence.as_ref().map(|_| Instant::now());
         self.b261_ready = true;
         if self.frames < 2 {
             d.last = Instant::now();
+        }
+        #[cfg(not(feature = "apple-native"))]
+        if let (Some(log), Some(returned)) = (&mut self.cadence, returned) {
+            let scene = dev_cadence::Scene {
+                update_elapsed,
+                tick: self.s.cur().tick,
+                blend: self.s.blend,
+                paused: self.s.paused,
+                live: self.s.live,
+                aircraft: if self.s.is_quad() { "Quad" } else if self.s.is_arc49() { "Arc49" } else { "Arc07" },
+                preset: self.s.demo + 1,
+                route: self.s.route(),
+                profile: match self.s.profile() {
+                    Profile::Legacy => "Legacy",
+                    Profile::Arcade => "Arcade",
+                    Profile::Sim => "Sim",
+                },
+                camera: self.opt.camera,
+                period: match d.period {
+                    gpu::TimeOfDay::Day => "day",
+                    gpu::TimeOfDay::Dusk => "dusk",
+                    gpu::TimeOfDay::Sunset => "sunset",
+                    gpu::TimeOfDay::Night => "night",
+                },
+                weather: self.s.weather,
+                visibility: self.s.visibility,
+                rays: self.s.rays,
+                hud: self.hud,
+                msaa: if self.fast { 1 } else { 4 },
+                dim: d.dim,
+                prime: loading,
+            };
+            log.frame([request, acquired, now, submitted, returned], scene);
         }
         if let Some(test) = &mut self.soak {
             if test.submitted(
@@ -675,6 +736,16 @@ impl Game {
                     || d.wanted.contains(&0)
                     || (self.s.paused && !self.smoke && self.soak.is_none() && !d.dirty)
                 {
+                    #[cfg(not(feature = "apple-native"))]
+                    if let Some(log) = &mut self.cadence {
+                        log.events.idle = if d.hidden {
+                            "occluded"
+                        } else if d.wanted.contains(&0) {
+                            "zero_size"
+                        } else {
+                            "paused"
+                        };
+                    }
                     break;
                 }
                 if !frame_scope(|| self.draw_frame(input_rx, output, stop)) {
@@ -819,6 +890,16 @@ impl ApplicationHandler<Notice> for Host {
         let (tx, rx) = channel();
         self.input = Some(tx);
         let args = std::mem::take(&mut self.args);
+        // AppKit queries stay on the event thread, never in the flight loop.
+        #[cfg(not(feature = "apple-native"))]
+        let monitor_millihz = {
+            let automated = args.iter().any(|arg| arg == "--smoke" || arg == "--soak");
+            if dev_cadence::Recorder::enabled(automated) {
+                window.current_monitor().and_then(|m| m.refresh_rate_millihertz())
+            } else {
+                None
+            }
+        };
         let output = self.output.clone();
         self.surface = Arc::downgrade(gpu.surface.as_ref().expect("window surface"));
         let notify = self.output.clone();
@@ -832,9 +913,22 @@ impl ApplicationHandler<Notice> for Host {
                     let flight = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         frame_scope(|| game.open(window, gpu, dim, start, &stop));
                         if !stop.requested() && !game.gpu_stalled && output.send_event(Notice::Show).is_ok() {
+                            #[cfg(not(feature = "apple-native"))]
+                            {
+                                game.cadence = dev_cadence::Recorder::start(
+                                    env!("CARGO_PKG_VERSION"),
+                                    env!("SKYARC_DEV_BUILD"),
+                                    monitor_millihz,
+                                    game.smoke || game.soak.is_some(),
+                                );
+                            }
                             game.run(&rx, &output, &stop);
                         }
                     }));
+                    #[cfg(not(feature = "apple-native"))]
+                    if let Some(log) = &mut game.cadence {
+                        log.seal();
+                    }
                     // No display existed yet if renderer creation itself failed.
                     if game.d.is_none() {
                         if let Err(payload) = flight {

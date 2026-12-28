@@ -19,6 +19,7 @@ case "${2:-}" in
     product="SkyArc Dev";;
  *) echo 'usage: build-native.sh mac|sim|ios [--arc07-only|--dev (mac only)]' >&2; exit 2;;
 esac
+if [[ "${SKYARC_JITTER_LAB:-0}" == 1 ]]; then features+=,jitter-lab; fi
 args=(--release --locked -p sky-arc --no-default-features --features "$features" --bin sky-apple)
 assets="$PWD/platform/Apple/FlightLab/Assets.xcassets"
 mkdir -p "$out"

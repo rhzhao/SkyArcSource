@@ -68,7 +68,13 @@ fn requested_latency(mut args: impl Iterator<Item = std::ffi::OsString>) -> f32 
     }
 }
 
+pub(super) fn seconds() -> f64 { unsafe { CACurrentMediaTime() } }
+
 pub(super) struct Update {
+    pub callback: f64,
+    pub replaced: u64,
+    pub stale: u64,
+    pub late: u64,
     pub drawable: Option<MetalDrawable>,
     pub presentation: f64,
     deadline: f64,
@@ -189,6 +195,7 @@ extern "C" fn display_tick(_: &Object, _: Sel, link: Id) {
     if target.is_finite() && target > 0. {
         slot.deliver(Update {
             drawable: None,
+            callback: seconds(), replaced: 0, stale: 0, late: 0,
             presentation: target,
             deadline: target,
         });
@@ -214,6 +221,7 @@ extern "C" fn update(_: &Object, _: Sel, link: Id, info: Id) {
             && deadline > 0.
         {
             slot.deliver(Update {
+                callback: seconds(), replaced: 0, stale: 0, late: 0,
                 drawable: Some(MetalDrawableRef::from_ptr(raw.cast()).to_owned()),
                 presentation,
                 deadline,
@@ -452,11 +460,14 @@ impl Driver {
             self.report("started");
         }
         let slot = &self.link.as_ref()?.slot;
-        if let Some(ticket) = slot.pending.take() {
+        if let Some(mut ticket) = slot.pending.take() {
             // SAFETY: both timestamps are on Core Animation's media clock.
             if ticket.presentation > self.last_target
                 && ticket.deadline > unsafe { CACurrentMediaTime() }
             {
+                ticket.replaced = slot.replaced.get();
+                ticket.stale = self.stale;
+                ticket.late = self.late;
                 self.last_target = ticket.presentation;
                 self.expires = now + WATCHDOG;
                 self.taken += 1;

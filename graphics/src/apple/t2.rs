@@ -673,6 +673,10 @@ impl Trial {
     }
     // Read only immediately after a successful resolve. Even the first
     // non-jittered frame of a new history counts as a reset.
+    pub(super) fn resolved_phase(&self) -> u8 {
+        let s = self.state.get();
+        if s.last_reset { 16 } else { ((s.phase + 15) % 16) as u8 }
+    }
     pub(super) fn resolved_with_reset(&self) -> bool {
         let s = self.state.get();
         debug_assert!(s.resolved);

@@ -23,6 +23,9 @@ mod mixsets;
 use scene::runs;
 mod notes;
 mod pacing;
+mod cadence;
+#[cfg(feature="jitter-lab")]
+mod live305;
 mod reflight;
 mod lab218;
 mod pipeline;
@@ -307,6 +310,9 @@ struct Client {
     start: Instant,
     last: Instant,
     timeline: pacing::Timeline,
+    cadence: cadence::Recorder,
+    #[cfg(feature="jitter-lab")]
+    live305: Option<live305::Run>,
     last_hud: Instant,
     last_fps: Instant,
     frames: u32,
@@ -328,13 +334,21 @@ impl Client {
         let arc49 = cfg!(any()) && !drone && trial.as_ref().map_or_else(
             || args.iter().any(|s| s == "--arc49"), |t| t.inspecting_arc49());
         let reflight = reflight::Check::new(&args);
+        let period = arg("--period").unwrap_or(0).min(3);
+        #[cfg(feature="jitter-lab")]
+        let live305 = live305::Run::new(&args);
+        #[cfg(feature="jitter-lab")]
+        let period = live305.as_ref().map_or(period, |r| r.period);
         let mut c = Self {
+            cadence: cadence::Recorder::new(&args),
+            #[cfg(feature="jitter-lab")]
+            live305,
             gpu: Renderer::new(layer, reflight.is_some()).expect("Apple Metal renderer"),
             painter: instruments::Painter::default(),
             ui: Ui {
                 loading: true,
                 quality: arg("--quality").unwrap_or(1).min(2),
-                period: arg("--period").unwrap_or(0).min(3),
+                period,
                 drone,
                 arc49,
                 cold: args.iter().any(|s| s == "--cold"),
@@ -381,6 +395,9 @@ impl Client {
         c
     }
     fn active(&mut self, on: bool) {
+        if self.active != on { self.cadence.boundary(); }
+        #[cfg(feature="jitter-lab")]
+        if !on { if let Some(r) = self.live305.as_mut() { r.interrupt(); } }
         self.active = on;
         self.frames = 0;
         self.last_fps = Instant::now();
@@ -409,6 +426,9 @@ impl Client {
     }
     fn action(&mut self, a: Action) {
         use Action::*;
+        if matches!(a, Home | Map | Aircraft(_) | Station(_) | Instruments | Track | Recenter |
+            View | Pause | ZoomIn | ZoomOut | RT | Period(_) | Weather(_) | Visibility(_) |
+            Quality | SetQuality(_) | Takeover) { self.cadence.boundary(); }
         #[cfg(skyarc_t2)]
         if matches!(a, Home | Map | Aircraft(_) | Station(_) | Instruments | Track | Recenter |
             View | Pause | ZoomIn | ZoomOut | RT | Period(_) | Weather(_) | Visibility(_) |
@@ -604,6 +624,7 @@ impl Client {
     /// Shared start of every flight: release controls, close menus, keep
     /// weather and visibility across restarts.
     fn enter(&mut self, next: Session) {
+        self.cadence.boundary();
         self.gpu.reset_history();
         self.ui.drone = next.is_quad();
         self.ui.arc49 = next.is_arc49();
@@ -686,6 +707,7 @@ impl Client {
     }
     fn text(&mut self, _text: &str) {}
     fn key(&mut self, k: &str, pressed: bool) {
+        self.cadence.input();
         if self.trial.is_some() {
             return;
         }
@@ -728,6 +750,7 @@ impl Client {
         self.action(a)
     }
     fn pointer(&mut self, id: u64, phase: u8, x: f32, y: f32) {
+        self.cadence.input();
         if self.trial.is_some() {
             return;
         }
@@ -1065,6 +1088,9 @@ impl Client {
             return false;
         }
         let now = Instant::now();
+        let mut trace = if self.session.is_some() && self.active && !self.ui.paused && self.gpu.ready() {
+            self.cadence.begin(update, self.gpu.pending_frames(), now-self.last, 0)
+        } else { None };
         if self.gpu.poll() {
             self.dirty = true;
             self.ui.loading = !self.gpu.ready();
@@ -1074,17 +1100,24 @@ impl Client {
                 self.message("场景初始化失败，请重新启动".into())
             }
         }
-        if self.gpu.access_revoked() { return false; }
+        if let Some(f) = &mut trace { f.polled = pacing::seconds(); }
+        if self.gpu.access_revoked() {
+            if let Some(mut f) = trace { f.event = "revoked"; self.cadence.push(f); }
+            self.cadence.boundary();
+            return false;
+        }
         // Admit display ticks before advancing the simulation. Reap completed
         // work before admission, then let the next accepted frame cover any
         // skipped time once, subject to the usual 100 ms simulation cap.
         if update.is_some() && !self.gpu.has_frame_slot() {
+            if let Some(mut f) = trace { f.event = "slot_before_step"; self.cadence.push(f); }
             if let Some(t) = &mut self.trial {
                 t.rejected();
             }
             return false;
         }
         let (dt, motion) = self.timeline.step(now, now - self.last, update.map(|u| u.presentation));
+        if let Some(f) = &mut trace { f.step = dt.as_secs_f64() * 1e3; }
         self.last = now;
         if self.toast.is_some_and(|t| t.elapsed().as_secs() > 3) {
             self.ui.message.clear();
@@ -1171,12 +1204,35 @@ impl Client {
             t.cpu = now;
             if !ready {
                 if t.finished(now) {
+                    self.cadence.seal();
                     self.trial = None;
                     self.action(Action::Home);
                 }
                 return false;
             }
             self.ui.period = t.period;
+        }
+        #[cfg(feature="jitter-lab")]
+        if let Some(mut r) = self.live305.take() {
+            use live305::Event;
+            match r.step(self, fly) {
+                Event::End => {
+                    self.cadence.seal();
+                    eprintln!("SkyArc j-live done {}", r.label);
+                    self.action(Action::Home);
+                    return false;
+                }
+                Event::Fail(why) => {
+                    self.cadence.seal();
+                    eprintln!("SkyArc j-live failed {} {why}", r.label);
+                    self.action(Action::Home);
+                    return false;
+                }
+                _ => {
+                    if let Some(f) = &mut trace { self.cadence.mark(f, r.marker()); }
+                    self.live305 = Some(r);
+                }
+            }
         }
         let input = self.controls();
         let out = self.output_size(w, h, scale);
@@ -1246,6 +1302,7 @@ impl Client {
             v.vp = local;
             v.pose = f;
             v.camera = view;
+            if let Some(t) = &mut trace { t.pose(&v, s, input); }
             self.ui.flight_values(s.cur());
             self.ui.weather = s.weather;
             self.ui.range = s.visibility;
@@ -1271,6 +1328,7 @@ impl Client {
             self.ui.rt = v.rays;
             self.dirty = true
         }
+        if let Some(f) = &mut trace { f.dirty = self.dirty; }
         if self.dirty || !fly {
             self.painter.invalidate();
         }
@@ -1278,6 +1336,7 @@ impl Client {
             let before = Instant::now();
             self.hits = bitmap.hits;
             self.gpu.overlay(bitmap.size, &bitmap.data);
+            if let Some(f) = &mut trace { f.hud |= 1; f.hud_ms += before.elapsed().as_secs_f64() * 1e3; }
             if let Some(t) = self.trial.as_mut() {
                 t.hud = before.elapsed().as_secs_f64() * 1e3;
             }
@@ -1312,11 +1371,15 @@ impl Client {
             }
             let sc = scale.min(2.);
             let dim = [w, h].map(|x| (x * sc).round().max(1.) as u32);
+            if let Some(f) = &mut trace {
+                if !self.dirty && fly && !self.verify { f.hud |= if self.painter.busy() { 4 } else { 2 }; }
+            }
             if self.dirty || !fly || self.verify || !self.painter.request(&self.ui, dim, sc) {
                 let before = Instant::now();
                 let (data, hits) = ui::paint(&self.ui, dim[0] as usize, dim[1] as usize, sc);
                 self.hits = hits;
                 self.gpu.overlay(dim, &data);
+                if let Some(f) = &mut trace { f.hud |= 8; f.hud_ms += before.elapsed().as_secs_f64() * 1e3; }
                 if let Some(t) = self.trial.as_mut() {
                     t.hud = before.elapsed().as_secs_f64() * 1e3;
                 }
@@ -1331,7 +1394,10 @@ impl Client {
             self.verify,
             self.trial.as_mut().filter(|_| fly),
             update.and_then(|u| u.drawable.as_deref()),
+            trace.as_mut(),
         );
+        if let Some(f) = trace { self.cadence.push(f); }
+        if fly && self.ui.paused { self.cadence.boundary(); }
         if self.redraw && fly {
             if let Some(t) = self.trial.as_mut() {
                 t.rejected();

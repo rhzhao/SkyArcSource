@@ -21,6 +21,7 @@ pub struct Painter {
     stale: bool,
 }
 impl Painter {
+    pub(super) fn busy(&self) -> bool { self.busy }
     fn spawn(&mut self) {
         let (tx, tasks) = sync_channel::<Request>(1);
         let (reply, rx) = sync_channel(1);

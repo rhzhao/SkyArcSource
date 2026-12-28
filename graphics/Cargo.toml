@@ -1,12 +1,12 @@
 [package]
 name = "sky-arc"
-version = "0.10.91"
+version = "0.10.92"
 edition = "2021"
 publish = false
 
 [package.metadata.skyarc]
-dev_build = 305
-apple_build = 305
+dev_build = 338
+apple_build = 338
 
 [dependencies]
 serde_json={version="1", optional=true}
@@ -47,6 +47,8 @@ naga={version="24",features=["wgsl-in","msl-out"],optional=true}
 naga={version="24",features=["wgsl-in","spv-out"]}
 
 [features]
+# Diagnostic flight inputs only. Production pacing and logs do not require this.
+jitter-lab=["apple-native"]
 default=["dev"]
 dev=["dep:wgpu","dep:pollster"]
 a1-bake=["apple-native"]
