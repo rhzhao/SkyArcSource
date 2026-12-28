@@ -15,7 +15,7 @@ if __name__ == "__main__":
 
 from experiments import summary as experiment_summary, ticket_info
 from findings import LABEL, associations, findings
-from intake import InputIssue, Limits, legs, load, receipt
+from intake import INTERRUPTED, InputIssue, Limits, legs, load, receipt
 from metrics import edges, frame, policy_timings, rate_counts, submitted_phase, summarize, windows
 
 SCHEMA = "apple_cadence/2"
@@ -30,6 +30,10 @@ def assess(leg):
     """Create public records by explicit selection. Never serialize a source Row."""
     es = edges(leg)
     events = findings(leg, es)
+    starts = {}
+    for e in events:
+        if e["kind"] in ("bands","repeat"):
+            starts.setdefault(e["right"], []).append(e)
     keys = dict(session=leg.session, run=leg.name)
     rows = leg.rows
     first, last = rows[0], rows[-1]
@@ -65,8 +69,8 @@ def assess(leg):
                   invalid_wait=sum(e["kind"] == "wait_invalid" for e in events),
                   phase_n=sum(submitted_phase(a, b) is not None for a, b in zip(rows, rows[1:])),
                   phase_flags=sum(e["kind"] == "phase" for e in events),
-                  repeat_n=sum(e["kind"] == "repeat" for e in events),
-                  **experiment_summary(rows, leg.changes), **policy_timings(leg, es), **rate_counts(rows), **summarize(es))
+                  **experiment_summary(rows, leg.changes), **policy_timings(leg, es),
+                  **rate_counts(rows), **summarize(es, starts))
     events.extend(leg.changes.values())
     tail = next((e for e in events if e["kind"] == "tail"), {})
     result.update(tail_zeros=tail.get("zeros", int(receipt(last)=="zero")),
@@ -110,7 +114,7 @@ def assess(leg):
     if result["timing"] == "timer":
         limitations.append("无显示链接目标，定时驱动或启动阶段")
     result["limits"] = "、".join(limitations)
-    return (result, [dict(**keys, **w) for w in windows(leg, es)], events,
+    return (result, [dict(**keys, **w) for w in windows(leg, es, starts)], events,
             [dict(**keys, **row) for row in associations(es)])
 
 
@@ -127,7 +131,8 @@ def analyze(paths, arc07=False, limits=Limits()):
         events.extend(session.pop("attempts", []))
     events.sort(key=lambda e: (int(e["session"][1:]), e["attempt"], e["kind"]))
     for key in ("submitted", "shown", "missing", "zero", "intervals", "bridges", "gpu_unavailable", "invalid_wait",
-                *rate_counts([])):
+                "bands_n", "repeat_n", "recurrent_n", "bands_ge100_n", "repeat_ge100_n",
+                "ge100_n", "ge100_direct_n", "ge100_bridge_n", "ge100_stall_n", *rate_counts([])):
         audit[key] = sum(r[key] for r in runs)
     audit["prefix_unknown"] = sum(s["prefix_unknown"] for s in audit["sessions"])
     audit["clock_breaks"] = sum(audit["boundaries"][key] for key in
@@ -141,7 +146,7 @@ def analyze(paths, arc07=False, limits=Limits()):
     partial = any(audit[k] for k in ("empty_files", "invalid_rows", "unterminated_tails", "missing_attempts",
                                      "conflicts", "reused_submissions", "missing", "prefix_unknown", "dropped_sessions",
                                      "gpu_unavailable", "invalid_wait", "clock_breaks", "experiment_issues"))
-    if any(audit["non_submission"].get(k) for k in ("nora_interrupted","aq_changed_before_step")):
+    if any(audit["non_submission"].get(k) for k in INTERRUPTED):
         partial = True
     if any(audit["excluded"][k] for k in ("unknown_config", "invalid_clock")):
         partial = True
@@ -166,6 +171,11 @@ def intro(report):
     result.append(f"目标间隔进入时钟处理（use_rate）{a['use_rate_1_n']} 次，未进入 {a['use_rate_0_n']} 次，"
                   f"未知 {a['use_rate_unknown_n']} 次。已进入且步长可对照 {a['use_rate_checked_n']} 次，"
                   f"其中 step 与 raw 不同 {a['use_rate_changed_n']} 次。")
+    result.append(f"重复档位样本 {a['recurrent_n']}，持续档位序列 {a['bands_n']} 组，"
+                  f"其他周期候选 {a['repeat_n']} 组。间距中位数至少 100 ms 的分别为 "
+                  f"{a['bands_ge100_n']} 和 {a['repeat_ge100_n']} 组。")
+    result.append(f"单次呈现间隔至少 100 ms 共 {a['ge100_n']} 次，含桥接 {a['ge100_bridge_n']} 次，"
+                  f"其中按局部对照判为停顿候选 {a['ge100_stall_n']} 次。重复档位只描述节奏。")
     if a["use_rate_guard_compatible_n"]:
         result.append(f"其中 {a['use_rate_guard_compatible_n']} 次与 100 至 150 ms 的时钟旁路条件相符。"
                       "记录无法证明内部估计是否重置。")
@@ -175,10 +185,9 @@ def intro(report):
                       f"自动选新环时略过顶层槽 {rings['omitted_top_slots']} 份。")
     if rings.get("flight_v2_files"):
         result.append(f"flight-v2 文件 {rings['flight_v2_files']} 份，独立合并。")
-    if a["non_submission"].get("aq_changed_before_step"):
-        result.append("存在 aq_changed_before_step，准入后时段已切换，该次未推进。")
-    if a["non_submission"].get("nora_interrupted"):
-        result.append("存在 nora_interrupted 中断标记，不能据此确认完成。")
+    interruptions = [f"{k} {a['non_submission'][k]}" for k in sorted(INTERRUPTED) if a["non_submission"].get(k)]
+    if interruptions:
+        result.append("中断记录包括" + "、".join(interruptions) + "。已分段，不能据此确认完成。")
     if "slot_switch_n" in a:
         result.append(f"偏好 60 Hz 的提交 {a['slot_pref_60_n']}，120 Hz 的提交 {a['slot_pref_120_n']}，"
                       f"连续票据内观察到换档 {a['slot_switch_n']} 次，同档状态变化 {a['slot_state_n']} 次，"
@@ -239,7 +248,8 @@ def detail(e):
         phase = {"short":"短步", "long":"长步"}.get(e.get("anchor_phase"))
         anchor = f"（{phase}起算）" if "partner_right" in e else ""
         scope = "同向间距" if phase and not anchor else "重复间距"
-        return (f"{e['series']}{anchor}至 #{e['end_right']}，"
+        profile = f"{e['band_steps']} 拍中位 {e['band_pattern_ms']} ms，" if e.get("band_steps") else ""
+        return (f"{e['series']}{anchor}至 #{e['end_right']}，{profile}"
                 f"呈现 {fmt(e['display_s'], 3)} 至 {fmt(e['end_display_s'], 3)} 秒，"
                 f"{e['cycles']} 个{scope}均值 {fmt(e['period_mean_ms'])} ms，"
                 f"范围 {fmt(e['period_min_ms'])} 至 {fmt(e['period_max_ms'])} ms")
@@ -263,10 +273,20 @@ def detail(e):
     return f"尝试号 {e['attempt']}"
 
 
+def local_windows(report):
+    """Rank only populated non-overlapping five-second bins, within their own timing domains."""
+    data = [w for w in report["windows"] if w["window"].endswith("s") and w["window"] != "after1s"
+            and w["window_span_s"] >= 4.5 and w["adj_p_n"] >= 20]
+    return sorted(data, key=lambda w:-w["adj_p_rms_ms"])
+
+
 def text_report(report, top):
     lines = intro(report)
     long_runs = sorted((r for r in report["runs"] if r["intervals"]),
                        key=lambda r: -r["observed_s"])
+    local = {}
+    for w in local_windows(report):
+        local.setdefault(w["run"], w)
     for r in long_runs[:8]:
         variant = " " + r["experiment"] if r.get("experiment") else ""
         lines.append(f"{r['session']} {r['run']} 构建 {r['build']} {r['input_label']}{variant} "
@@ -277,6 +297,15 @@ def text_report(report, top):
                      f"S−P 均方根 {fmt(r['err_rms_ms'])} ms，长停顿 {r['stall_n']}，"
                      f"视向阶跃 {r['camera_n']}，周期候选 {r['repeat_n']}。"
                      + (f" {r['limits']}。" if r["limits"] else ""))
+        lines.append(f"  相邻直接间隔 |ΔP| 样本 {r['adj_p_n']}，RMS {fmt(r['adj_p_rms_ms'])} ms，"
+                     f"P95 {fmt(r['adj_p_p95_ms'])} ms。重复档位 {r['recurrent_n']} 次，"
+                     f"持续序列 {r['bands_n']} 组，P ≥ 100 ms 有 {r['ge100_n']} 次。"
+                     f"位移样本 {r['movement_n']}，位移时长−P 与位移时长−S 的 RMS 分别为 "
+                     f"{fmt(r['travel_err_rms_ms'])} 和 {fmt(r['travel_minus_sim_rms_ms'])} ms。")
+        if r["run"] in local:
+            w = local[r["run"]]
+            lines.append(f"  合格五秒窗中变化最大的一窗为 {w['window']}，相邻直接间隔 |ΔP| RMS "
+                         f"{fmt(w['adj_p_rms_ms'])} ms，共 {w['adj_p_n']} 对。")
     if len(long_runs) > 8:
         lines.append("还有其他连续段，完整分组见 JSON 或 Markdown。")
     for e in highlights(report, top):
@@ -351,6 +380,37 @@ def markdown(report, top):
             r["fps"], r["p50_ms"], r["p95_ms"], r["p99_ms"], r["longest_ms"], r["worst_1s"],
             r["tail_zeros"], r["tail_observed_ms"], fmt(r["advance_ratio"], 4), r["accumulated_ms"], r["err_rms_ms"],
             r["baseline_n"], r["cadence_n"], r["stall_n"], r["zero_sim_n"], r["repeat_n"]) for r in runs])
+    lines.extend(["## 相邻呈现与重复节奏", "",
+                  "相邻变化 |ΔP| 只在相邻两个直接呈现间隔之间计算。含桥接的独立口径见 CSV。"
+                  "重复档位样本与持续序列分别计数。间距列按重复事件的呈现间距中位数分组，"
+                  "单次 P 至少 100 ms 列按实际间隔计数。两者不可相加。", ""])
+    table(lines, ["段","相邻对","ΔP RMS","绝对 ΔP P95","最大绝对 ΔP","最大处提交","重复档位样本",
+                  "档位序列","其中间距 ≥100 ms","其他周期","其中间距 ≥100 ms","P ≥100 ms","其中桥接"],
+          [[r[k] for k in ("run","adj_p_n","adj_p_rms_ms","adj_p_p95_ms","adj_p_max_ms","adj_p_max_right",
+                            "recurrent_n","bands_n","bands_ge100_n","repeat_n","repeat_ge100_n",
+                            "ge100_n","ge100_bridge_n")] for r in runs])
+    local = local_windows(report)
+    if local and top:
+        lines.extend(["按相邻直接间隔变化 RMS 排列五秒窗。只列首末提交相距至少 4.5 秒且至少 20 对的窗口。"
+                      "时间按段内提交开始计，完整窗口清单在 windows.csv。", ""])
+        table(lines, ["段","窗口","首提交","末提交","相邻对","ΔP RMS","绝对 ΔP P95","重复档位样本","位移−P RMS"],
+              [[w[k] for k in ("run","window","first","last","adj_p_n","adj_p_rms_ms","adj_p_p95_ms",
+                                 "recurrent_n","travel_err_rms_ms")] for w in local[:top]])
+    bands = sorted((e for e in report["events"] if e["kind"]=="bands"),
+                   key=lambda e:e["display_s"]-e["end_display_s"])
+    if bands and top:
+        lines.extend(["按持续时间列出重复档位。仅在各拍稳定时展示每拍间隔中位数，起点取本组的首个定位事件。", ""])
+        table(lines, ["段","首提交","末提交","呈现起点秒","终点秒","完整间距数","间距均值","最小","最大","各拍中位 ms","前九个实际 P 示例 ms"],
+              [[e.get(k) for k in ("run","right","end_right","display_s","end_display_s","cycles",
+                                    "period_mean_ms","period_min_ms","period_max_ms","band_pattern_ms","band_example_ms")]
+               for e in bands[:top]])
+    lines.extend(["## 动作与呈现匹配", "",
+                  "只计直接间隔。位移时长取机体位移除以两端速度均值，速度低于每秒 1 米或资料缺失时留空。"
+                  "差值以毫秒计，P95 按绝对值。急转和变速会影响估算。", ""])
+    table(lines, ["段","直接样本","S−P RMS","S−P P95","位移样本","位移−P RMS","位移−P P95","位移−S RMS","位移−S P95"],
+          [[r[k] for k in ("run","direct_n","direct_err_rms_ms","direct_err_p95_ms","movement_n",
+                            "travel_err_rms_ms","travel_err_p95_ms","travel_minus_sim_rms_ms",
+                            "travel_minus_sim_p95_ms")] for r in runs])
     lines.extend(["## 运动与相机", "",
                   "位移折算时长为相邻机体位移除以两端速度均值。急转、变速和极低速度会影响估算。"
                   "视向和机体偏离按仿真时间计算。局部偏离按两侧短窗速率复核，并以宽窗偏离为上限。"

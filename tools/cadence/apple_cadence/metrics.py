@@ -413,12 +413,46 @@ def camera_ready(e, axis):
             and e.get("_" + axis + "_floor") is not None)
 
 
-def summarize(rows):
-    result = dict(intervals=len(rows), direct_n=sum(e["direct"] for e in rows),
+def adjacent_stats(rows, include_bridges=False):
+    """Consecutive pairs within one timing domain. Never step over an excluded interval."""
+    deltas = []
+    peak = None
+    for a,b in zip(rows,rows[1:]):
+        if a["right"] != b["left"] or (not include_bridges and not (a["direct"] and b["direct"])):
+            continue
+        d = abs(b["p_ms"]-a["p_ms"])
+        deltas.append(d)
+        if not peak or d > peak[0]:
+            peak = (d,b["right"])
+    prefix = "adj_p_all_" if include_bridges else "adj_p_"
+    return {prefix+k:v for k,v in dict(n=len(deltas), rms_ms=rms(deltas), p95_ms=percentile(deltas,95),
+                                        max_ms=peak[0] if peak else None, max_right=peak[1] if peak else None).items()}
+
+
+def train_counts(rows, starts):
+    counts = dict(bands_n=0, repeat_n=0, bands_ge100_n=0, repeat_ge100_n=0)
+    if starts:
+        for row in rows:
+            for e in starts.get(row["right"], ()):
+                kind = e["kind"]
+                counts[kind+"_n"] += 1
+                if e["period_ms"] + 2.e-5 >= 100.:
+                    counts[kind+"_ge100_n"] += 1
+    return counts
+
+
+def summarize(rows, starts=None):
+    result = dict(**train_counts(rows, starts), intervals=len(rows), direct_n=sum(e["direct"] for e in rows),
                   bridges=sum(not e["direct"] for e in rows),
                   zero_sim_n=sum(e["s_ms"] == 0 for e in rows))
     direct = [e for e in rows if e["direct"]]
     p, err = values(rows, "p_ms"), values(rows, "err_ms")
+    long_rows = [e for e in rows if e["p_ms"] + 2.e-5 >= 100.]
+    result.update(ge100_n=len(long_rows), ge100_direct_n=sum(e["direct"] for e in long_rows),
+                  ge100_bridge_n=sum(not e["direct"] for e in long_rows),
+                  ge100_stall_n=sum(bool(e.get("stall")) for e in long_rows),
+                  first_ge100_right=long_rows[0]["right"] if long_rows else None,
+                  **adjacent_stats(rows), **adjacent_stats(rows, include_bridges=True))
     result.update(observed_s=sum(p)/1000., fps=1000./fmean(p) if p else None,
                   p50_ms=percentile(p, 50), p95_ms=percentile(p, 95), p99_ms=percentile(p, 99),
                   longest_ms=max(p, default=None), gt40_n=sum(x > 40.00001 for x in p),
@@ -431,7 +465,11 @@ def summarize(rows):
                   target_matched_err_rms_ms=rms(values(targets, "err_ms")),
                   sim_minus_target_ms=rms(values(targets, "sim_minus_target_ms")),
                   fixed_err_rms_ms=rms(values(direct, "fixed_err_ms")),
+                  direct_err_rms_ms=rms(values(direct, "err_ms")),
+                  direct_err_p95_ms=percentile([abs(e["err_ms"]) for e in direct], 95),
                   movement_n=len(values(direct, "travel_ms")),
+                  travel_err_p95_ms=percentile([abs(v) for v in values(direct, "travel_err_ms")], 95),
+                  travel_minus_sim_p95_ms=percentile([abs(v) for v in values(direct, "travel_minus_sim_ms")], 95),
                   travel_err_rms_ms=rms(values(direct, "travel_err_ms")),
                   travel_minus_sim_rms_ms=rms(values(direct, "travel_minus_sim_ms")),
                   look_n=len(values(direct, "look_residual")),
@@ -515,7 +553,7 @@ def rate_counts(rows):
                 use_rate_checked_n=len(checked), use_rate_changed_n=sum(r.step_ms != r.raw_ms for r in checked))
 
 
-def windows(leg, es):
+def sample_groups(leg, es):
     """Origins are the start of the retained leg, not necessarily app launch."""
     first = leg.rows[0].begin_s
     for lo, hi, label in (*COLD, (0., float("inf"), "first60")):
@@ -526,9 +564,27 @@ def windows(leg, es):
             samples = [r for r in leg.rows if lo <= round(r.begin_s-first, 8) < hi]
             group = [e for e in es if lo <= e["t_s"] < hi]
         if samples:
-            yield dict(window=label, submitted=len(samples),
-                       shown=sum(receipt(r) == "shown" for r in samples),
-                       first=samples[0].submission, last=samples[-1].submission,
-                       max_cpu_ms=max((r.work_ms for r in samples
-                                      if r.work_ms is not None and r.work_ms >= 0), default=None),
-                       **rate_counts(samples), **policy_counts(samples), **summarize(group))
+            yield label, samples, group
+    if round(leg.rows[-1].begin_s-first, 8) < 5.:
+        return
+    # Only observed buckets, even if the clock spans a long suspension.
+    samples_by_bin, edges_by_bin = {}, {}
+    for r in leg.rows:
+        lo = int(round(r.begin_s-first, 8)//5)*5
+        samples_by_bin.setdefault(lo, []).append(r)
+    for e in es:
+        lo = int(e["t_s"]//5)*5
+        edges_by_bin.setdefault(lo, []).append(e)
+    for lo,samples in samples_by_bin.items():
+        yield f"{lo}-{lo+5}s", samples, edges_by_bin.get(lo, [])
+
+
+def windows(leg, es, starts=None):
+    for label,samples,group in sample_groups(leg, es):
+        yield dict(window=label, submitted=len(samples),
+                   window_span_s=round(samples[-1].begin_s-samples[0].begin_s, 8),
+                   shown=sum(receipt(r) == "shown" for r in samples),
+                   first=samples[0].submission, last=samples[-1].submission,
+                   max_cpu_ms=max((r.work_ms for r in samples
+                                   if r.work_ms is not None and r.work_ms >= 0), default=None),
+                   **rate_counts(samples), **policy_counts(samples), **summarize(group, starts))

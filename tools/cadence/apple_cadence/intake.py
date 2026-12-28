@@ -27,8 +27,10 @@ weather quality rt t2 reset thermal low_power w h out_w out_h target_s callback_
 present_s present_cb_s elapsed_ms sim_s""".split())
 V2 = set("session_ns history received completed clock camera_fix input_source".split())
 RETRY = {"slot_before_step", "tour_lead_early", "slot_after_step", "pre_acquire", "no_drawable"}
-EVENTS = RETRY | {"submitted", "idle", "no_session", "live_end", "trial_end", "trial_drain",
-                  "live_fail", "nora_interrupted", "aq_changed_before_step", "before_draw", "revoked", "layout_drawable"}
+INTERRUPTED = {"nora_interrupted", "aq_changed_before_step", "trial_interrupted",
+               "changed_flight", "app_exit", "gpu_failed"}
+EVENTS = RETRY | INTERRUPTED | {"submitted", "idle", "no_session", "live_end", "trial_end",
+                                "trial_drain", "live_fail", "before_draw", "revoked", "layout_drawable"}
 CONFIG = "aircraft route view period weather quality rt t2 clock camera_fix input_source clear_pair planar".split()
 MAX_ROW = 65536
 

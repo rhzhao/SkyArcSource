@@ -34,7 +34,7 @@ FEATURES = {"cpu_ms": ("CPU", 3.), "gpu_ms": ("GPU", 4.), "g_ms": ("GPU完成间
             "delivery_ms": ("交付等待", 4.), "hud_ms": ("HUD", 1.), "poll_ms": ("轮询", 1.)}
 DECOMPOSITION = {"GPU完成间隔", "交付等待"}
 PUBLIC = """left right attempt t_s session_s display_s sim_s p_ms s_ms t_ms g_ms err_ms baseline_ms basis excess_ms
-distance_m speed_mps travel_ms travel_minus_sim_ms look_step up_step eye_step look_rate look_display_rate
+distance_m speed_mps travel_ms travel_err_ms travel_minus_sim_ms look_step up_step eye_step look_rate look_display_rate
 look_residual look_wide up_residual body_residual eye_residual look_timing cpu_ms wait_ms gpu_ms gpu_queue_ms
 delivery_ms commit_lag_ms queued poll_ms hud_ms uploads upload_bytes stream callback_lag_ms zeros retries phase_residual_ms""".split()
 
@@ -193,7 +193,9 @@ def bracketed_delays(block, timed=False):
         if min(values(group, "p_ms")) + 2.e-5 < max(ref+18., (2. if timed else 1.65)*ref):
             continue
         if timed:
-            if (any(e["p_ms"] + 2.e-5 >= 40. for e in group)
+            # A single 40+ ms member must not suppress the whole wait cluster.
+            # Uniformly long groups stay with the separate, wider flank detector.
+            if (all(e["p_ms"] + 2.e-5 >= 40. for e in group)
                     or any(e["_timed_wait"] is None for e in before + group + after)):
                 continue
             wait = max(median(values(side, "_timed_wait")) for side in (before, after))
@@ -201,6 +203,8 @@ def bracketed_delays(block, timed=False):
                 continue
         recurring = not timed and repeating_group(block, start, i)
         for j, e in enumerate(group, start):
+            if timed and e.get("basis") == "flanks":
+                continue
             e["basis"] = "wait_flanks" if timed else "flanks"
             e["baseline_ms"] = e["_upper"] = ref
             e["excess_ms"] = e["p_ms"]-ref
@@ -459,6 +463,85 @@ def motion_periods(leg, block):
                 yield event(leg, "repeat", anchor, series=SERIES[series], anchor_phase=series, **detail)
 
 
+def band_profile(block, anchors):
+    """Show a measured phase sequence only for a stable short pattern of direct intervals."""
+    strides = {b["right"]-a["right"] for a,b in zip(anchors,anchors[1:])}
+    if len(strides) != 1:
+        return {}
+    width, = strides
+    if not 2 <= width <= 8:
+        return {}
+    lo = anchors[0]["right"]-block[0]["right"]
+    hi = anchors[-1]["right"]-block[0]["right"]
+    phases = []
+    for k in range(width):
+        samples = values(block[lo+k:hi:width], "p_ms")
+        level = median(samples)
+        if sum(abs(p-level) <= max(.4,.025*level) for p in samples) < .8*len(samples):
+            return {}
+        phases.append(level)
+    if max(phases)-min(phases) < 3.:
+        return {}
+    return dict(band_steps=width, band_pattern_ms=" ".join(f"{p:.3f}" for p in phases))
+
+
+def band_trains(block, hits):
+    """Two alternating peak spacings may be successive phases of one longer pattern."""
+    for i,j,detail in trains(hits):
+        series = hits[i:j+1]
+        profile = band_profile(block,series)
+        if len(series) >= 13:
+            gaps = [(b["display_s"]-a["display_s"])*1000. for a,b in zip(series,series[1:])]
+            even, odd = gaps[::2], gaps[1::2]
+            distinct = abs(median(even)-median(odd)) > max(1., .04*median(gaps))
+            if distinct and all(max(g)-min(g) <= max(.8, .025*median(g)) for g in (even, odd)):
+                alternate = series[::2]
+                full = band_profile(block, alternate)
+                span = next(trains(alternate), None)
+                if full and span and span[0] == 0 and span[1] == len(alternate)-1:
+                    series, detail, profile = alternate, span[2], full
+                    detail["alternate_gap_ms"] = median(odd)
+                    detail["first_gap_ms"] = median(even)
+        lo = series[0]["right"]-block[0]["right"]
+        hi = min(lo+9, series[-1]["right"]-block[0]["right"]+1)
+        sample = " ".join(f"{v:.3f}" for v in values(block[lo:hi], "p_ms"))
+        yield series, dict(band_example_ms=sample, **detail, **profile)
+
+
+def presentation_bands(leg, block):
+    """Supplement local upper-band events with directly measured rise/fall cycles.
+
+    Small alternating spacings can place the local reference between both
+    levels. Use the actual excursion and return, with timestamp coherence
+    and stable heights, without changing the independent stall classifier.
+    """
+    occupied = set()
+    for series, detail in band_trains(block, clusters(block, "bands")):
+        occupied.update(range(series[0]["right"], detail["end_right"]+1))
+        yield event(leg, "bands", series[0], series=SERIES["bands"], **detail)
+    peaks = []
+    for i in range(1, len(block)-1):
+        e = block[i]
+        p = e["p_ms"]
+        if e.get("stall") or e.get("cadence") or p-block[i-1]["p_ms"] < 3.:
+            continue
+        # A two-step upper plateau is one excursion. A monotone rise has no return.
+        if block[i+1]["p_ms"] > p+1. or min(q["p_ms"] for q in block[i+1:i+3]) > p-3.:
+            continue
+        peaks.append(e)
+    for series, detail in band_trains(block, peaks):
+        if any(e["right"] in occupied for e in series):
+            continue
+        if detail.get("band_steps") not in (2,3) and detail["period_ms"] + 2.e-5 < 100.:
+            continue
+        heights = values(series,"p_ms")
+        if max(heights)-min(heights) > max(1., .04*median(heights)):
+            continue
+        for e in series:
+            e["recurrent"] = True
+        yield event(leg, "bands", series[0], series=SERIES["bands"], band_basis="rise_return", **detail)
+
+
 def periodic(leg, es):
     # Presentations are observable through known non-presents. Motion derivatives
     # require consecutive positive steps and direct edges without any such gap.
@@ -468,10 +551,10 @@ def periodic(leg, es):
             severe = sum(bool(e.get("stall")) for e in delays[i:j+1])
             label = "长停顿" if severe == j-i+1 else ("局部延长" if not severe else "混合呈现延长")
             yield event(leg, "repeat", delays[i], series=label, **detail)
+    for block in continuous(es):
+        yield from presentation_bands(leg, block)
     for block in continuous(es, moving=True):
         yield from motion_periods(leg, block)
-        for anchor, detail in regular(clusters(block, "bands")):
-            yield event(leg, "bands", anchor, series=SERIES["bands"], **detail)
         for name, axis in CAMERA_AXES.items():
             for part in continuous(e for e in block if camera_ready(e, axis)):
                 for anchor, detail in regular(clusters(part, name)):
