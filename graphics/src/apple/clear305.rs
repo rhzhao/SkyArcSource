@@ -51,7 +51,13 @@ fn choose_day_city(args: &[String], timed_run: bool) -> City {
         && count("--j-stages") == 0;
     let live = count("--j-live") == 1 && count("--fly") == 1 && count("--duo") == 0
         && count("--j-stick") <= 1 && count("--j-stages") <= 1;
+    // Compound confirmation: only T plus the tested clock/camera can be
+    // compared with the same stick trace. Keep all isolated arms isolated.
+    let combined = arm == City::Town && live && count("--j-stick") == 1
+        && count("--j-clock") == 1 && value("--j-clock") == Some("conserved")
+        && count("--j-track") == 1;
     let valid = timed_run && (live || nora)
+        && (combined || (count("--j-clock") == 0 && count("--j-track") == 0))
         && count("--only-period") == 1
         && value("--only-period") == Some("0")
         && (count("--quality") == 0 || (count("--quality") == 1 && value("--quality") == Some("1")))
@@ -59,7 +65,7 @@ fn choose_day_city(args: &[String], timed_run: bool) -> City {
             "--rt-off" | "--arc49" | "--drone" | "--experiment218" | "--full-mirror"
             | "--map" | "--map-only" | "--cold" | "--period" | "--only-shot" | "--mist-test"
             | "--photo-weather" | "--verify" | "--verify-tour" | "--check-reflight"
-            | "--j-clock" | "--j-track" | "--j-agl" | "--j-no-trace"
+            | "--j-agl" | "--j-no-trace"
             | "--j-leaf" | "--j-leaf-snap" | "--j-ga3" | "--j-aq" | "--j-aq-wall"));
     if valid { arm } else { City::Base }
 }
@@ -118,6 +124,14 @@ fn day_city_requires_a_single_explicit_timed_day_run() {
         let yes = format!("--duo nora --only-period 0 --quality 1 --{name}");
         let live = format!("--fly --j-live test --only-period 0 --{name}");
         assert_eq!(check(&live, true), arm);
+        let combo = format!("{live} --j-stick --j-clock conserved --j-track");
+        assert_eq!(check(&combo, true), if arm == City::Town { arm } else { City::Base });
+        assert_eq!(check(&combo, false), City::Base);
+        for bad in ["--j-track", "--j-clock conserved", "--j-agl", "--j-aq", "--j-aq-wall"] {
+            assert_eq!(check(&format!("{combo} {bad}"), true), City::Base);
+        }
+        assert_eq!(check(&combo.replace("conserved", "locked"), true), City::Base);
+        assert_eq!(check(&combo.replace("--j-stick", ""), true), City::Base);
         assert_eq!(check(&format!("{live} --j-stick --j-stages"), true), arm);
         assert_eq!(check(&format!("{live} --duo nora"), true), City::Base);
         assert_eq!(check(&format!("--only-period 0 --{name}"), true), City::Base);

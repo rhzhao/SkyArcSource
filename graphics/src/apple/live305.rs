@@ -54,6 +54,12 @@ impl Run {
             .iter()
             .any(|f| count(f) != 1)
             || count("--j-stick") > 1
+            || count("--j-clock") > 1
+            || count("--j-track") > 1
+            || count("--j-agl") > 1
+            || (count("--j-clock") == 1 && !matches!(
+                value("--j-clock"), Some("target" | "locked" | "window" | "host" | "conserved")
+            ))
             || count("--quality") > 1
             || (count("--quality") == 1 && value("--quality") != Some("1"))
             || label.is_empty()
@@ -462,6 +468,11 @@ mod tests {
             "--quality x",
             "--run conflicting",
             "--j-stick --j-stick",
+            "--j-clock",
+            "--j-clock conserve",
+            "--j-clock conserved --j-clock target",
+            "--j-track --j-track",
+            "--j-agl --j-agl",
             "--duo nora",
             "--check-reflight",
             "--drone",
