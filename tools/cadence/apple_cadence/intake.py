@@ -166,7 +166,8 @@ def read_stream(fp, single, local, remaining, ring=""):
                     use_rate=int(flag) if flag in ("0", "1") and event=="submitted" else None,
                     experiment=None,
                     source_token=values[source_index] if source_index is not None else None)
-            if ((ring in ("flight-v2","rate-v2") and r.input_source != 0)
+            if ((ring == "rate-v2" and r.source_token != "0")
+                    or (ring == "flight-v2" and r.input_source != 0)
                     or (ring == "reflight" and r.input_source != 5)
                     or (ring == "trial" and r.input_source == 5)):
                 raise InputIssue("原生目录与记录的输入来源不符，请按来源分别核对快照。")
@@ -268,7 +269,7 @@ def snapshots(paths, limit):
 def recording_source(r):
     # Host can reject a drawable before tick sets the script source. Only
     # this unsubmitted, still-default layout record lacks a source witness.
-    if (r.event == "layout_drawable" and not r.submission and r.input_source == 0
+    if (r.event == "layout_drawable" and not r.submission and r.input_source == 0 and r.source_token == "0"
             and (r.marker, r.live, r.aircraft, r.clock, r.camera_fix, r.received, r.completed) == (0,)*7
             and (r.target_s or 0.) > (r.callback_s or 0.) > 0.):
         return None
@@ -277,13 +278,14 @@ def recording_source(r):
 
 
 def retain(group, n, row, audit):
-    # None is a quarantined conflict. A duplicate snapshot must never revive it.
+    """Keep conflicts at None and return both claims so their numbers stay reserved."""
     if n not in group or row is None:
         group[n] = row
     elif group[n] == row:
         audit["duplicates"] += 1
     else:
-        group[n] = None
+        previous, group[n] = group[n], None
+        return previous, row
 
 
 def resolve_sources(merged, mixed, audit):
@@ -332,22 +334,35 @@ def unattributed(audit, pending, file, key, row):
         counts["non_submission"][row.event] += 1
 
 
-def timing_only(aliases, merged, audit, pending):
-    # A single bad ticket label in an otherwise attributed file can still
-    # carry core clocks. Never use it as a witness or displace a trusted row.
-    for key, candidates in aliases.items():
-        group = merged.get(key)
-        attempts = Counter(r.attempt for _, r in candidates)
-        submissions = Counter(r.submission for _, r in candidates)
-        witnessed = group and any(r and recording_source(r) == key.source for r in group.values())
-        if witnessed:
-            submissions.update(r.submission for r in group.values() if r)
-        for i, r in candidates:
-            if (witnessed and r.attempt not in group and attempts[r.attempt] == 1
-                    and r.submission and submissions[r.submission] == 1):
-                group[r.attempt] = r  # Its experiment_issue remains visible.
+def timing_only(aliases, merged, blocked, audit, pending):
+    """Admit only locally witnessed clocks after native claims are final."""
+    for key, files in aliases.items():
+        group = merged.get(key, {})
+        reserved = blocked.get(key, ())
+        copies = {}
+        for i, witnesses, candidates in files:
+            # Check this file's own native attempts before admitting any alias.
+            if any(group.get(n) and group[n].submission not in reserved for n in witnesses):
+                for r in candidates:
+                    copies.setdefault(r, []).append(i)
             else:
-                unattributed(audit, pending, audit["files"][i-1], key, r)
+                for r in candidates:
+                    unattributed(audit, pending, audit["files"][i-1], key, r)
+        if not copies:
+            continue
+        # Identical parsed rows constitute one claim. Different clocks or
+        # source spellings at the same attempt or submission remain ambiguous.
+        attempts = Counter(r.attempt for r in copies)
+        submissions = Counter(r.submission for r in copies)
+        submissions.update(r.submission for r in group.values() if r)
+        for r, origins in copies.items():
+            if (r.attempt not in group and attempts[r.attempt] == 1
+                    and r.submission not in reserved and submissions[r.submission] == 1):
+                group[r.attempt] = r  # Its experiment_issue remains visible.
+                audit["duplicates"] += len(origins)-1
+            else:
+                for i in origins:
+                    unattributed(audit, pending, audit["files"][i-1], key, r)
 
 
 def load(paths, limits=Limits()):
@@ -364,7 +379,7 @@ def load(paths, limits=Limits()):
                  missing_attempts=0, invalid_rows=0, unterminated_tails=0)
     audit["experiment_issues"] = Counter()
     merged, previous, mixed = {}, {}, {}
-    unassigned, aliases = {}, {}
+    unassigned, aliases, blocked = {}, {}, {}
     total_bytes = 0
     for i, path in enumerate(paths, 1):
         local = Counter()
@@ -396,7 +411,7 @@ def load(paths, limits=Limits()):
                     sources.setdefault(identity, set()).add(src)
                     # int() also accepts signs, whitespace and leading zeroes.
                     if src is not None and src >= 0 and r.source_token == str(src):
-                        witnessed.setdefault(identity, set()).add(src)
+                        witnessed.setdefault(identity, {}).setdefault(src, []).append(r.attempt)
                 for identity, labels in sources.items():
                     base = Recording(*identity, ring, local["protocol"], -1)
                     if not base.session:
@@ -406,9 +421,11 @@ def load(paths, limits=Limits()):
                         raise InputIssue("同一文件的同会话混用了重飞和其他来源，请核对原始记录。")
                     # A detached file containing only default layout rows proves
                     # no source. Validated native rings already require source 0.
-                    seen = witnessed.get(identity, set())
+                    seen = set(witnessed.get(identity, ()))
                     if not seen and labels == {None} and ring in ("rate-v2", "flight-v2"):
                         seen.add(0)
+                    if not seen and ring in ("flight-v2", "reflight"):
+                        raise InputIssue("该文件的会话缺少与原生目录一致的规范来源，请核对快照。")
                     if len(seen) > 1:
                         # Keep each suspect file separate until overlap can be verified.
                         key = base._replace(source=-i-1)
@@ -416,13 +433,14 @@ def load(paths, limits=Limits()):
                     else:
                         key = base._replace(source=next(iter(seen), -1))
                     sources[identity] = key
+                local_aliases = {}
                 for r in records:
                     key = sources[(r.session_ns or 0, r.build, r.version)]
                     if key.session and (key.source == -1 or r.input_source not in range(256)
                                         or r.source_token != str(r.input_source)):
-                        if (key.source >= 0 and key.source == r.input_source
+                        if (r.submission and key.source >= 0 and key.source == r.input_source
                                 and r.experiment and r.experiment.issue == "source"):
-                            aliases.setdefault(key, []).append((i, r))
+                            local_aliases.setdefault(key, []).append(r)
                         else:
                             unattributed(audit, unassigned, local, key, r)
                         continue
@@ -430,8 +448,14 @@ def load(paths, limits=Limits()):
                     if r.attempt < previous.get(key, 0):
                         audit["reversed_input"] += 1
                     previous[key] = r.attempt
-                    retain(ordered, r.attempt, r, audit)
-                del records, sources, witnessed
+                    conflict = retain(ordered, r.attempt, r, audit)
+                    if conflict:
+                        # A quarantined attempt still owns every claimed number.
+                        blocked.setdefault(key, set()).update(x.submission for x in conflict if x and x.submission)
+                for key, candidates in local_aliases.items():
+                    proof = witnessed[(key.session, key.build, key.version)][key.source]
+                    aliases.setdefault(key, []).append((i, proof, candidates))
+                del records, sources, witnessed, local_aliases
                 if before != signature(fp):
                     raise InputIssue(f"第 {i} 份输入在读取时发生变化。请提供一组稳定快照。")
         except OSError:
@@ -447,7 +471,6 @@ def load(paths, limits=Limits()):
         local.pop("protocol", None)
         audit["files"].append(dict(file=i, **local))
     resolve_sources(merged, mixed, audit)
-    timing_only(aliases, merged, audit, unassigned)
     # A numeric submission can belong to only one attempt per recording.
     for key, group in merged.items():
         audit["conflicts"] += sum(r is None for r in group.values())
@@ -455,8 +478,11 @@ def load(paths, limits=Limits()):
         for n, r in group.items():
             if r and counts[r.submission] > 1:
                 group[n] = None
+                blocked.setdefault(key, set()).add(r.submission)
                 audit["reused_submissions"] += 1
-        if unassigned:
+    timing_only(aliases, merged, blocked, audit, unassigned)
+    if unassigned:
+        for key, group in merged.items():
             # Count each unassigned input row once even when several sources
             # have the same numbers. This does not establish row identity.
             pending = unassigned.get(key._replace(source=-1))
