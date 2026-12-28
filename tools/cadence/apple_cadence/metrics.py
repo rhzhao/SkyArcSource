@@ -3,7 +3,7 @@ from bisect import bisect_right
 import math
 from statistics import fmean, median
 
-from intake import receipt
+from intake import link, receipt
 
 HZ = 120.
 COLD = ((0., .2, "0-0.2s"), (.2, .5, "0.2-0.5s"), (.5, 1., "0.5-1s"),
@@ -24,7 +24,7 @@ class Edge:
         travel_ms travel_err_ms travel_minus_sim_ms look_step up_step eye_step body_step
         look_rate up_rate eye_rate body_rate look_display_rate look_residual up_residual
         eye_residual body_residual look_timing look_wide baseline_ms excess_ms recurrent stall cadence
-        motion travel same_sim camera roll eye basis _osc _body _eye _look _up _band _eye_floor
+        motion travel same_sim camera roll eye basis _matched _osc _body _eye _look _up _band _eye_floor
         _look_floor _up_floor _marks _s_base _upper""".split())
 
     def __init__(self, **fields):
@@ -115,14 +115,16 @@ def frame(r):
     # timeline while keeping any valid display observation independent.
     tol = 2.e-8
     start = r.commit_s or r.begin_s
-    gpu_ok = (gpu_ok and (r.gpu_start_s or 0.)+tol >= start
+    shown = receipt(r) == "shown"
+    late_commit = shown and start > r.present_s+tol
+    gpu_ok = (gpu_ok and not late_commit and (r.gpu_start_s or 0.)+tol >= start
               and (r.gpu_end_s or 0.) <= r.complete_cb_s+tol)
     span = duration(r.gpu_end_s, r.gpu_start_s) if gpu_ok else None
-    shown = receipt(r) == "shown"
     wait = duration(r.acquired_s, r.acquire_s)
-    invalid_wait = bool(r.acquired_s and r.acquire_s and
+    invalid_wait = bool(late_commit or (r.acquired_s and r.acquire_s and
                         (wait is None or r.acquire_s+tol < r.begin_s
-                         or (r.commit_s and r.acquired_s > r.commit_s+tol)))
+                         or (r.commit_s and r.acquired_s > r.commit_s+tol)
+                         or (shown and r.acquired_s > r.present_s+tol))))
     measured = wait if r.commit_s and not invalid_wait else None
     if invalid_wait:
         wait = None
@@ -299,7 +301,7 @@ def reversals(block, vectors, axis):
 
 
 def plateau_edges(neighbors, k, current, tolerance):
-    """Find both outside rates for a flat triplet within the three-pair window."""
+    """Return actual flanking intervals, so body and camera use the same indices."""
     sides = []
     width = 1
     for side in (0, 1):
@@ -308,12 +310,18 @@ def plateau_edges(neighbors, k, current, tolerance):
             if math.dist(v, current) > tolerance:
                 # A lone spike on either side cannot define a new background.
                 other = neighbors[j+1][side][k] if j+1 < len(neighbors) else None
-                if other is None or math.dist(v, other) > tolerance:
+                if (other is None or math.dist(v, other) > tolerance
+                        or math.dist(v, current) < 3.*tolerance):
                     return None
-                sides.append(v)
+                sides.append(pair[side])
                 break
             width += 1
     return sides if len(sides)==2 and width==3 else None
+
+
+def camera_body(e, axis):
+    """A triplet must clear both the independent and the time-matched body check."""
+    return e.get("_matched", {}).get(axis, e.get("body_residual"))
 
 
 def camera_residuals(rows):
@@ -346,8 +354,12 @@ def camera_residuals(rows):
                 # A flat triplet masks both the median and the middle change.
                 # Require two observed boundaries and a corroborating wide change.
                 threshold = (10. if key == "eye" else .003 if key == "body" else .01)*1000./e["s_ms"]
-                bounds = (plateau_edges(neighbors, k, e[k], .05*threshold)
-                          if math.hypot(*wide) > threshold else None)
+                spread = math.hypot(*wide)
+                # All angular channels share the same absolute floor. A small
+                # amount of jitter or acceleration can ride on a larger step.
+                tolerance = max((.5 if key == "eye" else .0005)*1000./e["s_ms"], .10*spread)
+                flanks = plateau_edges(neighbors, k, e[k], tolerance) if spread > threshold else None
+                bounds = [f[k] for f in flanks] if flanks else None
                 local = outside_chord(e[k], *(bounds or (left, right)))
                 change = min((local, wide), key=lambda v: math.hypot(*v))
                 # A smooth turn can peak between the two reference medians.
@@ -362,6 +374,14 @@ def camera_residuals(rows):
                 if key == "body":
                     continue
                 body = e.get("body_residual")
+                if flanks and body is not None:
+                    # body_residual already requires three valid pairs, so
+                    # both exact body samples selected above are available.
+                    shared = outside_chord(e["_body"], *(f["_body"] for f in flanks))
+                    body = max(body, math.hypot(*shared)*e["s_ms"]/1000.)
+                    if "_matched" not in e:
+                        e["_matched"] = {}
+                    e["_matched"][key] = body
                 floor = 10. if key == "eye" else .01
                 body_limit = .003 if key == "eye" else max(.003, .35*residual)
                 if residual > floor and body is not None and body < body_limit:
@@ -450,7 +470,12 @@ def rate_counts(rows):
     no = sum(r.use_rate == 0 for r in rows)
     checked = [r for r in rows if r.use_rate == 1 and r.raw_ms is not None and r.raw_ms >= 0
                and r.step_ms is not None and r.step_ms >= 0]
+    # Observed values only. This does not identify the OS, branch or internal state.
+    guarded = sum(r.clock == 4 and link(r) == "link" and r.wall_ms is not None
+                  and 100. <= r.wall_ms < 150. and 0. < r.raw_ms <= 100.
+                  and r.step_ms == r.raw_ms for r in checked)
     return dict(use_rate_1_n=yes, use_rate_0_n=no, use_rate_unknown_n=len(rows)-yes-no,
+                use_rate_guard_compatible_n=guarded,
                 use_rate_checked_n=len(checked), use_rate_changed_n=sum(r.step_ms != r.raw_ms for r in checked))
 
 

@@ -13,6 +13,7 @@ if __name__ == "__main__":
     # Isolated Python (-I) intentionally omits the script directory.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from experiments import summary as experiment_summary
 from findings import LABEL, associations, findings
 from intake import InputIssue, Limits, legs, load, receipt
 from metrics import edges, frame, rate_counts, submitted_phase, summarize, windows
@@ -55,7 +56,7 @@ def assess(leg):
                   phase_n=sum(submitted_phase(a, b) is not None for a, b in zip(rows, rows[1:])),
                   phase_flags=sum(e["kind"] == "phase" for e in events),
                   repeat_n=sum(e["kind"] == "repeat" for e in events),
-                  **rate_counts(rows), **summarize(es))
+                  **experiment_summary(rows), **rate_counts(rows), **summarize(es))
     tail = next((e for e in events if e["kind"] == "tail"), {})
     result.update(tail_zeros=tail.get("zeros", int(receipt(last)=="zero")),
                   tail_observed_ms=tail.get("tail_observed_ms"),
@@ -87,6 +88,8 @@ def assess(leg):
         limitations.append("缺回执处已切断")
     if first.session_ns is None:
         limitations.append("旧表无来源和历史标记")
+    if first.experiment and first.experiment.issue:
+        limitations.append("实验回执不全或不符")
     if first.input_source not in SOURCES:
         limitations.append("输入来源未核实")
     if result["thermal"] is None or result["low_power"] is None:
@@ -121,7 +124,7 @@ def analyze(paths, arc07=False, limits=Limits()):
     audit["event_counts"] = Counter(e["kind"] for e in events)
     partial = any(audit[k] for k in ("empty_files", "invalid_rows", "unterminated_tails", "missing_attempts",
                                      "conflicts", "reused_submissions", "missing", "prefix_unknown", "dropped_sessions",
-                                     "gpu_unavailable", "invalid_wait", "clock_breaks"))
+                                     "gpu_unavailable", "invalid_wait", "clock_breaks", "experiment_issues"))
     if any(audit["excluded"][k] for k in ("unknown_config", "invalid_clock")):
         partial = True
     status = ("partial" if partial else "ok") if audit["intervals"] else "insufficient"
@@ -145,6 +148,13 @@ def intro(report):
     result.append(f"目标间隔进入时钟处理（use_rate）{a['use_rate_1_n']} 次，未进入 {a['use_rate_0_n']} 次，"
                   f"未知 {a['use_rate_unknown_n']} 次。已进入且步长可对照 {a['use_rate_checked_n']} 次，"
                   f"其中 step 与 raw 不同 {a['use_rate_changed_n']} 次。")
+    if a["use_rate_guard_compatible_n"]:
+        result.append(f"其中 {a['use_rate_guard_compatible_n']} 次与 100 至 150 ms 的时钟旁路条件相符。"
+                      "记录无法证明内部估计是否重置。")
+    rings = a["rings"]
+    if rings["directories"] or rings["rate_v2_files"]:
+        result.append(f"输入目录 {rings['directories']} 个，rate-v2 文件 {rings['rate_v2_files']} 份，"
+                      f"自动选新环时略过顶层槽 {rings['omitted_top_slots']} 份。")
     if report["status"] == "insufficient":
         result.append("没有可判定的连续呈现间隔。请核对采集范围和回执。")
     result.append(f"未提交 {sum(a['non_submission'].values())}，其中 live_end {a['non_submission'].get('live_end', 0)}，"
@@ -162,6 +172,9 @@ def intro(report):
                    ("invalid_clock", "时钟无效"))
         result.append("排除项为" + "、".join(f"{name} {a['excluded'][k]}" for k, name in reasons
                                         if a["excluded"].get(k)) + "。")
+    if a["experiment_issues"]:
+        result.append(f"实验回执待核 {sum(a['experiment_issues'].values())} 条。"
+                      "请按 events.csv 的 experiment_issue 复查，不据此认定实验有效。")
     if a["clock_breaks"]:
         result.append(f"计时或提交序号不连续 {a['clock_breaks']} 处，已分段。")
     if a["prefix_unknown"] or a["dropped_sessions"]:
@@ -208,13 +221,15 @@ def detail(e):
     if e["kind"] == "phase":
         return f"残差 {fmt(e['phase_residual_ms'], 4)} ms"
     if e["kind"] == "camera":
-        return f"视向偏离 {fmt(e.get('look_residual'), 5)}°，机体偏离 {fmt(e.get('body_residual'), 5)}°"
+        control = e.get("body_control_deg", e.get("body_residual"))
+        return f"视向偏离 {fmt(e.get('look_residual'), 5)}°，机体对照 {fmt(control, 5)}°"
     if e["kind"] == "roll":
         return f"上向偏离 {fmt(e.get('up_residual'), 5)}°"
     if e["kind"] == "eye":
         return f"眼位偏离 {fmt(e.get('eye_residual'))} mm"
     if "p_ms" in e:
-        base = {"before": "此前单侧", "after": "此后单侧", "both": "双侧", "flanks": "整组前后"}.get(e.get("basis"), "局部")
+        base = {"before": "此前单侧", "after": "此后单侧", "both": "双侧", "flanks": "整组前后",
+                "wait_flanks": "整组等待前后"}.get(e.get("basis"), "局部")
         return f"P {fmt(e['p_ms'])}，S {fmt(e['s_ms'])}，{base}参考 {fmt(e.get('baseline_ms'))} ms"
     return f"尝试号 {e['attempt']}"
 
@@ -224,7 +239,8 @@ def text_report(report, top):
     long_runs = sorted((r for r in report["runs"] if r["intervals"]),
                        key=lambda r: -r["observed_s"])
     for r in long_runs[:8]:
-        lines.append(f"{r['session']} {r['run']} 构建 {r['build']} {r['input_label']} "
+        variant = " " + r["experiment"] if r.get("experiment") else ""
+        lines.append(f"{r['session']} {r['run']} 构建 {r['build']} {r['input_label']}{variant} "
                      f"机型 {r['aircraft']} 视角 {r['view']} 时段 {r['period']} 画质 {r['quality']} "
                      f"RT {r['rt']} T2 {r['t2']} 晴空管线 {fmt(r['clear_pair'])} 平面倒影 {fmt(r['planar'])} 热档 {fmt(r['thermal'])}，{fmt(r['fps'])} fps，"
                      f"P99 {fmt(r['p99_ms'])} ms，推进比 {fmt(r['advance_ratio'], 4)}，"
@@ -260,9 +276,20 @@ def markdown(report, top):
           [(r["session"], r["run"], r["build"], r["segment"], r["aircraft"], r["view"],
             r["period"], r["weather"], r["quality"], r["rt"], r["t2"], r["clear_pair"], r["planar"], r["surface"], r["clock"],
             r["camera_fix"], r["input_label"], r["thermal"], r["low_power"], r["timing"]) for r in runs])
-    table(lines, ["段", "use_rate=1", "use_rate=0", "未知", "进入后可对照", "其中步长变化"],
+    table(lines, ["段", "use_rate=1", "use_rate=0", "未知", "进入后可对照", "其中步长变化", "符合旁路条件"],
           [(r["run"], r["use_rate_1_n"], r["use_rate_0_n"], r["use_rate_unknown_n"],
-            r["use_rate_checked_n"], r["use_rate_changed_n"]) for r in runs])
+            r["use_rate_checked_n"], r["use_rate_changed_n"], r["use_rate_guard_compatible_n"]) for r in runs])
+    trials = [r for r in runs if r.get("experiment")]
+    if trials:
+        lines.extend(["## 实验回执", "",
+                      "跨度是已消费的显示链接票据时长，最短时长仅为请求。阴影路径为编码回执。"
+                      "增量只取直接相邻尝试中的合规提交，无法证明画面、应用包、实际准入或复用正确。", ""])
+        table(lines, ["段", "实验", "连续提交对", "票据跨度中位", "最短时长请求", "跳拍增量",
+                      "命中", "原图重绘", "全量", "局部", "只合成", "失效增量", "放弃增量"],
+              [[r.get(k) for k in ("run","experiment","experiment_pairs_n","slot_tick_p50_ms",
+                                   "slot_hold_request_n","slot_skipped_delta","ls_hit_n","ls_original_n",
+                                   "ls_full_n","ls_partial_n","ls_resolve_n","ls_invalidation_delta",
+                                   "ls_drop_delta")] for r in trials])
     lines.extend(["## 呈现与推进", "",
                   "长停顿需相对同段局部参考显著延长，常态低帧率和规律档位另计。"
                   "短段没有足够基线时，零个候选不能证明运行平稳。额外慢帧不含已归入长停顿的样本。"
@@ -400,8 +427,8 @@ class Parser(argparse.ArgumentParser):
 
 
 def main(argv=None):
-    parser = Parser(description=__doc__, epilog="python3 diagnose.py frames-v2-*.csv --out report")
-    parser.add_argument("files", nargs="+", metavar="INPUT", type=Path, help="原生快照 CSV 文件")
+    parser = Parser(description=__doc__, epilog="python3 diagnose.py SkyFramePacing/ --out report")
+    parser.add_argument("files", nargs="+", metavar="INPUT", type=Path, help="原生 CSV 或滚动槽目录。SkyFramePacing/ 存在 rate-v2/ 时只选新环")
     parser.add_argument("--out", metavar="DIR", help="导出 JSON、CSV 和 Markdown")
     parser.add_argument("--json", action="store_true", help="标准输出只写 JSON")
     parser.add_argument("--top", type=int, default=12, help="终端及 Markdown 示例条数，默认 12")
@@ -425,6 +452,8 @@ def main(argv=None):
             write_json(report, sys.stdout)
         else:
             print(text_report(report, args.top))
+        if report["audit"]["rings"]["omitted_top_slots"]:
+            print("自动选取 rate-v2 新环，旧环请另行指定顶层 frames-v2-*.csv。", file=sys.stderr)
         if report["status"] == "partial":
             print("部分记录不完整，已隔离缺口。详见 audit。", file=sys.stderr)
         return 1 if report["status"] == "insufficient" else 0

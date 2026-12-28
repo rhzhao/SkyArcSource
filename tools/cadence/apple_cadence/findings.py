@@ -3,7 +3,7 @@ from collections import Counter
 from statistics import median
 
 from intake import receipt
-from metrics import (camera_ready, camera_residuals, continuous, frame, pairs, predict,
+from metrics import (camera_body, camera_ready, camera_residuals, continuous, frame, pairs, predict,
                      submitted_phase, values)
 
 LABEL = {
@@ -136,37 +136,79 @@ def display_reference(block, i):
     e["_band"] = e["excess_ms"] > 4. and local_band(block, i)
 
 
-def bracketed_delays(block):
-    """Check a short group as a whole, so its own members cannot set its reference."""
+def flank(block, i, direction, cutoff):
+    """Use the near, uninterrupted part of a flank. Stop at another slow group."""
+    result = []
+    for e in display_side(block, i, direction)[:5]:
+        if e["p_ms"] + 2.e-5 >= cutoff:
+            break
+        result.append(e)
+    return result
+
+
+def repeating_group(block, start, end):
+    """Check a recurring sub-80 ms display level from the edges of the whole group."""
+    group = block[start:end]
+    level = median(values(group, "p_ms"))
+    tolerance = max(.35, .012*level)
+    if level + 2.e-5 >= 80. or any(not e["direct"] or abs(e["p_ms"]-level) > tolerance for e in group):
+        return False
+    episodes = 0
+    for i, direction in ((start, -1), (end-1, 1)):
+        consecutive = 0
+        for offset in range(1, 49):
+            j = i + direction*offset
+            if not 0 <= j < len(block):
+                break
+            e = block[j]
+            if not e["direct"] or abs(e["mid"]-block[i]["mid"]) > 2.:
+                break
+            consecutive = consecutive+1 if abs(e["p_ms"]-level) <= tolerance else 0
+            if consecutive == 2:
+                episodes += 1
+    return episodes >= 2
+
+
+def bracketed_delays(block, timed=False):
+    """A short group cannot set its own reference. Timed groups require direct edges."""
+    cutoff = 18. if timed else 40.
     i = 0
     while i < len(block):
-        if block[i]["p_ms"] + 2.e-5 < 40.:
+        if block[i]["p_ms"] + 2.e-5 < cutoff:
             i += 1
             continue
         start = i
-        while i < len(block) and block[i]["p_ms"] + 2.e-5 >= 40.:
+        while i < len(block) and block[i]["p_ms"] + 2.e-5 >= cutoff:
             i += 1
-        if i-start < 2:
+        if not 2 <= i-start <= (8 if timed else 16):
             continue
         group = block[start:i]
         if sum(e["p_ms"] for e in group) > 2000. + 2.e-5:
             continue  # Leave sustained rate changes to the rolling one-second measure.
-        # Direct flank samples only. A confirmed bridge is one observed
-        # display gap, never a new source of reference intervals.
-        before = values(display_side(block, start, -1)[:5], "p_ms")
-        after = values(display_side(block, i-1, 1)[:5], "p_ms")
+        before = flank(block, start, -1, cutoff)
+        after = flank(block, i-1, 1, cutoff)
         if min(len(before), len(after)) < 3:
             continue
-        if max(before + after) + 2.e-5 >= 40.:
-            continue  # No isolated group on a repeated slow display band.
-        ref = max(median(before), median(after))
-        if min(values(group, "p_ms")) + 2.e-5 < max(ref+18., 1.65*ref):
+        ref = max(median(values(side, "p_ms")) for side in (before, after))
+        if min(values(group, "p_ms")) + 2.e-5 < max(ref+18., (2. if timed else 1.65)*ref):
             continue
-        for e in group:
-            e["basis"] = "flanks"
+        if timed:
+            if (any(e["p_ms"] + 2.e-5 >= 40. for e in group)
+                    or any(e["_timed_wait"] is None for e in before + group + after)):
+                continue
+            wait = max(median(values(side, "_timed_wait")) for side in (before, after))
+            if any(e["_timed_wait"] - wait < max(4., .5*(e["p_ms"]-ref)) for e in group):
+                continue
+        recurring = not timed and repeating_group(block, start, i)
+        for j, e in enumerate(group, start):
+            e["basis"] = "wait_flanks" if timed else "flanks"
             e["baseline_ms"] = e["_upper"] = ref
             e["excess_ms"] = e["p_ms"]-ref
-            e["_band"] = e.get("_band", False)
+            e["_band"] = recurring or local_band(block, j)
+            if timed:
+                if "_marks" not in e:
+                    e["_marks"] = {}
+                e["_marks"]["等待"] = e["_wait_rise"] = True
 
 
 def references(es):
@@ -195,6 +237,7 @@ def references(es):
                             if q.get(key) is not None]
                 if len(adjacent) >= 4:
                     e["_" + axis + "_floor"] = median(adjacent)
+        bracketed_delays(block, timed=True)
 
 
 def annotate(es):
@@ -219,7 +262,7 @@ def annotate(es):
                            e.get("_marks", {}).get("CPU"))
             # At an edge, a one-sided reference cannot distinguish a small
             # rate change from a transient. Reserve it for clear long gaps.
-            bilateral = e["basis"] in ("both", "flanks")
+            bilateral = e["basis"] in ("both", "flanks", "wait_flanks")
             inspect = bilateral or not e["direct"] or p + 2.e-5 >= max(80., 2.5*ref)
             prolonged_wait = p + 2.e-5 >= 2.*ref and e.get("_marks", {}).get("等待")
             timed_rise = bilateral and prolonged_wait and e.get("_wait_rise")
@@ -240,16 +283,18 @@ def annotate(es):
         e["motion"] = (s > 0 and ref is not None and abs(e["err_ms"]) > max(8., .20*p)
                        and abs(s-ref) > max(3., .10*ref))
         intrinsic = e.get("look_residual")
-        body = e.get("body_residual")
+        body = camera_body(e,"look")
         floor = e.get("_look_floor")
         oscillatory = e.get("_osc", {})
         e["camera"] = (intrinsic is not None and body is not None and floor is not None
                        and intrinsic > .01 and (intrinsic > 2.5*floor or "look" in oscillatory)
                        and body < max(.003, .35*intrinsic))
         up, eye = e.get("up_residual"), e.get("eye_residual")
+        body = camera_body(e,"up")
         e["roll"] = (not e["camera"] and up is not None and "_up_floor" in e and body is not None
                      and up > .01 and (up > 2.5*e["_up_floor"] or "up" in oscillatory)
                      and body < max(.003, .35*up))
+        body = camera_body(e,"eye")
         e["eye"] = (not e["camera"] and not e["roll"] and eye is not None and "_eye_floor" in e
                     and body is not None and body < .003 and eye > 10.
                     and (eye > 3.*e["_eye_floor"] or "eye" in oscillatory))
@@ -296,26 +341,69 @@ def coherent(times, end):
     return True
 
 
-def bounded_ranges(gaps):
-    """Allow ordinary drift. Inside a rejected sweep recover only flat plateaus."""
-    if max(gaps) <= 2.*min(gaps):
-        yield 0, len(gaps)
-        return
+def steady_window(part):
+    """Six spacings, with a relative noise limit and a least-squares trend test."""
+    if max(part) > 1.08*min(part):
+        return False
+    level = median(part)
+    # Sum of squared distances to the center of 0..5 is 17.5.
+    slope = sum((i-2.5)*gap for i, gap in enumerate(part))/17.5
+    if abs(slope) > .005*level:
+        return False
+    # A lone transition at either edge must not lengthen a clean plateau.
+    noise = max(.1, 4.*median(abs(gap-level) for gap in part))
+    return max(abs(part[0]-level), abs(part[-1]-level)) <= noise
+
+
+def steady_span(part):
+    """Use two windows of evidence for noisy rescues and test the whole slope."""
+    low, high = min(part), max(part)
+    if high-low <= .1:
+        return True
+    n = len(part)
+    if n < 12 or high > 1.08*low:
+        return False
+    center = .5*(n-1)
+    slope = sum((i-center)*gap for i, gap in enumerate(part))/(n*(n*n-1)/12.)
+    return abs(slope) <= .0015*median(part)
+
+
+def sweep_mask(gaps):
+    """A local phase break may not hide a wider sweep with small adjacent changes."""
+    marked = bytearray(len(gaps))
     start = 0
     for end in range(1, len(gaps)+1):
-        if end < len(gaps) and abs(gaps[end]-gaps[end-1]) <= .1:
+        if end < len(gaps) and max(gaps[end-1:end+1]) <= 1.16*min(gaps[end-1:end+1]):
             continue
-        part = gaps[start:end]
-        if len(part) >= 6 and max(part)-min(part) <= .1:
-            yield start, end
-            start = end+1  # Do not share an anchor at a change of level.
-        else:
-            start = end
+        if end-start > 6 and max(gaps[start:end]) > 2.*min(gaps[start:end]):
+            marked[start:end] = b"\x01"*(end-start)
+        start = end
+    return marked
+
+
+def bounded_ranges(gaps, wider=False):
+    """Only recover locally stable plateaus inside a rejected wide sweep."""
+    if not wider and max(gaps) <= 2.*min(gaps):
+        yield 0, len(gaps)
+        return
+    start = end = None
+    for i in range(len(gaps)-5):
+        if not steady_window(gaps[i:i+6]):
+            continue
+        if end is None or i > end:
+            if end is not None and steady_span(gaps[start:end]):
+                yield start, end
+            start = i
+        end = i+6
+    if end is not None and steady_span(gaps[start:end]):
+        yield start, end
 
 
 def trains(hits):
     """Disjoint, bounded trains on presentation stamps. Indices include both ends."""
     t = [h["display_s"] for h in hits]
+    intervals = [(b-a)*1000. for a,b in zip(t,t[1:])]
+    sweep = sweep_mask(intervals)
     i = 0
     while i + 6 < len(t):
         if not coherent(t, i+6):
@@ -324,8 +412,8 @@ def trains(hits):
         j = i+6
         while j+1 < len(t) and coherent(t, j+1):
             j += 1
-        gaps = [(t[k+1]-t[k])*1000. for k in range(i, j)]
-        for lo, hi in bounded_ranges(gaps):
+        gaps = intervals[i:j]
+        for lo, hi in bounded_ranges(gaps, any(sweep[i:j])):
             a, b = i+lo, i+hi
             if t[b]-t[a] < .55:
                 continue
@@ -431,6 +519,8 @@ def findings(leg, es):
                 marks = e.get("_marks", {})
                 axis = CAMERA_AXES.get(k)
                 flags = {"alternating": axis in e.get("_osc", {})} if axis else {}
+                if axis in e.get("_matched", {}):
+                    flags["body_control_deg"] = camera_body(e, axis)
                 active = [n for n, marked in marks.items() if marked]
                 result.append(event(leg, k, e, **flags,
                                     concurrent="、".join(n for n in active if n not in DECOMPOSITION),

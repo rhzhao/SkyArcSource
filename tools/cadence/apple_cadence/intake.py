@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 import stat
 
+import experiments
+
 # Recorder fields are unquoted single-line ASCII numbers except version and event.
 # Ignore unrecognized appended columns. Do not echo file names, input strings or IDs.
 INTS = """build segment attempt submission dropped marker live aircraft route view period weather
@@ -19,7 +21,7 @@ FLOATS = """target_s callback_s begin_s sim_end_s acquire_s acquired_s commit_s 
 gpu_start_s gpu_end_s complete_cb_s present_s present_cb_s elapsed_ms wait_ms work_ms
 wall_ms step_ms blend sim_s x y z vx vy vz eye_x eye_y eye_z look_x look_y look_z
 up_x up_y up_z qx qy qz qw pitch roll yaw hud_ms poll_ms raw_ms phase_ms""".split()
-Row = namedtuple("Row", ["version", "event", *INTS, *FLOATS, "use_rate"])
+Row = namedtuple("Row", ["version", "event", *INTS, *FLOATS, "use_rate", "experiment"])
 BASE = set("""build segment attempt submission event dropped live aircraft route view period
 weather quality rt t2 reset thermal low_power w h out_w out_h target_s callback_s begin_s
 present_s present_cb_s elapsed_ms sim_s""".split())
@@ -99,6 +101,7 @@ def read_stream(fp, single, local, remaining):
         raise InputIssue("帧记录表头不可读。") from None
     version = schema(fields, single)
     index = {v: i for i, v in enumerate(fields)}
+    columns = experiments.layout(index, version)
     # One extra cell holds the default for absent optional columns.
     positions = [(index.get(k, len(fields)), k in INTS) for k in INTS + FLOATS]
     rate_index = index.get("use_rate", len(fields)) if version == "skyarc_v2" else len(fields)
@@ -137,7 +140,11 @@ def read_stream(fp, single, local, remaining):
             flag = values[rate_index]
             r = Row(label, event if event in EVENTS else "other",
                     *(number(values[i], integer) for i, integer in positions),
-                    use_rate=int(flag) if flag in ("0", "1") and event=="submitted" else None)
+                    use_rate=int(flag) if flag in ("0", "1") and event=="submitted" else None,
+                    experiment=None)
+            if columns:
+                evidence = experiments.decode(columns, r, values, flag, values[index["input_source"]])
+                r = r._replace(experiment=evidence)
             if (any(v is None or v < 0 for v in (r.segment, r.submission, r.dropped))
                     or r.build is None or not 0 < r.build <= 2147483647
                     or not r.attempt or r.attempt < 1
@@ -169,11 +176,60 @@ def open_input(path):
     """Refuse pipes before opening and recheck the descriptor against a replacement."""
     if not stat.S_ISREG(path.stat().st_mode):
         raise InputIssue("只接受普通文件，请使用稳定的 CSV 快照。")
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
     with os.fdopen(descriptor, "rb") as fp:
         if not stat.S_ISREG(os.fstat(fp.fileno()).st_mode):
             raise InputIssue("读取时输入类型发生变化。")
         yield fp
+
+
+def path_mode(path):
+    """Never follow a directory input or an automatically selected slot symlink."""
+    try:
+        return path.lstat().st_mode
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        raise InputIssue("无法检查原生快照。") from None
+
+
+def slots(root):
+    for i in range(8):
+        path = root / f"frames-v2-{i}.csv"
+        mode = path_mode(path)
+        if mode:
+            yield path, mode
+
+
+def snapshots(paths, limit):
+    """Read only the eight native names, preferring the separate iOS rate ring."""
+    info = dict(directories=0, rate_v2_files=0, omitted_top_slots=0)
+    files = []
+    for raw in paths:
+        path = Path(raw)
+        mode = path_mode(path)
+        if stat.S_ISLNK(mode):
+            raise InputIssue("请直接指定快照，不能以符号链接作为输入。")
+        if stat.S_ISDIR(mode):
+            info["directories"] += 1
+            nested = path / "rate-v2"
+            child = path_mode(nested)
+            if child:
+                if not stat.S_ISDIR(child):
+                    raise InputIssue("rate-v2 不是普通目录。")
+                info["omitted_top_slots"] += sum(1 for _ in slots(path))
+                path = nested
+            found = list(slots(path))
+            if not found:
+                raise InputIssue("所选目录没有原生滚动槽。试验记录请直接指定 cadence.csv。")
+            if not all(stat.S_ISREG(mode) for _, mode in found):
+                raise InputIssue("滚动槽须为普通文件。")
+            files.extend(slot for slot, _ in found)
+        else:
+            files.append(path)
+        if len(files) > limit:
+            raise InputIssue("展开目录后输入文件太多，请分批处理或调整 --max-files。")
+    return files, info
 
 
 def load(paths, limits=Limits()):
@@ -184,13 +240,17 @@ def load(paths, limits=Limits()):
         raise InputIssue("输入上限必须为正整数。")
     if len(paths) > limits.files:
         raise InputIssue("输入文件太多，请分批处理或调整 --max-files。")
-    audit = dict(empty_files=0, input_rows=0, files=[], sessions=[], non_submission=Counter(), excluded=Counter(),
+    paths, rings = snapshots(paths, limits.files)
+    audit = dict(rings=rings, empty_files=0, input_rows=0, files=[], sessions=[], non_submission=Counter(), excluded=Counter(),
                  boundaries=Counter(), duplicates=0, conflicts=0, reused_submissions=0, reversed_input=0,
                  missing_attempts=0, invalid_rows=0, unterminated_tails=0)
+    audit["experiment_issues"] = Counter()
     merged, previous = {}, {}
     total_bytes = 0
     for i, path in enumerate(paths, 1):
         local = Counter()
+        rate_ring = path.parent.name == "rate-v2" and bool(re.fullmatch(r"frames-v2-[0-7]\.csv", path.name))
+        rings["rate_v2_files"] += rate_ring
         try:
             with open_input(Path(path)) as fp:
                 before = signature(fp)
@@ -199,7 +259,7 @@ def load(paths, limits=Limits()):
                 if total_bytes > limits.mib * (1 << 20):
                     raise InputIssue("输入体积过大，请分批处理或调整 --max-mib。")
                 for r in read_stream(fp, len(paths) == 1, local, limits.rows-audit["input_rows"]):
-                    key = (r.session_ns or 0, r.build, r.version)
+                    key = (r.session_ns or 0, r.build, r.version, rate_ring)
                     ordered = merged.setdefault(key, {})
                     if r.attempt < previous.get(key, 0):
                         audit["reversed_input"] += 1
@@ -282,6 +342,11 @@ def attempt_cut(a, b):
     elapsed = b.elapsed_ms - a.elapsed_ms
     if min(begin, elapsed) <= 0 or abs(begin - elapsed) > 1.:
         return "host_clock"
+    # A retry can carry a region switch without ever creating a submission.
+    if not b.submission and (b.history or b.reset or (b.marker or 0) & 128):
+        return "history"
+    if a.input_source != b.input_source:
+        return "source"
     # Thermal and link samples are available before even an unsuccessful attempt.
     # A change confined to a retry is still a change of timing domain.
     if b.thermal != a.thermal or b.low_power != a.low_power:
@@ -302,6 +367,8 @@ def submission_cut(a, b, last_shown):
         return "history"
     if any(getattr(a, k) != getattr(b, k) for k in CONFIG + ["w", "h", "out_w", "out_h"]):
         return "configuration"
+    if (a.experiment.name if a.experiment else None) != (b.experiment.name if b.experiment else None):
+        return "experiment"
     if b.sim_s < a.sim_s or (a.tick is not None and b.tick is not None and b.tick < a.tick):
         return "sim_clock"
     if last_shown is not None and receipt(b) == "shown" and b.present_s <= last_shown:
@@ -322,7 +389,7 @@ def legs(merged, audit, arc07=False):
             continue
         start = rows[0].attempt
         missing = sum(b.attempt - a.attempt - 1 for a, b in zip(rows, rows[1:]))
-        entry = dict(session=tag, build=key[1], legacy=not key[0], retained=len(rows),
+        entry = dict(session=tag, build=key[1], legacy=not key[0], rate_ring=key[3], retained=len(rows),
                      first_attempt=start, last_attempt=rows[-1].attempt,
                      prefix_unknown=start > 1, missing_attempts=missing,
                      dropped_max=max(r.dropped for r in rows), last_event=rows[-1].event,
@@ -337,7 +404,6 @@ def legs(merged, audit, arc07=False):
             # Count one transition for each excluded block, not every menu frame.
             skip = exclusion(r, arc07) if r.submission else ""
             cut = attempt_cut(prev, r) if current and not skip else ""
-            prev = r
             if not r.submission:
                 audit["non_submission"][r.event] += 1
                 entry["non_submission"][r.event] += 1
@@ -358,6 +424,18 @@ def legs(merged, audit, arc07=False):
                     cut = "outside" if current or reason != "outside" else ""
                 elif current and not cut:
                     cut = submission_cut(current.rows[-1], r, last_shown)
+            issue = r.experiment.issue if r.experiment and not skip else ""
+            if current and not cut and (prev.experiment or r.experiment):
+                cut = experiments.transition(prev, r)
+                if cut and cut != "experiment":
+                    issue = cut
+            if issue:
+                audit["experiment_issues"][issue] += 1
+                entry.setdefault("attempts", []).append(dict(
+                    session=tag, run=None, build=r.build, segment=r.segment, kind="experiment_issue",
+                    label="实验回执待核", issue=issue, attempt=r.attempt, right=r.submission or None,
+                    session_s=r.elapsed_ms/1000.))
+            prev = r
             if cut:
                 if current:
                     yield current
