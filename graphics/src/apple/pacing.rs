@@ -87,6 +87,8 @@ pub(super) struct Update {
 pub(super) struct Timeline {
     target: Option<f64>,
     motion: Option<Instant>,
+    filter: super::motion_clock::Filter,
+    pub raw_ms: f64,
 }
 
 impl Timeline {
@@ -94,23 +96,34 @@ impl Timeline {
     // clock across timer hand-offs. A new flight starts with a new Timeline.
     pub fn reset(&mut self) {
         self.target = None;
+        self.filter = Default::default();
     }
 
-    pub fn step(
+    pub fn offset(&self) -> f64 { self.filter.offset() }
+    #[cfg(test)]
+    pub fn step(&mut self,now:Instant,wall:Duration,target:Option<f64>)->(Duration,Instant){
+        self.follow(now,wall,target,super::motion_clock::Mode::Target)
+    }
+    pub fn follow(
         &mut self,
         now: Instant,
         wall: Duration,
         target: Option<f64>,
+        mode: super::motion_clock::Mode,
     ) -> (Duration, Instant) {
         let target = target.filter(|t| t.is_finite() && *t > 0.);
         let mut dt = wall.min(MAX_STEP);
+        let mut use_rate=false;
         if let (Some(t), Some(previous)) = (target, self.target) {
             let delta = t - previous;
             if dt < MAX_STEP && delta > 0. && delta <= MAX_STEP.as_secs_f64() {
                 dt = Duration::from_secs_f64(delta);
+                use_rate=true;
             }
         }
         self.target = target;
+        self.raw_ms=dt.as_secs_f64()*1e3;
+        if use_rate {dt=self.filter.apply(dt,wall,mode);} else {self.filter=Default::default();}
         // Never jump backwards to the wall clock if a previous display
         // target ran ahead. Rejected frames leave both anchors untouched.
         let at = self.motion.map_or(now, |previous| previous + dt);
