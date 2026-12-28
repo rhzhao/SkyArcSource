@@ -1194,13 +1194,18 @@ impl Client {
             }
             return false;
         }
+        let timing = self.options.for_frame(
+            cfg!(target_os = "ios"),
+            self.trial.is_none() && self.tour.is_none() && !self.verify,
+            self.session.as_ref().is_some_and(|s| s.live && !s.is_arc49() && !s.is_quad()),
+        );
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
-        let (dt, motion) = self.timeline.admit(now, now - self.last, update, self.options.mode);
+        let (dt, motion) = self.timeline.admit(now, now - self.last, update, timing.mode);
         #[cfg(not(all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
-        let (dt, motion) = self.timeline.follow(now, now - self.last, update.map(|u| u.presentation),self.options.mode);
+        let (dt, motion) = self.timeline.follow(now, now - self.last, update.map(|u| u.presentation),timing.mode);
         if let Some(f) = &mut trace {
             f.step = dt.as_secs_f64() * 1e3;
-            f.raw=self.timeline.raw_ms; f.phase_ms=self.timeline.offset(); f.clock=self.options.mode as u8;
+            f.raw=self.timeline.raw_ms; f.phase_ms=self.timeline.offset(); f.clock=timing.mode as u8;
         }
         self.last = now;
         if self.toast.is_some_and(|t| t.elapsed().as_secs() > 3) {
@@ -1401,25 +1406,21 @@ impl Client {
                 f = s.sample();
                 t.camera(&f, w / h)
             } else {
-                #[cfg(feature="jitter-lab")]
-                if fly && self.options.camera!=0 && self.live305.is_some() && s.live && !s.is_arc49() && !s.is_quad()
-                      && self.ui.view==0 && self.ui.quality==1 && v.rays {
-                    if let Some(t)=&mut trace{t.camera=self.options.camera;}
+                // Preserve the chase camera on paused redraws and across
+                // quality changes. A scripted trial owns its camera.
+                if timing.camera != 0 && self.trial.is_none() && s.live
+                    && !s.is_arc49() && !s.is_quad() && self.ui.view == 0
+                {
+                    if let Some(t) = &mut trace { t.camera = timing.camera; }
                     let (pose, (eye, vp)) = s.arc07_initial_camera(
-                        self.orbit, w / h, self.options.camera & 1 != 0, self.options.camera & 2 != 0,
+                        self.orbit, w / h, timing.camera & 1 != 0, timing.camera & 2 != 0,
                     );
                     f = pose;
-                    (eye,vp,0)
+                    (eye, vp, 0)
                 } else {
                     f = s.sample();
-                    let (eye,vp)=camera::flight(&f, self.ui.view, self.orbit, w/h);
-                    (eye,vp,self.ui.view)
-                }
-                #[cfg(not(feature="jitter-lab"))]
-                {
-                    f = s.sample();
-                    let (eye,vp)=camera::flight(&f,self.ui.view,self.orbit,w/h);
-                    (eye,vp,self.ui.view)
+                    let (eye, vp) = camera::flight(&f, self.ui.view, self.orbit, w / h);
+                    (eye, vp, self.ui.view)
                 }
             };
             v.eye = eye;

@@ -80,6 +80,16 @@ pub(super) struct Options {
     pub input_source: u8,
 }
 impl Options {
+    // Only real iOS hand flight gets the new defaults. Leave sampled
+    // routes, scripted inputs, replays and other vehicles on their own clock.
+    pub fn for_frame(self, ios: bool, ordinary: bool, live_arc07: bool) -> Self {
+        if ios && ordinary && live_arc07 && self.input_source == 0 {
+            Self { mode: Mode::Conserved, camera: 1, ..self }
+        } else {
+            self
+        }
+    }
+
     pub fn for_run(args: &[String], _test: bool) -> Self {
         let source = if args.iter().any(|a| a == "--duo") {
             1
@@ -172,5 +182,25 @@ mod tests {
             }
         }
         assert!(dev / 1159. < 3.);
+    }
+}
+
+#[cfg(test)]
+mod defaults {
+    use super::*;
+    #[test]
+    fn only_ordinary_arc07_hand_flight_uses_the_new_defaults() {
+        for bits in 0u8..32 {
+            let src = bits >> 3;
+            let before = Options { input_source: src, ..Options::default() };
+            let after = before.for_frame(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            let ordinary = bits == 7;
+            assert_eq!(after.mode, if ordinary { Mode::Conserved } else { Mode::Target });
+            assert_eq!(after.camera, u8::from(ordinary));
+            assert_eq!(after.input_source, src);
+        }
+        let lab = Options { input_source: 3, mode: Mode::Window, camera: 2 };
+        let kept = lab.for_frame(true, true, true);
+        assert_eq!((kept.mode, kept.camera), (Mode::Window, 2));
     }
 }

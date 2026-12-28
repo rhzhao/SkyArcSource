@@ -74,7 +74,7 @@ fn transport(prev: Quat, front: Vec3) -> Quat {
     basis
 }
 
-#[cfg(all(feature = "apple-native", any(test, feature = "jitter-lab")))]
+#[cfg(feature = "apple-native")]
 // Remove only the tiny pointing errors left on the two fixed-step frames.
 // Keep the original transport history, its horizon-recovery decision and
 // the original slerp hemisphere, even on a nearly antiparallel step.
@@ -499,9 +499,9 @@ impl Session {
     }
 }
 
-#[cfg(all(feature = "apple-native", any(test, feature = "jitter-lab")))]
+#[cfg(feature = "apple-native")]
 impl Session {
-    /// Sample once for diagnostic view 0. Return the untouched pose and
+    /// Sample once for the initial chase view. Return the untouched pose and
     /// camera from this same session, tick and blend, including on rewind.
     pub(crate) fn arc07_initial_camera(
         &self,

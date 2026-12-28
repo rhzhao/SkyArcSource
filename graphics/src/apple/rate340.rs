@@ -11,8 +11,8 @@ const ONE_TICK: i64 = 8_333_334;
 pub struct Clock {
     rate_ns: i64,
     debt_ns: i64,
-    // Recent near-cap pressure, in ns. Negative during a disputed exit.
-    pressure_ns: i64,
+    previous_ns: i64,
+    change_ns: i64,
 }
 
 fn eighth(x: i64) -> i64 {
@@ -24,33 +24,27 @@ impl Clock {
     /// Keep the exact phase balance across a same-flight timing gap.
     pub fn forget_rate(&mut self) {
         self.rate_ns = 0;
-        self.pressure_ns = 0;
+        self.previous_ns = 0;
+        self.change_ns = 0;
     }
 
-    // This is for a 30–60 Hz display link under back-pressure.
-    // Only shorten an old estimate on the way out. A single spike or
-    // alternating long/short pair must not drag the estimate to the peak.
+    // 30–60 Hz link. Only shorten the estimate on a large step down
+    // from a slow, relatively steady cadence. The variation estimate
+    // uses earlier accepted intervals only, with no cooldown latch.
     fn release(&mut self, d: i64) {
-        const START: i64 = CAP - BOUND - ONE_TICK;
-        const RETRY: i64 = -6 * ONE_TICK;
-        if d > START {
-            let evidence = (d - START).min(ONE_TICK);
-            self.pressure_ns = (self.pressure_ns + evidence).min(2 * ONE_TICK);
-            return;
+        let last = self.previous_ns;
+        if last > 0 {
+            // One tick of taper for each condition. At full weight,
+            // the last interval was >= 75 ms, the drop >= 33.33 ms,
+            // and the average change <= 12.5 ms (one cap-sized step / 8).
+            let weight = (last - (CAP - 2 * BOUND))
+                .min(last - d - BOUND - ONE_TICK)
+                .min(2 * (BOUND - self.change_ns))
+                .clamp(0, ONE_TICK);
+            self.rate_ns -= (self.rate_ns - d).max(0) * weight / ONE_TICK;
+            self.change_ns += eighth((d - last).abs() - self.change_ns);
         }
-        let weight = (self.pressure_ns - ONE_TICK).min(START - d);
-        if weight > 0 && self.rate_ns > d {
-            self.rate_ns -= (self.rate_ns - d) * weight / ONE_TICK;
-        }
-        // A return straight back to the cap suggests a repeating pattern.
-        // Rearm on two ordinary samples, or a full eight strong slow ones.
-        self.pressure_ns = if self.pressure_ns == RETRY {
-            0
-        } else if weight > 0 || self.pressure_ns < 0 {
-            RETRY
-        } else {
-            0
-        };
+        self.previous_ns = d;
     }
 
     pub fn offset(&self) -> f64 {
@@ -89,14 +83,10 @@ impl Clock {
         // The unmodified d is always feasible. Never deprive an input of its
         // only possible physics tick, never exceed the host's simulation cap.
         let low = (due - BOUND).max(d.min(ONE_TICK));
-        // Keep half the remaining headroom near the cap. Rounding up
-        // still permits one nanosecond of progress if that is all we have.
-        let ceiling = if d >= CAP - BOUND {
-            d + (CAP - d + 1) / 2
-        } else {
-            CAP
-        };
-        let high = (due + BOUND).min(ceiling);
+        // Reserve at most a tick and at most half the remaining space.
+        // One nanosecond of headroom can still pay down phase.
+        let reserve = ((CAP - d) / 2).min(ONE_TICK);
+        let high = (due + BOUND).min(CAP - reserve);
         let output = wanted.clamp(low, high);
         self.debt_ns = due - output;
         Duration::from_nanos(output as u64)
@@ -255,9 +245,58 @@ mod tests {
         assert_eq!(c.debt_ns, BOUND - 500_000);
         c.forget_rate();
         assert_eq!(
-            (c.rate_ns, c.pressure_ns, c.debt_ns),
-            (0, 0, BOUND - 500_000)
+            (c.rate_ns, c.previous_ns, c.change_ns, c.debt_ns),
+            (0, 0, 0, BOUND - 500_000)
         );
+    }
+
+    #[test]
+    fn no_delayed_release_cliff_or_latched_retry() {
+        let mut hot = Clock::default();
+        hot.step(ns(16_666_667));
+        for _ in 0..30 {
+            hot.step(ns(100_000_000));
+        }
+        for d in [66_666_664, 74_999_999, 83_333_332] {
+            for n in 0..=16 {
+                let mut a = hot;
+                let mut b = hot;
+                let x = a.step(ns(d));
+                let y = b.step(ns(d + 2));
+                assert!(x <= y && y - x < ns(32));
+                for _ in 0..n {
+                    a.step(ns(100_000_000));
+                    b.step(ns(100_000_000));
+                }
+                let first = a.step(ns(16_666_667));
+                assert!(first.abs_diff(b.step(ns(16_666_667))) < ns(128));
+            }
+        }
+        for (slow, n) in [(99_000_000, 8), (80_000_000, 16)] {
+            let mut c = Clock::default();
+            c.step(ns(16_666_667));
+            for k in [3, n, n, n, n, n] {
+                for _ in 0..k {
+                    c.step(ns(slow));
+                }
+                assert!(c.step(ns(16_666_667)) <= ns(18_750_001));
+            }
+        }
+    }
+
+    #[test]
+    fn variable_slow_intervals_do_not_force_a_new_cadence() {
+        let mut c = Clock::default();
+        for _ in 0..64 {
+            for d in [98, 58, 72, 58, 98, 58, 58, 72, 58] {
+                c.step(ns(d * 1_000_000));
+            }
+        }
+        assert!(c.change_ns > BOUND);
+        let expected = c.rate_ns + eighth(98_000_000 - c.rate_ns);
+        c.step(ns(98_000_000));
+        c.step(ns(58_000_000));
+        assert_eq!(c.rate_ns, expected + eighth(58_000_000 - expected));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Lab twins of the just generated `day_primary.metal` for the T2 city pages.
+//! Specialize the final primary program for T2 city pages.
 //! `town` moves the material block of part 3.5 into one helper and classifies
 //! it once. `glass` skips sun visibility that no later term reads. Material
 //! expressions are moved, never rewritten. Anchors fail the build on drift.
@@ -160,6 +160,7 @@ fn check_glass(src: &str, f: &str) {
 // Prove correspondence of the complete function, all resources, the city
 // callers and every selected vertex entry against the unfolded Day program.
 // The reference is only a guard. Derive from the actual period, never Day.
+#[cfg(feature = "jitter-lab")]
 pub(super) fn check_period(src: &str, reference: &str, base: &str, entries: &[&str]) {
     fn function<'a>(s: &'a str, name: &str) -> &'a str {
         let pos = once(s, &format!(" {name}(\n"));
@@ -201,6 +202,7 @@ pub(super) fn twin(src: &str, town: bool) -> String {
     derive(src, town, true)
 }
 
+#[cfg(feature = "jitter-lab")]
 pub(super) fn for_period(src: &str, mixed: bool) -> String {
     let mut code = derive(src, true, mixed);
     // Only the extracted helper still owns finish. Preserve all historical twins.

@@ -2,7 +2,7 @@
 //! the T2b reactive outputs. No separate material definitions or data caches.
 //! Only fold frame constants checked by Scene before either encoder starts.
 use std::{fs, path::Path};
-#[cfg(feature = "jitter-lab")]
+#[cfg(any(feature = "jitter-lab", all(feature = "a1-flight", not(feature = "a1-bake"))))]
 #[path = "town305.rs"]
 mod town305;
 #[cfg(feature = "jitter-lab")]
@@ -243,5 +243,16 @@ pub(super) fn generate(out: &Path, name: &str) -> String {
         );
     }
     assert!(!code.contains("g.canopy_origin.y"), "history in {name}");
+    // Build scripts run on macOS. Match the device target, never the host.
+    // Only the Day T2 primary consumes this. The lab keeps its original A/B.
+    #[cfg(all(feature = "a1-flight", not(any(feature = "jitter-lab", feature = "a1-bake"))))]
+    if name == "day_primary" && std::env::var("TARGET").as_deref() == Ok("aarch64-apple-ios") {
+        println!("cargo:rerun-if-env-changed=SKYARC_A1_DAY_TOWN");
+        match std::env::var("SKYARC_A1_DAY_TOWN").as_deref() {
+            Ok("0") => {}
+            Ok("1") | Err(std::env::VarError::NotPresent) => return town305::twin(&code, true),
+            _ => panic!("SKYARC_A1_DAY_TOWN must be 0 or 1"),
+        }
+    }
     code
 }
