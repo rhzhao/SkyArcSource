@@ -197,6 +197,8 @@ fn slot_preflight(args: &[String]) -> bool {
         eprintln!("SkyArc j-live SKIP --j-slot needs SKYARC_SLOT_LAB=1");
         return false;
     }
+    // A dedicated package with the slot arm omitted is still a slot control.
+    if !unlocked { let _ = super::j_al7::PLAIN_LAB.set(()); }
     true
 }
 

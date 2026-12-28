@@ -266,7 +266,7 @@ impl LeafKey {
 #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
 #[derive(Default)]
 pub(super) struct TownLeafFrame {
-    seabed: bool,
+    foam: bool,
     wet: bool,
     eligible: bool,
     owners: u8,
@@ -280,7 +280,7 @@ pub(super) struct TownLeafFrame {
 #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
 #[derive(Default)]
 pub(super) struct TownLeafRun {
-    seabed: u64,
+    foam: u64,
     wet: u64,
     submitted: u64,
     complete: u64,
@@ -297,7 +297,7 @@ impl TownLeafRun {
         // Count every committed flight frame, including fallback. Only the
         // actual Town + Leaf primary and a temporal resolve can prove work.
         let Some(f) = frame.filter(|f| temporal && f.eligible) else { return };
-        self.seabed += u64::from(f.seabed);
+        self.foam += u64::from(f.foam);
         self.wet += u64::from(f.wet);
         self.owners += u64::from(f.owners == 3);
         self.mixed += u64::from(f.mixed);
@@ -312,9 +312,9 @@ impl TownLeafRun {
     pub(super) fn finish(self, reason: &str) {
         eprintln!("Arc07 townleaf305 encoded end={reason} submitted={} complete={} owners={} mixed={} pre={} shade={} fine_tiles={}",
                   self.submitted, self.complete, self.owners, self.mixed, self.mask, self.shade, self.tiles);
-        if Programs::seabed_trial().is_some() {
-            eprintln!("Arc07 seabed305 encoded end={reason} submitted={} bound={} drawn={}",
-                      self.submitted, self.seabed, self.wet);
+        if Programs::foam_trial().is_some() {
+            eprintln!("Arc07 foam305 encoded end={reason} submitted={} bound={} drawn={}",
+                      self.submitted, self.foam, self.wet);
         }
     }
 }
@@ -2080,7 +2080,7 @@ impl Scene {
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         let leaf = pipes.leaf305.as_ref(); // only ever set on the T2 primary
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        let seabed_trial = Programs::seabed_trial().filter(|_| self.townleaf.is_some());
+        let foam_trial = Programs::foam_trial().filter(|_| self.townleaf.is_some());
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         let mut receipt = self.townleaf.as_mut().filter(|_| measured);
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
@@ -2359,8 +2359,8 @@ impl Scene {
         // One immutable clear-pair snapshot for primary and reflection.
         // Use the same guarded path for a matching warm encoder.
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        let sea_pipe = pipes.seabed305.as_ref().filter(|_| {
-            al7_arm == Some(super::j_al7::Arm::L) && seabed_trial == Some(true)
+        let sea_pipe = pipes.foam305.as_ref().filter(|_| {
+            al7_arm == Some(super::j_al7::Arm::L) && foam_trial == Some(true)
                 && time == TimeOfDay::Day && library == 2 && clear_contract && t2_active
                 && hardware.is_some() && flight07 && selected.is_some() && window.is_none()
                 && v.camera == 0 && v.quality == 1 && pipes.town_twin && pipes.pure35.is_some()
@@ -2373,7 +2373,7 @@ impl Scene {
         let bound_sea = &pipes.sea;
         e.set_render_pipeline_state(bound_sea);
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        let first_range = seabed_trial.is_some() && sea.peek().is_some_and(|i| !i.is_empty());
+        let first_range = foam_trial.is_some() && sea.peek().is_some_and(|i| !i.is_empty());
         for i in sea {
             e.draw_indexed_primitives(
                 TRI,
@@ -2385,7 +2385,7 @@ impl Scene {
         }
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         if let Some(f) = receipt.as_deref_mut() {
-            f.seabed = sea_pipe.is_some();
+            f.foam = sea_pipe.is_some();
             f.wet = first_range;
         }
         if let Some((batch, n)) = traffic.filter(|_| night) {
@@ -2476,7 +2476,17 @@ impl Scene {
                 && selected.is_some() && window.is_none() && v.camera == 0 && v.quality == 1
                 && pipes.town_twin && pipes.pure35.is_some() && matches!(leaf, Some((_, true)))
                 && u.climate[0] == 0. && u.atmosphere[0] == 0.;
-            f.eligible &= f.seabed == (seabed_trial == Some(true));
+            f.eligible &= f.foam == (foam_trial == Some(true));
+            // Both arms must use the captured primary. Planar implies a nonempty
+            // range on this same water iterator, but not conversely.
+            if foam_trial.is_some() {
+                f.eligible &= al7.primary && (!self.planar_encoded || f.wet);
+                #[cfg(target_os = "ios")]
+                {
+                    al7.foam_bound = f.eligible && f.foam;
+                    al7.foam_drawn = f.eligible && f.wet;
+                }
+            }
             al7.pre = f.pre;
             al7.mask_tiles = f.mask_tiles;
             al7.mixed_draw = f.mixed;

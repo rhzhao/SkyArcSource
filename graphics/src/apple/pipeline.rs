@@ -260,7 +260,7 @@ pub(super) struct Programs {
     pub ridge: Pipe,
     pub sea: Pipe,
     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-    pub seabed305: Option<Pipe>,
+    pub foam305: Option<Pipe>,
     pub grove: Pipe,
     #[cfg(skyarc_day_townleaf)]
     pub day_crowns: Option<DayCrowns>,
@@ -502,7 +502,7 @@ impl Programs {
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
             leaf305: None,
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-            seabed305: None,
+            foam305: None,
             #[cfg(skyarc_day_townleaf)]
             day_crowns: None,
             foliage: pipe("leaf_vs", "leaf_fs")?,

@@ -60,7 +60,7 @@ pub(super) fn build(temporal: bool) {
         "key294.rs",
         "clear305.rs",
         #[cfg(feature = "jitter-lab")]
-        "seabed305.rs",
+        "foam305.rs",
         "town305.rs",
         #[cfg(any(feature = "jitter-lab", all(feature = "a1-flight", not(feature = "a1-bake"))))]
         "leaf305.rs",

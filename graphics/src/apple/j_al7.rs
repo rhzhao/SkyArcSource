@@ -57,7 +57,7 @@ pub(super) fn route(args: &[String]) -> Option<Arm> {
             "--j-clock" if live && it.next()? == "conserved" => {}
             "--scene-display-link" | "--townleaf305" => {}
             // The same timed L recorder as the control. No new clock or slot.
-            "--seabed305" if cfg!(all(target_os = "ios", target_arch = "aarch64", not(target_abi = "sim")))
+            "--foam305" if cfg!(all(target_os = "ios", target_arch = "aarch64", not(target_abi = "sim")))
                 && live && has("--townleaf305") && has("--j-clock") && has("--j-track")
                 && !has("--j-slot") && !has("--j-still") => {}
             "--j-still" if it.next()? == "strips" => {}
@@ -84,6 +84,8 @@ pub(super) fn route(args: &[String]) -> Option<Arm> {
     })
 }
 
+// Set by the same iOS plist preflight that accepts the launch.
+pub(super) static PLAIN_LAB: OnceLock<()> = OnceLock::new();
 static ARM: OnceLock<Option<Arm>> = OnceLock::new();
 pub(super) fn init(
     args: &[String],
@@ -144,6 +146,10 @@ pub(super) struct Receipt {
     pub primary: bool,
     pub mirror: bool,
     pub crowns: bool,
+    #[cfg(target_os = "ios")]
+    pub foam_bound: bool,
+    #[cfg(target_os = "ios")]
+    pub foam_drawn: bool,
 }
 
 pub(super) struct Tracker {

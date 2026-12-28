@@ -970,6 +970,8 @@ struct Log {
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     al7_columns: bool,
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    foam_columns: bool,
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     slot_columns: bool,
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     auto_columns: bool,
@@ -1072,11 +1074,16 @@ impl Log {
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
         let auto_columns = slot.is_some_and(super::slot305::Arm::adaptive);
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        let foam_columns = al7.is_some() && slot.is_none()
+            && super::j_al7::arm() == Some(super::j_al7::Arm::L)
+            && super::pipeline::Programs::foam_trial().is_some();
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
         let header = match (al7.is_some(), slot.is_some(), auto_columns) {
             (true, true, true) => al7_header!(",slot_mode,slot_tick_ms,slot_callbacks,slot_skipped,slot_hold_ms,slot_pref_hz,slot_changes,slot_reason,use_rate"),
             (true, true, false) => al7_header!(",slot_mode,slot_tick_ms,slot_callbacks,slot_skipped,slot_hold_ms,use_rate"),
             (false, true, true) => cadence_header!(",slot_mode,slot_tick_ms,slot_callbacks,slot_skipped,slot_hold_ms,slot_pref_hz,slot_changes,slot_reason,use_rate"),
             (false, true, false) => cadence_header!(",slot_mode,slot_tick_ms,slot_callbacks,slot_skipped,slot_hold_ms,use_rate"),
+            (true, false, _) if foam_columns => al7_header!(",foam_bound,foam_drawn,use_rate"),
             _ => al7.unwrap_or(header),
         };
         if root.is_none() {
@@ -1094,6 +1101,8 @@ impl Log {
             town_columns: town.is_some() || al7.is_some(),
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             al7_columns: al7.is_some(),
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            foam_columns,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             slot_columns: slot.is_some(),
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
@@ -1295,6 +1304,10 @@ impl Log {
                         r.pages, r.added, r.removed, r.reloaded, r.raw as u8, r.light as u8, r.event,
                         r.path, r.ready as u8, r.private as u8, r.restore as u8, r.clear_only as u8,
                         r.invalidated, r.dropped);
+                    if self.foam_columns {
+                        // The render path also requires a real temporal resolve.
+                        emit!((r.valid && r.foam_bound) as u8, (r.valid && r.foam_drawn) as u8);
+                    }
                 }
             }
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
@@ -1517,6 +1530,8 @@ mod io_tests {
             town_columns: false,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             al7_columns: false,
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            foam_columns: false,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             slot_columns: false,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
@@ -1872,6 +1887,8 @@ mod io_tests {
             town_columns: false,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             al7_columns: false,
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            foam_columns: false,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             slot_columns: false,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
