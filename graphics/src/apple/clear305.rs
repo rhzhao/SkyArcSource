@@ -64,6 +64,49 @@ fn choose_day_city(args: &[String], timed_run: bool) -> City {
     if valid { arm } else { City::Base }
 }
 
+// AG5. A and T use the same exact timed launch. The five Day arms, scripts
+// and their publication vector are unchanged. On iOS Nora only reaches Dusk.
+#[cfg(feature = "jitter-lab")]
+static PERIOD_TOWN: OnceLock<Option<(TimeOfDay, bool)>> = OnceLock::new();
+
+#[cfg(feature = "jitter-lab")]
+fn town_trial(period: TimeOfDay) -> Option<bool> {
+    PERIOD_TOWN.get().copied().flatten().filter(|p| p.0 == period).map(|p| p.1)
+}
+
+#[cfg(feature = "jitter-lab")]
+fn choose_period_town(args: &[String], timing: bool) -> Option<(TimeOfDay, bool)> {
+    if !timing { return None; }
+    let count = |flag: &str| args.iter().filter(|s| s.as_str() == flag).count();
+    let value = |flag: &str| args.windows(2).find(|p| p[0] == flag).map(|p| p[1].as_str());
+    let time = match value("--only-period")? {
+        "1" => TimeOfDay::Dusk,
+        "2" => TimeOfDay::Sunset,
+        "3" => TimeOfDay::Night,
+        _ => return None,
+    };
+    let nora = time == TimeOfDay::Dusk && count("--duo") == 1 && value("--duo") == Some("nora");
+    let mut expected = vec!["--only-period", "--quality", "--scene-display-link"];
+    if nora {
+        expected.extend(["--duo", "--run"]);
+    } else {
+        expected.extend(["--fly", "--j-live"]);
+        for flag in ["--j-stick", "--j-stages"] {
+            if count(flag) != 0 { expected.push(flag); }
+        }
+    }
+    let label = value(if nora { "--run" } else { "--j-live" })?;
+    let twin = count("--town305") == 1;
+    if twin { expected.push("--town305"); }
+    if value("--quality") != Some("1") || label.is_empty() || label.starts_with('-')
+        || label.len() > 48 || !label.bytes().all(|b| b.is_ascii_alphanumeric()
+            || b == b'-' || (!nora && b == b'_'))
+        || !expected.iter().all(|f| count(f) == 1)
+        || args.iter().any(|s| s.starts_with("--") && !expected.contains(&s.as_str()))
+    { return None; }
+    Some((time, twin))
+}
+
 #[cfg(all(test, feature = "jitter-lab"))]
 #[test]
 fn day_city_requires_a_single_explicit_timed_day_run() {
@@ -105,8 +148,57 @@ impl Programs {
     #[cfg(feature = "jitter-lab")]
     pub(in crate::apple) fn select_day_city(args: &[String], timed_run: bool) {
         let requested = *DAY_CITY.get_or_init(|| choose_day_city(args, timed_run));
+        if let Some((period, want)) = PERIOD_TOWN.get_or_init(|| {
+            choose_period_town(args, timed_run && super::super::t2::configured())
+        }) {
+            eprintln!("Arc07 town305 {period:?} requested={}", u8::from(*want));
+        }
         for (arm, name) in City::TRIALS {
             eprintln!("Arc07 {name} requested={}", u8::from(requested == arm));
+        }
+    }
+
+    // Night has no clear slot. The optional K14 replacement is synchronous
+    // on the scene loader and committed only after the whole PSO succeeds.
+    #[cfg(all(feature = "jitter-lab", any(target_os = "ios", test)))]
+    pub(in crate::apple) fn night_town_trial(mut self, d: &DeviceRef) -> Self {
+        if let Some(want) = town_trial(TimeOfDay::Night) {
+            if let Some(p) = self.t2b.as_deref_mut() {
+                if want {
+                    let make_town = || {
+                        let lib = library!(d, "nocturnal_town")?;
+                        make_variant(d, &lib, "k14_vs", "k14_fs", false, true)
+                    };
+                    match make_town() {
+                        Ok(k14) => { p.k14 = k14; p.town_twin = true; }
+                        Err(err) => eprintln!("Arc07 town305 fallback: {err}"),
+                    }
+                }
+                eprintln!("Arc07 town305 Night prepared={}", u8::from(p.town_twin));
+            }
+        }
+        self
+    }
+
+    // Observe the bound primary after the owner draws. An ineligible frame
+    // or a late clear pair permanently disqualifies the whole trial.
+    #[cfg(feature = "jitter-lab")]
+    pub(in crate::apple) fn audit_town(&self, time: TimeOfDay, library: u8, pair: bool, active: bool) {
+        let Some(&(target, want)) = PERIOD_TOWN.get().and_then(Option::as_ref) else { return };
+        let expected = match target {
+            TimeOfDay::Dusk => 3,
+            TimeOfDay::Sunset => 1,
+            TimeOfDay::Night => 4,
+            _ => unreachable!(),
+        };
+        let ok = active && time == target && library == expected && self.town_twin == want
+            && pair == (target != TimeOfDay::Night) && self.pure35.is_some() == (target == TimeOfDay::Dusk);
+        static ENCODED: OnceLock<()> = OnceLock::new();
+        static INVALID: OnceLock<()> = OnceLock::new();
+        if ok {
+            ENCODED.get_or_init(|| eprintln!("Arc07 town305 {time:?} encoded={} library={library}", u8::from(self.town_twin)));
+        } else {
+            INVALID.get_or_init(|| eprintln!("Arc07 town305 {target:?} invalid=1"));
         }
     }
 
@@ -153,8 +245,12 @@ impl Programs {
                     #[cfg(feature = "jitter-lab")]
                     let (result, city) = {
                         let build = |arm| base.clear_pair(&device, period, &permit, arm);
-                        let arm = DAY_CITY.get().copied().unwrap_or(City::Base);
-                        if period == TimeOfDay::Day && arm != City::Base {
+                        let arm = if period == TimeOfDay::Day {
+                            DAY_CITY.get().copied().unwrap_or(City::Base)
+                        } else if town_trial(period) == Some(true) {
+                            City::Town
+                        } else { City::Base };
+                        if arm != City::Base {
                             match objc::rc::autoreleasepool(|| build(arm)) {
                                 Ok(pair) => (Ok(pair), arm),
                                 Err(err) => (permit().and_then(|_| {
@@ -183,6 +279,10 @@ impl Programs {
                                     "Arc07 clear {period:?} RT pair ready {:?}",
                                     start.elapsed()
                                 );
+                                #[cfg(feature = "jitter-lab")]
+                                if town_trial(period).is_some() {
+                                    eprintln!("Arc07 town305 {period:?} published={}", u8::from(city == City::Town));
+                                }
                                 #[cfg(feature = "jitter-lab")]
                                 if period == TimeOfDay::Day {
                                     for (arm, name) in City::TRIALS {
@@ -239,17 +339,22 @@ impl Programs {
             }),
         };
         // The chosen twin only supplies its named primary PSOs. All other
-        // draws and the entire mirror use the original Day programs.
+        // draws and the entire mirror use the original programs for this period.
         // Reject the entire pair if even one new pipeline fails.
         #[cfg(feature = "jitter-lab")]
         let city = if arm == City::Base {
             None
         } else {
-            assert_eq!(period, TimeOfDay::Day);
+            assert!(period == TimeOfDay::Day || arm == City::Town);
             permit()?;
             Some(match arm {
                 City::Helper => library!(d, "day_primary_helper")?,
-                City::Town => library!(d, "day_primary_town")?,
+                City::Town => match period {
+                    TimeOfDay::Day => library!(d, "day_primary_town")?,
+                    TimeOfDay::Dusk => library!(d, "dusk_primary_town")?,
+                    TimeOfDay::Sunset => library!(d, "sunset_primary_town")?,
+                    TimeOfDay::Night => unreachable!(),
+                },
                 City::Glass => library!(d, "day_primary_glass")?,
                 City::Leaf | City::LeafFirst => library!(d, "day_primary_leaf")?,
                 City::Base => unreachable!(),
@@ -291,6 +396,13 @@ impl Programs {
         }
         if let Some(pure) = &mut p.pure35 {
             pure.main = opaque("settlement_vs", "mixed_facade_fs")?;
+        }
+        #[cfg(feature = "jitter-lab")]
+        if arm == City::Town && period != TimeOfDay::Day {
+            if p.pure35.is_some() != (period == TimeOfDay::Dusk) {
+                return Err("period town: missing or unexpected mixed facade".into());
+            }
+            p.town_twin = true;
         }
         let water = |vs: &str, fs: &str| {
             permit()?;

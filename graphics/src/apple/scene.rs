@@ -816,6 +816,8 @@ impl Scene {
             let before = d.current_allocated_size();
             objc::rc::autoreleasepool(|| match Programs::nocturnal(d) {
                 Ok(n) => {
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    let n = n.night_town_trial(d);
                     eprintln!("SkyArc night N ready in {:?} (+{} bytes)", start.elapsed(),
                         d.current_allocated_size().saturating_sub(before));
                     (Some(n), None)
@@ -1951,6 +1953,12 @@ impl Scene {
             e.set_render_pipeline_state(if m.facade && self.flight294.is_some() { &pipes.k14 }
                 else if m.facade { &pipes.facade } else { town });
             subset(m, e, &m.scenery, shown);
+        }
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if measured {
+            pipes.audit_town(time, library, pair.is_some(), t2_active && flight07 && selected.is_some()
+                && v.camera == 0 && v.quality == 1 && hardware.is_some() && !self.full_mirror
+                && u.climate[0] == 0. && u.atmosphere[0] == 0.);
         }
         #[cfg(all(test, skyarc_t2))]
         { self.housing = counts.get(); }

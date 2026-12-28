@@ -9,7 +9,7 @@ mod town305;
 #[path = "leaf305.rs"]
 mod leaf305;
 
-pub(super) const LIBS: [&str; 6 + 4 * cfg!(feature = "jitter-lab") as usize] = [
+pub(super) const LIBS: [&str; 6 + 7 * cfg!(feature = "jitter-lab") as usize] = [
     "day_primary",
     "day_reflection",
     "dusk_primary",
@@ -24,6 +24,12 @@ pub(super) const LIBS: [&str; 6 + 4 * cfg!(feature = "jitter-lab") as usize] = [
     "day_primary_glass",
     #[cfg(feature = "jitter-lab")]
     "day_primary_leaf",
+    #[cfg(feature = "jitter-lab")]
+    "dusk_primary_town",
+    #[cfg(feature = "jitter-lab")]
+    "sunset_primary_town",
+    #[cfg(feature = "jitter-lab")]
+    "nocturnal_town",
 ];
 
 fn filter(code: &str, mirror: bool, period: &str) -> String {
@@ -78,6 +84,10 @@ fn filter(code: &str, mirror: bool, period: &str) -> String {
             entries.push("t2b_mixed_facade_fs");
         }
     }
+    retain_entries(code, entries)
+}
+
+fn retain_entries(code: &str, mut entries: Vec<&str>) -> String {
     let mut out = String::new();
     let mut skip = false;
     for line in code.lines() {
@@ -174,6 +184,21 @@ pub(super) fn generate(out: &Path, name: &str) -> String {
             "leaf" => leaf305::twin(&day),
             _ => unreachable!(),
         };
+    }
+    #[cfg(feature = "jitter-lab")]
+    if let Some(base) = name.strip_suffix("_town") {
+        // Owner masks replace k14_vs, never k14_fs. Dusk also has pure 3.5 pages.
+        let mut entries = vec!["k14_vs", "t2b_k14_fs"];
+        if base != "nocturnal" {
+            entries.push("a3t_owner_vs");
+        }
+        if base == "dusk_primary" {
+            entries.extend(["settlement_vs", "t2b_mixed_facade_fs"]);
+        }
+        let src = fs::read_to_string(out.join(format!("{base}.metal"))).unwrap();
+        let reference = fs::read_to_string(out.join("daylight.metal")).unwrap();
+        town305::check_period(&src, &reference, base, &entries);
+        return town305::for_period(&retain_entries(&src, entries), base == "dusk_primary");
     }
     let (period, pass) = name.split_once('_').unwrap();
     let (base, sun) = match period {

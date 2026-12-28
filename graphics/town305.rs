@@ -46,14 +46,15 @@ fn close(s: &str, brace: usize) -> usize {
     panic!("unclosed Metal block")
 }
 
-fn retarget(mut out: String) -> String {
-    for name in ["t2b_k14_fs", "t2b_mixed_facade_fs"] {
+fn retarget(mut out: String, mixed: bool) -> String {
+    let count = 1 + usize::from(mixed);
+    for name in ["t2b_k14_fs", "t2b_mixed_facade_fs"].into_iter().take(count) {
         let p = out.find(&format!(" {name}(\n")).expect("city entry");
         let q = p + out[p..].find("\n}\n").unwrap();
         let at = p + once(&out[p..q], "= landscape(") + 2;
         out.insert_str(at, "o3_");
     }
-    assert_eq!(out.matches("= o3_landscape(").count(), 2);
+    assert_eq!(out.matches("= o3_landscape(").count(), count);
     out
 }
 
@@ -156,7 +157,61 @@ fn check_glass(src: &str, f: &str) {
     once(block("float sat(\n"), "return metal::clamp(v_12, 0.0, 1.0);");
 }
 
+// Prove correspondence of the complete function, all resources, the city
+// callers and every selected vertex entry against the unfolded Day program.
+// The reference is only a guard. Derive from the actual period, never Day.
+pub(super) fn check_period(src: &str, reference: &str, base: &str, entries: &[&str]) {
+    fn function<'a>(s: &'a str, name: &str) -> &'a str {
+        let pos = once(s, &format!(" {name}(\n"));
+        let a = s[..pos].rfind('\n').unwrap() + 1;
+        let body = pos + s[pos..].find(") {\n").unwrap() + 2;
+        &s[a..=close(s, body)]
+    }
+    let sun = match base {
+        "dusk_primary" => "0.24f",
+        "sunset_primary" => "0.0f",
+        "nocturnal" => "g.sun.w",
+        _ => unreachable!(),
+    };
+    let original = function(reference, "landscape");
+    assert_eq!(original.matches(" = g.sun.w;").count(), 4);
+    let mut expected = original.replace(" = g.sun.w;", &format!(" = {sun};"));
+    if base != "dusk_primary" {
+        once(&expected, "    float geometry_part,\n");
+        assert_eq!(expected.matches("geometry_part == 3.5").count(), 2);
+        expected = expected.replace("    float geometry_part,\n", "")
+            .replace("geometry_part == 3.5", "s_23.part == 3.5");
+    }
+    assert!(function(src, "landscape") == expected, "{base}: unexpected landscape drift");
+    for &name in entries {
+        let mut entry = function(reference, name).to_owned();
+        if name.starts_with("t2b_") {
+            once(&entry, "f_2.part = 3.5;");
+            once(&entry, "t2b_store(_e5, t2b_city(_e4,g))");
+            if base != "dusk_primary" {
+                once(&entry, "= landscape(_e4, _e4.part, g,");
+                entry = entry.replace("= landscape(_e4, _e4.part, g,", "= landscape(_e4, g,");
+            }
+        }
+        assert!(function(src, name) == entry, "{base}: unexpected {name} drift");
+    }
+}
+
 pub(super) fn twin(src: &str, town: bool) -> String {
+    derive(src, town, true)
+}
+
+pub(super) fn for_period(src: &str, mixed: bool) -> String {
+    let mut code = derive(src, true, mixed);
+    // Only the extracted helper still owns finish. Preserve all historical twins.
+    let start = once(&code, "inline metal::float4 o3_landscape(");
+    let decl = "    metal::float3 finish = {};\n";
+    let i = start + once(&code[start..], decl);
+    code.replace_range(i..i + decl.len(), "");
+    code
+}
+
+fn derive(src: &str, town: bool, mixed: bool) -> String {
     assert!(!src.contains("o3_"), "already transformed");
     let a = once(src, HEAD);
     let body = a + src[a..].find(") {\n").unwrap() + 2;
@@ -168,7 +223,7 @@ pub(super) fn twin(src: &str, town: bool) -> String {
         let f = format!("{}{UNREAD}{}", &f[..i],
             f[i..].replacen("if (!(_e93)) {", "if (!(_e93) && !(o3_unread)) {", 1))
             .replacen("landscape(", "o3_landscape(", 1);
-        return retarget(format!("{}\n\ninline {f}{}", &src[..end], &src[end..]));
+        return retarget(format!("{}\n\ninline {f}{}", &src[..end], &src[end..]), mixed);
     }
     let g = once(f, GATE) + GATE.len();
     let z = close(f, g - 2);
@@ -220,5 +275,5 @@ pub(super) fn twin(src: &str, town: bool) -> String {
         params.join(",\n    "), code.trim_end());
     let call = format!("const O3Town o3 = o3_forward(s_23, {LIVE}, {names});\nif (o3.complete) {{ return o3.color; }}\nc_23 = o3.color.xyz;\n");
     let landscape = f[..g].replacen("landscape(", "o3_landscape(", 1);
-    retarget(format!("{}\n\n{helper}inline {landscape}{call}{}{}", &src[..end], &f[z..], &src[end..]))
+    retarget(format!("{}\n\n{helper}inline {landscape}{call}{}{}", &src[..end], &f[z..], &src[end..]), mixed)
 }

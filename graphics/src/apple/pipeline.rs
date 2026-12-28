@@ -182,6 +182,8 @@ pub(super) struct Programs {
     pub(super) t2b: Option<Box<Programs>>,
     #[cfg(skyarc_t2)]
     pub(super) clear: Option<clear305::Slot>,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) town_twin: bool,
     /// Only in the daylight and clear dusk libraries.
     pub pure35: Option<Pure35>,
     pub air: Pipe,
@@ -418,6 +420,8 @@ impl Programs {
             t2b: None,
             #[cfg(skyarc_t2)]
             clear: None,
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            town_twin: false,
             pure35: None,
             air: pipe("air_vs", "air_fs")?,
             skin: pipe("air_vs", "skin_fs")?,
