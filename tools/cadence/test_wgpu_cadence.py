@@ -53,6 +53,18 @@ def flight(durations, run=123, rate=60000):
     return rows
 
 
+def shifted_bursts(groups):
+    """One slow interval every 17 returns, with prescribed onset offsets in ms."""
+    dt = [10]*20
+    for offsets in groups:
+        previous = 0
+        for offset in offsets:
+            dt.extend([10]*16 + [40 + offset - previous])
+            previous = offset
+        dt.extend([10]*60)
+    return dt
+
+
 def write(path, records, v=2):
     keys = COLS if v >= 2 else COLS[:-2]
     if v == 3:
@@ -612,7 +624,7 @@ class ReportTest(unittest.TestCase):
 
     def test_repeated_bursts_do_not_suppress_one_another(self):
         pulse = [10]*16 + [40]
-        cases = [(1, 8), (10, 8), (6, 10)]
+        cases = [(1, 8), (10, 8), (6, 10), (3, 11)]
         rows = [row for i, (groups, size) in enumerate(cases)
                 for row in flight([10]*20 + (pulse*size + [10]*60)*groups, run=i+1, rate=120000)]
         report = self.run_rows(rows)
@@ -631,6 +643,44 @@ class ReportTest(unittest.TestCase):
                 self.assertEqual(e["evidence"], "spacing" if groups == 1 else "burst_spacing")
         self.assertIn("相同返回序号间距", wc.summary(report, None))
 
+    def test_frame_only_streaks_cannot_support_a_lucky_burst(self):
+        # All ten streaks have five gaps of 17 returns. Only one has stable timing.
+        points = [wc.Sample(3, 0, 40*wc.MS, 3, 1, (), 0)]
+        irregular = [(77, 800)] + [(17, t) for t in (120, 410, 155, 590, 230)]
+        for gap, millis in [(17, 200)]*5 + irregular*9:
+            last = points[-1]
+            points.append(wc.Sample(last.n+gap, last.end+millis*wc.MS, 40*wc.MS, last.tick+gap, 1, (), 0))
+        samples = {p.n-3: p for p in points}
+        events = [{"frame": p.n, "kind": "stall"} for p in points]
+        self.assertFalse(list(wc.cpu_recurrences(samples, events)))
+
+        # Exercise the CSV path too, keeping all 60 stall onsets through the slowdowns.
+        dt = [10]*20 + [40] + ([10]*16 + [40])*5
+        for _ in range(9):
+            dt.extend([10]*76 + [40])
+            for millis in (160, 180, 200, 220, 240):
+                dt.extend([(millis-40)/16]*16 + [40])
+        window, = self.run_rows(flight(dt + [10]*30, rate=120000))["windows"]
+        self.assertEqual((window["stall_candidates"], window.get("cpu_recurrence_count", 0)), (60, 0))
+
+    def test_one_shorter_burst_does_not_hide_equal_long_bursts(self):
+        pulse = [10]*16 + [40]
+        cases = [(4, 8), (5, 8), (6, 10)]
+        rows = [row for i, (groups, size) in enumerate(cases)
+                for row in flight([10]*20 + (pulse*size + [10]*60)*groups + pulse*6 + [10]*60,
+                                  run=i+1, rate=120000)]
+        report = self.run_rows(rows)
+        self.assertEqual(len(report["windows"]), len(cases))
+        for window, (groups, size) in zip(report["windows"], cases):
+            self.assertEqual(window["stall_candidates"], groups*size+6)
+            hits = [e for e in report["events"] if e["kind"] == "cpu_recurrence"
+                    and e["window_id"] == window["window_id"]]
+            self.assertEqual([e["first_frame"] for e in hits], [39+i*(17*size+60) for i in range(groups)])
+            for e in hits:
+                self.assertEqual((e["evidence"], e["basis"], e["onsets"]),
+                                 ("burst_spacing", "time_and_frames", size))
+                self.assertEqual((e["period_frames"], e["period_ms"]), (17, 200))
+
     def test_common_irregular_spacing_is_not_burst_evidence(self):
         # Keep 70 gaps of 17 frames and nine of 77, but shuffle their order.
         gaps = [17]*70 + [77]*9
@@ -643,6 +693,219 @@ class ReportTest(unittest.TestCase):
         report = self.run_rows(flight(shuffled, run=1, rate=120000) + flight(variable, run=2, rate=120000))
         self.assertEqual([w["stall_candidates"] for w in report["windows"]], [80, 80])
         self.assertFalse(any(e["kind"] == "cpu_recurrence" for e in report["events"]))
+
+    def test_common_period_with_independent_onset_offsets(self):
+        rows = []
+        for width in (3, 4):
+            rng = random.Random(9915)
+            groups = [[rng.uniform(-width, width) for _ in range(8)] for _ in range(10)]
+            rows.extend(flight(shifted_bursts(groups), run=width, rate=120000))
+        report = self.run_rows(rows)
+        self.assertEqual([w["stall_candidates"] for w in report["windows"]], [80, 80])
+        for width, window in zip((3, 4), report["windows"]):
+            hits = [e for e in report["events"] if e["kind"] == "cpu_recurrence"
+                    and e["window_id"] == window["window_id"]]
+            self.assertEqual([e["first_frame"] for e in hits], [39 + 196*i for i in range(10)])
+            self.assertEqual(len({e["period_ms"] for e in hits}), 1)
+            # The larger perturbation requires correcting the least-squares slope.
+            if width == 4:
+                self.assertEqual(max(e["phase_span_ms"] for e in hits), hits[0]["time_tolerance_ms"])
+            for e in hits:
+                self.assertEqual((e["evidence"], e["basis"]), ("burst_phase", "time_and_frames"))
+                self.assertEqual((e["phase_bursts"], e["onsets"], e["period_frames"]), (10, 8, 17))
+                self.assertAlmostEqual(e["period_ms"], 200, delta=0.5)
+                self.assertLessEqual(e["max_phase_error_ms"], e["phase_span_ms"])
+                self.assertLessEqual(e["phase_span_ms"], e["time_tolerance_ms"])
+                self.assertGreaterEqual(e["phase_change_ratio"], 1.5)
+                self.assertGreaterEqual(e["phase_balance"], 0.333333)
+        self.assertIn("10 串共用周期", wc.summary(report, 1))
+
+    def test_shorter_burst_cannot_skew_the_long_bursts(self):
+        # A shorter burst disrupts the joint fit in both cases. In the
+        # second, only eight long bursts pass the individual timing test.
+        rows = []
+        for seed, count, width in ((534219, 4, 4), (534284, 10, 3)):
+            rng = random.Random(seed)
+            groups = [[rng.uniform(-width, width) for _ in range(8)] for _ in range(count)]
+            groups.insert(count//2, [rng.uniform(-width, width) for _ in range(6)])
+            rows.extend(flight(shifted_bursts(groups), run=seed, rate=120000))
+        report = self.run_rows(rows)
+        self.assertEqual([w["stall_candidates"] for w in report["windows"]], [38, 86])
+        hits = [e for e in report["events"] if e["kind"] == "cpu_recurrence"]
+        self.assertEqual([(e["evidence"], e["onsets"]) for e in hits],
+                         [("burst_phase", 8)]*4 + [("burst_spacing", 8)]*8)
+        self.assertEqual([e["first_frame"] for e in hits[:4]], [39, 235, 593, 789])
+        self.assertTrue(all(e["phase_bursts"] == 4 for e in hits[:4]))
+
+    def test_shared_phase_rejects_drift_one_sided_changes_and_mixed_periods(self):
+        locked = [-4, 4, 0, 2, -3, 4, -4, 1]
+        drift = [4, 0, 0, -2, -4, -2, -3, 1]
+        jumps = [-4, 4, 3, 0, -2, -4, 4, 1]
+        rows = []
+        for run, (offsets, shift) in enumerate(((locked, 0), (drift, 0), (jumps, 0), (locked, 10)), 1):
+            dt = [10]*20
+            for burst in range(10):
+                previous = 0
+                for j, offset in enumerate(offsets):
+                    change = shift * (-1)**burst if j else 0
+                    dt.extend([10]*16 + [40 + offset - previous + change])
+                    previous = offset
+                dt.extend([10]*60)
+            rows.extend(flight(dt, run=run, rate=120000))
+            if run == 1:
+                # Keep two bursts on each side of a pause in the quiet gap.
+                split = flight(dt[:20 + 4*196], run=5, rate=120000)
+                split[2 + 20 + 2*196 - 30]["paused"] = "true"
+                rows.extend(split)
+        report = self.run_rows(rows)
+        self.assertEqual([w["stall_candidates"] for w in report["windows"]], [80]*4 + [16, 16])
+        self.assertEqual([w.get("cpu_recurrence_count", 0) for w in report["windows"][:4]], [10, 0, 0, 0])
+        self.assertFalse(any(e.get("evidence") == "burst_phase" and e["run_id"] == "r5" for e in report["events"]))
+
+    def test_hidden_short_burst_cannot_support_a_joint_clock(self):
+        short = [-4, 4, -4, 4, -4, 4, -4]
+        jump = [-4, -4, -4, -4, 4, 1.5, 1.5, 1.5, 1.5]
+        # Even when the fit is excellent, the three long bursts alone
+        # do not pass the occupancy tests in this window.
+        self.assertEqual(wc.supported_width(33, 30, 4, [8, 8, 8, 6]), 8)
+        self.assertIsNone(wc.supported_width(33, 24, 3, [8, 8, 8]))
+        rows = [row for i, long in enumerate((jump, short + [4, -4]), 1)
+                for row in flight(shifted_bursts([long]*3 + [short]), run=i, rate=120000)]
+        report = self.run_rows(rows)
+        self.assertEqual([w["stall_candidates"] for w in report["windows"]], [34, 34])
+        self.assertFalse(any(e["kind"] == "cpu_recurrence" for e in report["events"]))
+
+    def test_each_burst_needs_its_own_time_evidence(self):
+        good = [-4, 4, 0, 2, -3, 4, -4, 1]
+        drift = [4, 0, 0, -2, -4, -2, -3, 1]
+        jumps = [-4, 4, 3, 0, -2, -4, 4, 1]
+        reverse = [-x for x in drift]
+        cases = [[good]*6 + [drift, jumps]*2, [drift, jumps] + [good]*8,
+                 [reverse] + [good]*9, [reverse] + [[0]*8]*9]
+        rows = [row for i, groups in enumerate(cases, 1)
+                for row in flight(shifted_bursts(groups), run=i, rate=120000)]
+        report = self.run_rows(rows)
+        for w, count in zip(report["windows"], (0, 8, 9, 9)):
+            hits = [e for e in report["events"] if e["kind"] == "cpu_recurrence"
+                    and e["window_id"] == w["window_id"]]
+            self.assertEqual(w["stall_candidates"], 80)
+            self.assertEqual([e["first_frame"] for e in hits], [39 + i*196 for i in range(10-count, 10)])
+            for e in hits:
+                if e["evidence"] == "burst_phase":
+                    self.assertEqual((e["phase_bursts"], e["phase_local_test"]), (count, "offsets"))
+                    self.assertGreaterEqual(e["phase_local_ratio"], 1.5)
+                    self.assertLessEqual(e["phase_direction_excess_ms2"], 0)
+
+    def test_joint_clock_requires_collective_evidence(self):
+        # Check pooled variation, direction balance, support across
+        # multiple bursts, and a noisy near-threshold occupancy case.
+        rng = random.Random(558)
+        walks = [[0] for _ in range(3)]
+        for row in walks:
+            for _ in range(10):
+                row.append(row[-1] + rng.gauss(0, 1.2))
+        cases = [
+            [[3, 4, -4, -3, -3, 4, 2, 4]]*5 + [[-1, 1, 0, .5, -.75, 1, -1, .25]]*5,
+            [[-2, 4, 4, 1, 0, 3, 2, 4]]*10,
+            [[4, 0, 0, -2, -4, -2, -3, 1]]*4 + [[4, 0, 4, -4, 0, -4, 4]],
+            walks, [[0]*11]*3,
+        ]
+        rows = [row for i, groups in enumerate(cases, 1)
+                for row in flight(shifted_bursts(groups), run=i, rate=120000)]
+        windows = self.run_rows(rows)["windows"]
+        self.assertEqual([w["stall_candidates"] for w in windows], [80, 80, 39, 33, 33])
+        self.assertEqual([w.get("cpu_recurrence_count", 0) for w in windows], [0, 0, 0, 0, 3])
+
+    def test_joint_clock_reaches_late_active_constraint(self):
+        # Successively tighter pairs put the lower bound at 199.999 ms.
+        # Invert the offsets to exercise the upper bound as well.
+        h = (.001, .010, .045, .180, .800, 3.900)
+        chain = [-4.16] + [4.1735 - v for v in h] + [-2.16]
+        pull = [4.1, -2, 3.5, -3.5, 2.5, -4.1, 1, -4.1]
+        groups = [chain] + [pull]*9
+        mirrored = [[-x for x in row] for row in groups]
+        report = self.run_rows(flight(shifted_bursts(groups), run=1, rate=120000) +
+                               flight(shifted_bursts(mirrored), run=2, rate=120000))
+        hits = [e for e in report["events"] if e["kind"] == "cpu_recurrence"]
+        self.assertEqual([e["period_ms"] for e in hits], [199.999]*10 + [200.001]*10)
+        self.assertEqual(hits[0]["phase_span_ms"], 8.3335)
+        self.assertEqual(hits[10]["phase_span_ms"], 8.3335)
+        self.assertTrue(all(e["phase_corroborating"] == 9 for e in hits))
+
+    def test_phase_bounds_match_all_pairs_at_scale_transitions(self):
+        cap = 8_333_500
+        rng = random.Random(43119)
+        for period in (100*wc.MS, 20*cap, 200*wc.MS, 50*cap, 2500*wc.MS):
+            times = [i*period + rng.randint(-cap, cap) for i in range(16)]
+            for side in (1, -1):
+                bounds = []
+                for j in range(1, len(times)):
+                    for i in range(j):
+                        dt, n = times[j]-times[i], j-i
+                        if dt <= (20*n + side)*cap:
+                            bounds.append(20*dt/(20*n + side))
+                        elif dt <= (50*n + side)*cap:
+                            bounds.append((dt-side*cap)/n)
+                        else:
+                            bounds.append(50*dt/(50*n + side))
+                self.assertEqual(wc.phase_bound(times, side), max(bounds) if side == 1 else min(bounds))
+
+    def test_joint_clock_survives_rejected_bridge_and_prefix(self):
+        rng = random.Random(9915)
+        groups = [[rng.uniform(-4, 4) for _ in range(8)] for _ in range(10)]
+        # Join two bursts with a double gap. Then try two 200 ms
+        # intervals of 19 and 23 returns before an otherwise valid burst.
+        for i, prefix in ((1, [360/33]*33 + [40]),
+                          (3, [10]*76 + [40] + [160/18]*18 + [40] + [160/22]*22 + [40])):
+            dt = shifted_bursts(groups)
+            start = 20 + 196*i
+            dt[start-60:start+17] = prefix
+            report = wc.analyse([write(self.base / f"bridge-{i}.csv", flight(dt, rate=120000))])
+            hits = [e for e in report["events"] if e["kind"] == "cpu_recurrence"]
+            self.assertEqual([e["first_frame"] for e in hits],
+                             [39 + j*196 + (len(prefix)-77 if j >= i else 0) for j in range(10)])
+            self.assertTrue(all(e["onsets"] == 8 and not e["double_gaps"] for e in hits))
+
+    def test_strict_bursts_survive_rejected_bridge_and_prefix(self):
+        pulse = [10]*16 + [40]
+        tail = ([10]*60 + pulse*8)*8 + [10]*30
+        for i, prefix in enumerate(([360/33]*33 + [40],
+                                    [10]*76 + [40] + [160/18]*18 + [40] + [160/22]*22 + [40])):
+            dt = [10]*20 + pulse*8 + prefix + pulse*7 + tail
+            report = wc.analyse([write(self.base / f"strict-{i}.csv", flight(dt, rate=120000))])
+            hits = [e for e in report["events"] if e["kind"] == "cpu_recurrence"]
+            self.assertEqual([e["first_frame"] for e in hits],
+                             [39] + [158 + len(prefix) + 196*j for j in range(9)])
+            self.assertTrue(all(e["onsets"] == 8 and e["evidence"] == "burst_spacing" for e in hits))
+
+    def test_joint_phase_limit_scales_with_period(self):
+        rng = random.Random(9915)
+        small = [[-4, 4]*3]*10
+        large = [[rng.uniform(-6, 6) for _ in range(6)] for _ in range(10)]
+        rows = []
+        for i, (groups, dt, count, slow, rest) in enumerate(((small, 8, 8, 36, 40), (large, 16, 59, 56, 120)), 1):
+            values = [dt]*20
+            for g in groups:
+                for a, b in zip([0]+g, g):
+                    values.extend([dt]*count + [slow+b-a])
+                values.extend([dt]*rest)
+            rows.extend(flight(values, run=i, rate=120000//i))
+        report = self.run_rows(rows)
+        self.assertEqual([w["stall_candidates"] for w in report["windows"]], [60, 60])
+        self.assertEqual([w.get("cpu_recurrence_count", 0) for w in report["windows"]], [0, 10])
+        for e in report["events"]:
+            if e["kind"] == "cpu_recurrence":
+                self.assertAlmostEqual(e["time_tolerance_ms"], .02*e["period_ms"], places=5)
+
+    def test_sixth_gap_outside_a_burst_cannot_tighten_clock(self):
+        points = [wc.Sample(3, 0, 40*wc.MS, 3, 1, (), 0)]
+        for i, dt in enumerate((204.01, 200, 201, 200, 200, 200)):
+            last = points[-1]
+            n = last.n + (29 if i == 5 else 17)
+            points.append(wc.Sample(n, last.end+round(dt*wc.MS), 40*wc.MS, n, 1, (), 0))
+        local = wc.return_run(None, points[:6], 0, 1)
+        self.assertEqual(local[1]["basis"], "time_and_frames")
+        self.assertEqual(wc.return_run(None, points, 0, 1), local)
 
     def test_recurrence_axes_clusters_and_two_onset_cycles(self):
         pulse = [10]*16 + [40]

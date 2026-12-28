@@ -8,13 +8,14 @@ import re
 import stat
 import statistics
 import sys
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from pathlib import Path
 from typing import NamedTuple
 
 NS = 1_000_000_000
 MS = 1_000_000
 MHZ_NS = 1000 * NS
+SHORT_GAP_CAP_NS = 16_667_000
 FIELDS = (
     "version,build,os,run_unix_ns,pid,frame,segment,boundary,queue_dropped,"
     "reference,reference_millihz,budget_ns,present_return_ns,raw_return_gap_ns,submit_gap_ns,"
@@ -593,38 +594,236 @@ def short_return_shape(samples, points, start):
                 for i in range(p, 4 * p)))
 
 
-def repeated_spacings(points, by_frame):
-    """Find frame spacings that recur in distinct, unusually long streaks."""
+def clock_sweep(gaps, period):
+    return (max(gaps) - min(gaps) > max(MS, 0.01 * period) and
+            (all(a <= b for a, b in zip(gaps, gaps[1:])) or all(a >= b for a, b in zip(gaps, gaps[1:]))))
+
+
+def phase_limit(period):
+    return max(period / 50, min(period / 20, SHORT_GAP_CAP_NS // 2))
+
+
+def phase_bound(times, side):
+    """Tight lower (+1) or upper (-1) period bound over all onset pairs."""
+    cap = SHORT_GAP_CAP_NS // 2
+    hull = deque([0])
+    bound = 0 if side == 1 else float("inf")
+    for j in range(1, len(times)):
+        # A prior onset may be dropped once its successor gives a tighter
+        # bound. Test at their joining slope without rounding the times.
+        while len(hull) > 1:
+            i, k = hull[0], hull[1]
+            dx, dy = k - i, times[k] - times[i]
+            distance = side * ((times[j] - times[i]) * dx - (j - i) * dy)
+            if 100 * distance < max(2 * dy, min(5 * dy, 100 * cap * dx)):
+                break
+            hull.popleft()
+        i = hull[0]
+        dt, n = times[j] - times[i], j - i
+        # Solve n * P + side * phase_limit(P) = dt for the three pieces.
+        fast = 20 * dt / (20 * n + side)
+        mid = (dt - side * cap) / n
+        slow = 50 * dt / (50 * n + side)
+        if side == 1:
+            bound = max(bound, min(slow, max(fast, mid)))
+        else:
+            bound = min(bound, max(slow, min(fast, mid)))
+        # Maintain the lower (upper) convex hull. Each index enters once.
+        while len(hull) > 1:
+            i, k = hull[-2], hull[-1]
+            if side * ((times[j] - times[k]) * (k - i) - (times[k] - times[i]) * (j - k)) > 0:
+                break
+            hull.pop()
+        hull.append(j)
+    return bound
+
+
+def phase_energy(errors):
+    center = sum(errors) / len(errors)
+    variation = sum((e - center)**2 for e in errors)
+    earlier = later = peak = 0
+    for a, b in zip(errors, errors[1:]):
+        change = (b - a)**2
+        peak = max(peak, change)
+        if b > a:
+            later += change
+        else:
+            earlier += change
+    # Each interior offset occurs in two adjacent pairs, each endpoint in one.
+    paired = variation - ((errors[0] - center)**2 + (errors[-1] - center)**2) / 2
+    return variation, earlier, later, paired, peak
+
+
+def shared_phase(points, spans, strict=(), rejected=None):
+    """Fit one clock, retaining a separate origin and local evidence per burst."""
+    groups = []
+    numerator = denominator = 0
+    for start, last in spans:
+        times = [p.end - points[start].end for p in points[start:last + 1]]
+        n = len(times)
+        gaps = [b - a for a, b in zip(times, times[1:])]
+        mean = times[-1] / (n - 1)
+        if not 100 * MS <= mean <= 2500 * MS or clock_sweep(gaps, mean):
+            return None
+        # Scale both centered sums by 12, preserving integer nanoseconds.
+        numerator += 6 * sum((2 * i + 1 - n) * t for i, t in enumerate(times))
+        denominator += n * (n * n - 1)
+        groups.append(times)
+    lo = max(100 * MS, max(phase_bound(t, 1) for t in groups))
+    hi = min(2500 * MS, min(phase_bound(t, -1) for t in groups))
+    if lo > hi:
+        return None
+    period = min(hi, max(lo, numerator / denominator))
+    earlier = later = variation = 0
+    corroborating = 0
+    for (start, _), times in zip(spans, groups):
+        errors = [t - i * period for i, t in enumerate(times)]
+        var, neg, pos, paired, peak = phase_energy(errors)
+        # Require independent timing or a local check before pooling.
+        # A single sharp transition is not a sequence of one-sided jumps.
+        if start not in strict and (neg + pos < 1.5 * paired or max(pos, neg) - peak > 2 * min(pos, neg)):
+            if rejected is None:
+                return None
+            rejected.add(start)
+        # A single noisy burst must not supply the variation of its peers.
+        if neg + pos >= 1.5 * var:
+            corroborating += 1
+        earlier += neg
+        later += pos
+        variation += var
+    changes = earlier + later
+    if (rejected or not variation or 2 * corroborating < len(groups) or changes < 1.5 * variation
+            or max(earlier, later) > 2 * min(earlier, later)):
+        return None
+    return period, len(groups), changes / variation, min(earlier, later) / changes, corroborating
+
+
+def phase_record(points, start, end, fit, standalone):
+    period, bursts, ratio, balance, corroborating = fit
+    group = points[start:end]
+    errors = [p.end - group[0].end - i * period for i, p in enumerate(group)]
+    low, high = min(errors), max(errors)
+    gaps = [b.end - a.end for a, b in zip(group, group[1:])]
+    hit = recurrence(group[0], group[-1], gaps, group[1].n - group[0].n,
+                     (period, phase_limit(period), max(-low, high)), "burst_phase")
+    _, neg, pos, paired, peak = phase_energy(errors)
+    hit.update(phase_span_ms=ms(high - low), phase_bursts=bursts,
+               phase_change_ratio=round(ratio, 6), phase_balance=round(balance, 6),
+               phase_corroborating=corroborating,
+               phase_local_test="spacing" if standalone else "offsets",
+               phase_local_ratio=round((neg + pos) / paired, 6) if paired else None,
+               phase_direction_excess_ms2=round((max(pos, neg) - peak - 2 * min(pos, neg)) / MS**2, 6))
+    return hit
+
+
+def supported_width(m, h, r, bursts, *, timed=True):
+    """Minimum eligible width under the two streak occupancy screens."""
     def log_choose(n, k):
         return math.lgamma(n + 1) - math.lgamma(k + 1) - math.lgamma(n - k + 1)
 
-    runs = defaultdict(list)
+    if len(bursts) < 2:
+        return None
+    k, w = len(bursts), min(bursts)
+    # For k streaks to reach width w, reserve w matches in each of k
+    # slots among m-h+1. Also condition on r nonempty streaks, where
+    # each already owns one match. Both bounds must be small.
+    shuffled = log_choose(m - h + 1, k) + log_choose(m - k*w, h - k*w) - log_choose(m, h)
+    clustered = (log_choose(r, k) + log_choose(h - 1 - k*(w - 1), r - 1)
+                 - log_choose(h - 1, r - 1))
+    # At least two streaks must qualify. Split the scan budget over
+    # the possible counts of other streaks (zero through r-2).
+    # The wider normalized budget requires extra timing evidence.
+    budget = 0.005 * h / m / (2 - 2.0**(2 - r) if timed else 2)
+    one_shorter = False
+    if k == r and r >= 4:
+        # A single shorter burst can hide equal longer ones. Reserve
+        # the mass of all common lengths L with 5 <= h-(r-1)*L < L,
+        # in any order, before testing either shape.
+        ways = r * ((h - 5) // (r - 1) - h // r)
+        mass = ways * math.exp(-log_choose(h - 1, r - 1))
+        if mass < budget:
+            budget -= mass
+            one_shorter = bursts.count(max(bursts)) == r - 1
+    if max(clustered, shuffled) <= math.log(budget) - (r - k) * math.log(2):
+        return w
+    return max(bursts) if one_shorter else None
+
+
+def repeated_spacings(points, by_frame, *, phases=None):
+    """Return spacing widths and optionally index recoverable bursts by onset."""
     m = len(points) - 1
-    previous = 0
-    for i in range(m):
+    runs = defaultdict(list)
+    streaks = Counter()
+    i = 0
+    while i < m:
         gap = points[i + 1].n - points[i].n
+        end = i + 1
+        while end < m and points[end + 1].n - points[end].n == gap:
+            end += 1
         if by_frame[gap] >= 10:  # two bursts of at least six onsets
-            if gap == previous:
-                runs[gap][-1] += 1
-            else:
-                runs[gap].append(1)
-        previous = gap
+            streaks[gap] += 1
+            if end - i >= 5:
+                runs[gap].append((i, end))
+        i = end
 
     supported = {}
-    for gap, sizes in runs.items():
-        bursts = [length for length in sizes if length >= 5]
-        if len(bursts) < 2:
+    for gap, spans in runs.items():
+        if len(spans) < 2:
             continue
-        h, r, k, w = by_frame[gap], len(sizes), len(bursts), min(bursts)
-        # For k streaks to reach width w, reserve w matches in each of k
-        # slots among m-h+1. Also condition on r nonempty streaks, where
-        # each already owns one match. Both bounds must be small.
-        shuffled = log_choose(m - h + 1, k) + log_choose(m - k*w, h - k*w) - log_choose(m, h)
-        clustered = (log_choose(r, k) + log_choose(h - 1 - k*(w - 1), r - 1)
-                     - log_choose(h - 1, r - 1))
-        # Split the scan budget across spacings and possible short-run counts.
-        if max(clustered, shuffled) <= math.log(0.005 * h / m) - (r - k + 1) * math.log(2):
-            supported[gap] = w
+        strict = set()
+        narrow = set()
+        for i, j in spans:
+            group = points[i:j + 1]
+            stop, hit = return_run(None, group, 0, 1)
+            if stop == len(group) and hit and hit["basis"] == "time_and_frames" and not hit["double_gaps"]:
+                # Keep a delayed first sample from increasing its own
+                # dispersion allowance when it acts as a witness.
+                gaps = [b.end - a.end for a, b in zip(group, group[1:])]
+                if steady_return_clock(gaps, min(gaps), len(group)):
+                    strict.add(i)
+                    if max(gaps) - min(gaps) <= 0.35 * MS:
+                        narrow.add(i)
+        h, r = by_frame[gap], streaks[gap]
+        sizes = [j - i for i, j in spans]
+        trials = [(spans, h, r)]
+        if len(sizes) == r and r >= 4 and sizes.count(max(sizes)) == r - 1:
+            # One shorter burst may identify the shape but it cannot
+            # support the longer ones unless it also qualifies for output.
+            short = min(sizes)
+            if supported_width(m, h, r, sizes):
+                trials.append(([(i, j) for i, j in spans if j - i > short], h - short, r - 1))
+
+        for group, matches, total in trials:
+            trusted = [j - i for i, j in group if i in strict]
+            precise = all(i in narrow for i, _ in group if i in strict)
+            width = supported_width(m, matches, total, trusted, timed=precise)
+            if width and width == min(trusted):
+                supported.setdefault(gap, width)
+                if phases is not None:
+                    for i, j in group:
+                        if i in strict:
+                            phases[i] = j + 1, None, True
+                if len(trusted) == len(group):
+                    break
+            if phases is None:
+                continue
+
+            sizes = [j - i for i, j in group]
+            if supported_width(m, matches, total, sizes) != min(sizes):
+                continue
+            rejected = set()
+            fit = shared_phase(points, group, strict, rejected)
+            if rejected:
+                # Retry once without the failed bursts. All of their
+                # frame gaps still count as background.
+                group = [(i, j) for i, j in group if i not in rejected]
+                sizes = [j - i for i, j in group]
+                if sizes and supported_width(m, matches, total, sizes) == min(sizes):
+                    fit = shared_phase(points, group, strict)
+            if fit:
+                for start, last in group:
+                    phases[start] = last + 1, fit, start in strict
+                break
     return supported
 
 
@@ -655,31 +854,37 @@ def steady_return_clock(gaps, period, count):
     half = len(gaps) // 2
     drift = abs(sum(gaps[:half]) - sum(gaps[-half:])) / half
     low, high = min(gaps), max(gaps)
-    monotone = (all(p <= q for p, q in zip(gaps, gaps[1:]))
-                or all(p >= q for p, q in zip(gaps, gaps[1:])))
     two_levels = all(min(p - low, high - p) < MS for p in gaps)
     limit = 0.12 if count >= 8 and two_levels else min(0.12, 0.01 * (count - 4))
     return (drift <= max(MS, 0.035 * period)
-            and (not monotone or high - low <= max(MS, 0.01 * period))
+            and not clock_sweep(gaps, period)
             and high - low <= max(MS, limit * period))
 
 
-def return_run(samples, points, start, stride, histograms, supported):
-    """Fit a time period and an exact ordinal period in one forward pass."""
+def return_run(samples, points, start, stride, histograms=None, supported=None):
+    """Fit a time period and an exact ordinal period in one forward pass.
+
+    A local burst check omits samples and histograms. It cannot use the
+    short-shape exception or borrow support from the rest of the window.
+    """
     n = len(points)
     seed = range(start + stride, min(n, start + stride + 5))
     ts = statistics.median(points[j].end - points[j - stride].end for j in seed)
     fs = statistics.median(points[j].n - points[j - stride].n for j in seed)
     # A gap between two onsets includes the timing error at both ends.
-    eps = min(100 * MS, max(0.04 * ts, min(0.1 * ts, 16.667 * MS)))
+    eps = min(100 * MS, max(0.04 * ts, min(0.1 * ts, SHORT_GAP_CAP_NS)))
     first = points[start]
     if stride == 1 and start + 6 < n:
         # Avoid absorbing a stray onset immediately before a clean run.
         if (points[start + 1].n - first.n != fs and
                 all(points[j].n - points[j - 1].n == fs for j in range(start + 2, start + 7))):
             return start + 1, None
-        if all(abs(points[j].end - points[j - 1].end - ts) <= 0.01 * ts
-               for j in range(start + 3, start + 7)):
+        # If five equal frame gaps end here, the next burst cannot
+        # tighten the timing tolerance of this one.
+        outside = (points[start + 6].n - points[start + 5].n != fs and
+                   all(points[j].n - points[j - 1].n == fs for j in range(start + 1, start + 6)))
+        if not outside and all(abs(points[j].end - points[j - 1].end - ts) <= 0.01 * ts
+                               for j in range(start + 3, start + 7)):
             eps = min(eps, 0.02 * ts)
             if abs(points[start + 1].end - first.end - ts) > eps:
                 return start + 1, None
@@ -726,7 +931,7 @@ def return_run(samples, points, start, stride, histograms, supported):
         end = j + 1
     count = end - start
     if count < 6 * stride:
-        if not (stride == 1 and count >= 4 and clock and frames and not doubles
+        if not (samples is not None and stride == 1 and count >= 4 and clock and frames and not doubles
                 and short_return_shape(samples, points, start)):
             return end, None
     last = points[end - 1]
@@ -752,9 +957,11 @@ def return_run(samples, points, start, stride, histograms, supported):
     if not (clock or frames):
         return end, None
     evidence = "short_shape" if count < 6 else "spacing"
-    if ordinary_spacing(histograms, count, stride, fs if frames else None, period if clock else None, eps):
+    if histograms is not None and ordinary_spacing(histograms, count, stride, fs if frames else None,
+                                                  period if clock else None, eps):
         width = supported.get(fs)
-        if not (stride == 1 and frames and clock and not doubles and width and count - 1 >= width):
+        if not (stride == 1 and frames and clock and not doubles and width and count - 1 >= width
+                and steady_return_clock(gaps, min(gaps), count)):
             return end, None
         evidence = "burst_spacing"
     max_error = 0
@@ -764,17 +971,27 @@ def return_run(samples, points, start, stride, histograms, supported):
             steps = j // stride if stride == 2 else steps + (2 if gap > 1.5 * ts else 1)
             origin = points[start + j % stride]
             max_error = max(max_error, abs(points[start + j].end - origin.end - steps * period))
-    return end, dict(kind="cpu_recurrence", frame=first.n, tick=first.tick, time_s=sec(first.end),
-                     first_frame=first.n, last_frame=last.n, last_time_s=sec(last.end),
-                     basis="time_and_frames" if clock and frames else "time" if clock else "frames",
-                     onsets=count, onsets_per_cycle=stride, double_gaps=doubles, cycles=units,
-                     evidence=evidence,
-                     period_frames=int(fs) if frames else None,
-                     period_ms=ms(period) if clock else None,
-                     time_tolerance_ms=ms(eps) if clock else None,
-                     max_phase_error_ms=ms(max_error) if clock else None,
-                     min_cycle_gap_ms=ms(min(gaps)), max_cycle_gap_ms=ms(max(gaps)),
-                     mean_onset_gap_ms=ms((last.end - first.end) / (count - 1)))
+    return end, recurrence(first, last, gaps, fs if frames else None,
+                           (period, eps, max_error) if clock else None, evidence,
+                           stride=stride, doubles=doubles)
+
+
+def recurrence(first, last, gaps, fs, clock, evidence, *, stride=1, doubles=0):
+    period, eps, max_error = clock or (None, None, None)
+    frames = fs is not None
+    count = len(gaps) + stride
+    units = (count - 1) // stride + doubles
+    return dict(kind="cpu_recurrence", frame=first.n, tick=first.tick, time_s=sec(first.end),
+                first_frame=first.n, last_frame=last.n, last_time_s=sec(last.end),
+                basis="time_and_frames" if clock and frames else "time" if clock else "frames",
+                onsets=count, onsets_per_cycle=stride, double_gaps=doubles, cycles=units,
+                evidence=evidence,
+                period_frames=int(fs) if frames else None,
+                period_ms=ms(period) if clock else None,
+                time_tolerance_ms=ms(eps) if clock else None,
+                max_phase_error_ms=ms(max_error) if clock else None,
+                min_cycle_gap_ms=ms(min(gaps)), max_cycle_gap_ms=ms(max(gaps)),
+                mean_onset_gap_ms=ms((last.end - first.end) / (count - 1)))
 
 
 def cpu_recurrences(samples, slow):
@@ -802,16 +1019,38 @@ def cpu_recurrences(samples, slow):
                 by_time[(b.end - a.end) // (10 * MS)] += 1
         background[stride] = len(points), by_frame, by_time
 
-    supported = repeated_spacings(points, background[1][1]) if len(points) >= 32 else {}
+    phases = {}
+    supported = repeated_spacings(points, background[1][1], phases=phases) if len(points) >= 32 else {}
 
     def runs(group, stride):
         start = 0
         while start + (4 if stride == 1 else 12) <= len(group):
             end, hit = return_run(samples, group, start, stride, background[stride], supported)
+            step = max(start + 1, end - (1 if hit else 5))
+            if stride == 1 and phases:
+                stop = phases[start][0] if start in phases else 0
+                if not hit or end < stop or (end == stop and hit["basis"] == "frames"):
+                    # A rejected prefix or double-gap bridge can cover
+                    # several valid starts. Emit all of them before stepping.
+                    cursor = start
+                    for i in range(start, step):
+                        if i >= cursor and i in phases:
+                            stop, fit, standalone = phases[i]
+                            if fit is None:
+                                # The entire slice passed independently. Rebuild
+                                # its record only if the normal scan skipped it.
+                                _, record = return_run(None, group[i:stop], 0, 1)
+                                record["evidence"] = "burst_spacing"
+                            else:
+                                record = phase_record(group, i, stop, fit, standalone)
+                            yield i, stop, record
+                            cursor = stop - 1
+                    if cursor > start:
+                        start = max(cursor, step)
+                        continue
             if hit:
                 yield start, end, hit
-            # Advance even across long rejected runs, retaining a short suffix.
-            start = max(start + 1, end - (1 if hit else 5))
+            start = step
 
     # Prefer one onset per cycle. Only try the two-phase model in unclaimed gaps.
     left = 0
@@ -1221,7 +1460,10 @@ def summary(report, top):
         if e["evidence"] == "short_shape":
             checks.append("短样本，仅有局部轮廓支持")
         if e["evidence"] == "burst_spacing":
-            checks.append("相同返回序号间距在本段多次成组出现")
+            checks.append("相同返回序号间距在本段多次成组出现，各支持串分别通过时间校验")
+        if e["evidence"] == "burst_phase":
+            checks.append(f"相同返回序号间距按起点相位补充判断，{e['phase_bursts']} 串共用周期，"
+                          f"本串相位跨度 {e['phase_span_ms']:.3f} ms")
         if e["double_gaps"]:
             checks.append(f"{e['double_gaps']} 处双倍间距，不能据此推断丢帧")
         return (f"{e['window_id']} 帧 {e['first_frame']}–{e['last_frame']}，"
