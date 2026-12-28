@@ -135,6 +135,20 @@ fn tour258_args(args: &[String]) -> bool {
 
 impl Trial {
     pub(super) fn tour258_timing(&self) -> bool { self.tour258 }
+    // Only the timer-to-link handoff of the explicit 113 s replay. At this
+    // point Timeline::follow would anchor motion to this tick's Instant.
+    #[cfg(all(target_os = "ios", feature = "a1-flight", skyarc_t2, not(feature = "jitter-lab")))]
+    pub(super) fn tour258_lead_early(&self, now: Instant) -> bool {
+        use super::route::tour258::LEAD;
+        if !self.tour258 || self.frames.len() != 1 || self.local != -LEAD
+            || self.interrupted || self.end.is_some()
+        {
+            return false;
+        }
+        let Some(epoch) = self.epoch else { return false };
+        let local = now.duration_since(epoch).as_secs_f32() - LEAD;
+        ((local + LEAD) * 120.).round() == 0.
+    }
     pub(super) fn tour258_marker(&self) -> Option<u8> {
         self.tour258.then_some(self.id as u8)
     }

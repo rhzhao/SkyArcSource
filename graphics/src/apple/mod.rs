@@ -1216,6 +1216,16 @@ impl Client {
             }
             return false;
         }
+        // Skip only a first link ticket that would resubmit the timer pose.
+        // Keep the link, both clocks and the first successful submission intact.
+        #[cfg(all(target_os = "ios", feature = "a1-flight", skyarc_t2, not(feature = "jitter-lab")))]
+        if let Some(t) = self.trial.as_mut() {
+            if update.is_some() && t.tour258_lead_early(now) {
+                t.rejected();
+                self.cadence.finish(trace, "tour_lead_early");
+                return false;
+            }
+        }
         // Rejected ticks must not take ownership. Clear stale touch grips
         // before sampling, then use this same input for the admitted step.
         self.resized(w, h);
