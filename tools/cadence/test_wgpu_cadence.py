@@ -328,7 +328,8 @@ class ReportTest(unittest.TestCase):
             bad.write_bytes(b"" if case == "empty" else b"unknown\n")
             out = folder / "report"
             data = self.run_cli(folder, "--json", "--out", out)
-            self.assertEqual(json.loads(data.stdout)["windows"][0]["intervals"], 20)
+            report = json.loads(data.stdout)
+            self.assertEqual((report["status"], report["windows"][0]["intervals"]), ("partial", 20))
             self.assertIn("unknown_header", data.stderr)
             self.assertTrue((out / "summary.json").exists())
             self.assertIn("unknown_header", self.run_cli(good, bad, code=2).stderr)
@@ -346,7 +347,9 @@ class ReportTest(unittest.TestCase):
         parent.mkdir()
         (parent / "Dev-wgpu").symlink_to(source, target_is_directory=True)
         (source / "frames-v2-2.csv").symlink_to(good)
-        self.assertIn("unreadable", self.run_cli(source, "--out", self.base / "report").stderr)
+        result = self.run_cli(source, "--json", "--out", self.base / "report")
+        self.assertIn("unreadable", result.stderr)
+        self.assertEqual(json.loads(result.stdout)["status"], "partial")
         for arg in (parent, link, link / good.name):
             result = self.run_cli(arg, "--json", code=2)
             self.assertEqual(json.loads(result.stdout)["audit"]["files"], 0)
@@ -517,6 +520,60 @@ class ReportTest(unittest.TestCase):
             self.assertTrue(all(p["last_frame"] < g["first_frame"] or p["first_frame"] > g["last_frame"]
                                 for p in w["patterns"]))
 
+    def test_new_rates_and_gradual_changes_preserve_all_intervals(self):
+        a, b = 16.667, 33.333
+        ramp = [a + (b-a)*i/60 for i in range(60)]
+        varying = [20, 20, 20.5, 20.5, 20.5, 21, 22, 22]*6
+        cases = [(120, [a]*40 + [b]*80), (120, [a]*40 + [25.5]*60 + [a]*40),
+                 (60, [b]*40 + [50]*80), (120, [b]*60 + [a]*60),
+                 (120, [a]*40 + [b]*8 + [a]*40), (60, [a]*40 + [32, 34]*30 + [a]*40),
+                 (120, [a]*40 + ramp + [b]*40 + ramp[::-1] + [a]*40),
+                 (144, varying + [39.75]*8 + varying)]
+        x = self.run_rows([r for i, (hz, dt) in enumerate(cases)
+                           for r in flight(dt, run=i+1, rate=hz*1000)])
+        self.assertEqual(len(x["windows"]), len(cases))
+        for w, (_, dt) in zip(x["windows"], cases):
+            self.assertEqual((w["intervals"], w["stall_candidates"]), (len(dt), 0))
+            self.assertAlmostEqual(w["duration_s"], sum(dt)/1000)
+        rates = [e for e in x["events"] if e["kind"] == "rate_step" and e["run_id"] == "r2"]
+        self.assertEqual([(e["frame"], e["direction"], e["baseline_ms"], e["level_ms"]) for e in rates],
+                         [(43, "longer", a, 25.5), (103, "shorter", a, 25.5)])
+        self.assertEqual([(e["first_frame"], e["last_frame"], e["support"], e["sample_ms"]) for e in rates],
+                         [(43, 67, 25, 637.5), (78, 102, 25, 637.5)])
+        self.assertEqual([(e["reference_median_ms"], e["baseline_ms"]) for e in x["events"]
+                          if e["kind"] == "rate_step" and e["run_id"] == "r8"], [(20.5, 22)]*2)
+        self.assertIn("CPU 返回间隔变化候选", wc.summary(x, 3))
+
+    def test_embedded_adjacent_and_open_edge_bursts(self):
+        a, b = 16.667, 33.333
+        cases = [
+            ([a]*40 + [25.5]*40 + [70]*12 + [25.5]*40 + [a]*40, [(83, 94, 840)]),
+            ([a]*40 + [b]*50 + [70]*10 + [b]*4, [(93, 102, 700)]),
+            ([70]*10 + [a]*60 + [70]*10, [(3, 12, 700), (73, 82, 700)]),
+            ([40]*10 + [a]*60 + [b]*30, [(3, 12, 400)]),
+            ([a]*40 + [45]*6 + [20] + [65]*12 + [a]*40, [(43, 48, 270), (50, 61, 780)]),
+            ([45]*6 + [a] + [65]*12 + [a]*40, [(3, 8, 270), (10, 21, 780)]),
+            ([70]*10 + [a]*2 + [70]*10, [(3, 12, 700), (15, 24, 700)]),
+            ([a]*40 + [b]*6 + [70]*10 + [b]*6 + [a]*40, [(49, 58, 700)]),
+            ([40, 40, 16, 16]*24 + [70]*2 + [40, 40, 16, 16]*25, [(99, 100, 140)]),
+        ]
+        x = self.run_rows([r for i, (dt, _) in enumerate(cases)
+                           for r in flight(dt, run=i+1, rate=120000)])
+        self.assertEqual(len(x["windows"]), len(cases))
+        for w, (_, expected) in zip(x["windows"], cases):
+            self.assertEqual([(c["first_frame"], c["last_frame"], c["duration_ms"])
+                              for c in w["stall_clusters"]], expected)
+            self.assertEqual(w["stall_candidates"], sum(last-first+1 for first, last, _ in expected))
+
+    def test_sustained_slow_returns_keep_long_intervals_and_internal_peak(self):
+        dt = [16.667]*40 + [110]*35 + [250] + [110]*35 + [16.667]*40
+        x = self.run_rows(flight(dt, rate=120000))
+        w, = x["windows"]
+        self.assertEqual((w["at_least_100ms"], w["stall_candidates"]), (71, 1))
+        self.assertEqual([e["frame"] for e in x["events"] if e["kind"] == "stall"], [78])
+        self.assertEqual(sum(e["kind"] == "long_interval" for e in x["events"]), 70)
+        self.assertEqual([e["frame"] for e in x["events"] if e["kind"] == "rate_step"], [43, 114])
+
     def test_slow_phases_across_blocks_still_check_real_spikes(self):
         for period in (10, 12):
             for spike in (False, True):
@@ -524,8 +581,9 @@ class ReportTest(unittest.TestCase):
                 if spike:
                     dt[119:121] = [90, 90]
                 f = write(self.base / f"p{period}-{spike}.csv", flight(dt))
-                stalls = [e["frame"] for e in wc.analyse([f])["events"] if e["kind"] == "stall"]
-                self.assertEqual(stalls, [122, 123] if spike else [])
+                stalls = [(e["frame"], e["baseline_ms"], e["baseline_method"])
+                          for e in wc.analyse([f])["events"] if e["kind"] == "stall"]
+                self.assertEqual(stalls, [(122, 40, "same_phase"), (123, 40, "same_phase")] if spike else [])
 
     def test_v3_incomplete_evidence_still_exports_usable_intervals(self):
         rows = [dict(r, run_order=123) for r in flight([16]*10)]

@@ -417,60 +417,115 @@ def periodic_blocks(samples, lengths=None):
     return per_sample, patterns
 
 
-def burst_bases(samples, steps, budget):
-    """Look outside a consecutive slow group so it cannot mask its own cost."""
-    i = 0
-    result = {}
+# Two of the longest modelled periods. Probe one further interval before
+# labelling a whole slow stretch, including at an open end of a window.
+MAX_BURST = 24
+
+
+def rate_band(samples, span, refs, base, budget):
+    """Estimate a slower local rate without averaging in its own spikes."""
+    values = sorted(samples[j].dt for j in span)
+    low = values[1]  # allow one isolated return below the slower rate
+    band = [v for v in values if abs(v - low) <= low / 6]
+    if len(band) < 4:
+        return None
+    level = statistics.median(band)
+    typical = statistics.median(refs)
+    if len(span) <= MAX_BURST:
+        # Require a stable reference and evidence of a modest rate change.
+        # A shorter shoulder needs a distinct spike to justify a second rate.
+        ratio = level / typical
+        aligned = abs(level - round(level / budget) * budget) <= min(level / 20, budget / 4)
+        common = min(abs(ratio - 1.5), abs(ratio - 2)) <= 1 / 12
+        if (min(refs) < 0.8 * base or level > (2 + 1 / 12) * base or not (aligned or common)
+                or (len(band) < 8 and values[-1] < 1.5 * level)):
+            return None
+    return level, len(band), typical
+
+
+def breaks_cycle(samples, high, period):
+    """Only split a short phase when strong peaks separate incompatible cycles."""
+    if len(high) < 2 or any(j < period or j + period >= len(samples) for j in high):
+        return False
+    changed = False
+    for j in high:
+        a, b = samples[j - period].dt, samples[j + period].dt
+        if samples[j].dt < 1.5 * max(a, b):
+            return False
+        changed |= max(a, b) >= 1.25 * min(a, b)
+    return changed
+
+
+def burst_bases(samples, steps, budget, changes=None):
+    """Use independent local evidence at each side of a short excursion."""
+    n = len(samples)
     floor = 2 * budget - 1  # allow 1 ns rounding for a two-slot interval
-    while i < len(samples):
-        if samples[i].dt < floor:
-            i += 1
-            continue
-        # At half refresh even ordinary returns clear the slot floor.
-        # Freeze a local reference before scanning so the burst cannot
-        # shift its own threshold. At the left edge use the opposite end.
-        left = [s.dt for s in samples[max(0, i-8):i]]
-        refs = left if len(left) >= 2 else [s.dt for s in samples[-8:]]
-        # Group at half the 50% excess required for a stall. Moderate dips
-        # inside a burst must not erase its slower members.
-        cut = max(floor, 1.25 * sorted(refs)[(len(refs) - 1) // 4])
-        if samples[i].dt < cut:
-            i += 1
-            continue
-        start = i
-        while i < len(samples) and samples[i].dt >= cut:
-            i += 1
-        if i - start < 2:
-            continue
-        # Inside one period, even across model IDs at block boundaries,
-        # slow_intervals() tests each phase against its own local model.
-        period = steps[start][0]
-        if i - start < period and all(steps[j][0] == period for j in range(start, i)):
-            continue
-        peers = left + [s.dt for s in samples[i:i+8]]
-        if len(peers) < 2:
-            continue
-        # A change of steady rate at an open edge can enclose a shorter
-        # burst. Prefer that local rate when both shoulders support it.
-        if (not start or i == len(samples)) and i - start >= 18:
-            sides = sorted(s.dt for s in samples[start:start+8] + samples[i-8:i])
-            if sum(samples[j].dt >= 1.5 * sides[12] for j in range(start+8, i-8)) >= 2:
-                peers = sides
-        # Use the upper quartile to avoid folding a regular slow phase into
-        # the burst or letting two alternating rates inflate a pooled MAD.
-        base = sorted(peers)[3 * len(peers) // 4]
-        threshold = max(floor, 1.5 * base, base + 4 * MS)
-        for j in range(start, i):
-            if samples[j].dt >= threshold:
-                result[j] = base, threshold
+    result = {}
+    for direction in (1, -1):
+        for offset in range(2, n - 1):
+            start = offset if direction == 1 else n - 1 - offset
+            first = samples[start].dt
+            previous = samples[start - direction].dt
+            if first < 1.5 * budget or first < 1.25 * previous:
+                continue
+            # Stop at the next slow group. Across a single normal interval,
+            # skip already identified slow returns to get a second witness.
+            refs = []
+            for k in range(1, min(offset, MAX_BURST + 8) + 1):
+                i = start - k * direction
+                value = samples[i].dt
+                if len(refs) == 1 and i in result and value >= 1.25 * previous:
+                    continue
+                if len(refs) >= 2 and value >= 1.25 * max(refs) and steps[i][0] == 1:
+                    break
+                refs.append(value)
+                if len(refs) == 8:
+                    break
+            if len(refs) < 2:
+                continue
+            base = sorted(refs)[3 * len(refs) // 4]
+            # Keep a noisy two-slot plateau together. Admission still uses floor.
+            cut = max(1.5 * budget, 1.25 * max(base, previous))
+            length = 0
+            while (length <= MAX_BURST and offset + length < n
+                   and samples[start + direction * length].dt >= cut):
+                length += 1
+            if length < 2:
+                continue
+            span = range(start, start + direction * length, direction)
+            period = steps[start][0]
+            if length >= max(8, period):
+                rate = rate_band(samples, span, refs, base, budget)
+                if rate:
+                    level, support, typical = rate
+                    if changes is not None and abs(first - level) <= level / 6:
+                        changes.append((span, base, level, support, typical))
+                    base = level
+                if length > MAX_BURST:
+                    continue  # inner excursions still get their own probes
+            threshold = max(floor, 1.5 * base, base + 4 * MS)
+            high = [j for j in span if samples[j].dt >= threshold]
+            if (len(high) < period and all(steps[j][0] == period for j in span)
+                    and not breaks_cycle(samples, high, period)):
+                continue
+            for j in high:
+                if j not in result or base < result[j][0]:
+                    result[j] = base, threshold
     return result
 
 
-def slow_intervals(samples, steps, budget, bursts=None):
+def slow_intervals(samples, steps, budget, bursts=None, changes=None):
     """Check excess above a leave-one-out median, comparing like phases only."""
     med = statistics.median
+    if changes is None:
+        changes = []
     if bursts is None:
-        bursts = burst_bases(samples, steps, budget)
+        bursts = burst_bases(samples, steps, budget, changes)
+    # A local phase model may cut off references on the slower side of
+    # a change. A long probe must not hide a separately confirmed burst.
+    levels = {j: level for span, _, level, _, _ in changes for j in span
+              if (len(span) <= MAX_BURST or j not in bursts)
+              and abs(samples[j].dt - level) <= level / 6}
     for i, point in enumerate(samples):
         stride, _ = steps[i]
         peers = [samples[j].dt for k in range(-8, 9)
@@ -487,6 +542,10 @@ def slow_intervals(samples, steps, budget, bursts=None):
             base = max(budget, med(peers)) if peers else budget
             threshold = max(100 * MS, 3 * budget, 1.5 * base)
             method = "short_window"
+        if i in levels and levels[i] > base and point.dt >= threshold:
+            base = levels[i]
+            threshold = max(threshold, 1.5 * base, base + 4 * MS)
+            method = "rate_step"
         candidate = point.dt >= threshold
         if not candidate and point.dt < 100 * MS:
             continue
@@ -526,13 +585,26 @@ def window_report(samples, run_id, index, segment, scene, reference, events):
     lengths = [a.dt for a in samples]
     elapsed = sum(lengths)
     steps, patterns = periodic_blocks(samples)
-    bursts = burst_bases(samples, steps, budget)
+    changes = []
+    bursts = burst_bases(samples, steps, budget, changes)
+    for span, base, level, support, typical in changes:
+        # The edge is the first return at the new rate in chronological order.
+        point = samples[span.start if span.step > 0 else span.start + 1]
+        events.append(dict(kind="rate_step", run_id=run_id, window_id=key,
+                           frame=point.n, tick=point.tick, time_s=sec(point.end),
+                           first_frame=samples[min(span)].n, last_frame=samples[max(span)].n,
+                           sample_ms=ms(sum(samples[j].dt for j in span)),
+                           direction="longer" if span.step > 0 else "shorter",
+                           baseline_ms=ms(base), reference_median_ms=ms(typical),
+                           level_ms=ms(level), support=support))
     if any(steps[i][0] > 1 for i in bursts):
         # Refit only continuous portions outside the burst. Its own phase
         # structure must not become a baseline for either side.
         patterns = []
         start = 0
-        for stop in [*bursts, len(samples)]:
+        for stop in range(len(samples) + 1):
+            if stop < len(samples) and stop not in bursts:
+                continue
             if start < stop:
                 local, models = periodic_blocks(samples[start:stop])
                 steps[start:stop] = [(p, a + start) for p, a in local]
@@ -547,7 +619,7 @@ def window_report(samples, run_id, index, segment, scene, reference, events):
             sample = samples[pattern["first_frame"] - first.n]
             events.append(dict(pattern, kind=name, run_id=run_id, window_id=key,
                                frame=sample.n, time_s=sec(sample.end), tick=sample.tick))
-    slow = list(slow_intervals(samples, steps, budget, bursts))
+    slow = list(slow_intervals(samples, steps, budget, bursts, changes))
     for event in slow:
         events.append(dict(event, run_id=run_id, window_id=key))
     phases = {name: distribution(a.phases[i] for a in samples) for i, name in enumerate(PHASES)}
@@ -802,7 +874,7 @@ def analyse(paths):
         report["limits"].append("v1 仅作旧日志参考，未完整记录失焦和重配置。")
     for index, key in enumerate(sorted(groups, key=lambda k: (int(k[-1] or k[0]), k)), 1):
         analyse_run(key, groups.pop(key), f"r{index}", report)
-    row_issues = audit["issues"].keys() - {"repeated_input", "unknown_header", "no_slots", "unreadable"}
+    row_issues = audit["issues"].keys() - {"repeated_input", "no_slots"}
     if row_issues or any(r["unavailable_prefix"] or r["gap_frames"] or r["queue_dropped"]
                          or (r["input_schema"] == "skyarc_wgpu_v3" and not r["exit_reason"])
                          for r in report["runs"]):
@@ -915,6 +987,14 @@ def summary(report, top):
     changes = [e for e in events if e["kind"] in ("boundary", "receipt", "exit")]
     section("会话", runs, describe_run)
     section("连续段", windows, describe_window)
+    rates = [e for e in events if e["kind"] == "rate_step"]
+    if rates:
+        section("CPU 返回间隔变化候选（局部取样）", rates,
+                lambda e: (f"{e['window_id']} 帧 {e['frame']}，{e['time_s']:.6f} s，"
+                           f"间隔{'变长' if e['direction'] == 'longer' else '变短'}。"
+                           f"较快侧基线 {e['baseline_ms']:.3f} ms，"
+                           f"较慢侧取样帧 {e['first_frame']}–{e['last_frame']} 共 {e['sample_ms']:.3f} ms，"
+                           f"其中 {e['support']} 个间隔的中位数为 {e['level_ms']:.3f} ms。"))
     for key, title in (("patterns", "CPU 返回周期候选"), ("motion_patterns", "仿真推进周期候选")):
         section(title, [(w["window_id"], p) for w in windows for p in w[key]],
                 lambda pair: (f"{pair[0]} 帧 {pair[1]['first_frame']}–{pair[1]['last_frame']}，"
