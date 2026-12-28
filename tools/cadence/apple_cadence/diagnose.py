@@ -13,14 +13,14 @@ if __name__ == "__main__":
     # Isolated Python (-I) intentionally omits the script directory.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from experiments import summary as experiment_summary
+from experiments import summary as experiment_summary, ticket_info
 from findings import LABEL, associations, findings
 from intake import InputIssue, Limits, legs, load, receipt
-from metrics import edges, frame, rate_counts, submitted_phase, summarize, windows
+from metrics import edges, frame, policy_timings, rate_counts, submitted_phase, summarize, windows
 
 SCHEMA = "apple_cadence/2"
 BACKEND = "apple_native"
-SOURCES = {0: "常规", 1: "诊断航线", 2: "手飞脚本", 3: "扩展手飞脚本", 4: "Tour258 固定复飞"}
+SOURCES = {0: "常规", 1: "诊断航线", 2: "手飞脚本", 3: "扩展手飞脚本", 4: "Tour258 固定复飞", 5: "重飞记录"}
 NOTE = ("P 为实际呈现间隔，S 为仿真推进。P 与 S 的差按毫秒计。"
         "档位重复、同时出现的耗时或上传都不能单独证明原因。"
         "原生 GPU 时间窗可能重叠。wgpu 仅有独立的 CPU 口径，本工具不解析。")
@@ -33,11 +33,21 @@ def assess(leg):
     keys = dict(session=leg.session, run=leg.name)
     rows = leg.rows
     first, last = rows[0], rows[-1]
+    source = SOURCES.get(first.input_source, "未知")
+    if first.input_source == 5:
+        stage = leg.condition.get("reflight_stage")
+        source += f"阶段 {stage}" if stage else "阶段待核"
+    if first.experiment and first.experiment.policy:
+        # Only identify the exact anchor ticket. Multi-frame events may span a switch.
+        for e in events:
+            idx = (e.get("right") or 0) - first.submission
+            if 0 <= idx < len(rows) and rows[idx].attempt == e["attempt"]:
+                e.update(ticket_info(rows[idx]))
     states = Counter(receipt(r) for r in rows)
     start = frame(first)
     first_display = next((r for r in rows if receipt(r) == "shown"), None)
     result = dict(**keys, **leg.condition, reason=leg.reason,
-                  input_label=SOURCES.get(first.input_source, "未知"),
+                  input_label=source,
                   first_attempt=first.attempt, last_attempt=last.attempt,
                   first_submission=first.submission, last_submission=last.submission,
                   start_sim_s=first.sim_s, end_sim_s=last.sim_s,
@@ -56,7 +66,8 @@ def assess(leg):
                   phase_n=sum(submitted_phase(a, b) is not None for a, b in zip(rows, rows[1:])),
                   phase_flags=sum(e["kind"] == "phase" for e in events),
                   repeat_n=sum(e["kind"] == "repeat" for e in events),
-                  **experiment_summary(rows), **rate_counts(rows), **summarize(es))
+                  **experiment_summary(rows, leg.changes), **policy_timings(leg, es), **rate_counts(rows), **summarize(es))
+    events.extend(leg.changes.values())
     tail = next((e for e in events if e["kind"] == "tail"), {})
     result.update(tail_zeros=tail.get("zeros", int(receipt(last)=="zero")),
                   tail_observed_ms=tail.get("tail_observed_ms"),
@@ -90,6 +101,8 @@ def assess(leg):
         limitations.append("旧表无来源和历史标记")
     if first.experiment and first.experiment.issue:
         limitations.append("实验回执不全或不符")
+    if first.input_source == 5:
+        limitations.append("重飞完整性需另核同次原生日志")
     if first.input_source not in SOURCES:
         limitations.append("输入来源未核实")
     if result["thermal"] is None or result["low_power"] is None:
@@ -122,9 +135,14 @@ def analyze(paths, arc07=False, limits=Limits()):
     audit["filter"] = "arc07_balanced_rt_t2_view0" if arc07 else "all_live"
     audit["dropped_sessions"] = sum(s["dropped_max"] > 0 for s in audit["sessions"])
     audit["event_counts"] = Counter(e["kind"] for e in events)
+    if any("slot_switch_n" in r for r in runs):
+        for key in ("slot_pref_60_n", "slot_pref_120_n", "slot_switch_n", "slot_state_n", "slot_cross_direct_n"):
+            audit[key] = sum(r.get(key, 0) for r in runs)
     partial = any(audit[k] for k in ("empty_files", "invalid_rows", "unterminated_tails", "missing_attempts",
                                      "conflicts", "reused_submissions", "missing", "prefix_unknown", "dropped_sessions",
                                      "gpu_unavailable", "invalid_wait", "clock_breaks", "experiment_issues"))
+    if any(audit["non_submission"].get(k) for k in ("nora_interrupted","aq_changed_before_step")):
+        partial = True
     if any(audit["excluded"][k] for k in ("unknown_config", "invalid_clock")):
         partial = True
     status = ("partial" if partial else "ok") if audit["intervals"] else "insufficient"
@@ -155,6 +173,17 @@ def intro(report):
     if rings["directories"] or rings["rate_v2_files"]:
         result.append(f"输入目录 {rings['directories']} 个，rate-v2 文件 {rings['rate_v2_files']} 份，"
                       f"自动选新环时略过顶层槽 {rings['omitted_top_slots']} 份。")
+    if rings.get("flight_v2_files"):
+        result.append(f"flight-v2 文件 {rings['flight_v2_files']} 份，独立合并。")
+    if a["non_submission"].get("aq_changed_before_step"):
+        result.append("存在 aq_changed_before_step，准入后时段已切换，该次未推进。")
+    if a["non_submission"].get("nora_interrupted"):
+        result.append("存在 nora_interrupted 中断标记，不能据此确认完成。")
+    if "slot_switch_n" in a:
+        result.append(f"偏好 60 Hz 的提交 {a['slot_pref_60_n']}，120 Hz 的提交 {a['slot_pref_120_n']}，"
+                      f"连续票据内观察到换档 {a['slot_switch_n']} 次，同档状态变化 {a['slot_state_n']} 次，"
+                      f"跨档直接呈现间隔 {a['slot_cross_direct_n']} 个。"
+                      "请求值无法证明系统实际刷新率。")
     if report["status"] == "insufficient":
         result.append("没有可判定的连续呈现间隔。请核对采集范围和回执。")
     result.append(f"未提交 {sum(a['non_submission'].values())}，其中 live_end {a['non_submission'].get('live_end', 0)}，"
@@ -281,15 +310,36 @@ def markdown(report, top):
             r["use_rate_checked_n"], r["use_rate_changed_n"], r["use_rate_guard_compatible_n"]) for r in runs])
     trials = [r for r in runs if r.get("experiment")]
     if trials:
-        lines.extend(["## 实验回执", "",
+        lines.extend(["## 调度与实验回执", "",
                       "跨度是已消费的显示链接票据时长，最短时长仅为请求。阴影路径为编码回执。"
                       "增量只取直接相邻尝试中的合规提交，无法证明画面、应用包、实际准入或复用正确。", ""])
-        table(lines, ["段", "实验", "连续提交对", "票据跨度中位", "最短时长请求", "跳拍增量",
+        table(lines, ["段", "回执组", "连续提交对", "票据跨度中位", "最短时长请求", "跳拍增量",
                       "命中", "原图重绘", "全量", "局部", "只合成", "失效增量", "放弃增量"],
               [[r.get(k) for k in ("run","experiment","experiment_pairs_n","slot_tick_p50_ms",
                                    "slot_hold_request_n","slot_skipped_delta","ls_hit_n","ls_original_n",
                                    "ls_full_n","ls_partial_n","ls_resolve_n","ls_invalidation_delta",
                                    "ls_drop_delta")] for r in trials])
+    adaptive = [r for r in runs if "slot_pref_first_hz" in r]
+    if adaptive:
+        lines.extend(["## 自动选档", "",
+                      "按入场票据上的请求分组。仅统计两端同档的直接呈现间隔。跨档和桥接间隔保留在总表。"
+                      "G 是连续 GPU 完成时刻之差。细拍为票据跨度大于 7 且小于 10 毫秒。"
+                      "匹配子集要求两端的票据跨度均符合请求对应范围，120 取细拍，60 取 14.667 至 18.667 毫秒。", ""])
+        table(lines, ["段", "偏好 Hz", "提交", "细拍", "直接间隔", "P50", "P95", "S50", "G 样本", "G50", "S−P RMS", "匹配子集", "子集 P50"],
+              [[r["run"], hz, r[f"slot_pref_{hz}_n"],
+                r["slot_fine_at_120_n"] if hz == 120 else r["slot_fine_tick_n"]-r["slot_fine_at_120_n"],
+                *(r[f"slot_{hz}_{k}"] for k in ("direct_n","p50_ms","p95_ms","s50_ms","g_n","g50_ms","err_rms_ms",
+                                                    "matched_tick_n","matched_tick_p50_ms"))]
+               for r in adaptive for hz in (60,120) if r[f"slot_pref_{hz}_n"]])
+        changes = [e for e in report["events"] if e["kind"] in ("slot_switch","slot_state")]
+        if changes and top:
+            lines.extend(["变更定位在首次观察新请求或同档状态的尝试。未提交时提交号留空。"
+                          "仅在直接呈现间隔上附记 P、S 和 G。"
+                          "原因码来自控制器，无法单独确定具体触发帧或性能影响。完整记录见 events.csv。", ""])
+            table(lines, ["段", "段内秒", "尝试", "提交", "原 Hz", "新 Hz", "累计切换", "原码", "新码", "控制器记录", "P", "S", "G"],
+                  [[e.get(k) for k in ("run","t_s","attempt","right","previous_pref_hz","slot_pref_hz",
+                                        "slot_changes","previous_reason","slot_reason","slot_reason_label",
+                                        "p_ms","s_ms","g_ms")] for e in changes[:top]])
     lines.extend(["## 呈现与推进", "",
                   "长停顿需相对同段局部参考显著延长，常态低帧率和规律档位另计。"
                   "短段没有足够基线时，零个候选不能证明运行平稳。额外慢帧不含已归入长停顿的样本。"
@@ -428,7 +478,7 @@ class Parser(argparse.ArgumentParser):
 
 def main(argv=None):
     parser = Parser(description=__doc__, epilog="python3 diagnose.py SkyFramePacing/ --out report")
-    parser.add_argument("files", nargs="+", metavar="INPUT", type=Path, help="原生 CSV 或滚动槽目录。SkyFramePacing/ 存在 rate-v2/ 时只选新环")
+    parser.add_argument("files", nargs="+", metavar="INPUT", type=Path, help="原生 CSV 或滚动槽目录。SkyFramePacing/ 下的 rate-v2/ 与 flight-v2/ 分开读取")
     parser.add_argument("--out", metavar="DIR", help="导出 JSON、CSV 和 Markdown")
     parser.add_argument("--json", action="store_true", help="标准输出只写 JSON")
     parser.add_argument("--top", type=int, default=12, help="终端及 Markdown 示例条数，默认 12")
@@ -453,7 +503,9 @@ def main(argv=None):
         else:
             print(text_report(report, args.top))
         if report["audit"]["rings"]["omitted_top_slots"]:
-            print("自动选取 rate-v2 新环，旧环请另行指定顶层 frames-v2-*.csv。", file=sys.stderr)
+            rings = report["audit"]["rings"]
+            names = "、".join(name for name in ("rate-v2","flight-v2") if rings.get(name.replace("-","_")+"_files"))
+            print(f"自动选取 {names}，旧环请另行指定顶层 frames-v2-*.csv。", file=sys.stderr)
         if report["status"] == "partial":
             print("部分记录不完整，已隔离缺口。详见 audit。", file=sys.stderr)
         return 1 if report["status"] == "insufficient" else 0

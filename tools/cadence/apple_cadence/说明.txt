@@ -3,7 +3,7 @@ Apple 原生飞行时间诊断
 在保存好完整快照后，进入本目录运行。需要 Python 3.9 或更新版本，无需安装依赖。
 滚动记录请把同一会话的所有槽一起传入。v1 记录每次只传一个文件。输出使用新目录。
 
-iOS 347 起使用 SkyFramePacing/rate-v2/frames-v2-*.csv。直接传 SkyFramePacing/ 会优先选该子目录，略过顶层旧槽会提示，新环无效不会改读旧环。旧环请另传 SkyFramePacing/frames-v2-*.csv。目录仅读 0 至 7 号槽。试验请传 cadence.csv 文件。
+iOS 常规滚动记录可位于 SkyFramePacing/rate-v2/ 或可选的 SkyFramePacing/flight-v2/。传父目录会分别读取现存的两套子目录，略过顶层旧槽并提示。查单一环可直接指定子目录。空环或错误协议不会自动回退。旧环请另传 SkyFramePacing/frames-v2-*.csv。目录仅读 0 至 7 号槽。试验或重飞请传 cadence.csv 文件。
 
 python3 -I -B -S diagnose.py ../snapshot/SkyFramePacing/ --out ../report-01
 python3 -I -B -S diagnose.py ../trial/cadence.csv --top 20 --out ../report-02
@@ -28,5 +28,10 @@ python3 -B -S -m unittest discover -s tests -v
 
 九、AS1 的票据跨度以毫秒计，最短时长只统计发出请求的次数。AL7 的树冠、镜面与阴影路径是编码回执。两者只在明确满足各自来源、配置和完整字段时列出实验组。experiment_issue 对应待核回执。没有实验列时不推断实验状态。
 十、实验增量只统计连续提交对，分母是 experiment_pairs_n。重试、缺页和重启均不会贡献跨界增量。字段完整不证明整场实验有效，仍须核实启动、实际选择和收尾。
+
+十一、AS3 可单独记录，或与 AL7 的 A、L 联用。自动切换只看连续准入票据，slot_switch 的 attempt 是首次见到新请求的尝试，right 为空时本次没有提交。偏好、实际票据跨度、最短时长请求和上屏时刻各自独立。分档时序只计同档的直接呈现，跨档及桥接保留在总时序。
+
+十二、普通 flight-v2 的八列与实验列分开核对。模式 0 的八列均为零，模式 5 表示普通自动选档，最短时长请求应为零。低档同档保护与恢复记 slot_state，不增加换档次数。普通与实验的结果列都以 slot_ 表示统一时序量，先按 experiment 区分来源。三列草案不获八列资格。
+十三、来源 5 的重飞按 marker 中的阶段分段，含暂停前后。采集完成还需核对同一进程的原生通过、捕获和封口日志。新格式的来源、有效条件和未验证内容见 PROTOCOL.md。
 
 summary.json 汇总所有结果，windows.csv 记录分窗样本，associations.csv 比较事件和对照样本的 CPU、GPU、等待、上传、流送与 HUD 同现率。GPU 完成间隔和交付等待可分解呈现时长，不能当成独立致因。仅凭这些记录不能证明场景对象与效果同代、缓存失效正确、迟写已隔离、资源复用安全或实际视觉体验。完整判据、单位和可用范围见 README.md。

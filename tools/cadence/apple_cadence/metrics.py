@@ -3,6 +3,7 @@ from bisect import bisect_right
 import math
 from statistics import fmean, median
 
+from experiments import policy_counts
 from intake import link, receipt
 
 HZ = 120.
@@ -464,6 +465,41 @@ def summarize(rows):
     return result
 
 
+def policy_timings(leg, es):
+    """Attach directly measured change edges. Keep cross-request intervals out of each condition."""
+    rows = leg.rows
+    first = rows[0].experiment
+    if not first or not first.policy or not first.policy.pref_hz:
+        return {}
+    buckets = {60: [], 120: []}
+    cross = 0
+    for e in es:
+        if not e["direct"]:
+            continue
+        if e["attempt"] in leg.changes:
+            leg.changes[e["attempt"]].update({k:e[k] for k in ("p_ms","s_ms","g_ms","t_ms","err_ms")})
+        i = e["index"]
+        hz = rows[i].experiment.policy.pref_hz
+        if hz == rows[i-1].experiment.policy.pref_hz:
+            buckets[hz].append(e)
+        else:
+            cross += 1
+    out = dict(slot_cross_direct_n=cross)
+    for hz, group in buckets.items():
+        p, g = values(group, "p_ms"), values(group, "g_ms")
+        matched = []
+        for e in group:
+            ticks = [rows[i].experiment.slot.slot_tick_ms for i in (e["index"]-1, e["index"])]
+            if all((7. < t < 10.) if hz == 120 else (14.667 <= t <= 18.667) for t in ticks):
+                matched.append(e["p_ms"])
+        stats = dict(direct_n=len(group), p50_ms=percentile(p, 50), p95_ms=percentile(p, 95),
+                     s50_ms=percentile(values(group, "s_ms"), 50), g_n=len(g), g50_ms=percentile(g, 50),
+                     err_rms_ms=rms(values(group, "err_ms")), matched_tick_n=len(matched),
+                     matched_tick_p50_ms=percentile(matched, 50))
+        out.update({f"slot_{hz}_{key}": value for key, value in stats.items()})
+    return out
+
+
 def rate_counts(rows):
     """Count submitted target admissions separately from observed step changes."""
     yes = sum(r.use_rate == 1 for r in rows)
@@ -495,4 +531,4 @@ def windows(leg, es):
                        first=samples[0].submission, last=samples[-1].submission,
                        max_cpu_ms=max((r.work_ms for r in samples
                                       if r.work_ms is not None and r.work_ms >= 0), default=None),
-                       **rate_counts(samples), **summarize(group))
+                       **rate_counts(samples), **policy_counts(samples), **summarize(group))
