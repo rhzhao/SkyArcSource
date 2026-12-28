@@ -19,7 +19,7 @@ from metrics import edges, frame, rate_counts, submitted_phase, summarize, windo
 
 SCHEMA = "apple_cadence/2"
 BACKEND = "apple_native"
-SOURCES = {0: "常规", 1: "诊断航线", 2: "手飞脚本", 3: "扩展手飞脚本"}
+SOURCES = {0: "常规", 1: "诊断航线", 2: "手飞脚本", 3: "扩展手飞脚本", 4: "Tour258 固定复飞"}
 NOTE = ("P 为实际呈现间隔，S 为仿真推进。P 与 S 的差按毫秒计。"
         "档位重复、同时出现的耗时或上传都不能单独证明原因。"
         "原生 GPU 时间窗可能重叠。wgpu 仅有独立的 CPU 口径，本工具不解析。")

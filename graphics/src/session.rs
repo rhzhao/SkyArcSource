@@ -129,7 +129,8 @@ fn surface_animation_has_full_authority_and_bounded_mix() {
 pub struct Session {
     quad: Option<quad::Quad>,
     visual_stick: [[f32; 2]; 2],
-    #[cfg(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos"))]
+    #[cfg(any(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos"),
+        all(target_os = "ios", feature = "a1-flight", not(feature = "jitter-lab"))))]
     puppet: bool,
     chase: [Quat; 2],
     tracking: [Quat; 2],
@@ -218,7 +219,8 @@ impl Session {
             throttle_target: None,
             flight,
             visual_stick: [[0.; 2]; 2],
-            #[cfg(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos"))]
+            #[cfg(any(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos"),
+        all(target_os = "ios", feature = "a1-flight", not(feature = "jitter-lab"))))]
             puppet: false,
             chase: [Quat::IDENTITY; 2],
             tracking: [Quat::from_rotation_y(-scenario.start.launch.heading_deg.to_radians()); 2],
@@ -333,11 +335,13 @@ impl Session {
         self.step_frame(input, |_| {});
     }
     // The recorded tour supplies the aircraft state, including the control surfaces.
-    #[cfg(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos"))]
+    #[cfg(any(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos"),
+        all(target_os = "ios", feature = "a1-flight", not(feature = "jitter-lab"))))]
     pub(crate) fn puppet(&mut self) {
         self.puppet = true;
     }
-    #[cfg(all(feature = "apple-native", test, target_os = "macos"))]
+    #[cfg(any(all(feature = "apple-native", test, target_os = "macos"),
+        all(target_os = "ios", feature = "a1-flight", not(feature = "jitter-lab"))))]
     pub(crate) fn show_stick(&mut self, stick: [f32; 2]) {
         self.visual_stick = [stick; 2];
     }
@@ -377,9 +381,11 @@ impl Session {
             let goal = (input.axes[axis] as f32 + input.keys[axis] as f32).clamp(-1.,1.);
             *value += (goal - *value).clamp(-0.085,0.085);
         }
-        #[cfg(not(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos")))]
+        #[cfg(not(any(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos"),
+        all(target_os = "ios", feature = "a1-flight", not(feature = "jitter-lab")))))]
         let mut f = self.flight.step(input).expect("flight integration");
-        #[cfg(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos"))]
+        #[cfg(any(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos"),
+        all(target_os = "ios", feature = "a1-flight", not(feature = "jitter-lab"))))]
         let mut f = if self.puppet {
             // Keep fixed-step camera and vapour history without flying a hidden jet.
             let mut frame = *self.cur();

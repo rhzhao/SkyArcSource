@@ -44,7 +44,8 @@ pub(super) struct Trial {
     #[cfg(skyarc_t2)]
     temporal: (usize, usize),
     pub photos: bool,
-    nora: Option<u8>,
+    continuous: Option<u8>,
+    tour258: bool,
     coast: bool,
     nora_throttle: f64,
     pub nora_stats: (u32, u64, bool),
@@ -109,12 +110,48 @@ fn nora_anchors_after_first_submission_even_after_a_retry() {
     assert_eq!(next.checked_duration_since(first), Some(Duration::from_millis(16)));
 }
 
+// A dedicated continuous replay. Keep the survey, photos and all lab modes separate.
+fn tour258_args(args: &[String]) -> bool {
+    let Some((program, args)) = args.split_first() else { return false };
+    if program.is_empty() || program.starts_with('-') { return false; }
+    let mut required = vec!["--duo", "--quality", "--only-period", "--scene-display-link", "--run"];
+    let mut args = args.iter().map(String::as_str);
+    while let Some(flag) = args.next() {
+        let Some(i) = required.iter().position(|&s| s == flag) else { return false };
+        required.swap_remove(i);
+        let ok = match flag {
+            "--duo" => args.next() == Some("tour258"),
+            "--quality" => args.next() == Some("1"),
+            "--only-period" => matches!(args.next(), Some("0" | "1" | "2")),
+            "--scene-display-link" => true,
+            "--run" => args.next().is_some_and(|s| !s.is_empty() && s.len() <= 48
+                && !s.starts_with('-') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')),
+            _ => false,
+        };
+        if !ok { return false; }
+    }
+    required.is_empty()
+}
+
 impl Trial {
-    // Only real-time, non-photographic Nora runs allow the FP16 target.
+    pub(super) fn tour258_timing(&self) -> bool { self.tour258 }
+    pub(super) fn tour258_marker(&self) -> Option<u8> {
+        self.tour258.then_some(self.id as u8)
+    }
+    fn timing_name(&self) -> &'static str {
+        if self.tour258 { "Tour258" } else { "Nora" }
+    }
+    fn scene_name(&self, i: usize) -> &'static str {
+        #[cfg(all(target_os = "ios", feature = "a1-flight", skyarc_t2, not(feature = "jitter-lab")))]
+        if self.tour258 { return route::tour258::LABELS[self.id - 1]; }
+        if self.coast { "Coast305" } else if self.continuous.is_some() { nora::LABELS[i] }
+        else if self.airframe { AIRFRAME_SHOTS[i].0 } else { LEGS[i].name }
+    }
+    // Only non-photographic, real-time continuous flights allow the FP16 target.
     // The older photo path copies BGRA without conversion.
     #[cfg(skyarc_t2)]
     pub(super) fn live_timing(&self) -> bool {
-        self.nora.is_some() && !self.photos && !self.diagnostic
+        self.continuous.is_some() && !self.photos && !self.diagnostic
     }
     #[cfg(skyarc_t2)]
     pub(super) fn record_temporal(&mut self, reset: bool) {
@@ -128,7 +165,7 @@ impl Trial {
     pub(super) fn recording(&self)->bool{self.end.is_none()}
     pub(super) fn can_link(&self) -> bool {
         !self.photos && !self.diagnostic && self.end.is_none()
-            && ready_for_link(self.nora, self.frames.len())
+            && ready_for_link(self.continuous, self.frames.len())
     }
 
     pub fn new(args: &[String]) -> Option<Self> {
@@ -138,9 +175,16 @@ impl Trial {
                 .map(|p| p[1].as_str())
         };
         let mode = arg("--duo")?;
+        let tour258 = args.windows(2).any(|a| a[0] == "--duo" && a[1] == "tour258");
+        if tour258 && (!cfg!(all(target_os = "ios", feature = "a1-flight", skyarc_t2, not(feature = "jitter-lab"))) || !tour258_args(args)) {
+            eprintln!("Tour258 rejected launch");
+            return None;
+        }
         let airframe = mode == "airframe" && cfg!(any());
         let coast = mode == "coast" && cfg!(all(feature = "moire-dev", target_os = "macos"));
-        let nora = if coast || matches!(mode, "nora" | "nora-photos" | "nora-stages") {
+        let continuous = if tour258 {
+            Some(arg("--only-period")?.parse::<u8>().ok()?)
+        } else if coast || matches!(mode, "nora" | "nora-photos" | "nora-stages") {
             if args.iter().any(|a| matches!(a.as_str(), "--only-shot" | "--photo-weather" | "--mist-test" | "--full-mirror")) {
                 return None;
             }
@@ -148,7 +192,7 @@ impl Trial {
         } else {
             None
         };
-        if nora.is_none() && !airframe && !matches!(
+        if continuous.is_none() && !airframe && !matches!(
             mode,
             "photos" | "timing" | "stages" | "city" | "check" | "shock"
         ) {
@@ -187,7 +231,7 @@ impl Trial {
         {
             order.retain(|i| i + 1 == n);
         }
-        if nora.is_some() { order = vec![0]; }
+        if continuous.is_some() { order = vec![0]; }
         if order.is_empty() {
             return None;
         }
@@ -201,7 +245,13 @@ impl Trial {
         let path = PathBuf::from(std::env::var_os("HOME")?)
             .join("Documents/SkyTrials")
             .join(label);
-        if let Err(e) = fs::create_dir_all(&path) {
+        // A reused tag must never replace an older flight or its picture series.
+        let directory = if tour258 {
+            fs::create_dir_all(path.parent()?).and_then(|_| fs::create_dir(&path))
+        } else {
+            fs::create_dir_all(&path)
+        };
+        if let Err(e) = directory {
             eprintln!("Duo directory: {e}");
             return None;
         }
@@ -212,7 +262,8 @@ impl Trial {
             photos,
             airframe,
             photo_weather,
-            nora,
+            continuous,
+            tour258,
             coast,
             nora_throttle: 0.,
             nora_stats: (0, 0, false),
@@ -251,11 +302,16 @@ impl Trial {
     }
     pub fn camera(&self, sample: &crate::session::Sample, aspect: f32) -> (glam::Vec3, glam::Mat4, u8) {
         use glam::{Mat4, Vec2, Vec3};
+        #[cfg(all(target_os = "ios", feature = "a1-flight", skyarc_t2, not(feature = "jitter-lab")))]
+        if self.tour258 {
+            let (eye, vp) = route::tour258::camera(sample, aspect);
+            return (eye, vp, 0);
+        }
         if self.coast {
             let (eye, vp) = sample.camera_at(0, 0., 0., aspect);
             return (eye, vp, 0);
         }
-        if self.nora.is_some() {
+        if self.continuous.is_some() {
             let (eye, vp) = nora::camera(self.pose, aspect);
             return (eye, vp, 0);
         }
@@ -283,21 +339,41 @@ impl Trial {
     }
     pub fn inspecting_arc49(&self) -> bool { self.airframe }
     pub fn settle(&self) -> bool {
-        self.nora.is_none() && (self.photos || self.diagnostic)
+        self.continuous.is_none() && (self.photos || self.diagnostic)
     }
     fn capture(&self) -> bool {
-        self.photos && (self.nora.is_none() ||
+        self.photos && (self.continuous.is_none() ||
             nora::PHOTOS.contains(&self.frames.len().wrapping_sub((nora::LEAD * 30.) as usize)))
     }
     // Clock, simulation, chase, caches and streaming stay live at all markers.
     // Index deterministic captures by committed frames, retrying a lost drawable.
-    fn advance_nora(&mut self, s: &mut Session, now: Instant, period: u8) -> bool {
+    fn advance_continuous(&mut self, s: &mut Session, now: Instant, period: u8) -> bool {
         if self.interrupted { return false; }
         if self.epoch.is_none() {
             *s = Session::new(10, true);
             self.epoch = Some(now);
         }
         self.period = period;
+        #[cfg(all(target_os = "ios", feature = "a1-flight", skyarc_t2, not(feature = "jitter-lab")))]
+        if self.tour258 {
+            use super::route::tour258 as tour;
+            if self.end.is_some() { return false; }
+            self.local = if self.frames.is_empty() { -tour::LEAD } else {
+                now.duration_since(self.epoch.unwrap()).as_secs_f32() - tour::LEAD
+            };
+            if self.local >= tour::DURATION {
+                eprintln!("Tour258 end t={:.6} marker={} submitted={}", self.local, self.id, self.frames.len());
+                return false;
+            }
+            self.pose = tour::fly(s, self.local);
+            self.nora_throttle = s.cur().extra[0];
+            let id = tour::marker(self.local);
+            if self.id != id {
+                self.id = id;
+                eprintln!("{} period={period} t={:.4}", tour::LABELS[id - 1], self.local);
+            }
+            return true;
+        }
         self.local = if self.frames.is_empty() || self.photos || self.diagnostic {
             // Keep exact frame boundaries shared with the offline 30 Hz replay.
             nora::frame_time(self.frames.len())
@@ -328,8 +404,8 @@ impl Trial {
     pub fn advance(&mut self, s: &mut Session, now: Instant) -> bool {
         self.cpu = now;
         self.hud = 0.;
-        let ready = if let Some(period) = self.nora {
-            self.advance_nora(s, now, period)
+        let ready = if let Some(period) = self.continuous {
+            self.advance_continuous(s, now, period)
         } else {
             self.advance_survey(s, now)
         };
@@ -421,6 +497,11 @@ impl Trial {
         if self.frames.is_empty() {
             eprintln!("Duo aircraft={aircraft}");
         }
+        #[cfg(skyarc_t2)]
+        if self.tour258 && (!v.rays || !fx || self.temporal.0 != self.frames.len() + 1) {
+            eprintln!("Tour258 invalid RT or T2 submission={}", self.frames.len() + 1);
+            self.interrupted = true;
+        }
         if v.pose.arc49 != self.airframe {
             self.interrupted = true;
         }
@@ -485,19 +566,19 @@ impl Trial {
         let i = (self.id - 1) % LEGS.len();
         let [x, y, z] = v.pose.p.to_array();
         let prefix=format!("{:02},{},{},{},{:.5},{x:.3},{y:.3},{z:.3},{:.3},{:.4},{:.2},{:.2},{:.2},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{},{},{},{}",
-        self.id,v.period,if self.coast { "Coast305" } else if self.nora.is_some() { nora::LABELS[i] } else if self.airframe { AIRFRAME_SHOTS[i].0 } else { LEGS[i].name },
-        (self.nora.is_some() || (!self.airframe && LEGS[i].city)) as u8,self.local,v.pose.v.length(),self.pose.mach(),self.pose.bank,self.pose.yaw,-self.pose.pitch,
+        self.id,v.period,self.scene_name(i),
+        (self.continuous.is_some() || (!self.airframe && LEGS[i].city)) as u8,self.local,v.pose.v.length(),self.pose.mach(),self.pose.bank,self.pose.yaw,-self.pose.pitch,
         self.cpu.elapsed().as_secs_f64()*1e3,self.hud,self.enc,self.wait,
         self.thermal.0,self.thermal.1,d.current_allocated_size(),stream as u8,std::mem::take(&mut self.rejected),
         v.quality,v.rays as u8,fx as u8,input[0],input[1],out[0],out[1]);
         let traffic=std::mem::take(&mut self.nora_stats);
-        if self.nora.is_some() {
+        if self.continuous.is_some() {
             if self.frames.is_empty() {
                 // Anchor real time at the first successful submission. Exclude
                 // pipeline creation, first-city initialization and retry waits.
                 let now = Instant::now();
                 let start = self.epoch.replace(now).unwrap();
-                eprintln!("Nora startup_ms={:.3}", now.duration_since(start).as_secs_f64() * 1000.);
+                eprintln!("{} startup_ms={:.3}", self.timing_name(), now.duration_since(start).as_secs_f64() * 1000.);
             }
             let (tiles, bytes, planar) = traffic;
             let (serial, shot) = (self.frames.len()+1, self.capture());
@@ -519,7 +600,7 @@ impl Trial {
     }
     pub fn diagnostic_finished(&mut self, cmd: &CommandBufferRef) {
         cmd.wait_until_completed();
-        if self.nora.is_some() {
+        if self.continuous.is_some() {
             if cmd.status() == MTLCommandBufferStatus::Completed {
                 super::stages::finish(self.id, self.frames.len());
             }
@@ -555,7 +636,7 @@ impl Trial {
         }
         // The first render may differ from an identical, settled replay. Keep
         // the cold sample (including its callback) outside the numbered set.
-        let cold = self.nora.is_none() && self.cursor == 0 && self.cold_photo.is_none();
+        let cold = self.continuous.is_none() && self.cursor == 0 && self.cold_photo.is_none();
         let dir = if cold {
             let dir = self.path.join("warmup");
             fs::create_dir_all(&dir)?;
@@ -581,7 +662,7 @@ impl Trial {
                     .pop()
                     .ok_or_else(|| io::Error::other("missing photo stamp"))?,
             );
-        } else if self.nora.is_none() {
+        } else if self.continuous.is_none() {
             self.cursor += 1;
         }
         Ok(())
@@ -593,7 +674,7 @@ impl Trial {
         super::stages::reset();
         #[cfg(skyarc_t2)]
         if self.live_timing() {
-            eprintln!("Nora temporal={} resets={} submitted={}",
+            eprintln!("{} temporal={} resets={} submitted={}", self.timing_name(),
                 self.temporal.0, self.temporal.1, self.frames.len());
         }
         match self.flush() {
@@ -607,8 +688,8 @@ impl Trial {
         true
     }
     fn flush(&self) -> io::Result<()> {
-        if self.nora.is_some() {
-            if self.telemetry.len() != self.frames.len() { return Err(io::Error::other("Nora telemetry mismatch")); }
+        if self.continuous.is_some() {
+            if self.telemetry.len() != self.frames.len() { return Err(io::Error::other("continuous telemetry mismatch")); }
             let mut out = io::BufWriter::new(fs::File::create(self.path.join("nora.csv"))?);
             writeln!(out,"serial,id,t,uploads,charged_bytes,planar,cx,cy,cz,agl,gear,shot,aircraft,throttle")?;
             for line in &self.telemetry { writeln!(out,"{line}")?; }

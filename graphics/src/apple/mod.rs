@@ -427,6 +427,10 @@ impl Client {
             preview: None,
             toast: None,
         };
+        if c.trial.as_ref().is_some_and(trial::Trial::tour258_timing) {
+            c.options.input_source = 4;
+            eprintln!("SkyArc cadence mode={:?} camera={} source=4", c.options.mode, c.options.camera);
+        }
         #[cfg(all(feature = "jitter-lab", skyarc_t2))]
         { c.gpu.pending_leaf_snap = leaf_snap; }
         #[cfg(target_os = "ios")]
@@ -1319,6 +1323,10 @@ impl Client {
                 self.cadence.finish(trace,"no_session");
                 #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
                 self.gpu.finish_ga3("no_session");
+                if t.tour258_timing() {
+                    self.options = Default::default();
+                    self.cadence = cadence::Recorder::new(&[], None);
+                }
                 self.trial = None;
                 return false;
             };
@@ -1334,10 +1342,19 @@ impl Client {
                 self.gpu.finish_ga3("nora_end");
                 if t.finished(now) {
                     self.cadence.seal();
+                    if t.tour258_timing() {
+                        // Retire the named writer after its FIFO seal. Any later
+                        // hand flight uses the ordinary clock and rolling logs.
+                        self.options = Default::default();
+                        self.cadence = cadence::Recorder::new(&[], None);
+                    }
                     self.trial = None;
                     self.action(Action::Home);
                 }
                 return false;
+            }
+            if let (Some(f), Some(id)) = (&mut trace, t.tour258_marker()) {
+                self.cadence.mark(f, id);
             }
             self.ui.period = t.period;
         }
@@ -1562,9 +1579,14 @@ impl Client {
                 && self.session.as_ref().is_some_and(|s| s.live && s.demo == 0)
             {
                 DayView::Hand
+            } else if timing.input_source == 4 && timing.mode == motion_clock::Mode::Target
+                && timing.camera == 0 && self.session.as_ref().is_some_and(|s| s.live && s.demo == 10)
+                && self.trial.as_ref().is_some_and(|t| t.tour258_timing() && t.live_timing())
+            {
+                DayView::Tour258
             } else if timing.input_source == 1 && timing.mode == motion_clock::Mode::Target
                 && timing.camera == 0 && self.session.as_ref().is_some_and(|s| s.live && s.demo == 10)
-                && self.trial.as_ref().is_some_and(trial::Trial::live_timing)
+                && self.trial.as_ref().is_some_and(|t| !t.tour258_timing() && t.live_timing())
             {
                 DayView::Nora
             } else {

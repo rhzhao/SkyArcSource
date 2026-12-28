@@ -63,11 +63,12 @@ pub(super) enum DayView {
     Hand,
     Nora,
     Outside,
+    Tour258,
 }
 
 #[cfg(skyarc_day_proof)]
 impl DayView {
-    pub(super) fn enabled(self) -> bool { matches!(self, Self::Hand | Self::Nora) }
+    pub(super) fn enabled(self) -> bool { matches!(self, Self::Hand | Self::Nora | Self::Tour258) }
 }
 
 // One immutable encoder receipt. Owners are command bits, not indirect counts.

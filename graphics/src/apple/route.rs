@@ -11,7 +11,8 @@ pub mod nora;
 #[path = "route/coast305.rs"]
 pub mod coast305;
 
-#[cfg(all(feature = "apple-native", test, target_os = "macos"))]
+#[cfg(any(all(feature = "apple-native", test, target_os = "macos"),
+    all(target_os = "ios", feature = "a1-flight", skyarc_t2, not(feature = "jitter-lab"))))]
 #[path = "route/tour258.rs"]
 pub mod tour258;
 
