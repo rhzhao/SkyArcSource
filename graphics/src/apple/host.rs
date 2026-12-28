@@ -32,6 +32,10 @@ use winit::{
 };
 
 use super::{pacing, Client};
+#[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+use super::aq;
+#[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+type Acquirer = aq::Queue<metal::MetalDrawable>;
 
 #[link(name = "QuartzCore", kind = "framework")]
 extern "C" {}
@@ -120,6 +124,10 @@ pub(super) fn run() {
     {
         host.display = Some(pacing::Driver::new(events.create_proxy()));
     }
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    if host.display.is_some() && !matches!(aq::policy(&std::env::args().collect::<Vec<_>>()), Ok(None)) {
+        host.aq_wake = Some(events.create_proxy());
+    }
     events.run_app(&mut host).expect("event loop");
 }
 
@@ -195,6 +203,23 @@ impl Stage {
             }
         }
         (bounds.w as f32, bounds.h as f32, scale as f32)
+    }
+
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    fn aq_layout_current(&self) -> bool {
+        // Read-only. A fold can update scene space before UIView.bounds catches up.
+        unsafe {
+            let window: Id = msg_send![self.view, window];
+            if window.is_null() { return false; }
+            let scene: Id = msg_send![window, windowScene];
+            if scene.is_null() { return false; }
+            let space: Id = msg_send![scene, coordinateSpace];
+            if space.is_null() { return false; }
+            let view: Rect = msg_send![self.view, bounds];
+            let have: Rect = msg_send![window, frame];
+            let want: Rect = msg_send![space, bounds];
+            aq_layout(self.placed, view, self.window.scale_factor(), have, want)
+        }
     }
 
     /// The view owns all returned UIKit objects. Convert them immediately
@@ -426,9 +451,18 @@ fn handing_back_to_timer_waits_only_for_a_submitted_frame() {
     assert_eq!(Frame::WrongSize.timer_start(now), now);
 }
 
+#[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+fn aq_layout(placed: (Rect, f64), view: Rect, scale: f64, window: Rect, scene: Rect) -> bool {
+    placed == (view, scale) && window == scene && scene.w == view.w && scene.h == view.h
+}
+
 struct Host {
     // Stop consuming drawables before dropping the scene or the window.
     display: Option<pacing::Driver>,
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    aq_wake: Option<winit::event_loop::EventLoopProxy<()>>,
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    aq: Option<Acquirer>,
     // Fields drop in order: the client lets go of the layer before the window.
     client: Option<Client>,
     stage: Option<Stage>,
@@ -449,6 +483,10 @@ impl Default for Host {
     fn default() -> Self {
         Self {
             display: None,
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            aq_wake: None,
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            aq: None,
             client: None,
             stage: None,
             awake: Default::default(),
@@ -475,7 +513,28 @@ impl Host {
         }
     }
 
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    fn abort_aq(&mut self, now: Instant, why: &'static str) -> Option<Instant> {
+        if let Some(q) = &mut self.aq { q.fail(why); }
+        if let Some(run) = self.client.as_mut().and_then(|c| c.live305.as_mut()) {
+            run.interrupt();
+        }
+        self.stop_display(now);
+        None
+    }
+
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    fn reclaim_aq(&mut self) {
+        if self.client.as_ref().is_none_or(|c| c.live305.is_none())
+            && self.aq.as_mut().is_some_and(|q| !q.cancel())
+        {
+            self.aq = None;
+        }
+    }
+
     fn stop_display(&mut self, next: Instant) {
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        if let Some(q) = &mut self.aq { q.cancel(); }
         if let Some(driver) = &mut self.display {
             let active = driver.active();
             driver.stop();
@@ -493,6 +552,42 @@ impl Host {
     }
 
     fn display_deadline(&mut self, now: Instant) -> Option<Instant> {
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        {
+            self.reclaim_aq();
+            if let Some(q) = &mut self.aq {
+                // Never reinstall a link between resume and the interrupted run's terminal row.
+                if q.failed { return self.abort_aq(now, "retiring"); }
+                let c = self.client.as_ref()?;
+                if c.live305.is_none() || !self.active {
+                    self.stop_display(now);
+                    return None;
+                }
+                if c.can_link() {
+                    if c.ui.quality != 1 || c.ui.view != 0 || !c.rt || c.ui.drone || c.ui.arc49
+                        || c.options.camera != 0 || c.trial.is_some() || !c.gpu.aq_bootstrap()
+                    {
+                        return self.abort_aq(now, "changed-input-or-gpu");
+                    }
+                    // Keep the normal launch timer during resize settle and while
+                    // the first successful T2 surface has yet to be submitted.
+                    if !q.started && (c.redraw || !c.gpu.aq_ready()) && (now < self.next || q.may_retry_startup()) {
+                        return None;
+                    }
+                    if !c.gpu.aq_ready() { return self.abort_aq(now, "missing-surface"); }
+                    if self.display.as_ref().is_some_and(|d| d.aq_settling(now)) {
+                        if q.started { return self.abort_aq(now, "resize-after-start"); }
+                        if !q.settling_reported {
+                            eprintln!("SkyArc AQ resize settle on startup timer");
+                            q.settling_reported = true;
+                        }
+                        return None;
+                    }
+                } else if q.started {
+                    return self.abort_aq(now, "flight-ended");
+                }
+            }
+        }
         if !self.active || !self.client.as_ref().is_some_and(Client::can_link) {
             self.stop_display(now);
             return None;
@@ -500,7 +595,14 @@ impl Host {
         let driver = self.display.as_mut()?;
         let was_active = driver.active();
         let stage = self.stage.as_ref()?;
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        { driver.observing = self.aq.as_ref().is_some_and(Acquirer::outstanding); }
         let Some((watchdog, update)) = driver.poll(&stage.layer, stage.view, now) else {
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            if self.aq.is_some() {
+                if was_active { self.reset_timer(now); }
+                return self.abort_aq(now, "display-link-lost");
+            }
             // A timeout invalidated an active link. Re-enter the timer once,
             // preserving its deadlines on unrelated input or window events.
             if was_active {
@@ -508,9 +610,26 @@ impl Host {
             }
             return None;
         };
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        let update = if let Some(q) = &mut self.aq {
+            let c = self.client.as_ref()?;
+            let ready = q.poll(now, update, c.cadence.segment, &c.timeline, c.last);
+            if q.failed { return self.abort_aq(now, "request-failed"); }
+            if ready.is_some() && !stage.aq_layout_current() {
+                return self.abort_aq(now, "layout-before-update");
+            }
+            ready.map(|(mut first, draw)| { first.drawable = Some(draw); first })
+        } else { update };
         if let Some(frame) = update {
             let outcome = self.frame(Some(&frame));
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            if outcome == Frame::Skipped && frame.aq.as_ref().is_some_and(|d|
+                self.client.as_ref().is_none_or(|c| c.cadence.segment != d.epoch && c.live305.is_some())) {
+                return self.abort_aq(now, "generation-before-step");
+            }
             if outcome == Frame::WrongSize {
+                #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+                if self.aq.is_some() { self.abort_aq(now, "wrong-size"); }
                 drop(frame);
                 // The timer path will configure the layer for the new size.
                 self.resizing(now);
@@ -524,9 +643,14 @@ impl Host {
             if !self.client.as_ref().is_some_and(Client::can_link) {
                 drop(frame);
                 self.stop_display(outcome.timer_start(now));
+                #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+                self.reclaim_aq();
                 return None;
             }
         }
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        let watchdog = self.aq.as_ref().and_then(Acquirer::deadline)
+            .map_or(watchdog, |deadline| watchdog.min(deadline));
         Some(watchdog)
     }
 
@@ -548,11 +672,17 @@ impl Host {
         }
         self.active = active;
         if !active {
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            if let Some(q) = &mut self.aq { q.fail("inactive"); }
             self.stop_display(Instant::now());
             self.release();
         }
         if let Some(c) = &mut self.client {
             c.active(active);
+        }
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        if !active {
+            if let Some(q) = &mut self.aq { q.quiesce(); }
         }
     }
 
@@ -703,6 +833,33 @@ impl ApplicationHandler for Host {
                 let mut stage = Stage::open(el);
                 let (_, _, scale) = stage.fit();
                 self.client = Some(Client::new(stage.layer.clone(), scale));
+                #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+                if let (Some(wake), Some(run)) = (
+                    self.aq_wake.take(),
+                    self.client.as_mut().and_then(|c| c.live305.as_mut()),
+                ) {
+                    match aq::policy(&std::env::args().collect::<Vec<_>>()) {
+                        Ok(Some(policy)) => {
+                            let layer = aq::WorkerLayer(Some(stage.layer.clone()));
+                            match Acquirer::start(policy, move || layer.next(), pacing::seconds,
+                                                  move || wake.send_event(()).is_ok()) {
+                                Ok(q) => {
+                                    eprintln!("SkyArc AQ single drawable {policy:?}");
+                                    self.aq = Some(q);
+                                }
+                                Err(e) => {
+                                    eprintln!("SkyArc AQ worker failed {e}");
+                                    run.interrupt();
+                                }
+                            }
+                        }
+                        Err(why) => {
+                            eprintln!("SkyArc AQ invalid arguments {why}");
+                            run.interrupt();
+                        }
+                        Ok(None) => {}
+                    }
+                }
                 self.stage = Some(stage);
             }
             self.running = true;
@@ -731,6 +888,18 @@ impl ApplicationHandler for Host {
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 let now = Instant::now();
+                #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+                if self.aq.as_ref().is_some_and(|q| q.started || q.outstanding()) {
+                    if matches!(e, WindowEvent::Resized(_))
+                        && self.stage.as_ref().is_some_and(Stage::aq_layout_current) {
+                        return;
+                    }
+                    self.abort_aq(now, "scene-resized");
+                    self.resizing(now);
+                    if let Some(c) = &mut self.client { c.resized(0., 0.); }
+                    self.next = now;
+                    return;
+                }
                 if let Some(stage) = &mut self.stage {
                     let previous = stage.placed;
                     let (w, h, _) = stage.fit();
@@ -841,6 +1010,11 @@ impl ApplicationHandler for Host {
                     return;
                 }
             }
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            if self.aq.as_mut().is_some_and(Acquirer::cancel) {
+                el.set_control_flow(ControlFlow::WaitUntil(now + FRAME));
+                return;
+            }
             if now >= self.next {
                 // Hold the cadence, but do not chase frames already missed.
                 self.next = (self.next + FRAME).max(now);
@@ -853,6 +1027,8 @@ impl ApplicationHandler for Host {
                     stage.window.request_redraw();
                 }
             }
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            self.reclaim_aq();
             el.set_control_flow(ControlFlow::WaitUntil(self.next));
         })
     }
@@ -865,6 +1041,8 @@ impl ApplicationHandler for Host {
                 c.gpu.drain();
                 c.cadence.finish_io(480);
             }
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            { self.aq = None; }
             self.client = None;
         })
     }

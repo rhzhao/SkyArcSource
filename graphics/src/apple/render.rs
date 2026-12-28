@@ -689,6 +689,14 @@ impl Renderer {
         buf.extend_from_slice(data);
         self.ui.pending = Some((size, buf));
     }
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    pub(super) fn aq_bootstrap(&self) -> bool {
+        self.supports_rt() && !self.t2_rejected && !self.no_fx && !self.revoked && self.errors == 0
+    }
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    pub(super) fn aq_ready(&self) -> bool {
+        self.aq_bootstrap() && self.surface.as_ref().is_some_and(|s| s.wants_t2 && s.targets.t2.is_some())
+    }
     pub(super) fn has_frame_slot(&self) -> bool {
         // Do not mix retries with the tail of a failed Temporal batch.
         // poll() retires the old commands on later ticks without making
@@ -955,7 +963,8 @@ impl Renderer {
             f.allocated = self.d.current_allocated_size();
             f.observe(cmd, drawable);
         }
-        if linked.is_some() {
+        // A pre-acquired iOS drawable still uses presentDrawable on the command buffer.
+        if cfg!(target_os = "macos") && linked.is_some() {
             // CAMetalDisplayLink requires work committed before present.
             if let Some(f) = trace { f.commit=super::pacing::seconds(); }
             cmd.commit();

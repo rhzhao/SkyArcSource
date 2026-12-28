@@ -24,6 +24,8 @@ mod mixsets;
 #[cfg(test)]
 use scene::runs;
 mod notes;
+#[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+mod aq;
 mod pacing;
 mod cadence;
 mod motion_clock;
@@ -1175,6 +1177,13 @@ impl Client {
             self.cadence.boundary();
             return false;
         }
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        if update.and_then(|u| u.aq.as_ref()).is_some_and(|d| d.epoch != self.cadence.segment) {
+            // gpu.poll or a size change just cut the segment after host admission.
+            self.cadence.finish(trace, "aq_changed_before_step");
+            if let Some(run) = &mut self.live305 { run.interrupt(); }
+            return false;
+        }
         // Admit display ticks before advancing the simulation. Reap completed
         // work before admission, then let the next accepted frame cover any
         // skipped time once, subject to the usual 100 ms simulation cap.
@@ -1185,6 +1194,9 @@ impl Client {
             }
             return false;
         }
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        let (dt, motion) = self.timeline.admit(now, now - self.last, update, self.options.mode);
+        #[cfg(not(all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
         let (dt, motion) = self.timeline.follow(now, now - self.last, update.map(|u| u.presentation),self.options.mode);
         if let Some(f) = &mut trace {
             f.step = dt.as_secs_f64() * 1e3;

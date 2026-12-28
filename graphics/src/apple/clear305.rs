@@ -60,7 +60,7 @@ fn choose_day_city(args: &[String], timed_run: bool) -> City {
             | "--map" | "--map-only" | "--cold" | "--period" | "--only-shot" | "--mist-test"
             | "--photo-weather" | "--verify" | "--verify-tour" | "--check-reflight"
             | "--j-clock" | "--j-track" | "--j-agl" | "--j-no-trace"
-            | "--j-leaf" | "--j-leaf-snap" | "--j-ga3"));
+            | "--j-leaf" | "--j-leaf-snap" | "--j-ga3" | "--j-aq" | "--j-aq-wall"));
     if valid { arm } else { City::Base }
 }
 

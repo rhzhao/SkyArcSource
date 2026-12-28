@@ -148,6 +148,8 @@ pub(super) struct Frame {
     pub history: bool,
     pub pending: bool,
     pub source: u8,
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    aq: super::aq::Times,
     stamp: Option<Arc<Stamp>>,
     #[cfg(feature = "jitter-lab")]
     pub(super) probe: Option<Arc<super::j_stages::Probe>>,
@@ -265,7 +267,7 @@ pub(super) struct Recorder {
     stage_run: Option<Arc<super::j_stages::Run>>,
     #[cfg(feature = "jitter-lab")]
     stage_bucket: u64,
-    segment: u64,
+    pub(super) segment: u64,
     dropped: u64,
     therm: (isize, i8),
     sampled: f64,
@@ -420,6 +422,8 @@ impl Recorder {
             target: update.map_or(0., |u| u.presentation),
             deadline: update.map_or(0., |u| u.deadline),
             callback: update.map_or(0., |u| u.callback),
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            aq: update.and_then(|u| u.aq.as_ref()).map_or_else(Default::default, |a| a.times),
             replaced: update.map_or(0, |u| u.replaced),
             stale: update.map_or(0, |u| u.stale),
             late: update.map_or(0, |u| u.late),
@@ -743,6 +747,8 @@ fn next_id() -> u64 {
     unix.wrapping_add(i)
 }
 struct Log {
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    aq_columns: bool,
     session: u64,
     root: Option<PathBuf>,
     out: BufWriter<File>,
@@ -780,15 +786,23 @@ impl Log {
             let f = open_slot(&root)?;
             (Some(root), f)
         };
+        let header = HEADER;
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        let extra = (root.is_none() && matches!(super::aq::policy(&std::env::args().collect::<Vec<_>>()), Ok(Some(_))))
+            .then(|| format!("{},aq_mode,aq_admit_s,aq_request_s,aq_get_s,aq_ready_s,aq_delivered_s,aq_trigger_deadline_s,aq_last_callback_s,aq_last_target_s,aq_last_deadline_s,aq_observed,aq_trigger_wall_ms,aq_trigger_expired,aq_last_expired\n", HEADER.trim_end()));
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        let header = extra.as_deref().unwrap_or(header);
         if root.is_none() {
-            out.write_all(HEADER.as_bytes())?;
+            out.write_all(header.as_bytes())?;
             out.flush()?
         }
         Ok(Self {
             session: next_id(),
             root,
             out,
-            bytes: HEADER.len() as u64,
+            bytes: header.len() as u64,
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            aq_columns: extra.is_some(),
             prev: Prior {
                 gap: f64::NAN,
                 ..Prior::default()
@@ -963,6 +977,20 @@ impl Log {
                 valid(done) as u8,
                 f.pending as u8
             );
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            if self.aq_columns {
+                let t = f.aq;
+                emit!(f.source, t.policy);
+                time!(t.admitted, t.request, t.get, t.ready, t.delivered, t.first_deadline,
+                      t.last_callback, t.last_target, t.last_deadline);
+                emit!(t.observed);
+                time!(t.original_wall_ms);
+                emit!((valid(t.first_deadline) && t.delivered >= t.first_deadline) as u8);
+                writeln!(x, "{}", (valid(t.last_deadline) && t.delivered >= t.last_deadline) as u8)?;
+            } else {
+                writeln!(x, "{}", f.source)?;
+            }
+            #[cfg(not(all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
             writeln!(x, "{}", f.source)?;
             #[cfg(feature = "jitter-lab")]
             if let Some(probe) = f.probe.as_ref().filter(|_| f.submit != 0) {
@@ -1066,6 +1094,8 @@ mod io_tests {
         let mut log = Log {
             session: 3,
             root: None,
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            aq_columns: false,
             out: BufWriter::new(File::create(&path).unwrap()),
             bytes: 0,
             prev: Prior {
@@ -1349,6 +1379,8 @@ mod io_tests {
         Log {
             session: next_id(),
             root: None,
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            aq_columns: false,
             out: BufWriter::new(File::create(path).unwrap()),
             bytes: 0,
             prev: Prior {

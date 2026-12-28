@@ -76,6 +76,8 @@ pub(super) struct Update {
     pub stale: u64,
     pub late: u64,
     pub drawable: Option<MetalDrawable>,
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    pub(super) aq: Option<super::aq::Delivery>,
     pub presentation: f64,
     pub(super) deadline: f64,
 }
@@ -89,12 +91,16 @@ pub(super) struct Timeline {
     motion: Option<Instant>,
     filter: super::motion_clock::Filter,
     pub raw_ms: f64,
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    last_issue: Option<Instant>,
 }
 
 impl Timeline {
     // Forget the old display's phase, but keep one continuous simulation
     // clock across timer hand-offs. A new flight starts with a new Timeline.
     pub fn reset(&mut self) {
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        { self.last_issue = None; }
         self.target = None;
         self.filter = Default::default();
     }
@@ -152,6 +158,47 @@ impl Timeline {
             self.motion = Some(at);
         }
         (dt, at)
+    }
+}
+
+// An AQ trigger may reserve a step while its deadline is still in the future.
+// Nothing is published until Client::tick passes the original frame-slot check.
+#[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+pub(super) struct Plan {
+    issued: Instant,
+    pub(super) wall: Duration,
+    step: Duration,
+    motion: Instant,
+    target: f64,
+}
+
+#[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+impl Timeline {
+    pub(super) fn reserve(&self, issued: Instant, last: Instant, target: f64) -> Plan {
+        // Original is restricted to Mode::Target, whose filter has no rate state.
+        let mut next = Self { target: self.target, motion: self.motion, ..Self::default() };
+        let wall = issued.saturating_duration_since(self.last_issue.unwrap_or(last));
+        let (step, motion) = next.follow(issued, wall, Some(target), super::motion_clock::Mode::Target);
+        Plan { issued, wall, step, motion, target }
+    }
+
+    pub(super) fn admit(&mut self, now: Instant, wall: Duration, tick: Option<&Update>,
+                        mode: super::motion_clock::Mode) -> (Duration, Instant) {
+        if let Some(delivery) = tick.and_then(|t| t.aq.as_ref()) {
+            if let Some(p) = &delivery.plan {
+                self.last_issue = Some(p.issued);
+                self.target = Some(p.target);
+                self.motion = Some(p.motion);
+                self.raw_ms = p.step.as_secs_f64() * 1e3;
+                self.filter = Default::default();
+                return (p.step, p.motion);
+            }
+            // Separate wall experiment. No target deltas, even on a fresh wake.
+            self.last_issue = None;
+            return self.follow(now, wall, None, super::motion_clock::Mode::Target);
+        }
+        self.last_issue = None;
+        self.follow(now, wall, tick.map(|u| u.presentation), mode)
     }
 }
 
@@ -229,6 +276,8 @@ extern "C" fn display_tick(_: &Object, _: Sel, link: Id) {
     if target.is_finite() && target > 0. {
         slot.deliver(Update {
             drawable: None,
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            aq: None,
             callback: seconds(), replaced: 0, stale: 0, late: 0,
             presentation: target,
             deadline: target,
@@ -410,6 +459,10 @@ pub(super) struct Driver {
     availability: Availability,
     expires: Instant,
     last_target: f64,
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    pub(super) observing: bool,
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    observed: u64,
     taken: u64,
     submitted: u64,
     stale: u64,
@@ -428,6 +481,10 @@ impl Driver {
             availability: Availability::default(),
             expires: Instant::now(),
             last_target: 0.,
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            observing: false,
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            observed: 0,
             taken: 0,
             submitted: 0,
             stale: 0,
@@ -436,11 +493,20 @@ impl Driver {
         }
     }
 
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    pub(super) fn aq_settling(&self, now: Instant) -> bool {
+        matches!(self.availability, Availability::Resizing(until) if now < until)
+    }
+
     pub fn active(&self) -> bool {
         self.link.is_some()
     }
 
     fn report(&self, reason: &str) {
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        if self.observed != 0 {
+            eprintln!("SkyArc AQ intermediate callbacks={}", self.observed);
+        }
         let (received, replaced) = self
             .link
             .as_ref()
@@ -473,6 +539,8 @@ impl Driver {
             return None;
         }
         if self.link.is_none() {
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            { self.observed = 0; }
             self.taken = 0;
             self.submitted = 0;
             self.stale = 0;
@@ -504,7 +572,10 @@ impl Driver {
                 ticket.late = self.late;
                 self.last_target = ticket.presentation;
                 self.expires = now + WATCHDOG;
-                self.taken += 1;
+                #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+                if self.observing { self.observed += 1; } else { self.taken += 1; }
+                #[cfg(not(all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+                { self.taken += 1; }
                 return Some((self.expires, Some(ticket)));
             }
             self.stale += 1;

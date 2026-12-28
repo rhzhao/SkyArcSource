@@ -47,6 +47,7 @@ fn requested(args: &[String], live: bool, nora: bool) -> Option<u8> {
                     | "--j-ga3"
                     | "--town305"
                     | "--glass305"
+                    | "--j-aq" | "--j-aq-wall"
                     | "--helper305"
                     | "--leaf305"
                     | "--leafpre305"
