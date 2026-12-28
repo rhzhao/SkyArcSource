@@ -104,6 +104,7 @@ class ReportTest(unittest.TestCase):
         for paths in ([a, b], [b, a]):
             x = wc.analyse(paths)
             self.assertEqual(x["audit"]["issues"], {"conflicting_frame": 1})
+            self.assertEqual(x["status"], "partial")
             self.assertEqual(x["runs"][0]["gap_frames"], 1)
             self.assertEqual([(w["first_frame"], w["last_frame"]) for w in x["windows"]], [(3, 4), (7, 10)])
 
@@ -282,7 +283,7 @@ class ReportTest(unittest.TestCase):
         self.assertNotIn(str(self.base), result.stdout + result.stderr)
         self.assertIn("truncated_tail", result.stderr)
         report = json.loads(result.stdout)
-        self.assertEqual(report["status"], "ok")
+        self.assertEqual(report["status"], "partial")
         self.assertEqual(report, json.loads((out / "summary.json").read_text(encoding="utf-8")))
         self.assertEqual({p.name for p in out.iterdir()}, {"summary.json", "summary.csv", "events.csv", "report.md"})
         with (out / "events.csv").open(encoding="utf-8", newline="") as f:
@@ -479,12 +480,14 @@ class ReportTest(unittest.TestCase):
         rows[7].update(tick_delta=2)
         x = self.run_rows(rows)
         self.assertEqual(x["audit"]["issues"], {"pose_regression": 1})
+        self.assertEqual(x["status"], "partial")
         self.assertEqual([w["intervals"] for w in x["windows"]], [4, 5])
         for w in x["windows"]:
             self.assertGreaterEqual(w["sim_step_ms"]["min"], 0)
             self.assertLess(w["sim_minus_return_ms"]["p1"], 0)
 
     def test_bursts_are_distinct_from_neighbouring_or_internal_rhythm(self):
+        a, b = 16.666667, 33.333333
         cases = [
             ([16.666667]*20, [48]*12, [16.666667]*20, 60000),
             ([8.333333]*20, [24]*12, [8.333333]*20, 120000),
@@ -493,6 +496,16 @@ class ReportTest(unittest.TestCase):
             ([16, 40]*24, [70]*22, [16, 40]*25, 60000),
             ([16, 16, 40, 40]*24, [70]*22, [16, 16, 40, 40]*25, 60000),
             ([16.666667]*2, [80]*6, [], 60000),
+            ([a]*40, [45]*12, [a]*40, 120000),
+            ([a]*40, [90]*12, [a]*40, 120000),
+            ([b]*40, [60]*12, [b]*40, 60000),
+            ([b]*40, [90]*12, [b]*40, 60000),
+            ([a, b]*24, [70]*22, [a, b]*25, 120000),
+            ([a]*30, [45, 58, 44, 62, 46, 56, 43, 61, 47], [a]*30, 120000),
+            ([b]*30, [55, 70, 54, 74, 56, 68, 53, 72, 57], [b]*30, 60000),
+            ([a]*2, [50]*8 + [150] + [50]*8, [], 120000),
+            ([], [70]*22, [a]*2, 120000),
+            ([8.333333]*200 + [a]*40, [45]*20, [a]*40, 120000),
         ]
         x = self.run_rows([r for i, (a, b, c, hz) in enumerate(cases)
                            for r in flight(a+b+c, run=i+1, rate=hz)])
@@ -503,6 +516,29 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(w["stall_candidates"], len(b))
             self.assertTrue(all(p["last_frame"] < g["first_frame"] or p["first_frame"] > g["last_frame"]
                                 for p in w["patterns"]))
+
+    def test_slow_phases_across_blocks_still_check_real_spikes(self):
+        for period in (10, 12):
+            for spike in (False, True):
+                dt = ([40] + [16]*(period-2) + [40])*30
+                if spike:
+                    dt[119:121] = [90, 90]
+                f = write(self.base / f"p{period}-{spike}.csv", flight(dt))
+                stalls = [e["frame"] for e in wc.analyse([f])["events"] if e["kind"] == "stall"]
+                self.assertEqual(stalls, [122, 123] if spike else [])
+
+    def test_v3_incomplete_evidence_still_exports_usable_intervals(self):
+        rows = [dict(r, run_order=123) for r in flight([16]*10)]
+        end = dict(source="recorder_end", version="0.0.1", build=1, os="macos", run_unix_ns=123,
+                   pid=72, frame=12, segment=3, boundary="loop_end", aircraft="Arc07",
+                   exit_ns=2000000000, run_order=123, surface_timeouts=0, surface_recoveries=0,
+                   queue_dropped=0, discarded_drawables=0)
+        for i, data in enumerate([rows+[end], rows, rows[4:]+[end], rows[:5]+rows[7:]+[end],
+                                  rows+[dict(end, frame=2)], rows+[dict(end, frame=10**15)]]):
+            x = wc.analyse([write(self.base / f"{i}.csv", data, 3)])
+            self.assertEqual(x["status"], "ok" if i == 0 else "partial")
+            self.assertEqual(x["runs"][0]["stall_candidates"], 0)
+        self.assertEqual(x["runs"][0]["gap_frames"], 10**15 - 12)
 
     def test_overlapping_patterns_at_high_refresh_or_next_to_other_modes(self):
         fast = 8.333333

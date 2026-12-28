@@ -19,7 +19,7 @@ class Edge:
     """
     __slots__ = tuple("""index left right attempt t_s session_s sim_s sim_mid display_s mid zeros retries
         direct p_ms s_ms t_ms g_ms err_ms target_err_ms sim_minus_target_ms fixed_err_ms
-        phase_residual_ms cpu_ms wait_ms invalid_wait gpu_ms gpu_queue_ms delivery_ms callback_lag_ms
+        phase_residual_ms cpu_ms wait_ms invalid_wait _timed_wait _wait_rise use_rate gpu_ms gpu_queue_ms delivery_ms callback_lag_ms
         commit_lag_ms hud_ms uploads upload_bytes stream poll_ms queued distance_m speed_mps
         travel_ms travel_err_ms travel_minus_sim_ms look_step up_step eye_step body_step
         look_rate up_rate eye_rate body_rate look_display_rate look_residual up_residual
@@ -123,13 +123,15 @@ def frame(r):
     invalid_wait = bool(r.acquired_s and r.acquire_s and
                         (wait is None or r.acquire_s+tol < r.begin_s
                          or (r.commit_s and r.acquired_s > r.commit_s+tol)))
+    measured = wait if r.commit_s and not invalid_wait else None
     if invalid_wait:
         wait = None
     elif wait is None:
         wait = nonnegative(r.wait_ms)
     # Native work_ms already subtracts drawable wait. It may include host work.
     cpu = nonnegative(r.work_ms)
-    return dict(cpu_ms=cpu, wait_ms=wait, invalid_wait=invalid_wait, gpu_ms=span,
+    return dict(cpu_ms=cpu, wait_ms=wait, invalid_wait=invalid_wait, _timed_wait=measured,
+                use_rate=r.use_rate, gpu_ms=span,
                 gpu_queue_ms=duration(r.gpu_start_s, r.commit_s) if span is not None else None,
                 delivery_ms=duration(r.present_s, r.gpu_end_s) if shown and span is not None else None,
                 callback_lag_ms=duration(r.present_s, r.callback_s) if shown else None,
@@ -274,7 +276,7 @@ def outside_chord(current, before, after):
 
 
 def reversals(block, vectors, axis):
-    """Group one- or two-sample lobes. Require six distinct reversals."""
+    """Group up to three consecutive samples per lobe. Require six distinct reversals."""
     chain = []
     for i, vector in vectors:
         phase = 0
@@ -283,7 +285,7 @@ def reversals(block, vectors, axis):
             cosine = dot(other, vector)/(math.hypot(*other)*math.hypot(*vector))
             if i-j <= 2 and cosine < -.5:
                 phase = prev+1
-            elif i-j == 1 and cosine > .5 and (len(chain)==1 or chain[-2][2]!=prev):
+            elif i-j == 1 and cosine > .5 and (len(chain)<3 or chain[-3][2]!=prev):
                 phase = prev
             else:
                 chain.clear()
@@ -294,6 +296,24 @@ def reversals(block, vectors, axis):
                 if "_osc" not in e:
                     e["_osc"] = {}
                 e["_osc"][axis] = k % 2
+
+
+def plateau_edges(neighbors, k, current, tolerance):
+    """Find both outside rates for a flat triplet within the three-pair window."""
+    sides = []
+    width = 1
+    for side in (0, 1):
+        for j, pair in enumerate(neighbors[:3]):
+            v = pair[side][k]
+            if math.dist(v, current) > tolerance:
+                # A lone spike on either side cannot define a new background.
+                other = neighbors[j+1][side][k] if j+1 < len(neighbors) else None
+                if other is None or math.dist(v, other) > tolerance:
+                    return None
+                sides.append(v)
+                break
+            width += 1
+    return sides if len(sides)==2 and width==3 else None
 
 
 def camera_residuals(rows):
@@ -322,12 +342,17 @@ def camera_residuals(rows):
                 left = tuple(median(c) for c in zip(*(a[k] for a, _, _ in neighbors[:3])))
                 right = tuple(median(c) for c in zip(*(b[k] for _, b, _ in neighbors[:3])))
                 ref = tuple(median(c) for c in zip(*supports))
-                local = outside_chord(e[k], left, right)
                 wide = sub(e[k], ref)
+                # A flat triplet masks both the median and the middle change.
+                # Require two observed boundaries and a corroborating wide change.
+                threshold = (10. if key == "eye" else .003 if key == "body" else .01)*1000./e["s_ms"]
+                bounds = (plateau_edges(neighbors, k, e[k], .05*threshold)
+                          if math.hypot(*wide) > threshold else None)
+                local = outside_chord(e[k], *(bounds or (left, right)))
                 change = min((local, wide), key=lambda v: math.hypot(*v))
                 # A smooth turn can peak between the two reference medians.
                 # An instantaneous step cannot exceed BOTH adjacent changes.
-                adjacent = max(math.dist(e[k], r[k]) for r in (block[i-1], block[i+1]))
+                adjacent = max(math.dist(e[k], v) for v in (bounds or (block[i-1][k], block[i+1][k])))
                 residual = min(math.hypot(*change), adjacent)*e["s_ms"]/1000.
                 e[key + "_residual"] = residual
                 if key == "look":
@@ -419,6 +444,16 @@ def summarize(rows):
     return result
 
 
+def rate_counts(rows):
+    """Count submitted target admissions separately from observed step changes."""
+    yes = sum(r.use_rate == 1 for r in rows)
+    no = sum(r.use_rate == 0 for r in rows)
+    checked = [r for r in rows if r.use_rate == 1 and r.raw_ms is not None and r.raw_ms >= 0
+               and r.step_ms is not None and r.step_ms >= 0]
+    return dict(use_rate_1_n=yes, use_rate_0_n=no, use_rate_unknown_n=len(rows)-yes-no,
+                use_rate_checked_n=len(checked), use_rate_changed_n=sum(r.step_ms != r.raw_ms for r in checked))
+
+
 def windows(leg, es):
     """Origins are the start of the retained leg, not necessarily app launch."""
     first = leg.rows[0].begin_s
@@ -435,4 +470,4 @@ def windows(leg, es):
                        first=samples[0].submission, last=samples[-1].submission,
                        max_cpu_ms=max((r.work_ms for r in samples
                                       if r.work_ms is not None and r.work_ms >= 0), default=None),
-                       **summarize(group))
+                       **rate_counts(samples), **summarize(group))

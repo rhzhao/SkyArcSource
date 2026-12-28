@@ -426,19 +426,36 @@ def burst_bases(samples, steps, budget):
         if samples[i].dt < floor:
             i += 1
             continue
+        # At half refresh even ordinary returns clear the slot floor.
+        # Freeze a local reference before scanning so the burst cannot
+        # shift its own threshold. At the left edge use the opposite end.
+        left = [s.dt for s in samples[max(0, i-8):i]]
+        refs = left if len(left) >= 2 else [s.dt for s in samples[-8:]]
+        # Group at half the 50% excess required for a stall. Moderate dips
+        # inside a burst must not erase its slower members.
+        cut = max(floor, 1.25 * sorted(refs)[(len(refs) - 1) // 4])
+        if samples[i].dt < cut:
+            i += 1
+            continue
         start = i
-        while i < len(samples) and samples[i].dt >= floor:
+        while i < len(samples) and samples[i].dt >= cut:
             i += 1
         if i - start < 2:
             continue
-        # Consecutive slow phases in a regular cycle are expected. A whole
-        # cycle (or more) suddenly running slow must face outside references.
-        if i - start < steps[start][0] and steps[start] == steps[i-1]:
+        # Inside one period, even across model IDs at block boundaries,
+        # slow_intervals() tests each phase against its own local model.
+        period = steps[start][0]
+        if i - start < period and all(steps[j][0] == period for j in range(start, i)):
             continue
-        peers = [samples[j].dt for j in (*range(max(0, start-8), start),
-                                         *range(i, min(len(samples), i+8)))]
+        peers = left + [s.dt for s in samples[i:i+8]]
         if len(peers) < 2:
             continue
+        # A change of steady rate at an open edge can enclose a shorter
+        # burst. Prefer that local rate when both shoulders support it.
+        if (not start or i == len(samples)) and i - start >= 18:
+            sides = sorted(s.dt for s in samples[start:start+8] + samples[i-8:i])
+            if sum(samples[j].dt >= 1.5 * sides[12] for j in range(start+8, i-8)) >= 2:
+                peers = sides
         # Use the upper quartile to avoid folding a regular slow phase into
         # the burst or letting two alternating rates inflate a pooled MAD.
         base = sorted(peers)[3 * len(peers) // 4]
@@ -785,8 +802,12 @@ def analyse(paths):
         report["limits"].append("v1 仅作旧日志参考，未完整记录失焦和重配置。")
     for index, key in enumerate(sorted(groups, key=lambda k: (int(k[-1] or k[0]), k)), 1):
         analyse_run(key, groups.pop(key), f"r{index}", report)
-    if any(key in audit["issues"] for key in ("invalid_row", "truncated_tail", "conflicting_frame")):
-        report["limits"].append("已隔离无法使用的记录。请查阅 JSON 的 audit 并核对缺失区间。")
+    row_issues = audit["issues"].keys() - {"repeated_input", "unknown_header", "no_slots", "unreadable"}
+    if row_issues or any(r["unavailable_prefix"] or r["gap_frames"] or r["queue_dropped"]
+                         or (r["input_schema"] == "skyarc_wgpu_v3" and not r["exit_reason"])
+                         for r in report["runs"]):
+        report["status"] = "partial"
+        report["limits"].append("记录有缺失、校验异常或 v3 尚无有效终结行。请核对 audit、各会话缺号及退出标记。")
     report["events"].sort(key=lambda e: (int(e["run_id"][1:]), e["frame"], e["kind"] == "exit", e["kind"]))
     if not audit["files"] or audit["input_errors"]:
         report["status"] = "invalid_input"
@@ -971,7 +992,7 @@ def main(argv=None):
         print(json.dumps(result, ensure_ascii=False, allow_nan=False))
     else:
         print(summary(result, args.top), end="")
-    return {"ok": 0, "no_intervals": 1}.get(result["status"], 2)
+    return {"ok": 0, "partial": 0, "no_intervals": 1}.get(result["status"], 2)
 
 
 if __name__ == "__main__":

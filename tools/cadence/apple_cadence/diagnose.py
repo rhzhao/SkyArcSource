@@ -15,7 +15,7 @@ if __name__ == "__main__":
 
 from findings import LABEL, associations, findings
 from intake import InputIssue, Limits, legs, load, receipt
-from metrics import edges, frame, submitted_phase, summarize, windows
+from metrics import edges, frame, rate_counts, submitted_phase, summarize, windows
 
 SCHEMA = "apple_cadence/2"
 BACKEND = "apple_native"
@@ -55,7 +55,7 @@ def assess(leg):
                   phase_n=sum(submitted_phase(a, b) is not None for a, b in zip(rows, rows[1:])),
                   phase_flags=sum(e["kind"] == "phase" for e in events),
                   repeat_n=sum(e["kind"] == "repeat" for e in events),
-                  **summarize(es))
+                  **rate_counts(rows), **summarize(es))
     tail = next((e for e in events if e["kind"] == "tail"), {})
     result.update(tail_zeros=tail.get("zeros", int(receipt(last)=="zero")),
                   tail_observed_ms=tail.get("tail_observed_ms"),
@@ -110,7 +110,8 @@ def analyze(paths, arc07=False, limits=Limits()):
     for session in audit["sessions"]:
         events.extend(session.pop("attempts", []))
     events.sort(key=lambda e: (int(e["session"][1:]), e["attempt"], e["kind"]))
-    for key in ("submitted", "shown", "missing", "zero", "intervals", "bridges", "gpu_unavailable", "invalid_wait"):
+    for key in ("submitted", "shown", "missing", "zero", "intervals", "bridges", "gpu_unavailable", "invalid_wait",
+                *rate_counts([])):
         audit[key] = sum(r[key] for r in runs)
     audit["prefix_unknown"] = sum(s["prefix_unknown"] for s in audit["sessions"])
     audit["clock_breaks"] = sum(audit["boundaries"][key] for key in
@@ -141,6 +142,9 @@ def intro(report):
     result = [f"Apple 原生飞行记录 · {len(a['sessions'])} 个会话，{len(report['runs'])} 个连续段",
               f"合规提交 {a['submitted']}，正值呈现 {a['shown']}，零回执 {a['zero']}，"
               f"缺回执 {a['missing']}，可测间隔 {a['intervals']}，其中桥接 {a['bridges']}。"]
+    result.append(f"目标间隔进入时钟处理（use_rate）{a['use_rate_1_n']} 次，未进入 {a['use_rate_0_n']} 次，"
+                  f"未知 {a['use_rate_unknown_n']} 次。已进入且步长可对照 {a['use_rate_checked_n']} 次，"
+                  f"其中 step 与 raw 不同 {a['use_rate_changed_n']} 次。")
     if report["status"] == "insufficient":
         result.append("没有可判定的连续呈现间隔。请核对采集范围和回执。")
     result.append(f"未提交 {sum(a['non_submission'].values())}，其中 live_end {a['non_submission'].get('live_end', 0)}，"
@@ -256,6 +260,9 @@ def markdown(report, top):
           [(r["session"], r["run"], r["build"], r["segment"], r["aircraft"], r["view"],
             r["period"], r["weather"], r["quality"], r["rt"], r["t2"], r["clear_pair"], r["planar"], r["surface"], r["clock"],
             r["camera_fix"], r["input_label"], r["thermal"], r["low_power"], r["timing"]) for r in runs])
+    table(lines, ["段", "use_rate=1", "use_rate=0", "未知", "进入后可对照", "其中步长变化"],
+          [(r["run"], r["use_rate_1_n"], r["use_rate_0_n"], r["use_rate_unknown_n"],
+            r["use_rate_checked_n"], r["use_rate_changed_n"]) for r in runs])
     lines.extend(["## 呈现与推进", "",
                   "长停顿需相对同段局部参考显著延长，常态低帧率和规律档位另计。"
                   "短段没有足够基线时，零个候选不能证明运行平稳。额外慢帧不含已归入长停顿的样本。"

@@ -19,7 +19,7 @@ FLOATS = """target_s callback_s begin_s sim_end_s acquire_s acquired_s commit_s 
 gpu_start_s gpu_end_s complete_cb_s present_s present_cb_s elapsed_ms wait_ms work_ms
 wall_ms step_ms blend sim_s x y z vx vy vz eye_x eye_y eye_z look_x look_y look_z
 up_x up_y up_z qx qy qz qw pitch roll yaw hud_ms poll_ms raw_ms phase_ms""".split()
-Row = namedtuple("Row", ["version", "event", *INTS, *FLOATS])
+Row = namedtuple("Row", ["version", "event", *INTS, *FLOATS, "use_rate"])
 BASE = set("""build segment attempt submission event dropped live aircraft route view period
 weather quality rt t2 reset thermal low_power w h out_w out_h target_s callback_s begin_s
 present_s present_cb_s elapsed_ms sim_s""".split())
@@ -101,6 +101,7 @@ def read_stream(fp, single, local, remaining):
     index = {v: i for i, v in enumerate(fields)}
     # One extra cell holds the default for absent optional columns.
     positions = [(index.get(k, len(fields)), k in INTS) for k in INTS + FLOATS]
+    rate_index = index.get("use_rate", len(fields)) if version == "skyarc_v2" else len(fields)
     local["legacy"] = int(version == "skyarc_v1")
     local["optional_missing"] = len((set(INTS + FLOATS) - set(fields)) - V2)
     while True:
@@ -132,8 +133,11 @@ def read_stream(fp, single, local, remaining):
                     r"[0-9]+(?:[.][0-9]+)*(?:-[0-9a-zA-Z.-]+)?(?:[+][0-9a-zA-Z.-]+)?", label):
                 raise ValueError
             event = values[index["event"]]
+            # Optional iOS admission flag. Never infer it from clock, target or a step change.
+            flag = values[rate_index]
             r = Row(label, event if event in EVENTS else "other",
-                    *(number(values[i], integer) for i, integer in positions))
+                    *(number(values[i], integer) for i, integer in positions),
+                    use_rate=int(flag) if flag in ("0", "1") and event=="submitted" else None)
             if (any(v is None or v < 0 for v in (r.segment, r.submission, r.dropped))
                     or r.build is None or not 0 < r.build <= 2147483647
                     or not r.attempt or r.attempt < 1

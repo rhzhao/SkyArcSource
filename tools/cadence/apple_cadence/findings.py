@@ -44,6 +44,8 @@ def event(leg, kind, e, **details):
                segment=leg.condition["segment"], thermal=leg.condition["thermal"],
                kind=kind, label=LABEL[kind])
     out.update({k: e[k] for k in PUBLIC if k in e})
+    if e.get("use_rate") is not None:
+        out["use_rate"] = e["use_rate"]
     out.update(details)
     return out
 
@@ -144,13 +146,17 @@ def bracketed_delays(block):
         start = i
         while i < len(block) and block[i]["p_ms"] + 2.e-5 >= 40.:
             i += 1
-        if i-start < 2 or start < 5 or i+5 > len(block):
+        if i-start < 2:
             continue
         group = block[start:i]
-        if sum(e["p_ms"] for e in group) > 1000. + 2.e-5:
+        if sum(e["p_ms"] for e in group) > 2000. + 2.e-5:
             continue  # Leave sustained rate changes to the rolling one-second measure.
-        before = values(block[start-5:start], "p_ms")
-        after = values(block[i:i+5], "p_ms")
+        # Direct flank samples only. A confirmed bridge is one observed
+        # display gap, never a new source of reference intervals.
+        before = values(display_side(block, start, -1)[:5], "p_ms")
+        after = values(display_side(block, i-1, 1)[:5], "p_ms")
+        if min(len(before), len(after)) < 3:
+            continue
         if max(before + after) + 2.e-5 >= 40.:
             continue  # No isolated group on a repeated slow display band.
         ref = max(median(before), median(after))
@@ -168,8 +174,8 @@ def references(es):
     for block in continuous(es, direct=False):
         for i, e in enumerate(block):
             display_reference(block, i)
-    for block in continuous(es):
         bracketed_delays(block)
+    for block in continuous(es):
         for i, e in enumerate(block):
             neighbors = list(pairs(block, i, "mid", .55 + .0005*e["p_ms"], 10))
             if len(neighbors) < 3:
@@ -180,6 +186,9 @@ def references(es):
                 center = predict(neighbors, key)
                 if center is not None and e[key] is not None:
                     e["_marks"][label] = e[key] - center >= threshold
+            if e["p_ms"] < 40. and e["_marks"].get("等待") and e["_timed_wait"] is not None:
+                base = predict(neighbors, "_timed_wait")
+                e["_wait_rise"] = base is not None and e["_timed_wait"] - base >= 4.
             for axis in ("look", "up", "eye"):
                 key = axis + "_residual"
                 adjacent = [q[key] for a, b, _ in neighbors[:4] for q in (a, b)
@@ -212,9 +221,11 @@ def annotate(es):
             # rate change from a transient. Reserve it for clear long gaps.
             bilateral = e["basis"] in ("both", "flanks")
             inspect = bilateral or not e["direct"] or p + 2.e-5 >= max(80., 2.5*ref)
-            long_gap = inspect and p + 2.e-5 >= max(40., ref+18., 1.65*ref)
-            high = bilateral and p > max(ref+8., 1.25*ref) + 2.e-5
             prolonged_wait = p + 2.e-5 >= 2.*ref and e.get("_marks", {}).get("等待")
+            timed_rise = bilateral and prolonged_wait and e.get("_wait_rise")
+            long_gap = (inspect and p + 2.e-5 >= max(ref+18., 1.65*ref)
+                        and (p + 2.e-5 >= 40. or timed_rise))
+            high = bilateral and p > max(ref+8., 1.25*ref) + 2.e-5
             e["stall"] = bool(long_gap and (not e["_band"] or independent or prolonged_wait))
             e["recurrent"] = bool(e["_band"] and not e["stall"])
             e["cadence"] = bool(high and not e["_band"] and not e["stall"])
@@ -247,7 +258,8 @@ def annotate(es):
 def clusters(block, series):
     """Count successive above-threshold samples of one sign as one episode."""
     hits = []
-    active = False
+    # If an oscillation was already underway, the first visible lobe can be partial.
+    active = bool(block and series in CAMERA_AXES and CAMERA_AXES[series] in block[0].get("_osc", {}))
     motion_series = series in ("short", "long")
     for i, e in enumerate(block):
         if motion_series:
@@ -284,6 +296,23 @@ def coherent(times, end):
     return True
 
 
+def bounded_ranges(gaps):
+    """Allow ordinary drift. Inside a rejected sweep recover only flat plateaus."""
+    if max(gaps) <= 2.*min(gaps):
+        yield 0, len(gaps)
+        return
+    start = 0
+    for end in range(1, len(gaps)+1):
+        if end < len(gaps) and abs(gaps[end]-gaps[end-1]) <= .1:
+            continue
+        part = gaps[start:end]
+        if len(part) >= 6 and max(part)-min(part) <= .1:
+            yield start, end
+            start = end+1  # Do not share an anchor at a change of level.
+        else:
+            start = end
+
+
 def trains(hits):
     """Disjoint, bounded trains on presentation stamps. Indices include both ends."""
     t = [h["display_s"] for h in hits]
@@ -296,14 +325,16 @@ def trains(hits):
         while j+1 < len(t) and coherent(t, j+1):
             j += 1
         gaps = [(t[k+1]-t[k])*1000. for k in range(i, j)]
-        # A whole octave of variation is already a generous bound. Never
-        # slice a rejected continuous sweep into seemingly steady subtrains.
-        if t[j]-t[i] >= .55 and max(gaps) <= 2.*min(gaps):
-            yield i, j, dict(end_right=hits[j]["right"], end_s=hits[j]["t_s"],
-                             end_display_s=t[j], cycles=j-i, period_ms=median(gaps),
-                             period_mean_ms=(t[j]-t[i])*1000./(j-i),
-                             period_min_ms=min(gaps), period_max_ms=max(gaps),
-                             example_submissions=" ".join(str(h["right"]) for h in hits[i:i+7]))
+        for lo, hi in bounded_ranges(gaps):
+            a, b = i+lo, i+hi
+            if t[b]-t[a] < .55:
+                continue
+            part = gaps[lo:hi]
+            yield a, b, dict(end_right=hits[b]["right"], end_s=hits[b]["t_s"],
+                             end_display_s=t[b], cycles=b-a, period_ms=median(part),
+                             period_mean_ms=(t[b]-t[a])*1000./(b-a),
+                             period_min_ms=min(part), period_max_ms=max(part),
+                             example_submissions=" ".join(str(h["right"]) for h in hits[a:a+7]))
         i = j+1
 
 
