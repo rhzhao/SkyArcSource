@@ -27,6 +27,28 @@ struct BuildState {
 #[derive(Clone, Default)]
 pub(super) struct Gate(Arc<(Mutex<BuildState>, Condvar)>);
 impl Gate {
+    #[cfg(skyarc_t2)]
+    // Only a check or a single CPU publication belongs in this critical
+    // section. No pipeline creation, object release or GPU work under lock.
+    // A weak destination can disappear even without a foreground signal.
+    pub(super) fn while_active<T>(
+        &self,
+        alive: impl Fn() -> bool,
+        apply: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let (lock, wake) = &*self.0;
+        let mut state = lock.lock().unwrap();
+        while !state.closed && alive() {
+            if !state.suspended {
+                return Some(apply());
+            }
+            state = wake
+                .wait_timeout(state, std::time::Duration::from_millis(200))
+                .unwrap()
+                .0;
+        }
+        None
+    }
     pub fn commit(&self, cmd: &CommandBufferRef) -> Result<(), String> {
         let (lock, wake) = &*self.0;
         let mut state = wake
@@ -42,7 +64,7 @@ impl Gate {
         lock.lock().unwrap().submitted = None;
         Ok(())
     }
-    fn set_active(&self, active: bool) {
+    pub(super) fn set_active(&self, active: bool) {
         let (lock, wake) = &*self.0;
         let mut state = lock.lock().unwrap();
         state.suspended = !active;
@@ -56,12 +78,42 @@ impl Gate {
             cmd.wait_until_scheduled();
         }
     }
-    fn close(&self) {
+    pub(super) fn close(&self) {
         let (lock, wake) = &*self.0;
         lock.lock().unwrap().closed = true;
         wake.notify_all();
     }
 }
+#[cfg(all(test, skyarc_t2))]
+#[test]
+fn clear_publication_obeys_suspend_close_and_scene_retirement() {
+    use std::time::Duration;
+    enum Exit { Resume, Close, Retire }
+    for reason in [Exit::Resume, Exit::Close, Exit::Retire] {
+        let gate = Gate::default();
+        gate.set_active(false);
+        let slot = Arc::new(std::sync::OnceLock::<u32>::new());
+        let target = Arc::downgrade(&slot);
+        let other = gate.clone();
+        let (tx, rx) = mpsc::channel();
+        let job = std::thread::spawn(move || {
+            other.while_active(
+                || { let _ = tx.send(()); target.strong_count() > 0 },
+                || target.upgrade().unwrap().set(305).unwrap(),
+            )
+        });
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(slot.get().is_none());
+        let publish = matches!(reason, Exit::Resume);
+        match reason {
+            Exit::Resume => gate.set_active(true),
+            Exit::Close => gate.close(),
+            Exit::Retire => drop(slot),
+        }
+        assert_eq!(job.join().unwrap().is_some(), publish);
+    }
+}
+
 impl Drop for Renderer {
     fn drop(&mut self) {
         self.gate.close();
@@ -430,6 +482,13 @@ impl Renderer {
             revoked: false,
             presented: observe_present.then(|| Arc::new(AtomicU64::new(0))),
             no_fx: false,
+        })
+    }
+    #[cfg(all(test, feature = "moire-dev", target_os = "macos", skyarc_t2))]
+    pub(super) fn checked_temporal(&self) -> Option<bool> {
+        let frame = self.submitted.back()?;
+        frame.temporal.then(|| {
+            self.surface.as_ref().unwrap().targets.t2.as_ref().unwrap().resolved_with_reset()
         })
     }
     pub(super) fn completed_frames(&self) -> u64 {

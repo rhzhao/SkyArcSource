@@ -1801,3 +1801,16 @@ fn mobile_profile() -> bool {
     }
     cfg!(target_os = "ios")
 }
+
+// Explicit Mac Dev A/B replay. The packaged A1 renderer does not read this.
+#[cfg(any(test, all(feature = "moire-dev", target_os = "macos")))]
+fn reference_304() -> bool {
+    static REFERENCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REFERENCE.get_or_init(|| std::env::var("SKYARC_REFERENCE_BASE").as_deref() == Ok("1"))
+}
+
+#[cfg(any(test, all(feature = "moire-dev", target_os = "macos")))]
+fn reference_houses() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| std::env::var("SKYARC_BASE_HOUSES").as_deref() == Ok("1"))
+}

@@ -63,6 +63,7 @@ fn valid_page(m: &Mesh) -> bool {
 struct Piece {
     id: usize,
     ix: Range<u32>,
+    paired: Range<u32>,
 }
 #[derive(Clone, Copy)]
 struct Gate {
@@ -74,22 +75,107 @@ struct Schedule {
     offsets: Vec<usize>,
     gates: Vec<Gate>,
 }
+// Bit 31 is unused by the bounded (<= 8192 entries) gate table. It is set
+// only by the offline classifier. A v2 package with no certified pieces
+// keeps the original schedule. v1 is rejected by the generation and magic
+// checks. Rebuild the package whenever the classifier contract changes.
+const PAIRED: usize = 1 << 31;
+
+struct GateMask {
+    ordinary: [u64; MAX / 64],
+    continuous: bool,
+}
+
 impl Schedule {
-    fn mask(&self, origin: Vec3, offset: Vec3) -> [u64; MAX / 64] {
-        let mut mask = [0u64; MAX / 64];
+    // Keep the original index prefix and reconstruct its original pieces.
+    // Append certified pairs in the exact same order. Compact once, rather
+    // than splitting a draw around each rejected trim on every flight frame.
+    fn compact(&mut self, bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        let added = self
+            .pieces
+            .iter()
+            .filter(|p| p.id & PAIRED != 0)
+            .map(|p| p.ix.len())
+            .sum::<usize>();
+        if added == 0 {
+            return Ok(None);
+        }
+        if bytes.len() / 4 + added > u32::MAX as usize {
+            return Err("rim294 paired index extent".into());
+        }
+        let mut joined = Vec::new();
+        joined
+            .try_reserve_exact(bytes.len() + added * 4)
+            .map_err(|_| "rim294 paired index allocation")?;
+        joined.extend_from_slice(bytes);
+        let mut pieces = Vec::<Piece>::new();
+        let mut offsets = Vec::new();
+        offsets
+            .try_reserve_exact(self.offsets.len())
+            .map_err(|_| "rim294 paired offset allocation")?;
+        for span in self.offsets.windows(2) {
+            let base = pieces.len();
+            offsets.push(base);
+            for raw in &self.pieces[span[0]..span[1]] {
+                let id = raw.id & !PAIRED;
+                let first = (joined.len() / 4) as u32;
+                if raw.id & PAIRED != 0 {
+                    let src = &bytes[raw.ix.start as usize * 4..raw.ix.end as usize * 4];
+                    for pair in src.chunks_exact(24) {
+                        if pair[..4] != pair[12..16]
+                            || pair[8..12] != pair[16..20]
+                            || pair[4..8] == pair[20..24]
+                        {
+                            return Err("rim294 incomplete paired quad".into());
+                        }
+                    }
+                    joined.extend_from_slice(src);
+                }
+                let end = (joined.len() / 4) as u32;
+                if pieces.len() > base {
+                    let old = pieces.last_mut().unwrap();
+                    if old.id == id && old.ix.end == raw.ix.start {
+                        old.ix.end = raw.ix.end;
+                        old.paired.end = end;
+                        continue;
+                    }
+                }
+                pieces
+                    .try_reserve(1)
+                    .map_err(|_| "rim294 paired runs allocation")?;
+                pieces.push(Piece {
+                    id,
+                    ix: raw.ix.clone(),
+                    paired: first..end,
+                });
+            }
+        }
+        offsets.push(pieces.len());
+        self.offsets = offsets;
+        self.pieces = pieces;
+        Ok(Some(joined))
+    }
+}
+
+impl Schedule {
+    fn mask(&self, origin: Vec3, offset: Vec3, continuous: bool) -> GateMask {
+        let mut ordinary = [0u64; MAX / 64];
         for (i, g) in self.gates.iter().enumerate() {
             let d = g.c - (origin + offset);
             if g.r2 > 0. && d.length_squared() <= g.r2 {
-                mask[i / 64] |= 1u64 << (i % 64);
+                ordinary[i / 64] |= 1u64 << (i % 64);
             }
         }
-        mask
+        GateMask {
+            ordinary,
+            continuous,
+        }
     }
     fn runs(
         &self,
         tiles: &[Tile],
         pure: &[bool],
-        mask: &[u64; MAX / 64],
+        mask: &GateMask,
         visible: impl Fn(&Tile) -> bool,
         near: impl Fn(&Tile) -> bool,
         mut draw: impl FnMut(bool, bool, Range<u32>),
@@ -122,8 +208,13 @@ impl Schedule {
                 continue;
             }
             for p in &self.pieces[self.offsets[i]..self.offsets[i + 1]] {
-                if mask[p.id / 64] & (1u64 << (p.id % 64)) != 0 {
+                // The file format uses the high bit as a certification flag.
+                // Only the gate index belongs in the visibility mask.
+                let gate = p.id & !PAIRED;
+                if mask.ordinary[gate / 64] & (1u64 << (gate % 64)) != 0 {
                     accept(true, true, p.ix.clone());
+                } else if mask.continuous && !p.paired.is_empty() {
+                    accept(true, true, p.paired.clone());
                 }
             }
         }
@@ -197,6 +288,8 @@ impl ClipList {
         view: &ClipView,
         mut emit: impl FnMut(Range<u32>),
     ) {
+        // Paired suffix ranges have no baked clip blocks. The original
+        // prefix keeps its precise block tests. An uncovered suffix stays.
         let blocks = if extra { &self.extra } else { &self.ordinary };
         let start = blocks.partition_point(|v| v.ix.end <= ix.start);
         let mut best = 0..0;
@@ -239,6 +332,11 @@ impl ClipList {
 }
 
 pub(super) struct Rim {
+    #[cfg(all(test, skyarc_t2))]
+    original_end: u32,
+    #[cfg(all(test, skyarc_t2))]
+    pub(super) paired_submitted: std::cell::Cell<usize>,
+    has_pairs: bool,
     schedule: Schedule,
     clip: ClipList,
     packed: Buffer,
@@ -253,12 +351,21 @@ impl Rim {
         if crate::world::stream::small_indices(m) {
             return Err("rim294 expected a wide mixed page".into());
         }
-        let (schedule, clip, bytes) = codec::decode(m, data)?;
+        let (mut schedule, clip, bytes) = codec::decode(m, data)?;
+        #[cfg(all(test, skyarc_t2))]
+        let original_end = (bytes.len() / 4) as u32;
+        let joined = schedule.compact(bytes)?;
+        let bytes = joined.as_deref().unwrap_or(bytes);
         if bytes.len() as u64 > d.max_buffer_length() {
             return Err("rim294 index stream exceeds device limit".into());
         }
         let packed = super::render::buffer(d, bytes).ok_or("rim294 Metal allocation failed")?;
         Ok(Self {
+            #[cfg(all(test, skyarc_t2))]
+            original_end,
+            #[cfg(all(test, skyarc_t2))]
+            paired_submitted: std::cell::Cell::new(0),
+            has_pairs: joined.is_some(),
             schedule,
             clip,
             packed,
@@ -269,6 +376,10 @@ impl Rim {
             indices: m.indices.len() as u32,
             casters: m.casters.clone(),
         })
+    }
+
+    pub(super) fn has_pairs(&self) -> bool {
+        self.has_pairs
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -282,6 +393,7 @@ impl Rim {
         dim: [u32; 2],
         origin: Vec3,
         offset: Vec3,
+        continuous: bool,
         visible: impl Fn(&Tile) -> bool,
         near: impl Fn(&Tile) -> bool,
     ) -> bool {
@@ -309,7 +421,7 @@ impl Rim {
             return false;
         }
 
-        let mask = self.schedule.mask(origin, offset);
+        let mask = self.schedule.mask(origin, offset, continuous);
         let view = ClipView::new(vp, origin);
         let mut fast = false;
         e.set_render_pipeline_state(town);
@@ -328,6 +440,13 @@ impl Rim {
                         }
                     }
                     if extra {
+                        #[cfg(all(test, skyarc_t2))]
+                        {
+                            let start = ix.start.max(self.original_end);
+                            let triangles = ix.end.saturating_sub(start) as usize / 3;
+                            self.paired_submitted
+                                .set(self.paired_submitted.get() + triangles);
+                        }
                         e.set_vertex_buffer(0, Some(&page.v), 0);
                         e.draw_indexed_primitives(
                             MTLPrimitiveType::Triangle,

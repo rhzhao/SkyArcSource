@@ -124,6 +124,14 @@ impl Terrain {
         std::array::from_fn(|i| self.visible[i] & old.visible[i] & (self.detail[i] ^ old.detail[i]))
     }
 }
+// Identifies the scene shading contract, independently of PSO allocation.
+// A replacement of the underlying scene or library also advances the epoch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Program {
+    pub library: u8,
+    pub clear_contract: bool,
+}
+
 #[derive(Clone, Copy)]
 struct Camera {
     vp: Mat4,
@@ -132,7 +140,7 @@ struct Camera {
     eye: Vec3,
     sec: f32,
     mode: [u8; 3],
-    program: usize,
+    program: Program,
     epoch: u64,
     sky: [f32; 4],
     sun: [f32; 4],
@@ -166,7 +174,7 @@ impl Camera {
             && u.canopy_origin[2] == 0. // flight session present
             && u.optics[0] == 1. // hardware rays
     }
-    fn read(v: &View, u: &Uniforms, program: usize, epoch: u64) -> Option<Self> {
+    fn read(v: &View, u: &Uniforms, program: Program, epoch: u64) -> Option<Self> {
         let body = Mat4::from_cols_array(&u.body);
         if !Self::eligible(v, u)
             || !v.vp.inverse().is_finite()
@@ -537,11 +545,7 @@ impl Trial {
             Err(env::VarError::NotPresent) => DEV_DEFAULT,
             _ => false,
         };
-        let prep_name = if car_aa {
-            "t2_post_car"
-        } else {
-            "t2_post"
-        };
+        let prep_name = if car_aa { "t2_post_car" } else { "t2_post" };
         let prep = pipe(d, &lib, prep_name, &[COLOR16, MOTION, MASK])?;
         eprintln!("Arc07 T2 input={prep_name}");
         let compose = pipe(d, &lib, "t2b_compose", &[super::pipeline::COLOR])?;
@@ -685,7 +689,7 @@ impl Trial {
         u: &Uniforms,
         size: [u32; 2],
         eligible: bool,
-        program: usize,
+        program: Program,
         epoch: u64,
     ) -> Option<Uniforms> {
         let mut s = self.state.get();
@@ -840,6 +844,10 @@ impl Trial {
 mod tests {
     use super::*;
     use glam::Vec4;
+    const BASE: Program = Program {
+        library: 1,
+        clear_contract: false,
+    };
     fn camera() -> Camera {
         Camera {
             vp: Mat4::perspective_infinite_reverse_rh(39f32.to_radians(), 2853. / 2007., 0.55),
@@ -848,12 +856,38 @@ mod tests {
             eye: Vec3::ZERO,
             sec: 1.,
             mode: [0, 0, 1],
-            program: 1,
+            program: BASE,
             epoch: 4,
             sky: [0.; 4],
             sun: [1.; 4],
             hinges: [[0.; 4]; 4],
         }
+    }
+    #[test]
+    fn only_compatible_shading_contracts_share_history() {
+        let old = camera();
+        let same = Camera { sec: 1.02, ..old };
+        assert!(same.prior(old).is_some());
+        let clear = Camera {
+            program: Program {
+                clear_contract: true,
+                ..BASE
+            },
+            ..same
+        };
+        assert!(clear.prior(old).is_none());
+        assert!(same
+            .prior(Camera {
+                program: clear.program,
+                ..old
+            })
+            .is_none());
+        assert!(clear
+            .prior(Camera {
+                program: clear.program,
+                ..old
+            })
+            .is_some());
     }
     fn close(a: Vec4, b: Vec4) -> bool {
         (a - b).abs().max_element() < 4e-5 * b.abs().max_element().max(1.)
@@ -903,8 +937,8 @@ mod tests {
         for id in (0..=6).chain(8..=30).chain(32..=84) {
             let view = flight_view(id, 1.);
             assert!(Camera::eligible(&view, &u), "view {id}");
-            let old = Camera::read(&view, &u, 1, 4).unwrap();
-            let new = Camera::read(&flight_view(id, 1.02), &u, 1, 4).unwrap();
+            let old = Camera::read(&view, &u, BASE, 4).unwrap();
+            let new = Camera::read(&flight_view(id, 1.02), &u, BASE, 4).unwrap();
             assert!(new.prior(old).is_some(), "view {id}");
             // Keep pose and lens identical so only the camera ID can reset.
             let mut switched = new;
@@ -917,7 +951,7 @@ mod tests {
     }
     #[test]
     fn station_rebase_preserves_world_but_rejects_a_moved_lookout() {
-        let old = Camera::read(&flight_view(20, 1.), &flight_uniforms(), 1, 4).unwrap();
+        let old = Camera::read(&flight_view(20, 1.), &flight_uniforms(), BASE, 4).unwrap();
         let offset = Vec3::new(40., 1., -3.);
         let new = Camera {
             origin: old.origin + offset,
@@ -943,7 +977,7 @@ mod tests {
         let u = flight_uniforms();
         let reject = |v: &View, u: &Uniforms| {
             assert!(!Camera::eligible(v, u));
-            assert!(Camera::read(v, u, 1, 4).is_none());
+            assert!(Camera::read(v, u, BASE, 4).is_none());
         };
         let cabin = flight_view(7, 1.);
         assert_eq!(cabin.vp.row(2).w, 0.025);
@@ -1068,7 +1102,7 @@ mod tests {
             assert!(x.prior(old).is_none());
         }
         assert!(Camera {
-            program: 2,
+            program: Program { library: 2, ..BASE },
             ..current
         }
         .prior(old)

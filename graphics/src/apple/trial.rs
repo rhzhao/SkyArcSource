@@ -45,6 +45,7 @@ pub(super) struct Trial {
     temporal: (usize, usize),
     pub photos: bool,
     nora: Option<u8>,
+    coast: bool,
     nora_throttle: f64,
     pub nora_stats: (u32, u64, bool),
     pub sample218: super::lab218::Stats,
@@ -134,11 +135,12 @@ impl Trial {
         };
         let mode = arg("--duo")?;
         let airframe = mode == "airframe" && cfg!(any());
-        let nora = if matches!(mode, "nora" | "nora-photos" | "nora-stages") {
+        let coast = mode == "coast" && cfg!(all(feature = "moire-dev", target_os = "macos"));
+        let nora = if coast || matches!(mode, "nora" | "nora-photos" | "nora-stages") {
             if args.iter().any(|a| matches!(a.as_str(), "--only-shot" | "--photo-weather" | "--mist-test" | "--full-mirror")) {
                 return None;
             }
-            Some(arg("--only-period").unwrap_or("1").parse::<u8>().ok().filter(|&n| n <= 1)?)
+            Some(arg("--only-period").unwrap_or("1").parse::<u8>().ok().filter(|&n| n <= 1 || (coast && n <= 3))?)
         } else {
             None
         };
@@ -207,6 +209,7 @@ impl Trial {
             airframe,
             photo_weather,
             nora,
+            coast,
             nora_throttle: 0.,
             nora_stats: (0, 0, false),
             sample218: Default::default(),
@@ -244,6 +247,10 @@ impl Trial {
     }
     pub fn camera(&self, sample: &crate::session::Sample, aspect: f32) -> (glam::Vec3, glam::Mat4, u8) {
         use glam::{Mat4, Vec2, Vec3};
+        if self.coast {
+            let (eye, vp) = sample.camera_at(0, 0., 0., aspect);
+            return (eye, vp, 0);
+        }
         if self.nora.is_some() {
             let (eye, vp) = nora::camera(self.pose, aspect);
             return (eye, vp, 0);
@@ -293,6 +300,16 @@ impl Trial {
         } else {
             now.duration_since(self.epoch.unwrap()).as_secs_f32() - nora::LEAD
         };
+        // The Mac-only approach uses the same wall clock, controller,
+        // submission and presented-time records as the original Nora route.
+        #[cfg(all(feature = "moire-dev", target_os = "macos"))]
+        if self.coast {
+            if self.local >= route::coast305::DURATION { return false; }
+            self.pose = route::coast305::fly(s, self.local);
+            self.nora_throttle = s.cur().extra[0];
+            self.id = 1;
+            return true;
+        }
         if self.local >= nora::DURATION { return false; }
         self.pose = nora::fly(s, self.local);
         self.nora_throttle = s.cur().extra[0];
@@ -464,7 +481,7 @@ impl Trial {
         let i = (self.id - 1) % LEGS.len();
         let [x, y, z] = v.pose.p.to_array();
         let prefix=format!("{:02},{},{},{},{:.5},{x:.3},{y:.3},{z:.3},{:.3},{:.4},{:.2},{:.2},{:.2},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{},{},{},{}",
-        self.id,v.period,if self.nora.is_some() { nora::LABELS[i] } else if self.airframe { AIRFRAME_SHOTS[i].0 } else { LEGS[i].name },
+        self.id,v.period,if self.coast { "Coast305" } else if self.nora.is_some() { nora::LABELS[i] } else if self.airframe { AIRFRAME_SHOTS[i].0 } else { LEGS[i].name },
         (self.nora.is_some() || (!self.airframe && LEGS[i].city)) as u8,self.local,v.pose.v.length(),self.pose.mach(),self.pose.bank,self.pose.yaw,-self.pose.pitch,
         self.cpu.elapsed().as_secs_f64()*1e3,self.hud,self.enc,self.wait,
         self.thermal.0,self.thermal.1,d.current_allocated_size(),stream as u8,std::mem::take(&mut self.rejected),
@@ -600,12 +617,12 @@ impl Trial {
             )?;
         }
         let mut ext = io::BufWriter::new(fs::File::create(self.path.join("route218.csv"))?);
-        writeln!(ext,"serial,arm,library,uploads,charged,planar,hidden_sea,batches,candidates,tris,candidate_tris")?;
+        writeln!(ext,"serial,arm,library,uploads,charged,planar,hidden_sea,batches,candidates,tris,candidate_tris,clear_pair")?;
         let arm=super::lab218::arm();
         for (i,r) in self.frames.iter().enumerate() {
             let (s,(n,b,m))=r.sample218;
-            writeln!(ext,"{},{arm:?},{},{n},{b},{},{},{},{},{},{}",i+1,s.library,m as u8,
-                s.hidden_sea as u8,s.batches,s.rejected,s.selected,s.triangles)?;
+            writeln!(ext,"{},{arm:?},{},{n},{b},{},{},{},{},{},{},{}",i+1,s.library,m as u8,
+                s.hidden_sea as u8,s.batches,s.rejected,s.selected,s.triangles,s.clear_pair as u8)?;
         }
         ext.flush()?;
         self.write_rows(self.path.join("flight.csv"), &self.frames)

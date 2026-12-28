@@ -12,7 +12,7 @@ type Result<T> = std::result::Result<T, String>;
 const CHUNK: usize = 1 << 20;
 const LZ4: i32 = 0x100;
 const GENERATION: &str = concat!(
-    "Arc07-294/K14-Pack/Guard-10/Paired-Rim/Solid/1/",
+    "Arc07-294/K14-Pack/Guard-10/Paired-Rim/Solid/WallTrim/2/",
     env!("CARGO_PKG_VERSION")
 );
 #[link(name = "compression")]
