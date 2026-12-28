@@ -1,0 +1,24 @@
+Apple 原生飞行时间诊断
+
+在保存好完整快照后，进入本目录运行。需要 Python 3.9 或更新版本，无需安装依赖。
+滚动记录请把同一会话的所有槽一起传入。v1 记录每次只传一个文件。输出使用新目录。
+
+python3 -I -B -S diagnose.py ../snapshot/frames-v2-*.csv --out ../report-01
+python3 -I -B -S diagnose.py ../trial/cadence.csv --top 20 --out ../report-02
+python3 -I -B -S diagnose.py ../trial/cadence.csv --json
+python3 -B -S -m unittest discover -s tests -v
+
+默认按每段实际记录条件分析。指定 --arc07 时只保留机型 7、画质 1、硬件 RT 与 T2 均为 1、视角 0 的飞行提交。
+工具仅读本地 Apple 原生 CSV。wgpu 的 present 返回仅能说明 CPU 侧时刻，应使用相应的独立工具。
+退出码 0 表示有间隔可测，1 表示没有完整间隔，2 表示使用或读写错误。部分记录有缺口也可能返回 0，请先查看 status 与 audit。
+
+阅读顺序
+
+一、先看 report.md 和 summary.csv 的条件、热档、样本数、缺口与段尾。保留开关和条件变化前后的不同段。常规输入标记不保证实际手指操纵。
+二、再看 events.csv。按 session、run、attempt、right 找到触发位置。t_s 是段内提交开始秒数，display_s 是同一起点的实际呈现秒数。空项是缺少测量依据。
+三、P 是两次实际呈现间隔，S 是对应仿真推进。长间隔、推进偏慢或相机阶跃都是复查候选。整段速率事件 rate 的秒数和间隔数见 rate_observed_s、rate_advanced_s、rate_intervals，不能用末帧代替整段。
+四、周期使用实际呈现时刻。长短步交替取同向起点至下个同向起点。period_mean_ms 是均值，period_ms 是中位数。请同时看范围、完整间距数、首末提交和前七个锚点。单列的短步与长步只是该方向的重复间距，两者可能重合。局部稳定而全段间距跨度超过两倍的连续扫频不会列作一个稳定周期。3 秒等长周期超出本工具短周期范围。
+五、连续几次慢呈现分别计数，不能把它们的总时长当作一次无呈现的冻结。单个段尾零回执若早于上一画面的实际呈现，仍保留零回执及尾零计数，不推算停顿。
+六、相机实测步幅和相对参考的偏离分别报告。两帧连续阶跃、视向往复、上向或眼位往复可单独定位。刻意运镜也可能符合条件，需结合操纵复查。
+
+summary.json 汇总所有结果，windows.csv 记录分窗样本，associations.csv 比较事件和对照样本的 CPU、GPU、等待、上传、流送与 HUD 同现率。GPU 完成间隔和交付等待可分解呈现时长，不能当成独立致因。仅凭这些记录不能证明场景对象与效果同代、缓存失效正确、迟写已隔离、资源复用安全或实际视觉体验。完整判据、单位和可用范围见 README.md。

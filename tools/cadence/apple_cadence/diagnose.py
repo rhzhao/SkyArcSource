@@ -63,6 +63,8 @@ def assess(leg):
     limitations = []
     if tail:
         limitations.append("段尾零回执缺少后续呈现锚点")
+    elif result["tail_zeros"] and result["shown"]:
+        limitations.append("单个尾零，上一呈现仍在途，未算停顿")
     if result["planar"] is None or result["clear_pair"] is None:
         limitations.append("晴空管线或平面倒影标记缺失")
     if not es:
@@ -188,7 +190,13 @@ def highlights(report, n):
 
 def detail(e):
     if "period_ms" in e:
-        return f"{e['series']}约 {fmt(e['period_ms'])} ms，连续 {e['cycles']} 轮"
+        phase = {"short":"短步", "long":"长步"}.get(e.get("anchor_phase"))
+        anchor = f"（{phase}起算）" if "partner_right" in e else ""
+        scope = "同向间距" if phase and not anchor else "重复间距"
+        return (f"{e['series']}{anchor}至 #{e['end_right']}，"
+                f"呈现 {fmt(e['display_s'], 3)} 至 {fmt(e['end_display_s'], 3)} 秒，"
+                f"{e['cycles']} 个{scope}均值 {fmt(e['period_mean_ms'])} ms，"
+                f"范围 {fmt(e['period_min_ms'])} 至 {fmt(e['period_max_ms'])} ms")
     if e["kind"] == "tail":
         return f"共 {e['zeros']} 条，末次呈现至末提交开始 {fmt(e['tail_observed_ms'])} ms，完整时长未知"
     if e["kind"] == "rate":
@@ -202,7 +210,7 @@ def detail(e):
     if e["kind"] == "eye":
         return f"眼位偏离 {fmt(e.get('eye_residual'))} mm"
     if "p_ms" in e:
-        base = {"before": "此前单侧", "after": "此后单侧", "both": "双侧"}.get(e.get("basis"), "局部")
+        base = {"before": "此前单侧", "after": "此后单侧", "both": "双侧", "flanks": "整组前后"}.get(e.get("basis"), "局部")
         return f"P {fmt(e['p_ms'])}，S {fmt(e['s_ms'])}，{base}参考 {fmt(e.get('baseline_ms'))} ms"
     return f"尝试号 {e['attempt']}"
 
@@ -224,7 +232,7 @@ def text_report(report, top):
         lines.append("还有其他连续段，完整分组见 JSON 或 Markdown。")
     for e in highlights(report, top):
         simultaneous = f" · 同现 {e['concurrent']}" if e.get("concurrent") else ""
-        lines.append(f"{e['run']} #{e['right']} 段内 {fmt(e['t_s'], 3)} 秒 · "
+        lines.append(f"{e['run']} #{e['right']} 提交开始 {fmt(e['t_s'], 3)} 秒 · "
                      f"{e['label']} · {detail(e)}{simultaneous}")
     lines.append(NOTE)
     return "\n".join(lines)
@@ -261,13 +269,15 @@ def markdown(report, top):
             r["baseline_n"], r["cadence_n"], r["stall_n"], r["zero_sim_n"], r["repeat_n"]) for r in runs])
     lines.extend(["## 运动与相机", "",
                   "位移折算时长为相邻机体位移除以两端速度均值。急转、变速和极低速度会影响估算。"
-                  "视向和机体偏离按仿真时间计算。局部偏离测相邻转速范围以外的变化，宽窗偏离仅供对照。"
+                  "视向和机体偏离按仿真时间计算。局部偏离按两侧短窗速率复核，并以宽窗偏离为上限。"
+                  "实际步幅与参考偏离分别报告。"
                   "运动和相机候选仍需回看操纵过程。", ""])
     table(lines, ["段", "位移样本", "位移时长−S RMS", "目标样本", "目标−P RMS", "固定步残差 RMS",
-                  "视向样本", "可筛视向样本", "视向局部 P95 °", "宽窗 P95 °", "机体 P95 °", "眼位 P95 mm", "推进候选", "视向候选", "上向候选", "眼位候选"],
+                  "视向样本", "可筛视向样本", "视向步幅 P95 °", "视向局部 P95 °", "宽窗 P95 °", "机体 P95 °", "眼位步幅 P95 mm", "眼位偏离 P95 mm", "推进候选", "视向候选", "上向候选", "眼位候选"],
           [(r["run"], r["movement_n"], fmt(r["travel_minus_sim_rms_ms"], 5), r["target_n"],
             r["target_err_rms_ms"], fmt(r["fixed_err_rms_ms"], 7), r["look_n"], r["look_tested_n"],
-            fmt(r["look_p95_deg"], 5), fmt(r["look_wide_p95_deg"], 5), fmt(r["body_p95_deg"], 5), fmt(r["eye_p95_mm"], 3),
+            fmt(r["look_step_p95_deg"], 5), fmt(r["look_p95_deg"], 5), fmt(r["look_wide_p95_deg"], 5),
+            fmt(r["body_p95_deg"], 5), fmt(r["eye_step_p95_mm"], 3), fmt(r["eye_p95_mm"], 3),
             r["motion_n"], r["camera_n"], r["roll_n"], r["eye_n"]) for r in runs])
     lines.extend(["## 段首和在途时间", "",
                   "第一列时间取第一条在册提交的 CPU 工作量。首次呈现从该提交的开始时刻计起。"
@@ -276,7 +286,9 @@ def markdown(report, top):
           [(r["run"], r["first_cpu_ms"], r["first_display_ms"], r["cpu_p50_ms"],
             r["wait_p50_ms"], r["gpu_p50_ms"], r["callback_lag_p95_ms"], r["limits"]) for r in runs])
     lines.extend(["## 复查示例", "",
-                  "事件表按种类择例，完整清单见 events.csv。周期要求连续六个以上同类间距。"
+                  "事件表按种类择例，完整清单见 events.csv。周期在实际呈现时刻上计算，至少六个完整间距。"
+                  "长短步交替时，从同方向起点算到下一同方向起点。单列的长步或短步只描述该方向的间距，"
+                  "两种间距可能同时出现。段内秒以对应提交开始为准。"
                   "同现统计排除段首 0.5 秒、桥接与缺少双侧参考的间隔。仅比较本提交及前一直接间隔的资源标记，"
                   "管线排队会带来更长时差。GPU 完成间隔与交付等待为呈现间隔的分解项，单独标记。", ""])
     table(lines, ["段", "提交号", "段内秒", "仿真秒", "事件", "观测", "同时出现"],

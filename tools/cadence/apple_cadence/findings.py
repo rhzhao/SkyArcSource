@@ -26,14 +26,15 @@ LABEL = {
     "tail": "段尾零回执，实际间隔未闭合",
     "rate": "整段推进速率偏离",
 }
-SERIES = {"short": "推进短步", "long": "推进长步", "camera": "视向阶跃",
-          "stall": "长停顿", "cadence": "局部延长", "bands": "呈现档位"}
+SERIES = {"short": "推进短步", "long": "推进长步", "bands": "呈现档位"}
+CAMERA_AXES = {"camera": "look", "roll": "up", "eye": "eye"}
+CAMERA_LABELS = {"camera": "视向", "roll": "上向", "eye": "眼位"}
 FEATURES = {"cpu_ms": ("CPU", 3.), "gpu_ms": ("GPU", 4.), "g_ms": ("GPU完成间隔", 4.),
             "gpu_queue_ms": ("GPU排队", 4.), "wait_ms": ("等待", 4.),
             "delivery_ms": ("交付等待", 4.), "hud_ms": ("HUD", 1.), "poll_ms": ("轮询", 1.)}
 DECOMPOSITION = {"GPU完成间隔", "交付等待"}
 PUBLIC = """left right attempt t_s session_s display_s sim_s p_ms s_ms t_ms g_ms err_ms baseline_ms basis excess_ms
-distance_m speed_mps travel_ms travel_minus_sim_ms look_step look_rate look_display_rate
+distance_m speed_mps travel_ms travel_minus_sim_ms look_step up_step eye_step look_rate look_display_rate
 look_residual look_wide up_residual body_residual eye_residual look_timing cpu_ms wait_ms gpu_ms gpu_queue_ms
 delivery_ms commit_lag_ms queued poll_ms hud_ms uploads upload_bytes stream callback_lag_ms zeros retries phase_residual_ms""".split()
 
@@ -133,12 +134,42 @@ def display_reference(block, i):
     e["_band"] = e["excess_ms"] > 4. and local_band(block, i)
 
 
+def bracketed_delays(block):
+    """Check a short group as a whole, so its own members cannot set its reference."""
+    i = 0
+    while i < len(block):
+        if block[i]["p_ms"] + 2.e-5 < 40.:
+            i += 1
+            continue
+        start = i
+        while i < len(block) and block[i]["p_ms"] + 2.e-5 >= 40.:
+            i += 1
+        if i-start < 2 or start < 5 or i+5 > len(block):
+            continue
+        group = block[start:i]
+        if sum(e["p_ms"] for e in group) > 1000. + 2.e-5:
+            continue  # Leave sustained rate changes to the rolling one-second measure.
+        before = values(block[start-5:start], "p_ms")
+        after = values(block[i:i+5], "p_ms")
+        if max(before + after) + 2.e-5 >= 40.:
+            continue  # No isolated group on a repeated slow display band.
+        ref = max(median(before), median(after))
+        if min(values(group, "p_ms")) + 2.e-5 < max(ref+18., 1.65*ref):
+            continue
+        for e in group:
+            e["basis"] = "flanks"
+            e["baseline_ms"] = e["_upper"] = ref
+            e["excess_ms"] = e["p_ms"]-ref
+            e["_band"] = e.get("_band", False)
+
+
 def references(es):
     """Display comparisons can span explicit zero callbacks. Work and motion cannot."""
     for block in continuous(es, direct=False):
         for i, e in enumerate(block):
             display_reference(block, i)
     for block in continuous(es):
+        bracketed_delays(block)
         for i, e in enumerate(block):
             neighbors = list(pairs(block, i, "mid", .55 + .0005*e["p_ms"], 10))
             if len(neighbors) < 3:
@@ -179,11 +210,11 @@ def annotate(es):
                            e.get("_marks", {}).get("CPU"))
             # At an edge, a one-sided reference cannot distinguish a small
             # rate change from a transient. Reserve it for clear long gaps.
-            bilateral = e["basis"] == "both"
-            inspect = bilateral or not e["direct"] or p + 2.e-5 >= max(100., 2.5*ref)
+            bilateral = e["basis"] in ("both", "flanks")
+            inspect = bilateral or not e["direct"] or p + 2.e-5 >= max(80., 2.5*ref)
             long_gap = inspect and p + 2.e-5 >= max(40., ref+18., 1.65*ref)
             high = bilateral and p > max(ref+8., 1.25*ref) + 2.e-5
-            prolonged_wait = p + 2.e-5 >= max(80., 2.*ref) and e.get("_marks", {}).get("等待")
+            prolonged_wait = p + 2.e-5 >= 2.*ref and e.get("_marks", {}).get("等待")
             e["stall"] = bool(long_gap and (not e["_band"] or independent or prolonged_wait))
             e["recurrent"] = bool(e["_band"] and not e["stall"])
             e["cadence"] = bool(high and not e["_band"] and not e["stall"])
@@ -217,16 +248,21 @@ def clusters(block, series):
     """Count successive above-threshold samples of one sign as one episode."""
     hits = []
     active = False
-    for e in block:
-        if series in ("short", "long"):
+    motion_series = series in ("short", "long")
+    for i, e in enumerate(block):
+        if motion_series:
             yes = e.get("motion") and (e["err_ms"] < 0) == (series == "short")
-        elif series == "camera" and "look" in e.get("_osc", {}):
-            yes = e.get("camera") and e["_osc"]["look"] == 0
+        elif series == "delayed":
+            yes = e.get("stall") or e.get("cadence")
+        elif series in CAMERA_AXES:
+            yes = e.get(series) and e.get("_osc", {}).get(CAMERA_AXES[series], 0) == 0
         elif series == "bands":
             yes = e.get("recurrent")
         else:
             yes = e.get(series)
-        if yes and (not active or (series == "camera" and "look" in e.get("_osc", {}))):
+        # A first eligible motion sample can be the middle of a lobe.
+        # Only time a start if the preceding step also had a usable reference.
+        if yes and not active and (not motion_series or (i and "_s_base" in block[i-1])):
             hits.append(e)
         active = yes
     return hits
@@ -248,8 +284,8 @@ def coherent(times, end):
     return True
 
 
-def regular(hits):
-    """Only accept contiguous, locally phase-consistent trains of at least six cycles."""
+def trains(hits):
+    """Disjoint, bounded trains on presentation stamps. Indices include both ends."""
     t = [h["display_s"] for h in hits]
     i = 0
     while i + 6 < len(t):
@@ -259,56 +295,69 @@ def regular(hits):
         j = i+6
         while j+1 < len(t) and coherent(t, j+1):
             j += 1
-        if t[j] - t[i] >= .55:
-            gaps = [(t[k+1]-t[k])*1000. for k in range(i, j)]
-            yield hits[i], dict(end_right=hits[j]["right"], end_s=hits[j]["t_s"],
-                                cycles=j-i, period_ms=median(gaps), period_min_ms=min(gaps),
-                                period_max_ms=max(gaps),
-                                example_submissions=" ".join(str(h["right"]) for h in hits[i:i+7]))
-        i = j
+        gaps = [(t[k+1]-t[k])*1000. for k in range(i, j)]
+        # A whole octave of variation is already a generous bound. Never
+        # slice a rejected continuous sweep into seemingly steady subtrains.
+        if t[j]-t[i] >= .55 and max(gaps) <= 2.*min(gaps):
+            yield i, j, dict(end_right=hits[j]["right"], end_s=hits[j]["t_s"],
+                             end_display_s=t[j], cycles=j-i, period_ms=median(gaps),
+                             period_mean_ms=(t[j]-t[i])*1000./(j-i),
+                             period_min_ms=min(gaps), period_max_ms=max(gaps),
+                             example_submissions=" ".join(str(h["right"]) for h in hits[i:i+7]))
+        i = j+1
+
+
+def regular(hits):
+    for i, _, detail in trains(hits):
+        yield hits[i], detail
 
 
 def motion_periods(leg, block):
-    """Recognize adjacent opposite excursions first. Do not count both phases again."""
-    pairs_by_first = {}
-    starts = []
-    i = 0
-    while i+1 < len(block):
-        a, b = block[i:i+2]
-        if a.get("motion") and b.get("motion") and a["err_ms"]*b["err_ms"] < 0.:
-            starts.append(a)
-            pairs_by_first[a["right"]] = b
-            i += 2
-        else:
-            i += 1
+    """A full cycle returns to the same sign, with or without neutral steps."""
+    episodes = sorted(clusters(block, "short") + clusters(block, "long"), key=lambda e: e["right"])
     consumed = set()
-    for anchor, detail in regular(starts):
-        end = pairs_by_first[detail["end_right"]]
-        detail["end_right"], detail["end_s"] = end["right"], end["t_s"]
-        consumed.update(range(anchor["right"], end["right"]+1))
-        yield event(leg, "repeat", anchor, series="推进长短步交替",
-                    partner_right=pairs_by_first[anchor["right"]]["right"], **detail)
+    start = 0
+    while start < len(episodes):
+        stop = start+1
+        while stop < len(episodes) and episodes[stop-1]["err_ms"] * episodes[stop]["err_ms"] < 0:
+            stop += 1
+        anchors, partners = episodes[start:stop:2], episodes[start+1:stop:2]
+        for i, j, detail in trains(anchors):
+            phases = [(partners[k]["display_s"] - anchors[k]["display_s"]) /
+                      (anchors[k+1]["display_s"] - anchors[k]["display_s"]) for k in range(i, j)]
+            if max(phases)-min(phases) > .22:
+                continue
+            a, z = anchors[i], anchors[j]
+            consumed.update(range(a["right"], z["right"]+1))
+            yield event(leg, "repeat", a, series="推进长短步交替",
+                        anchor_phase="short" if a["err_ms"] < 0 else "long",
+                        partner_right=partners[i]["right"], partner_phase=median(phases),
+                        partner_phase_min=min(phases), partner_phase_max=max(phases), **detail)
+        start = stop
     for part in continuous(e for e in block if e["right"] not in consumed):
         for series in ("short", "long"):
             for anchor, detail in regular(clusters(part, series)):
-                yield event(leg, "repeat", anchor, series=SERIES[series], **detail)
+                yield event(leg, "repeat", anchor, series=SERIES[series], anchor_phase=series, **detail)
 
 
 def periodic(leg, es):
     # Presentations are observable through known non-presents. Motion derivatives
     # require consecutive positive steps and direct edges without any such gap.
     for block in continuous(es, direct=False):
-        for series in ("stall", "cadence"):
-            for anchor, detail in regular(clusters(block, series)):
-                yield event(leg, "repeat", anchor, series=SERIES[series], **detail)
+        delays = clusters(block, "delayed")
+        for i, j, detail in trains(delays):
+            severe = sum(bool(e.get("stall")) for e in delays[i:j+1])
+            label = "长停顿" if severe == j-i+1 else ("局部延长" if not severe else "混合呈现延长")
+            yield event(leg, "repeat", delays[i], series=label, **detail)
     for block in continuous(es, moving=True):
         yield from motion_periods(leg, block)
         for anchor, detail in regular(clusters(block, "bands")):
             yield event(leg, "bands", anchor, series=SERIES["bands"], **detail)
-        for part in continuous(e for e in block if camera_ready(e, "look")):
-            for anchor, detail in regular(clusters(part, "camera")):
-                series = "视向往复" if "look" in anchor.get("_osc", {}) else SERIES["camera"]
-                yield event(leg, "repeat", anchor, series=series, **detail)
+        for name, axis in CAMERA_AXES.items():
+            for part in continuous(e for e in block if camera_ready(e, axis)):
+                for anchor, detail in regular(clusters(part, name)):
+                    movement = "往复" if axis in anchor.get("_osc", {}) else "阶跃"
+                    yield event(leg, "repeat", anchor, series=CAMERA_LABELS[name]+movement, **detail)
 
 
 def end_observations(leg, es):
@@ -322,10 +371,11 @@ def end_observations(leg, es):
     if tail and (tail >= 2 or len(leg.rows) > tail):
         anchor = leg.rows[-tail-1] if len(leg.rows) > tail else None
         delta = (last.begin_s - anchor.present_s)*1000. if anchor else None
-        info = dict(right=last.submission, attempt=last.attempt, sim_s=last.sim_s,
-                    session_s=last.elapsed_ms/1000., t_s=round(last.begin_s-leg.rows[0].begin_s, 8))
-        yield event(leg, "tail", info, zeros=tail, left=anchor.submission if anchor else None,
-                    tail_observed_ms=delta if delta is not None and delta > 0 else None)
+        if tail >= 2 or (delta is not None and delta > 0.):
+            info = dict(right=last.submission, attempt=last.attempt, sim_s=last.sim_s,
+                        session_s=last.elapsed_ms/1000., t_s=round(last.begin_s-leg.rows[0].begin_s, 8))
+            yield event(leg, "tail", info, zeros=tail, left=anchor.submission if anchor else None,
+                        tail_observed_ms=delta if delta is not None and delta > 0 else None)
     if len(es) >= 6:
         observed = sum(e["p_ms"] for e in es)
         advanced = sum(e["s_ms"] for e in es)
@@ -333,8 +383,10 @@ def end_observations(leg, es):
         # clock remains a distinct zero-step observation, not a speed judgment.
         if (observed >= 1000. and advanced > 0.
                 and abs(advanced-observed) >= max(.05*observed, 2.*median(values(es, "p_ms")))):
-            yield event(leg, "rate", es[-1], left=es[0]["left"], advance_ratio=advanced/observed,
-                        accumulated_ms=advanced-observed, rate_observed_s=observed/1000.)
+            info = {k: es[-1][k] for k in ("right", "attempt", "t_s", "session_s", "display_s", "sim_s")}
+            yield event(leg, "rate", info, left=es[0]["left"], advance_ratio=advanced/observed,
+                        accumulated_ms=advanced-observed, rate_observed_s=observed/1000.,
+                        rate_advanced_s=advanced/1000., rate_intervals=len(es))
 
 
 def findings(leg, es):
@@ -346,7 +398,7 @@ def findings(leg, es):
         for k in ("stall", "cadence", "motion", "same_sim", "travel", "camera", "roll", "eye"):
             if e.get(k):
                 marks = e.get("_marks", {})
-                axis = {"camera":"look", "roll":"up", "eye":"eye"}.get(k)
+                axis = CAMERA_AXES.get(k)
                 flags = {"alternating": axis in e.get("_osc", {})} if axis else {}
                 active = [n for n, marked in marks.items() if marked]
                 result.append(event(leg, k, e, **flags,
@@ -368,7 +420,7 @@ def associations(es):
         if kind == "motion":
             controls = [e for e in direct if e["s_ms"] > 0]
         if kind in ("camera", "roll", "eye"):
-            k = {"camera": "look", "roll": "up", "eye": "eye"}[kind]
+            k = CAMERA_AXES[kind]
             controls = [e for e in direct if camera_ready(e, k)
                         and (kind == "camera" or not e.get("camera"))
                         and (kind != "eye" or not e.get("roll"))]

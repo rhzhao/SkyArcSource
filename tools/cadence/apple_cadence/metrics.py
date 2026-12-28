@@ -261,7 +261,7 @@ def dot(a, b):
 
 
 def outside_chord(current, before, after):
-    """Velocity innovation outside the line segment joining adjacent velocities.
+    """Velocity innovation outside the line segment joining local rate estimates.
 
     A monotonic speed ramp collinear with adjacent rates has no overshoot,
     even when the turn starts inside the wider local reference window.
@@ -274,22 +274,23 @@ def outside_chord(current, before, after):
 
 
 def reversals(block, vectors, axis):
-    """Rescue sustained alternating motion masked by a high local noise floor.
-
-    Require six direction reversals. Each has to exceed the absolute floor
-    independently, have a body comparison, and be within one or two samples.
-    """
+    """Group one- or two-sample lobes. Require six distinct reversals."""
     chain = []
     for i, vector in vectors:
+        phase = 0
         if chain:
-            j, other = chain[-1]
-            if i-j > 2 or dot(other, vector) >= -.5*math.hypot(*other)*math.hypot(*vector):
+            j, other, prev = chain[-1]
+            cosine = dot(other, vector)/(math.hypot(*other)*math.hypot(*vector))
+            if i-j <= 2 and cosine < -.5:
+                phase = prev+1
+            elif i-j == 1 and cosine > .5 and (len(chain)==1 or chain[-2][2]!=prev):
+                phase = prev
+            else:
                 chain.clear()
-        chain.append((i, vector))
-        if len(chain) >= 7:
-            start = 0 if len(chain) == 7 else len(chain)-1
-            for k in range(start, len(chain)):
-                e = block[chain[k][0]]
+        chain.append((i, vector, phase))
+        if phase >= 6:
+            for n, _, k in (chain if chain[-2][2] < 6 else chain[-1:]):
+                e = block[n]
                 if "_osc" not in e:
                     e["_osc"] = {}
                 e["_osc"][axis] = k % 2
@@ -314,14 +315,23 @@ def camera_residuals(rows):
                     supports.append(tuple(x*w + y*(1.-w) for x, y in zip(a[k], b[k])))
                 if len(supports) < 3:
                     continue
-                # A direction inside the range of adjacent rates is compatible
-                # with a smooth turn. Do not call a remote bend a current step.
-                change = outside_chord(e[k], block[i-1][k], block[i+1][k])
-                residual = math.hypot(*change)*e["s_ms"]/1000.
+                # Three samples per side tolerate one neighboring sample
+                # sharing the excursion. A smooth monotonic ramp still lies
+                # inside the segment. Bound the claim by the independent
+                # centered estimate, especially for frame-by-frame reversals.
+                left = tuple(median(c) for c in zip(*(a[k] for a, _, _ in neighbors[:3])))
+                right = tuple(median(c) for c in zip(*(b[k] for _, b, _ in neighbors[:3])))
+                ref = tuple(median(c) for c in zip(*supports))
+                local = outside_chord(e[k], left, right)
+                wide = sub(e[k], ref)
+                change = min((local, wide), key=lambda v: math.hypot(*v))
+                # A smooth turn can peak between the two reference medians.
+                # An instantaneous step cannot exceed BOTH adjacent changes.
+                adjacent = max(math.dist(e[k], r[k]) for r in (block[i-1], block[i+1]))
+                residual = min(math.hypot(*change), adjacent)*e["s_ms"]/1000.
                 e[key + "_residual"] = residual
                 if key == "look":
-                    ref = tuple(median(c) for c in zip(*supports))
-                    e["look_wide"] = math.hypot(*sub(e[k], ref)) * e["s_ms"]/1000.
+                    e["look_wide"] = math.hypot(*wide) * e["s_ms"]/1000.
                     e["look_timing"] = math.hypot(*ref) * abs(e["err_ms"]) / 1000.
                     e["look_display_rate"] = 1000. * e["look_step"] / e["p_ms"]
                 if key == "body":
@@ -386,6 +396,8 @@ def summarize(rows):
                   up_n=len(values(direct, "up_residual")),
                   eye_n=len(values(direct, "eye_residual")),
                   fixed_n=len(values(direct, "fixed_err_ms")),
+                  look_step_p95_deg=percentile(values(direct, "look_step"), 95),
+                  eye_step_p95_mm=percentile(values(direct, "eye_step"), 95),
                   look_p95_deg=percentile(values(direct, "look_residual"), 95),
                   look_gt01_n=sum(v > .01 for v in values(direct, "look_residual")),
                   look_wide_gt01_n=sum(v > .01 for v in values(direct, "look_wide")),
