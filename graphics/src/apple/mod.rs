@@ -1212,9 +1212,20 @@ impl Client {
             }
             return false;
         }
+        // Rejected ticks must not take ownership. Clear stale touch grips
+        // before sampling, then use this same input for the admitted step.
+        self.resized(w, h);
+        let ordinary = self.trial.is_none() && self.tour.is_none() && !self.verify;
+        let replay_input = (cfg!(target_os = "ios") && ordinary && self.options.input_source == 0
+            && self.active && !self.ui.paused
+            && self.session.as_ref().is_some_and(|s| !s.live && !s.is_arc49() && !s.is_quad())
+            && self.gpu.ready()).then(|| self.controls());
+        if let (Some(s), Some(input)) = (&mut self.session, replay_input) {
+            take_over_if_held(s, input);
+        }
         let timing = self.options.for_frame(
             cfg!(target_os = "ios"),
-            self.trial.is_none() && self.tour.is_none() && !self.verify,
+            ordinary,
             self.session.as_ref().is_some_and(|s| s.live && !s.is_arc49() && !s.is_quad()),
         );
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
@@ -1234,7 +1245,6 @@ impl Client {
         if let Some(m) = self.notes.poll() {
             self.message(m)
         }
-        self.resized(w, h);
         if self.size != Vec2::new(w, h) || scale != self.scale {
             self.size = Vec2::new(w, h);
             self.scale = scale;
@@ -1362,7 +1372,7 @@ impl Client {
                 }
             }
         }
-        let input = self.controls();
+        let input = replay_input.unwrap_or_else(|| self.controls());
         let out = self.output_size(w, h, scale);
         let elapsed = self.start.elapsed().as_secs_f32();
         let mut v = View {
@@ -1390,11 +1400,8 @@ impl Client {
         }
         if let Some(s) = &mut self.session {
             if fly {
-                // Keyboard flying takes over a replay like the touch controls.
-                if self.trial.is_none()
-                    && (input.keys != [0; 3] || input.throttle_rate != 0. || input.wheel_brake)
-                {
-                    take_over(s);
+                if replay_input.is_none() && self.trial.is_none() {
+                    take_over_if_held(s, input);
                 }
                 if input.throttle_rate != 0. {
                     s.throttle_target = None;
@@ -1639,6 +1646,12 @@ fn take_over(s: &mut Session) -> bool {
     s.live
 }
 
+fn take_over_if_held(s: &mut Session, input: PilotInput) {
+    if input.keys != [0; 3] || input.throttle_rate != 0. || input.wheel_brake {
+        take_over(s);
+    }
+}
+
 /// A flight key pressed on a paused replay takes it over at once, as a touch
 /// does. The flight stays paused. While it runs, `Client::tick` takes over from
 /// the keys held in that frame. The names are those `Client::controls` reads.
@@ -1830,6 +1843,23 @@ fn ended_recordings_resume_but_a_crash_refuses_every_control() {
     }
     // A drone has no lever.
     assert!(!set_throttle(&mut scene_session(0, true, true), 0.5));
+}
+
+#[cfg(test)]
+#[test]
+fn held_replay_input_selects_live_timing_on_the_first_step() {
+    let mut s = scene_session(0, false, true);
+    let options = motion_clock::Options::default();
+    let mut input = PilotInput::default();
+    take_over_if_held(&mut s, input);
+    assert!(!s.live);
+    let tick = s.cur().tick;
+    input.keys[0] = 1;
+    take_over_if_held(&mut s, input);
+    let timing = options.for_frame(true, true, s.live);
+    assert_eq!((timing.mode, timing.camera), (motion_clock::Mode::Conserved, 1));
+    assert_eq!(s.cur().tick, tick);
+    assert!(s.events.is_empty());
 }
 
 /// Hardware flight keys on a paused replay: the same hand-over as a touch,
