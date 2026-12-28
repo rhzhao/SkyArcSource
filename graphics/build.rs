@@ -2,7 +2,32 @@
 mod metal_libraries;
 #[path = "src/world/lighting/cloud_map.rs"]
 mod cloud_map;
+fn check_autolink() {
+    use std::env::{var, var_os, VarError::NotPresent};
+    for key in ["SKYARC_A1_AUTOLINK", "SKYARC_A1_PACING", "SKYARC_JITTER_LAB", "SKYARC_SLOT_LAB"] {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    assert!(var_os("SKYARC_A1_PACING").is_none(), "SKYARC_A1_PACING is compiler output only");
+    println!("cargo:rustc-check-cfg=cfg(skyarc_autolink)");
+    match var("SKYARC_A1_AUTOLINK").as_deref() {
+        Err(NotPresent) => return,
+        Ok("1") => (),
+        _ => panic!("SKYARC_A1_AUTOLINK must be absent or 1"),
+    }
+    assert!(
+        cfg!(all(feature = "apple-native", feature = "a1-flight",
+                 not(any(feature = "dev", feature = "a1-bake", feature = "moire-dev", feature = "jitter-lab"))))
+            && var("TARGET").as_deref() == Ok("aarch64-apple-ios")
+            && var_os("SKYARC_A1_DAY_TOWN").is_none()
+            && var("SKYARC_A1_DAY_TOWNLEAF").as_deref() == Ok("1")
+            && var_os("SKYARC_SLOT_LAB").is_none()
+            && var_os("SKYARC_JITTER_LAB").is_none(),
+        "AutoLink requires the explicit ordinary iOS A1 TownLeaf trial"
+    );
+}
+
 fn main() {
+    check_autolink();
     if cfg!(feature = "moire-dev") {
         assert!(std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
             && !cfg!(any(feature = "a1-bake", feature = "a1-flight")),

@@ -168,6 +168,11 @@ pub(super) fn build(temporal: bool) {
             assert_eq!(variant == "base", rollback, "Day policy and generated program disagree");
             assert_eq!(variant == "townleaf", clear305::day_crowns_requested(),
                 "Day crowns policy and generated program disagree");
+            if env::var("SKYARC_A1_AUTOLINK").as_deref() == Ok("1") {
+                assert_eq!(variant, "townleaf", "AutoLink requires verified Day TownLeaf");
+                println!("cargo:rustc-cfg=skyarc_autolink");
+                println!("cargo:rustc-env=SKYARC_A1_PACING=autolink");
+            }
             if variant == "townleaf" {
                 println!("cargo:rustc-cfg=skyarc_day_townleaf");
             }

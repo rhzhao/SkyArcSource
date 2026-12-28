@@ -20,6 +20,14 @@ case "${2:-}" in
  *) echo 'usage: build-native.sh mac|sim|ios [--arc07-only|--dev (mac only)]' >&2; exit 2;;
 esac
 if [[ "${SKYARC_JITTER_LAB:-0}" == 1 ]]; then features+=,jitter-lab; fi
+# Only the ordinary iOS TownLeaf trial may request AutoLink.
+[[ -z "${SKYARC_A1_PACING+x}" ]] || { echo 'SKYARC_A1_PACING is compiler output only' >&2; exit 2; }
+if [[ -n "${SKYARC_A1_AUTOLINK+x}" ]]; then
+  [[ "$SKYARC_A1_AUTOLINK" == 1 && "${1:-mac}" == ios && "$features" == a1-flight &&
+     -z "${SKYARC_JITTER_LAB+x}${SKYARC_SLOT_LAB+x}" &&
+     -z "${SKYARC_A1_DAY_TOWN+x}" && "${SKYARC_A1_DAY_TOWNLEAF:-}" == 1 ]] ||
+    { echo 'AutoLink requires the explicit ordinary iOS TownLeaf trial' >&2; exit 2; }
+fi
 args=(--release --locked -p sky-arc --no-default-features --features "$features" --bin sky-apple)
 assets="$PWD/platform/Apple/FlightLab/Assets.xcassets"
 mkdir -p "$out"
@@ -79,9 +87,27 @@ else:
  p.update(plistlib.load(open(work+"/icons.plist","rb")))
  p.update(UIDeviceFamily=[1],MinimumOSVersion="17.0",LSRequiresIPhoneOS=True,UILaunchScreen={},UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False,UISceneConfigurations=dict(UIWindowSceneSessionRoleApplication=[dict(UISceneConfigurationName="Default",UISceneDelegateClassName="SkyArcSceneDelegate",UISceneClassName="UIWindowScene")])),
   UISupportedInterfaceOrientations=["UIInterfaceOrientationLandscapeRight","UIInterfaceOrientationLandscapeLeft"],UIStatusBarHidden=True,UIRequiresFullScreen=True)
- # The ProMotion key is a bundle-wide hint. Leave other lab builds unchanged.
- if platform=="iPhoneOS" and os.environ.get("SKYARC_JITTER_LAB")=="1" and os.environ.get("SKYARC_SLOT_LAB")=="1":
-  p["CADisableMinimumFrameDurationOnPhone"]=True
+ # Reject any inherited hint. Allow only the two separately selected roles.
+ high_key="CADisableMinimumFrameDurationOnPhone"
+ if high_key in p:
+  raise ValueError("unexpected high refresh hint from input metadata")
+ import mmap
+ auto=os.environ.get("SKYARC_A1_AUTOLINK")=="1"
+ with open(contents+"/SkyArcApple","rb") as f, mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ) as data:
+  prefix=b"SkyArc A1 AutoLink build="
+  first=data.find(prefix)
+  marker=prefix+build.encode()+b" key="
+  if auto:
+   if (first<0 or data.find(marker)!=first or data.find(prefix,first+1)>=0 or data.find(b"schema=flight-v2")<0):
+    raise ValueError("missing, mixed or stale AutoLink marker")
+  elif first>=0 or data.find(b"schema=flight-v2")>=0:
+   raise ValueError("AutoLink code in a fallback or diagnostic package")
+ if auto:
+  if platform!="iPhoneOS" or os.environ.get("SKYARC_A1_DAY_TOWNLEAF")!="1" or any(k in os.environ for k in ("SKYARC_JITTER_LAB","SKYARC_SLOT_LAB","SKYARC_A1_DAY_TOWN")):
+   raise ValueError("invalid AutoLink package")
+  p[high_key]=True
+ elif platform=="iPhoneOS" and os.environ.get("SKYARC_JITTER_LAB")=="1" and os.environ.get("SKYARC_SLOT_LAB")=="1":
+  p[high_key]=True
 with open(contents+'/Info.plist','wb') as f:plistlib.dump(p,f)
 PY
 res="$contents"
