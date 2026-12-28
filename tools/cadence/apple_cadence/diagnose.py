@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""离线核查 Apple 原生飞行时间记录。仅使用 Python 3.9+ 标准库。"""
+import argparse
+from collections import Counter
+import csv
+import json
+import os
+import secrets
+from pathlib import Path
+import sys
+
+if __name__ == "__main__":
+    # Isolated Python (-I) intentionally omits the script directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from findings import LABEL, associations, findings
+from intake import InputIssue, Limits, legs, load, receipt
+from metrics import edges, frame, submitted_phase, summarize, windows
+
+SCHEMA = "apple_cadence/2"
+BACKEND = "apple_native"
+SOURCES = {0: "常规", 1: "诊断航线", 2: "手飞脚本", 3: "扩展手飞脚本"}
+NOTE = ("P 为实际呈现间隔，S 为仿真推进。P 与 S 的差按毫秒计。"
+        "档位重复、同时出现的耗时或上传都不能单独证明原因。"
+        "原生 GPU 时间窗可能重叠。wgpu 仅有独立的 CPU 口径，本工具不解析。")
+
+
+def assess(leg):
+    """Create public records by explicit selection. Never serialize a source Row."""
+    es = edges(leg)
+    events = findings(leg, es)
+    keys = dict(session=leg.session, run=leg.name)
+    rows = leg.rows
+    first, last = rows[0], rows[-1]
+    states = Counter(receipt(r) for r in rows)
+    start = frame(first)
+    first_display = next((r for r in rows if receipt(r) == "shown"), None)
+    result = dict(**keys, **leg.condition, reason=leg.reason,
+                  input_label=SOURCES.get(first.input_source, "未知"),
+                  first_attempt=first.attempt, last_attempt=last.attempt,
+                  first_submission=first.submission, last_submission=last.submission,
+                  start_sim_s=first.sim_s, end_sim_s=last.sim_s,
+                  run_span_s=last.begin_s-first.begin_s, submitted=len(rows), shown=states["shown"],
+                  zero=states["zero"], missing=states["unknown"],
+                  first_cpu_ms=start["cpu_ms"], first_wait_ms=start["wait_ms"],
+                  first_gpu_ms=start["gpu_ms"], first_receipt=receipt(first),
+                  first_shown_submission=first_display.submission if first_display else None,
+                  first_display_ms=((first_display.present_s-first.begin_s)*1000.
+                                    if first_display and first_display.present_s >= first.begin_s else None),
+                  status_errors=sum(r.status == 5 for r in rows),
+                  resets=sum(bool(r.reset) for r in rows),
+                  history=sum(bool(r.history) for r in rows) if first.session_ns else None,
+                  gpu_unavailable=sum(e["kind"] == "gpu_unknown" for e in events),
+                  invalid_wait=sum(e["kind"] == "wait_invalid" for e in events),
+                  phase_n=sum(submitted_phase(a, b) is not None for a, b in zip(rows, rows[1:])),
+                  phase_flags=sum(e["kind"] == "phase" for e in events),
+                  repeat_n=sum(e["kind"] == "repeat" for e in events),
+                  **summarize(es))
+    tail = next((e for e in events if e["kind"] == "tail"), {})
+    result.update(tail_zeros=tail.get("zeros", int(receipt(last)=="zero")),
+                  tail_observed_ms=tail.get("tail_observed_ms"),
+                  rate_flag=any(e["kind"] == "rate" for e in events))
+    limitations = []
+    if tail:
+        limitations.append("段尾零回执缺少后续呈现锚点")
+    if result["planar"] is None or result["clear_pair"] is None:
+        limitations.append("晴空管线或平面倒影标记缺失")
+    if not es:
+        limitations.append("没有完整呈现间隔")
+    else:
+        for key, note in (("baseline_n", "局部基线不足"), ("movement_n", "无可靠位移时长"),
+                          ("look_tested_n", "视向或机体参考不足"), ("up_tested_n", "相机上向参考不足"),
+                          ("eye_tested_n", "相机位置参考不足"), ("gpu_n", "无直接 GPU 计时"),
+                          ("g_n", "无连续 GPU 结束时刻"), ("cpu_n", "无 CPU 工作时长"),
+                          ("wait_n", "无取帧等待时长"), ("hud_n", "无 HUD 计时"),
+                          ("uploads_n", "无上传计数"), ("stream_n", "无流送标记"),
+                          ("target_n", "无可用目标间隔"), ("callback_lag_n", "回调滞后不可判")):
+            if not result[key]:
+                limitations.append(note)
+        if not result["fixed_n"]:
+            limitations.append("插值依据不足")
+        if not result["phase_n"]:
+            limitations.append("无可核对的相位记录")
+    if result["missing"]:
+        limitations.append("缺回执处已切断")
+    if first.session_ns is None:
+        limitations.append("旧表无来源和历史标记")
+    if first.input_source not in SOURCES:
+        limitations.append("输入来源未核实")
+    if result["thermal"] is None or result["low_power"] is None:
+        limitations.append("热档或低电量状态未知")
+    if result["timing"] == "timer":
+        limitations.append("无显示链接目标，定时驱动或启动阶段")
+    result["limits"] = "、".join(limitations)
+    return (result, [dict(**keys, **w) for w in windows(leg, es)], events,
+            [dict(**keys, **row) for row in associations(es)])
+
+
+def analyze(paths, arc07=False, limits=Limits()):
+    data, audit = load(paths, limits)
+    runs, spans, events, links = [], [], [], []
+    for leg in legs(data, audit, arc07):
+        row, bins, findings_rows, assoc = assess(leg)
+        runs.append(row)
+        spans.extend(bins)
+        events.extend(findings_rows)
+        links.extend(assoc)
+    for session in audit["sessions"]:
+        events.extend(session.pop("attempts", []))
+    events.sort(key=lambda e: (int(e["session"][1:]), e["attempt"], e["kind"]))
+    for key in ("submitted", "shown", "missing", "zero", "intervals", "bridges", "gpu_unavailable", "invalid_wait"):
+        audit[key] = sum(r[key] for r in runs)
+    audit["prefix_unknown"] = sum(s["prefix_unknown"] for s in audit["sessions"])
+    audit["clock_breaks"] = sum(audit["boundaries"][key] for key in
+                                 ("link_clock", "sim_clock", "host_clock", "presentation_clock", "submission_gap"))
+    audit["filter"] = "arc07_balanced_rt_t2_view0" if arc07 else "all_live"
+    audit["dropped_sessions"] = sum(s["dropped_max"] > 0 for s in audit["sessions"])
+    audit["event_counts"] = Counter(e["kind"] for e in events)
+    partial = any(audit[k] for k in ("empty_files", "invalid_rows", "unterminated_tails", "missing_attempts",
+                                     "conflicts", "reused_submissions", "missing", "prefix_unknown", "dropped_sessions",
+                                     "gpu_unavailable", "invalid_wait", "clock_breaks"))
+    if any(audit["excluded"][k] for k in ("unknown_config", "invalid_clock")):
+        partial = True
+    status = ("partial" if partial else "ok") if audit["intervals"] else "insufficient"
+    return dict(schema=SCHEMA, backend=BACKEND, status=status, note=NOTE,
+                audit=audit, runs=runs, windows=spans, events=events, associations=links)
+
+
+def fmt(x, digits=2):
+    if x is None or x == "":
+        return "—"
+    if isinstance(x, float):
+        return f"{round(x, digits) or 0.:.{digits}f}"
+    return str(x)
+
+
+def intro(report):
+    a = report["audit"]
+    result = [f"Apple 原生飞行记录 · {len(a['sessions'])} 个会话，{len(report['runs'])} 个连续段",
+              f"合规提交 {a['submitted']}，正值呈现 {a['shown']}，零回执 {a['zero']}，"
+              f"缺回执 {a['missing']}，可测间隔 {a['intervals']}，其中桥接 {a['bridges']}。"]
+    if report["status"] == "insufficient":
+        result.append("没有可判定的连续呈现间隔。请核对采集范围和回执。")
+    result.append(f"未提交 {sum(a['non_submission'].values())}，其中 live_end {a['non_submission'].get('live_end', 0)}，"
+                  f"条件排除 {sum(a['excluded'].values())}，"
+                  f"乱序 {a['reversed_input']}，重复 {a['duplicates']}，冲突 {a['conflicts']}，"
+                  f"重复提交号隔离 {a['reused_submissions']} 行，缺尝试号 {a['missing_attempts']}，坏行 {a['invalid_rows']}，截断尾行 {a['unterminated_tails']}。")
+    if a["event_counts"].get("tail"):
+        result.append(f"有 {a['event_counts']['tail']} 段以零回执结束，尾部无闭合间隔，不计入最长间隔和最慢一秒。")
+    if a["invalid_wait"] or a["gpu_unavailable"]:
+        result.append(f"无效取帧等待 {a['invalid_wait']}，GPU 计时不可用 {a['gpu_unavailable']}，相关计量已留空。")
+    if a["empty_files"]:
+        result.append(f"空文件或仅有表头 {a['empty_files']} 份，未据此推算遗漏时长。")
+    if a["excluded"]:
+        reasons = (("not_live", "非飞行"), ("filter", "筛选"), ("unknown_config", "条件缺失或无效"),
+                   ("invalid_clock", "时钟无效"))
+        result.append("排除项为" + "、".join(f"{name} {a['excluded'][k]}" for k, name in reasons
+                                        if a["excluded"].get(k)) + "。")
+    if a["clock_breaks"]:
+        result.append(f"计时或提交序号不连续 {a['clock_breaks']} 处，已分段。")
+    if a["prefix_unknown"] or a["dropped_sessions"]:
+        result.append(f"缺开头的会话 {a['prefix_unknown']}，有丢记录计数的会话 {a['dropped_sessions']}。")
+    return result
+
+
+# Representative rows by type, then by size. Full event lists are always exported.
+RANK = {"stall": "p_ms", "tail": "zeros", "rate": "accumulated_ms", "same_sim": "p_ms", "phase": "phase_residual_ms",
+        "camera": "look_residual", "motion": "err_ms", "repeat": "cycles", "travel": "travel_minus_sim_ms",
+        "bridge": "p_ms", "cadence": "excess_ms", "receipt_missing": "right",
+        "roll": "up_residual", "eye": "eye_residual",
+        "gpu_unknown": "right", "wait_invalid": "right", "receipt_zero": "right", "bands": "cycles"}
+
+
+def highlights(report, n):
+    buckets = {k: [] for k in RANK}
+    for e in report["events"]:
+        if e["kind"] in buckets:
+            buckets[e["kind"]].append(e)
+    for k, rows in buckets.items():
+        rows.sort(key=lambda e: abs(e.get(RANK[k]) or 0.))
+    shown = 0
+    while shown < n and any(buckets.values()):
+        for bucket in buckets.values():
+            if bucket and shown < n:
+                yield bucket.pop()
+                shown += 1
+
+
+def detail(e):
+    if "period_ms" in e:
+        return f"{e['series']}约 {fmt(e['period_ms'])} ms，连续 {e['cycles']} 轮"
+    if e["kind"] == "tail":
+        return f"共 {e['zeros']} 条，末次呈现至末提交开始 {fmt(e['tail_observed_ms'])} ms，完整时长未知"
+    if e["kind"] == "rate":
+        return f"推进比 {fmt(e['advance_ratio'], 4)}，累计差 {fmt(e['accumulated_ms'])} ms"
+    if e["kind"] == "phase":
+        return f"残差 {fmt(e['phase_residual_ms'], 4)} ms"
+    if e["kind"] == "camera":
+        return f"视向偏离 {fmt(e.get('look_residual'), 5)}°，机体偏离 {fmt(e.get('body_residual'), 5)}°"
+    if e["kind"] == "roll":
+        return f"上向偏离 {fmt(e.get('up_residual'), 5)}°"
+    if e["kind"] == "eye":
+        return f"眼位偏离 {fmt(e.get('eye_residual'))} mm"
+    if "p_ms" in e:
+        base = {"before": "此前单侧", "after": "此后单侧", "both": "双侧"}.get(e.get("basis"), "局部")
+        return f"P {fmt(e['p_ms'])}，S {fmt(e['s_ms'])}，{base}参考 {fmt(e.get('baseline_ms'))} ms"
+    return f"尝试号 {e['attempt']}"
+
+
+def text_report(report, top):
+    lines = intro(report)
+    long_runs = sorted((r for r in report["runs"] if r["intervals"]),
+                       key=lambda r: -r["observed_s"])
+    for r in long_runs[:8]:
+        lines.append(f"{r['session']} {r['run']} 构建 {r['build']} {r['input_label']} "
+                     f"机型 {r['aircraft']} 视角 {r['view']} 时段 {r['period']} 画质 {r['quality']} "
+                     f"RT {r['rt']} T2 {r['t2']} 晴空管线 {fmt(r['clear_pair'])} 平面倒影 {fmt(r['planar'])} 热档 {fmt(r['thermal'])}，{fmt(r['fps'])} fps，"
+                     f"P99 {fmt(r['p99_ms'])} ms，推进比 {fmt(r['advance_ratio'], 4)}，"
+                     f"累计差 {fmt(r['accumulated_ms'])} ms，"
+                     f"S−P 均方根 {fmt(r['err_rms_ms'])} ms，长停顿 {r['stall_n']}，"
+                     f"视向阶跃 {r['camera_n']}，周期候选 {r['repeat_n']}。"
+                     + (f" {r['limits']}。" if r["limits"] else ""))
+    if len(long_runs) > 8:
+        lines.append("还有其他连续段，完整分组见 JSON 或 Markdown。")
+    for e in highlights(report, top):
+        simultaneous = f" · 同现 {e['concurrent']}" if e.get("concurrent") else ""
+        lines.append(f"{e['run']} #{e['right']} 段内 {fmt(e['t_s'], 3)} 秒 · "
+                     f"{e['label']} · {detail(e)}{simultaneous}")
+    lines.append(NOTE)
+    return "\n".join(lines)
+
+
+def table(lines, headers, records):
+    lines.extend(["|" + "|".join(headers) + "|", "|" + "---|"*len(headers)])
+    for row in records:
+        lines.append("|" + "|".join(fmt(v) for v in row) + "|")
+    lines.append("")
+
+
+def markdown(report, top):
+    a, runs = report["audit"], report["runs"]
+    lines = ["# Apple 原生飞行诊断", "", *intro(report), "", NOTE, "",
+             "时间单位为毫秒。事件定位使用段内秒数和提交号。热档、配置、计时域、历史切换与记录缺口分开计算。"
+             "段首是保留下来的第一条合规提交，可能处于冷启动、飞行中段或切换之后。空项表示缺少依据。", "",
+             "## 运行条件", ""]
+    table(lines, ["会话", "段", "构建", "原段号", "机型", "视角", "时段", "天气", "画质",
+                  "RT", "T2", "晴空管线", "平面倒影", "尺寸组", "时钟", "相机", "输入", "热档", "低电量", "计时来源"],
+          [(r["session"], r["run"], r["build"], r["segment"], r["aircraft"], r["view"],
+            r["period"], r["weather"], r["quality"], r["rt"], r["t2"], r["clear_pair"], r["planar"], r["surface"], r["clock"],
+            r["camera_fix"], r["input_label"], r["thermal"], r["low_power"], r["timing"]) for r in runs])
+    lines.extend(["## 呈现与推进", "",
+                  "长停顿需相对同段局部参考显著延长，常态低帧率和规律档位另计。"
+                  "短段没有足够基线时，零个候选不能证明运行平稳。额外慢帧不含已归入长停顿的样本。"
+                  "推进比是累计 S 除以累计 P。尾部时长从末次正呈现算到末提交开始，不推断之后何时恢复。", ""])
+    table(lines, ["段", "提交", "呈现", "零", "缺", "间隔", "fps", "P50", "P95", "P99", "最长", "最慢一秒",
+                  "尾零", "尾部时长", "推进比", "累计差",
+                  "S−P RMS", "基线样本", "额外慢帧", "长停顿", "零步", "短周期"],
+          [(r["run"], r["submitted"], r["shown"], r["zero"], r["missing"], r["intervals"],
+            r["fps"], r["p50_ms"], r["p95_ms"], r["p99_ms"], r["longest_ms"], r["worst_1s"],
+            r["tail_zeros"], r["tail_observed_ms"], fmt(r["advance_ratio"], 4), r["accumulated_ms"], r["err_rms_ms"],
+            r["baseline_n"], r["cadence_n"], r["stall_n"], r["zero_sim_n"], r["repeat_n"]) for r in runs])
+    lines.extend(["## 运动与相机", "",
+                  "位移折算时长为相邻机体位移除以两端速度均值。急转、变速和极低速度会影响估算。"
+                  "视向和机体偏离按仿真时间计算。局部偏离测相邻转速范围以外的变化，宽窗偏离仅供对照。"
+                  "运动和相机候选仍需回看操纵过程。", ""])
+    table(lines, ["段", "位移样本", "位移时长−S RMS", "目标样本", "目标−P RMS", "固定步残差 RMS",
+                  "视向样本", "可筛视向样本", "视向局部 P95 °", "宽窗 P95 °", "机体 P95 °", "眼位 P95 mm", "推进候选", "视向候选", "上向候选", "眼位候选"],
+          [(r["run"], r["movement_n"], fmt(r["travel_minus_sim_rms_ms"], 5), r["target_n"],
+            r["target_err_rms_ms"], fmt(r["fixed_err_rms_ms"], 7), r["look_n"], r["look_tested_n"],
+            fmt(r["look_p95_deg"], 5), fmt(r["look_wide_p95_deg"], 5), fmt(r["body_p95_deg"], 5), fmt(r["eye_p95_mm"], 3),
+            r["motion_n"], r["camera_n"], r["roll_n"], r["eye_n"]) for r in runs])
+    lines.extend(["## 段首和在途时间", "",
+                  "第一列时间取第一条在册提交的 CPU 工作量。首次呈现从该提交的开始时刻计起。"
+                  "其余计时均取直接间隔的右端提交，回调至呈现不代表完整输入延迟。", ""])
+    table(lines, ["段", "首提交 CPU", "首次呈现", "CPU 中位", "等待中位", "GPU 中位", "回调滞后 P95", "不可判定项"],
+          [(r["run"], r["first_cpu_ms"], r["first_display_ms"], r["cpu_p50_ms"],
+            r["wait_p50_ms"], r["gpu_p50_ms"], r["callback_lag_p95_ms"], r["limits"]) for r in runs])
+    lines.extend(["## 复查示例", "",
+                  "事件表按种类择例，完整清单见 events.csv。周期要求连续六个以上同类间距。"
+                  "同现统计排除段首 0.5 秒、桥接与缺少双侧参考的间隔。仅比较本提交及前一直接间隔的资源标记，"
+                  "管线排队会带来更长时差。GPU 完成间隔与交付等待为呈现间隔的分解项，单独标记。", ""])
+    table(lines, ["段", "提交号", "段内秒", "仿真秒", "事件", "观测", "同时出现"],
+          [(e["run"], e["right"], fmt(e["t_s"], 4), fmt(e["sim_s"], 4),
+            e["label"], detail(e), e.get("concurrent")) for e in highlights(report, top)])
+    examples = [a for a in report["associations"] if a["at_event"] and a["role"]=="coincidence"][:top]
+    if examples:
+        lines.extend(["## 同现计数示例", "",
+                      "段内 0.5 秒后的直接间隔，按记录顺序列出有同现的信号。"
+                      "每个分母只含该信号有值的样本。两组各至少五个样本仅表示分母达标。"
+                      "完整对照含零次同现，见 associations.csv。", ""])
+        table(lines, ["段", "候选", "信号", "候选中", "其他时刻", "两组分母达标"],
+              [(row["run"], LABEL[row["kind"]], row["signal"],
+                f"{row['at_event']}/{row['event_n']}", f"{row['elsewhere']}/{row['other_n']}",
+                "是" if row["sufficient"] else "否") for row in examples])
+    lines.extend(["## 记录边界", "",
+                  "无法从这些列确认设备刷新率、实际触控到屏幕的全程延迟、用户感知或逐对象场景一致性。"
+                  "常规输入标记只代表应用记录的来源。完整的分窗分母、条件同现与未提交事件计数见导出文件。", ""])
+    table(lines, ["会话", "最早尝试", "末次尝试", "缺尝试号", "累积丢记录最大值", "未提交", "排除提交"],
+          [(s["session"], s["first_attempt"], s["last_attempt"], s["missing_attempts"],
+            s["dropped_max"], sum(s["non_submission"].values()), sum(s["excluded"].values()))
+           for s in a["sessions"]])
+    return "\n".join(lines)
+
+
+def save_table(path, rows, initial):
+    fields = dict.fromkeys(initial)
+    for row in rows:
+        fields.update(dict.fromkeys(row))
+    fields = list(fields)
+    with private_output(path) as fp:
+        writer = csv.DictWriter(fp, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def json_text(result):
+    return json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+def write_json(result, fp):
+    # The event table may be large. Avoid an extra complete output copy.
+    json.dump(result, fp, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    fp.write("\n")
+
+
+TABLES = (("summary", "runs", ["session", "run", "build", "segment", "intervals"]),
+          ("windows", "windows", ["session", "run", "window", "intervals"]),
+          ("events", "events", ["session", "run", "kind", "label", "attempt", "right", "t_s", "session_s", "sim_s"]),
+          ("associations", "associations", ["session", "run", "kind", "signal", "role", "offset",
+                                            "at_event", "event_n", "elsewhere", "other_n", "sufficient"]))
+NAMES = ["report.md", "summary.json", *(name + ".csv" for name, _, _ in TABLES)]
+
+
+def private_output(path):
+    return open(path, "x", encoding="utf-8", newline="", opener=lambda p, flags: os.open(p, flags, 0o600))
+
+
+def check_output(out):
+    try:
+        if out.is_symlink() or (out.exists() and not out.is_dir()):
+            raise InputIssue("输出位置应为普通目录，不能是符号链接。")
+        if any((out / name).exists() or (out / name).is_symlink() for name in NAMES):
+            raise InputIssue("输出已有同名文件。请用新的 --out 目录保留上次证据。")
+    except OSError:
+        raise InputIssue("无法检查输出目录。") from None
+
+
+def export(report, out, top):
+    """Publish a new directory together, or stage files inside a pre-existing folder."""
+    check_output(out)
+    try:
+        existing = out.exists()
+        tag = ".cadence-incomplete-" + secrets.token_hex(8)
+        if existing:
+            paths = {name: out/(tag+"-"+name) for name in NAMES}
+        else:
+            staged = out.parent/tag
+            staged.mkdir(mode=0o700, parents=True)
+            paths = {name: staged/name for name in NAMES}
+        with private_output(paths["summary.json"]) as fp:
+            write_json(report, fp)
+        for name, key, columns in TABLES:
+            save_table(paths[name + ".csv"], report[key], columns)
+        with private_output(paths["report.md"]) as fp:
+            fp.write(markdown(report, top))
+        check_output(out)
+        if existing:
+            for name in NAMES:
+                paths[name].rename(out/name)
+        elif not out.exists():
+            staged.rename(out)
+        else:
+            raise InputIssue("生成期间输出位置发生变化，请另选目录。")
+    except OSError:
+        raise InputIssue("输出未完成。请检查权限和空间，保留的隐藏中间文件不是完整报告。") from None
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise InputIssue("参数无效，请使用 --help 查看示例。")
+
+
+def main(argv=None):
+    parser = Parser(description=__doc__, epilog="python3 diagnose.py frames-v2-*.csv --out report")
+    parser.add_argument("files", nargs="+", metavar="INPUT", type=Path, help="原生快照 CSV 文件")
+    parser.add_argument("--out", metavar="DIR", help="导出 JSON、CSV 和 Markdown")
+    parser.add_argument("--json", action="store_true", help="标准输出只写 JSON")
+    parser.add_argument("--top", type=int, default=12, help="终端及 Markdown 示例条数，默认 12")
+    for key, default, label in (("files", Limits.files, "文件数量"), ("mib", Limits.mib, "总输入 MiB"),
+                                ("rows", Limits.rows, "总数据行数")):
+        parser.add_argument("--max-" + key, type=int, default=default, metavar="N",
+                            help=f"{label}上限，默认 {default}")
+    parser.add_argument("--arc07", action="store_true", help="仅 Arc07 初始视角、均衡、RT 和 T2 开启")
+    try:
+        args = parser.parse_args(argv)
+        if not 0 <= args.top <= 1000:
+            raise InputIssue("--top 应在 0 到 1000 之间。")
+        if args.out is not None:
+            if not args.out.strip():
+                raise InputIssue("--out 不能为空。")
+            check_output(Path(args.out))
+        report = analyze(args.files, args.arc07, Limits(args.max_files, args.max_mib, args.max_rows))
+        if args.out:
+            export(report, Path(args.out), args.top)
+        if args.json:
+            write_json(report, sys.stdout)
+        else:
+            print(text_report(report, args.top))
+        if report["status"] == "partial":
+            print("部分记录不完整，已隔离缺口。详见 audit。", file=sys.stderr)
+        return 1 if report["status"] == "insufficient" else 0
+    except InputIssue as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

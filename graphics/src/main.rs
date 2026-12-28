@@ -502,6 +502,14 @@ impl Game {
         // The loop may close before matching a pending surface error.
         if frame.is_err() { self.b261_ready = false; }
         let acquired = Instant::now();
+        // Count acquisition timeouts before any close or reconfigure can
+        // discard the result. Retrying still follows the ordinary path.
+        #[cfg(not(feature = "apple-native"))]
+        if matches!(&frame, Err(wgpu::SurfaceError::Timeout)) {
+            if let Some(log) = &mut self.cadence {
+                log.events.timeouts += 1;
+            }
+        }
         if stop.requested() { return false; }
         // Consume input received while waiting for VSync. A resize drops
         // this obsolete drawable before reconfiguring the surface.
@@ -537,13 +545,7 @@ impl Game {
         let frame = match frame {
             Ok(v) => v,
             Err(wgpu::SurfaceError::OutOfMemory) => panic!("surface out of memory"),
-            Err(wgpu::SurfaceError::Timeout) => {
-                #[cfg(not(feature = "apple-native"))]
-                if let Some(log) = &mut self.cadence {
-                    log.events.timeouts += 1;
-                }
-                return true;
-            }
+            Err(wgpu::SurfaceError::Timeout) => return true,
             Err(_) => {
                 #[cfg(not(feature = "apple-native"))]
                 if let Some(log) = &mut self.cadence {
@@ -938,20 +940,46 @@ impl ApplicationHandler<Notice> for Host {
                         if !stop.requested() && !game.gpu_stalled && output.send_event(Notice::Show).is_ok() {
                             #[cfg(not(feature = "apple-native"))]
                             if let Some(monitor) = monitor {
-                                game.cadence = dev_cadence::Recorder::start(
-                                    env!("CARGO_PKG_VERSION"),
-                                    env!("SKYARC_DEV_BUILD"),
-                                    monitor,
-                                    game.smoke || game.soak.is_some(),
-                                );
+                                if let Some(d) = &game.d {
+                                    let mode = d.gpu.config.as_ref()
+                                        .map(|cfg| format!("{:?}", cfg.present_mode))
+                                        .unwrap_or_default();
+                                    game.cadence = dev_cadence::Recorder::start(
+                                        env!("CARGO_PKG_VERSION"),
+                                        env!("SKYARC_DEV_BUILD"),
+                                        monitor,
+                                        &d.gpu.name,
+                                        &mode,
+                                    );
+                                }
                             }
                             game.run(&rx, &output, &stop);
                         }
                     }));
+                    // The renderer may have to be retained. Keep the logger
+                    // outside ManuallyDrop so its bounded drain still runs.
                     #[cfg(not(feature = "apple-native"))]
-                    if let Some(log) = &mut game.cadence {
-                        log.seal();
-                    }
+                    let _cadence_tail = game.cadence.take().map(|mut log| {
+                        let reason = if flight.is_err() {
+                            "flight_panic"
+                        } else if game.gpu_stalled {
+                            "gpu_stalled"
+                        } else if stop.abandoned() {
+                            "abandoned"
+                        } else {
+                            "loop_end"
+                        };
+                        let aircraft = if game.s.is_quad() { "Quad" }
+                            else if game.s.is_arc49() { "Arc49" } else { "Arc07" };
+                        let stats = if reason == "loop_end" {
+                            game.d.as_ref().and_then(|d| d.renderer.as_ref())
+                                .map(|renderer| renderer.stats()).unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        log.finish(reason, aircraft, stats);
+                        log
+                    });
                     // No display existed yet if renderer creation itself failed.
                     if game.d.is_none() {
                         if let Err(payload) = flight {

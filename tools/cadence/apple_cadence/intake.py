@@ -1,0 +1,382 @@
+"""Read native Apple frame logs. Raw rows and session identities stay in memory only."""
+from collections import Counter, namedtuple
+import csv
+from contextlib import contextmanager
+from dataclasses import dataclass
+import math
+import os
+from pathlib import Path
+import re
+import stat
+
+# Recorder fields are unquoted single-line ASCII numbers except version and event.
+# Ignore unrecognized appended columns. Do not echo file names, input strings or IDs.
+INTS = """build segment attempt submission dropped marker live aircraft route view period weather
+quality rt t2 reset phase w h out_w out_h thermal low_power status queued tick input_serial hud
+stream uploads bytes planar clear_pair session_ns queue_pre prior_tick gpu_errors late_current
+clock camera_fix history received completed hud_pending input_source""".split()
+FLOATS = """target_s callback_s begin_s sim_end_s acquire_s acquired_s commit_s cpu_end_s
+gpu_start_s gpu_end_s complete_cb_s present_s present_cb_s elapsed_ms wait_ms work_ms
+wall_ms step_ms blend sim_s x y z vx vy vz eye_x eye_y eye_z look_x look_y look_z
+up_x up_y up_z qx qy qz qw pitch roll yaw hud_ms poll_ms raw_ms phase_ms""".split()
+Row = namedtuple("Row", ["version", "event", *INTS, *FLOATS])
+BASE = set("""build segment attempt submission event dropped live aircraft route view period
+weather quality rt t2 reset thermal low_power w h out_w out_h target_s callback_s begin_s
+present_s present_cb_s elapsed_ms sim_s""".split())
+V2 = set("session_ns history received completed clock camera_fix input_source".split())
+RETRY = {"slot_before_step", "slot_after_step", "pre_acquire", "no_drawable"}
+EVENTS = RETRY | {"submitted", "idle", "no_session", "live_end", "trial_end", "trial_drain",
+                  "live_fail", "before_draw", "revoked", "layout_drawable"}
+CONFIG = "aircraft route view period weather quality rt t2 clock camera_fix input_source clear_pair planar".split()
+MAX_ROW = 65536
+
+
+@dataclass(frozen=True)
+class Limits:
+    files: int = 512
+    mib: int = 256
+    rows: int = 250000
+
+
+class InputIssue(Exception):
+    """Only trusted, localized messages may be passed to this exception."""
+
+
+@dataclass
+class Leg:
+    """One timing domain. rows contains submissions only, including zero/unknown receipts."""
+    name: str
+    session: str
+    condition: dict
+    reason: str
+    rows: list
+
+
+def number(text, integer):
+    if text in ("", "NaN", "nan", "NA"):
+        return None
+    # Rust Display can expand tiny finite values into long decimal fractions.
+    if len(text) > (24 if integer else 512):
+        raise ValueError
+    if integer:
+        n = int(text, 10)
+        if not -(1 << 63) <= n < (1 << 64):
+            raise ValueError
+        return n
+    n = float(text)
+    if not math.isfinite(n) or abs(n) > 1e13:
+        raise ValueError
+    return n
+
+
+def schema(fields, single):
+    names = set(fields)
+    if len(fields) != len(names) or not BASE.issubset(names):
+        raise InputIssue("原生必需列缺失或列名重复。请使用 Apple 原生帧记录，wgpu 只支持单独的 CPU 工具。")
+    versions = [name for name in fields if re.fullmatch(r"skyarc_v[0-9]+", name)]
+    if versions == ["skyarc_v2"] and V2.issubset(names):
+        return "skyarc_v2"
+    if versions == ["skyarc_v1"] and single:
+        return "skyarc_v1"
+    raise InputIssue("需要完整的 skyarc_v2 表头。旧版 skyarc_v1 只能单文件读取。")
+
+
+def cells(line):
+    # Parse each line independently, so a torn final record cannot consume another file.
+    return next(csv.reader([line.decode("utf-8-sig")], strict=True))
+
+
+def read_stream(fp, single, local, remaining):
+    header = fp.readline(MAX_ROW + 1)
+    if not header:
+        local["empty_file"] += 1
+        return
+    if len(header) > MAX_ROW:
+        raise InputIssue("帧记录表头异常。")
+    try:
+        fields = cells(header)
+    except (UnicodeError, csv.Error, StopIteration):
+        raise InputIssue("帧记录表头不可读。") from None
+    version = schema(fields, single)
+    index = {v: i for i, v in enumerate(fields)}
+    # One extra cell holds the default for absent optional columns.
+    positions = [(index.get(k, len(fields)), k in INTS) for k in INTS + FLOATS]
+    local["legacy"] = int(version == "skyarc_v1")
+    local["optional_missing"] = len((set(INTS + FLOATS) - set(fields)) - V2)
+    while True:
+        line = fp.readline(MAX_ROW + 1)
+        if not line:
+            break
+        local["input_rows"] += 1
+        if local["input_rows"] > remaining:
+            raise InputIssue("输入行数过多，请分批处理或调整 --max-rows。")
+        if len(line) > MAX_ROW:
+            while line and not line.endswith(b"\n"):
+                line = fp.readline(MAX_ROW + 1)
+            local["malformed"] += 1
+            continue
+        if not line.endswith(b"\n"):
+            # The native writer always terminates complete records with a newline.
+            local["unterminated_tail"] += 1
+            break
+        try:
+            values = cells(line)
+            if len(values) != len(fields):
+                raise ValueError
+            if values == fields:
+                local["repeated_header"] += 1
+                continue
+            values.append("")
+            label = values[index[version]]
+            if len(label) > 128 or not re.fullmatch(
+                    r"[0-9]+(?:[.][0-9]+)*(?:-[0-9a-zA-Z.-]+)?(?:[+][0-9a-zA-Z.-]+)?", label):
+                raise ValueError
+            event = values[index["event"]]
+            r = Row(label, event if event in EVENTS else "other",
+                    *(number(values[i], integer) for i, integer in positions))
+            if (any(v is None or v < 0 for v in (r.segment, r.submission, r.dropped))
+                    or r.build is None or not 0 < r.build <= 2147483647
+                    or not r.attempt or r.attempt < 1
+                    or (version == "skyarc_v2" and (not r.session_ns or r.session_ns < 0))
+                    or (version == "skyarc_v1" and r.session_ns is not None)
+                    or (r.event == "submitted") != bool(r.submission)
+                    or r.elapsed_ms is None or r.elapsed_ms < 0
+                    or r.begin_s is None or r.begin_s < 1.e-12
+                    or (r.sim_s is not None and 0. < r.sim_s < 1.e-12)):
+                raise ValueError
+        except (ValueError, UnicodeError, csv.Error, StopIteration):
+            local["malformed"] += 1
+            continue
+        local["valid_rows"] += 1
+        yield r
+
+
+def signature(fp):
+    """Detect in-place changes to an open slot. Copies from different moments remain possible."""
+    try:
+        info = os.fstat(fp.fileno())
+    except (AttributeError, OSError):
+        return None  # In-memory test inputs have no file descriptor.
+    return info.st_size, info.st_mtime_ns
+
+
+@contextmanager
+def open_input(path):
+    """Refuse pipes before opening and recheck the descriptor against a replacement."""
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise InputIssue("只接受普通文件，请使用稳定的 CSV 快照。")
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(descriptor, "rb") as fp:
+        if not stat.S_ISREG(os.fstat(fp.fileno()).st_mode):
+            raise InputIssue("读取时输入类型发生变化。")
+        yield fp
+
+
+def load(paths, limits=Limits()):
+    """Merge identical overlaps once. Any conflicting attempt is permanently quarantined."""
+    if not paths:
+        raise InputIssue("至少需要一个原生 CSV 文件。")
+    if min(limits.files, limits.mib, limits.rows) < 1:
+        raise InputIssue("输入上限必须为正整数。")
+    if len(paths) > limits.files:
+        raise InputIssue("输入文件太多，请分批处理或调整 --max-files。")
+    audit = dict(empty_files=0, input_rows=0, files=[], sessions=[], non_submission=Counter(), excluded=Counter(),
+                 boundaries=Counter(), duplicates=0, conflicts=0, reused_submissions=0, reversed_input=0,
+                 missing_attempts=0, invalid_rows=0, unterminated_tails=0)
+    merged, previous = {}, {}
+    total_bytes = 0
+    for i, path in enumerate(paths, 1):
+        local = Counter()
+        try:
+            with open_input(Path(path)) as fp:
+                before = signature(fp)
+                if before is not None:
+                    total_bytes += before[0]
+                if total_bytes > limits.mib * (1 << 20):
+                    raise InputIssue("输入体积过大，请分批处理或调整 --max-mib。")
+                for r in read_stream(fp, len(paths) == 1, local, limits.rows-audit["input_rows"]):
+                    key = (r.session_ns or 0, r.build, r.version)
+                    ordered = merged.setdefault(key, {})
+                    if r.attempt < previous.get(key, 0):
+                        audit["reversed_input"] += 1
+                    previous[key] = r.attempt
+                    if r.attempt not in ordered:
+                        ordered[r.attempt] = r
+                    elif ordered[r.attempt] == r:
+                        audit["duplicates"] += 1
+                    elif ordered[r.attempt] is not None:
+                        audit["conflicts"] += 1
+                        ordered[r.attempt] = None
+                if before != signature(fp):
+                    raise InputIssue(f"第 {i} 份输入在读取时发生变化。请提供一组稳定快照。")
+        except OSError:
+            raise InputIssue(f"无法读取第 {i} 份输入。") from None
+        if not local["input_rows"]:
+            local["empty_file"] = 1
+        audit["empty_files"] += local["empty_file"]
+        audit["input_rows"] += local["input_rows"]
+        audit["invalid_rows"] += local["malformed"]
+        audit["unterminated_tails"] += local["unterminated_tail"]
+        audit["files"].append(dict(file=i, **local))
+    # A numeric submission can belong to only one attempt per recording.
+    for group in merged.values():
+        counts = Counter(r.submission for r in group.values() if r and r.submission)
+        for n, r in group.items():
+            if r and counts[r.submission] > 1:
+                group[n] = None
+                audit["reused_submissions"] += 1
+    return merged, audit
+
+
+def receipt(r):
+    """A zero is conclusive only when a presented handler actually fired."""
+    if (r.session_ns is not None and r.received != 1) or not r.present_cb_s or r.present_cb_s < r.begin_s:
+        return "unknown"
+    if r.present_s is None or r.present_s < 0 or (r.present_s and r.present_s < r.begin_s):
+        return "unknown"
+    return "shown" if r.present_s else "zero"
+
+
+def link(r):
+    if (r.target_s or 0) > 0 and (r.callback_s or 0) > 0:
+        return "link"
+    if r.target_s == r.callback_s == 0:
+        return "timer"
+    return "unknown"
+
+
+def exclusion(r, arc07):
+    if r.live != 1:
+        return "not_live" if r.live == 0 else "unknown_config"
+    required = (r.aircraft, r.view, r.weather, r.period, r.route, r.quality)
+    if (any(v is None or not 0 <= v < 65536 for v in required)
+            or r.period > 3 or r.quality > 2 or r.rt not in (0, 1) or r.t2 not in (0, 1)
+            or r.reset not in (0, 1)
+            or r.planar not in (0, 1, None) or r.clear_pair not in (0, 1, None)
+            or any(v is None or not 0 < v <= 131072 for v in (r.w, r.h, r.out_w, r.out_h))
+            or (r.session_ns is not None and
+                (r.history not in (0, 1) or any(v is None or not 0 <= v <= 255
+                 for v in (r.input_source, r.camera_fix, r.clock))))):
+        return "unknown_config"
+    if arc07 and (r.aircraft, r.quality, r.rt, r.t2, r.view) != (7, 1, 1, 1, 0):
+        return "filter"
+    if r.sim_s is None or r.sim_s < 0 or link(r) == "unknown":
+        return "invalid_clock"
+    return ""
+
+
+def attempt_cut(a, b):
+    if b.attempt != a.attempt + 1:
+        return "attempt_gap"
+    if b.dropped != a.dropped:
+        return "dropped"
+    if b.gpu_errors != a.gpu_errors:
+        return "gpu_state"
+    if b.segment != a.segment:
+        return "segment"
+    begin = (b.begin_s - a.begin_s) * 1000
+    elapsed = b.elapsed_ms - a.elapsed_ms
+    if min(begin, elapsed) <= 0 or abs(begin - elapsed) > 1.:
+        return "host_clock"
+    # Thermal and link samples are available before even an unsuccessful attempt.
+    # A change confined to a retry is still a change of timing domain.
+    if b.thermal != a.thermal or b.low_power != a.low_power:
+        return "power"
+    if link(a) != link(b) or link(b) == "unknown":
+        return "link_change"
+    if link(b) == "link" and (b.target_s <= a.target_s or b.callback_s <= a.callback_s):
+        return "link_clock"
+    return ""
+
+
+def submission_cut(a, b, last_shown):
+    if b.submission != a.submission + 1:
+        return "submission_gap"
+    if (receipt(a) == "unknown") != (receipt(b) == "unknown"):
+        return "receipt_domain"
+    if b.history or b.reset or ((b.marker or 0) | (a.marker or 0)) & 128:
+        return "history"
+    if any(getattr(a, k) != getattr(b, k) for k in CONFIG + ["w", "h", "out_w", "out_h"]):
+        return "configuration"
+    if b.sim_s < a.sim_s or (a.tick is not None and b.tick is not None and b.tick < a.tick):
+        return "sim_clock"
+    if last_shown is not None and receipt(b) == "shown" and b.present_s <= last_shown:
+        return "presentation_clock"
+    return ""
+
+
+def legs(merged, audit, arc07=False):
+    """Never join distinct attempts across slots by filename, mtime, or presentation time."""
+    surfaces = {}
+    serial = 0
+    for i, key in enumerate(sorted(merged), 1):
+        tag = f"S{i:03d}"
+        data = merged.pop(key)
+        rows = [data[n] for n in sorted(data) if data[n] is not None]
+        del data
+        if not rows:
+            continue
+        start = rows[0].attempt
+        missing = sum(b.attempt - a.attempt - 1 for a, b in zip(rows, rows[1:]))
+        entry = dict(session=tag, build=key[1], legacy=not key[0], retained=len(rows),
+                     first_attempt=start, last_attempt=rows[-1].attempt,
+                     prefix_unknown=start > 1, missing_attempts=missing,
+                     dropped_max=max(r.dropped for r in rows), last_event=rows[-1].event,
+                     non_submission=Counter(), excluded=Counter(), boundaries=Counter(),
+                     eligible=0, submitted=0)
+        audit["sessions"].append(entry)
+        audit["missing_attempts"] += missing
+        reason = "retained_prefix" if start > 1 else "first"
+        current = prev = last_shown = None
+        for r in rows:
+            # Outside samples do not participate in the selected timing domain.
+            # Count one transition for each excluded block, not every menu frame.
+            skip = exclusion(r, arc07) if r.submission else ""
+            cut = attempt_cut(prev, r) if current and not skip else ""
+            prev = r
+            if not r.submission:
+                audit["non_submission"][r.event] += 1
+                entry["non_submission"][r.event] += 1
+                active = current if not cut else None
+                entry.setdefault("attempts", []).append(dict(
+                    session=tag, run=active.name if active else None, build=r.build,
+                    segment=r.segment, kind="attempt", label="未提交 · " + r.event,
+                    attempt=r.attempt, attempt_event=r.event, right=None,
+                    session_s=r.elapsed_ms / 1000., sim_s=None,
+                    t_s=round(r.begin_s - active.rows[0].begin_s, 8) if active else None))
+                if r.event not in RETRY:
+                    cut = "lifecycle" if current else ""
+            else:
+                entry["submitted"] += 1
+                if skip:
+                    audit["excluded"][skip] += 1
+                    entry["excluded"][skip] += 1
+                    cut = "outside" if current or reason != "outside" else ""
+                elif current and not cut:
+                    cut = submission_cut(current.rows[-1], r, last_shown)
+            if cut:
+                if current:
+                    yield current
+                current = last_shown = None
+                reason = cut
+                audit["boundaries"][cut] += 1
+                entry["boundaries"][cut] += 1
+            if not r.submission or skip:
+                continue
+            entry["eligible"] += 1
+            if current is None:
+                serial += 1
+                surface = r.w, r.h, r.out_w, r.out_h
+                conditions = {k: getattr(r, k) for k in CONFIG}
+                conditions.update(build=r.build, segment=r.segment, timing=link(r),
+                                  surface=surfaces.setdefault(surface, f"D{len(surfaces) + 1:02d}"),
+                                  thermal=r.thermal if r.thermal in (0, 1, 2, 3) else None,
+                                  low_power=r.low_power if r.low_power in (0, 1) else None)
+                current = Leg(f"R{serial:04d}", tag, conditions, reason, [])
+            current.rows.append(r)
+            if receipt(r) == "shown":
+                last_shown = r.present_s
+            elif receipt(r) == "unknown":
+                last_shown = None
+        if current:
+            yield current

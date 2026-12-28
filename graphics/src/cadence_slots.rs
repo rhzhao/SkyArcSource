@@ -130,7 +130,9 @@ pub(super) fn open_slot(dir: &Path) -> io::Result<BufWriter<File>> {
                     continue;
                 }
             },
-            Ok(m) if m.is_file() => {}
+            // A volume without hard links must create before locking.
+            // Do not take the creator's lock while its header is incomplete.
+            Ok(m) if m.is_file() && m.len() >= HEADER.len() as u64 => {}
             _ => continue,
         }
         let Ok(mut file) = OpenOptions::new().read(true).write(true).open(&path) else {

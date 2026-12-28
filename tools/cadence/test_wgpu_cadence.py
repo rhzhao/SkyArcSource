@@ -1,0 +1,448 @@
+"""Independent fixtures. Run with python3 -B -S -m unittest -v test_wgpu_cadence.py."""
+import csv
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import wgpu_cadence as wc
+
+# Keep this header independent of the parser to catch transposed/deleted columns.
+COLS = (
+    "version,build,os,run_unix_ns,pid,frame,segment,boundary,queue_dropped,reference,"
+    "reference_millihz,budget_ns,present_return_ns,raw_return_gap_ns,submit_gap_ns,active_interval_ns,"
+    "cpu_return_fps,jitter_vs_budget_ns,delta_interval_ns,late_ns,missed_slots_est,before_request_ns,"
+    "acquire_ns,input_prime_ns,sim_encode_submit_ns,notify_present_ns,update_elapsed_ns,tick,tick_delta,"
+    "blend,paused,live,aircraft,preset,route,profile,camera,period,weather,visibility,rays_requested,"
+    "hud,msaa,width,height,prime,reloaded,idle,surface_timeouts,surface_recoveries,discarded_drawables,"
+    "reconfigure,startup"
+).split(",")
+
+
+def flight(durations, run=123, rate=60000):
+    """Make two startup records plus one observation per provided interval in ms."""
+    end, rows = 0, []
+    for n, millis in enumerate([16, 700] + durations, 1):
+        dt = round(millis * 1_000_000)
+        end += dt
+        budget = round(10**12 / rate)
+        record = dict(version="0.0.1", build=1, os="macos", run_unix_ns=run, pid=72, frame=n,
+                      segment=min(n, 2), boundary={1: "start", 2: "startup"}.get(n, ""),
+                      queue_dropped=0, reference="visible_monitor", reference_millihz=rate,
+                      budget_ns=budget, present_return_ns=end, tick=n, blend="0.000000",
+                      paused="false", live="false", aircraft="Arc07", preset=1, route=0, profile="Legacy",
+                      camera=0, period="dusk", weather=0, visibility=0, rays_requested="true", hud="true",
+                      msaa=1, width=1120, height=660, prime="false", reloaded="false", idle="",
+                      surface_timeouts=0, surface_recoveries=0, discarded_drawables=0, reconfigure="",
+                      startup="true" if n < 3 else "false", acquire_ns=dt - 4_000_000,
+                      input_prime_ns=1_000_000, sim_encode_submit_ns=1_000_000, notify_present_ns=1_000_000)
+        if n > 1:
+            record.update(raw_return_gap_ns=dt, before_request_ns=1_000_000, submit_gap_ns=dt)
+        if n > 2:
+            record.update(active_interval_ns=dt, update_elapsed_ns=dt, tick_delta=1,
+                          missed_slots_est=max(0, (dt * rate + 5 * 10**11) // 10**12 - 1),
+                          jitter_vs_budget_ns=dt - budget, cpu_return_fps=f"{10**9 / dt:.3f}",
+                          late_ns=max(dt - budget, 0))
+            if n > 3:
+                record["delta_interval_ns"] = dt - rows[-1]["active_interval_ns"]
+        rows.append(record)
+    return rows
+
+
+def write(path, records, v=2):
+    keys = COLS if v >= 2 else COLS[:-2]
+    if v == 3:
+        keys = keys + ["gpu_adapter", "gpu_backend", "present_mode", "run_order", "exit_ns", "stream_stats"]
+    with path.open("x", encoding="utf-8", newline="") as out:
+        writer = csv.writer(out)
+        writer.writerow([f"skyarc_wgpu_v{v}", *keys])
+        for row in records:
+            writer.writerow([row.get("source", "cpu_present_return")] + [row.get(k, "") for k in keys])
+    return path
+
+
+class ReportTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(tempfile.mkdtemp(prefix="wgpu-fixtures-"))
+
+    def setUp(self):
+        self.base = self.root / self._testMethodName
+        self.base.mkdir()
+
+    def run_rows(self, records, v=2):
+        return wc.analyse([write(self.base / "input.csv", records, v)])
+
+    def run_cli(self, *args, code=0):
+        result = subprocess.run([sys.executable, "-B", "-S", str(Path(wc.__file__).resolve()), *args],
+                                text=True, encoding="utf-8", capture_output=True, cwd=self.base)
+        self.assertEqual(result.returncode, code, result.stderr)
+        return result
+
+    def test_reversed_slots_runs_and_overlaps(self):
+        folder = self.base / "Dev-wgpu"
+        folder.mkdir()
+        first, second = flight([16] * 7), flight([8] * 3, run=124, rate=120000)
+        write(folder / "frames-v2-0.csv", list(reversed(first[4:])) + second)
+        write(folder / "frames-v2-3.csv", first[:6])
+        x = wc.analyse([self.base, folder])
+        self.assertEqual(x["status"], "ok")
+        self.assertEqual(x["audit"]["files"], 2)
+        self.assertEqual(x["audit"]["identical_overlaps"], 2)
+        self.assertEqual(x["audit"]["issues"], {"repeated_input": 2})
+        self.assertEqual([r["active_intervals"] for r in x["runs"]], [7, 3])
+        self.assertEqual([r["cpu_return_fps"] for r in x["runs"]], [62.5, 125.0])
+
+    def test_conflict_is_quarantined_regardless_of_order(self):
+        rows = flight([16] * 8)
+        other = dict(rows[4], tick=999)
+        a = write(self.base / "one.csv", rows)
+        b = write(self.base / "two.csv", [other])
+        for paths in ([a, b], [b, a]):
+            x = wc.analyse(paths)
+            self.assertEqual(x["audit"]["issues"], {"conflicting_frame": 1})
+            self.assertEqual(x["runs"][0]["gap_frames"], 1)
+            self.assertEqual([(w["first_frame"], w["last_frame"]) for w in x["windows"]], [(3, 4), (7, 10)])
+
+    def test_truncated_invalid_and_invalid_utf8(self):
+        rows = flight([16] * 6)
+        rows[4]["tick"] = "-1"
+        path = write(self.base / "export.csv", rows)
+        with path.open("ab") as f:
+            f.write(b"\xff\ncpu_present_return,unfinished")
+        x = wc.analyse([path])
+        self.assertEqual(x["audit"]["issues"], {"invalid_row": 2, "truncated_tail": 1})
+        self.assertEqual(x["runs"][0]["active_intervals"], 4)
+        self.assertEqual(x["runs"][0]["gap_frames"], 1)
+
+    def test_gap_queue_overlap_and_prefix(self):
+        rows = flight([16] * 13)
+        rows[9].update(queue_dropped=2, before_request_ns="", boundary="queue_gap")
+        x = self.run_rows(rows[4:7] + rows[9:])
+        r = x["runs"][0]
+        self.assertEqual((r["unavailable_prefix"], r["queue_dropped"], r["gap_frames"]), (4, 2, 2))
+        self.assertEqual(r["active_intervals"], 7)
+        self.assertEqual(r["missed_slots_est"], 0)
+        self.assertEqual(r["excluded_rows"], {"retained_start": 1, "queue_gap": 1})
+
+    def test_boundary_pause_focus_recovery_and_timeout(self):
+        rows = flight([16, 999, 880, 800, 16, 770, 755, 16, 777, 400, 16])
+        rows[3].update(idle="unfocused", boundary="focus_lost")
+        rows[4].update(idle="unfocused")
+        rows[5].update(boundary="focus_regained")
+        rows[7].update(paused="true", boundary="pause")
+        rows[8].update(idle="paused")
+        rows[10].update(surface_recoveries=2)
+        rows[11].update(surface_timeouts=1, discarded_drawables=1,
+                        before_request_ns=396000000, acquire_ns=1000000)
+        x = self.run_rows(rows)
+        r = x["runs"][0]
+        self.assertEqual((r["active_intervals"], r["stall_candidates"], r["missed_slots_est"]), (5, 1, 23))
+        self.assertEqual((r["surface_recoveries"], r["surface_timeouts"], r["discarded_drawables"]), (2, 1, 1))
+        stall, = [e for e in x["events"] if e["kind"] == "stall"]
+        self.assertEqual((stall["frame"], stall["largest_phase"], stall["phases_ms"]["acquire"]),
+                         (12, "before_request", 1.0))
+        receipt, = [e for e in x["events"] if e["kind"] == "receipt"]
+        self.assertEqual((receipt["before_request_ms"], receipt["acquire_ms"]), (396.0, 1.0))
+        self.assertIn("请求前 p95/最大 396.000/396.000 ms", wc.summary(x, None))
+        self.assertEqual(stall["baseline_method"], "short_window")
+
+    def test_reference_fallback_scene_changes_and_reconfigure(self):
+        rows = flight([16] * 12)
+        for r in rows[5:]:
+            r.update(reference="fallback")
+        for r in rows[7:]:
+            r.update(reference="visible_monitor", reference_millihz=120000, budget_ns=8333333,
+                     missed_slots_est=1)
+        for r in rows[9:]:
+            r.update(period="day")
+        rows[11].update(reconfigure="period+size")
+        x = self.run_rows(rows)
+        r = x["runs"][0]
+        self.assertEqual((r["reference_changes"], r["configurations"], r["active_intervals"]), (2, 4, 8))
+        self.assertIsNone(r["cpu_return_fps"])
+        self.assertIsNone(r["interval_ms"])
+        self.assertEqual([w["first_frame"] for w in x["windows"]], [3, 7, 9, 11, 13])
+        self.assertEqual([e["to_millihz"] for e in x["events"] if "to_millihz" in e], [60000, 120000])
+
+    def test_stationary_tick_and_recomputing_rounded_slots(self):
+        rows = flight([25, 16, 33.34, 16])
+        rows[2].update(tick=2, tick_delta=0, missed_slots_est=0)
+        rows[3].update(tick_delta=1)
+        x = self.run_rows(rows)
+        w = x["windows"][0]
+        self.assertEqual(w["missed_slots_est"], 2)  # 25 ms at 60 Hz is exactly 1.5 slots.
+        self.assertEqual(w["tick_unchanged"], 1)
+        self.assertEqual(x["audit"]["issues"], {"slot_count_recomputed": 1, "tick_delta_recomputed": 1})
+
+    def test_older_schema_and_active_markers(self):
+        rows = flight([16, 900, 16, 850, 16, 950, 16])
+        rows[1].update(boundary="", active_interval_ns=700000000, update_elapsed_ns=700000000)
+        rows[3].update(prime="true")
+        rows[5].update(reloaded="true")
+        rows[7].update(surface_recoveries=1)
+        x = self.run_rows(rows, 1)
+        self.assertEqual(x["runs"][0]["active_intervals"], 4)
+        self.assertEqual(x["runs"][0]["interval_ms"]["max"], 16.0)
+        self.assertIn("v1", x["limits"][-1])
+
+    def test_bad_clock_and_phase_sum(self):
+        rows = flight([16] * 9)
+        rows[4]["present_return_ns"] = rows[3]["present_return_ns"]
+        rows[7]["notify_present_ns"] = "1"
+        x = self.run_rows(rows)
+        self.assertEqual(x["audit"]["issues"], {"inconsistent_time": 2, "inconsistent_phases": 1})
+        self.assertEqual([w["intervals"] for w in x["windows"]], [2, 1, 3])
+
+    def test_regular_division_without_stall(self):
+        x = self.run_rows(flight([33.333333] * 90))
+        w = x["windows"][0]
+        self.assertEqual((w["regular_slots"], w["stall_candidates"]), (2, 0))
+        self.assertEqual(w["patterns"], [])
+        self.assertEqual(w["worst_1s"]["returns"], 30)
+        self.assertEqual(w["missed_slots_est"], 90)
+        self.assertEqual(w["adjacent_abs_delta_ms"]["max"], 0.0)
+
+    def test_alternation_and_spike(self):
+        dt = [16, 32] * 13
+        dt[10] = 300
+        x = self.run_rows(flight(dt))
+        w = x["windows"][0]
+        self.assertEqual(w["patterns"][0]["period_frames"], 2)
+        self.assertEqual(w["patterns"][0]["matched_cycles"], 12)
+        self.assertEqual(w["stall_candidates"], 1)
+        stall, = [e for e in x["events"] if e["kind"] == "stall"]
+        self.assertEqual((stall["frame"], stall["baseline_ms"], stall["baseline_method"]), (13, 16, "same_phase"))
+        self.assertEqual(stall["phases_ms"]["acquire"], 296.0)
+
+    def test_three_frame_pattern_drift_and_blocks(self):
+        dt = [t + i * 0.01 for i, t in enumerate([16, 16, 32] * 86)]
+        x = self.run_rows(flight(dt))
+        w = x["windows"][0]
+        self.assertEqual([p["period_frames"] for p in w["patterns"]], [3, 3])
+        self.assertEqual(sum(p["cycles"] for p in w["patterns"]), 86)
+        self.assertEqual(w["stall_candidates"], 0)
+
+    def test_local_rhythm_switch_no_false_stalls(self):
+        series = [[16, 16, 32] * 20 + [16] * 60,
+                  [16] * 60 + [16, 16, 32] * 20,
+                  [16, 32] * 30 + [16, 16, 32] * 20,
+                  [16, 16, 32] * 4 + [16] * 108,
+                  [16] * 20 + [16, 16, 32] * 20 + [16] * 40]
+        x = self.run_rows([row for n, dt in enumerate(series) for row in flight(dt, run=500+n)])
+        self.assertEqual(len(x["windows"]), 5)
+        self.assertTrue(all(w["patterns"] and w["stall_candidates"] == 0 for w in x["windows"]))
+        self.assertEqual(len([e for e in x["events"] if e["kind"] == "cadence"]),
+                         sum(len(w["patterns"]) for w in x["windows"]))
+
+    def test_long_repeating_intervals_stay_observable(self):
+        x = self.run_rows(flight([16, 16, 150] * 10))
+        w = x["windows"][0]
+        self.assertEqual(w["at_least_100ms"], 10)
+        self.assertEqual(w["stall_candidates"], 0)
+        self.assertEqual(len([e for e in x["events"] if e["kind"] == "long_interval"]), 10)
+
+    def test_inconsistent_same_phase_is_not_strong_repeat(self):
+        dt = [15.83, 15.37, 15.24, 14.97, 15.40, 14.62, 14.37,
+              13.45, 16.71, 15.39, 16.83, 16.36, 18.00, 16.25]
+        self.assertIsNone(wc.periodic([int(t * 1000000) for t in dt]))
+
+    def test_drift_noise_and_too_few_cycles(self):
+        for dt in ([16, 32] * 3, [16, 16.1] * 120, [16 + i for i in range(70)]):
+            self.assertIsNone(wc.periodic([int(x * 1000000) for x in dt]))
+        self.assertEqual(wc.periodic([16000000, 32000000] * 4)["matched_cycles"], 4)
+
+    def test_long_interval_and_short_plateau(self):
+        a = flight([16] * 20 + [1300] + [16] * 10)
+        b = flight([150] * 3, run=124)
+        x = self.run_rows(a + b)
+        self.assertEqual(x["windows"][0]["worst_1s"]["returns"], 0)
+        self.assertEqual(x["windows"][0]["stall_candidates"], 1)
+        self.assertIsNone(x["windows"][1]["worst_1s"])
+        self.assertEqual(x["windows"][1]["stall_candidates"], 0)
+
+    def test_non_target_and_invalid_labels(self):
+        rows = flight([16] * 9)
+        rows[3].update(aircraft="Other")
+        rows[6].update(version="invalid/name")
+        x = self.run_rows(rows)
+        self.assertEqual(x["audit"]["other_aircraft_rows"], 1)
+        self.assertEqual(x["audit"]["issues"], {"invalid_row": 1})
+        self.assertEqual(x["runs"][0]["active_intervals"], 5)
+
+    def test_cli_json_export_top_and_no_overwrite(self):
+        path = write(self.base / "input.csv", flight([16, 16, 16, 200, 16, 16, 16]))
+        with path.open("ab") as f:
+            f.write(b"truncated")
+        out = self.base / "output"
+        result = self.run_cli(path, "--top", "0", "--json", "--out", out)
+        self.assertNotIn(str(self.base), result.stdout + result.stderr)
+        self.assertIn("truncated_tail", result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(report, json.loads((out / "summary.json").read_text(encoding="utf-8")))
+        self.assertEqual({p.name for p in out.iterdir()}, {"summary.json", "summary.csv", "events.csv", "report.md"})
+        with (out / "events.csv").open(encoding="utf-8", newline="") as f:
+            self.assertEqual([row["kind"] for row in csv.DictReader(f)], ["boundary", "boundary", "stall"])
+        with (out / "summary.csv").open(encoding="utf-8", newline="") as f:
+            self.assertEqual(next(csv.DictReader(f))["phases_ms_acquire_max"], "196.0")
+        self.assertIn("帧 6", (out / "report.md").read_text(encoding="utf-8"))
+        self.assertNotIn("帧 6，", self.run_cli(path, "--top", "0").stdout)
+        first = (out / "report.md").read_bytes()
+        again = self.run_cli(path, "--out", out, "--json", code=2)
+        self.assertIn("output_exists", again.stderr)
+        self.assertEqual(json.loads(again.stdout)["status"], "output_error")
+        self.assertEqual((out / "report.md").read_bytes(), first)
+
+    def test_cli_no_intervals_input_and_parameter_errors(self):
+        path = write(self.base / "empty.csv", flight([]))
+        data = self.run_cli(path, "--json", code=1)
+        self.assertEqual(json.loads(data.stdout)["status"], "no_intervals")
+        unknown = self.base / "other.csv"
+        unknown.write_text("wrong,header\n", encoding="utf-8")
+        for bad in (self.base / "missing", self.base, unknown):
+            data = self.run_cli(bad, "--json", code=2)
+            self.assertEqual(json.loads(data.stdout)["status"], "invalid_input")
+            self.assertTrue(data.stderr)
+        self.assertTrue(self.run_cli(path, "--top", "-1", code=2).stderr)
+
+    def test_redirected_cli_utf8(self):
+        path = write(self.base / "input.csv", flight([16] * 2))
+        result = subprocess.run([sys.executable, "-B", "-S", str(Path(wc.__file__).resolve()), path,
+                                 "--json"], env=dict(os.environ, PYTHONIOENCODING="ascii"),
+                                capture_output=True, cwd=self.base, check=True)
+        self.assertIn("显示", json.loads(result.stdout.decode("utf-8"))["limits"][0])
+
+    def test_reserved_slots_are_warnings_but_explicit_bad_files_fail(self):
+        for case in ["empty", "future", "unrelated"]:
+            folder = self.base / case
+            folder.mkdir()
+            good = write(folder / "frames-v2-1.csv", flight([16] * 20))
+            name = {"empty": "frames-v1-0.csv", "future": "frames-v4-0.csv",
+                    "unrelated": "frames-v2-0.csv"}[case]
+            bad = folder / name
+            bad.write_bytes(b"" if case == "empty" else b"unknown\n")
+            out = folder / "report"
+            data = self.run_cli(folder, "--json", "--out", out)
+            self.assertEqual(json.loads(data.stdout)["windows"][0]["intervals"], 20)
+            self.assertIn("unknown_header", data.stderr)
+            self.assertTrue((out / "summary.json").exists())
+            self.assertIn("unknown_header", self.run_cli(good, bad, code=2).stderr)
+
+    def test_linked_paths_and_preserved_link_slot(self):
+        source = self.base / "source"
+        source.mkdir()
+        good = write(source / "frames-v3-0.csv", flight([16] * 4))
+        link = self.base / "in"
+        try:
+            link.symlink_to(source, target_is_directory=True)
+        except (NotImplementedError, OSError):
+            self.skipTest("directory symlink creation unavailable")
+        parent = self.base / "parent"
+        parent.mkdir()
+        (parent / "Dev-wgpu").symlink_to(source, target_is_directory=True)
+        (source / "frames-v2-2.csv").symlink_to(good)
+        self.assertIn("unreadable", self.run_cli(source, "--out", self.base / "report").stderr)
+        for arg in (parent, link, link / good.name):
+            result = self.run_cli(arg, "--json", code=2)
+            self.assertEqual(json.loads(result.stdout)["audit"]["files"], 0)
+        for arg in (link, link / "nested"):
+            self.run_cli(good, "--out", arg, code=2)
+        self.assertFalse((source / "nested").exists())
+        self.assertFalse((source / "summary.json").exists())
+
+    def test_other_aircraft_placeholders_mixed_gap(self):
+        rows = flight([16] * 38)
+        for row in rows[:3] + rows[10:20]:
+            row.update(aircraft="Other")
+        rows[3].update(boundary="restart")
+        rows[20].update(boundary="restart")
+        rows[33].update(queue_dropped=2, boundary="queue_gap", active_interval_ns="")
+        x = self.run_rows(rows[:26] + rows[33:])
+        run, = x["runs"]
+        self.assertEqual((run["other_aircraft_frames"], run["unavailable_prefix"], run["gap_frames"]), (13, 0, 7))
+        self.assertEqual(run["excluded_rows"], {"restart": 2, "mixed_gap": 1})
+        event, = [e for e in x["events"] if e["frame"] == 34]
+        self.assertEqual((event["queue_dropped"], event["unattributed_missing"]), (2, 5))
+
+    def test_twenty_nine_ms_returns_with_independent_step_pattern(self):
+        rows = flight([29.166667] * 120)
+        pose = 2.0
+        for i in range(2, len(rows)):
+            step_ms = [16.666667, 42.708333, 23.958333][(i - 2) % 3]
+            pose += step_ms * 0.12
+            rows[i].update(tick=int(pose), tick_delta=int(pose) - rows[i-1]["tick"],
+                           blend=f"{pose - int(pose):.6f}", update_elapsed_ns=round(step_ms * 1000000))
+        x = self.run_rows(rows)
+        w, = x["windows"]
+        self.assertEqual((w["patterns"], w["stall_candidates"]), ([], 0))
+        model, = w["motion_patterns"]
+        self.assertEqual((model["period_frames"], model["matched_cycles"]), (3, 40))
+        self.assertEqual(model["phase_medians_ms"], [16.666667, 42.708333, 23.958333])
+        self.assertEqual(w["submit_gap_ms"]["p95"], 29.166667)
+        self.assertEqual(w["update_elapsed_ms"]["p95"], 42.708333)
+        self.assertAlmostEqual(w["sim_abs_error_ms"]["p95"], 13.541666)
+        self.assertIn("仿真推进周期候选", wc.summary(x, 5))
+
+    def test_mixed_phase_and_short_island_hitches(self):
+        for first, second, loc, spike in [(30, 30, 60, 55), (30, 30, 61, 55),
+                                         (5, 10, 8, 45), (10, 10, 18, 30)]:
+            data = [16, 32]*first + [16] + [16, 32]*second
+            for injected in (False, True):
+                if injected:
+                    data[loc] = spike
+                samples = [wc.Sample(i+3, i*24000000, d*1000000, i+3, 1, (1,)*5, 0)
+                           for i, d in enumerate(data)]
+                phases, _ = wc.periodic_blocks(samples)
+                found = [e["frame"] for e in wc.slow_intervals(samples, phases, 16666667)]
+                self.assertEqual(found, [loc+3] if injected else [])
+
+    def test_rhythmic_peaks_cross_chunk_without_false_stalls(self):
+        data = [16]*105 + [16, 16, 16, 16, 40]*7 + [16]*100
+        w, = self.run_rows(flight(data))["windows"]
+        self.assertEqual(w["stall_candidates"], 0)
+        self.assertTrue(any(p["period_frames"] == 5 for p in w["patterns"]))
+
+    def test_slow_clusters_and_short_high_refresh_window(self):
+        x = self.run_rows(flight([16]*20 + [60]*9 + [16]*20)
+                          + flight([16]*4 + [80]*5, run=124)
+                          + flight([8.333333]*3 + [95], run=125, rate=120000))
+        self.assertEqual([w["stall_candidates"] for w in x["windows"]], [9, 5, 1])
+        self.assertEqual([w["stall_clusters"][0]["duration_ms"] for w in x["windows"][:2]], [540.0, 400.0])
+        self.assertEqual(x["windows"][2]["missed_slots_est"], 10)
+
+    def test_v3_terminal_has_no_return_and_keeps_pending_events(self):
+        metadata = dict(run_order=123, gpu_adapter="Fixture", gpu_backend="Metal", present_mode="AutoVsync")
+        rows = [dict(row, **metadata) for row in flight([16]*5)]
+        end = dict(metadata, source="recorder_end", version="0.0.1", build=1, os="macos", run_unix_ns=123,
+                   pid=72, frame=9, segment=3, boundary="gpu_stalled", aircraft="Arc07",
+                   exit_ns=1400000000, surface_timeouts=1, surface_recoveries=2, queue_dropped=2,
+                   discarded_drawables=1, stream_stats="near_tiles=4|uploads=9")
+        x = self.run_rows(rows + [end, end], v=3)
+        r, = x["runs"]
+        self.assertEqual(x["audit"]["identical_overlaps"], 1)
+        self.assertEqual((r["rows"], r["active_intervals"], r["exit_reason"]), (7, 5, "gpu_stalled"))
+        self.assertEqual((r["queue_dropped"], r["surface_recoveries"]), (2, 2))
+        self.assertEqual(r["device"]["present_mode"], "AutoVsync")
+        event, = [e for e in x["events"] if e["kind"] == "exit"]
+        self.assertEqual((event["frame"], event["time_s"]), (9, 1.4))
+
+    def test_clock_rounding_legacy_only(self):
+        records = flight([16]*10)
+        records[4]["before_request_ns"] -= 4
+        records[6]["present_return_ns"] += 1
+        for v in (2, 3):
+            rows = [dict(r, run_order=123) for r in records]
+            x = wc.analyse([write(self.base / f"v{v}.csv", rows, v)])
+            if v == 2:
+                self.assertEqual(x["runs"][0]["active_intervals"], 10)
+                self.assertEqual(x["runs"][0]["clock_rounding_adjusted"], 3)
+            else:
+                self.assertEqual(x["audit"]["issues"], {"inconsistent_time": 2, "inconsistent_phases": 1})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,390 @@
+"""Classify measured events conservatively. Every timing link is descriptive."""
+from collections import Counter
+from statistics import median
+
+from intake import receipt
+from metrics import (camera_ready, camera_residuals, continuous, frame, pairs, predict,
+                     submitted_phase, values)
+
+LABEL = {
+    "receipt_zero": "已收回执，未呈现",
+    "receipt_missing": "呈现回执不完整",
+    "gpu_unknown": "GPU 完成信息不全或时序无效",
+    "wait_invalid": "取帧等待时序无效",
+    "phase": "步长与相位账有偏差",
+    "bridge": "跨未呈现或重试的可见空档",
+    "stall": "实际呈现长间隔，停顿候选",
+    "cadence": "呈现间隔局部延长",
+    "motion": "推进与呈现错位",
+    "same_sim": "运动中仿真时刻重复",
+    "travel": "机体位移与仿真增量不符",
+    "camera": "相机视向局部阶跃候选",
+    "roll": "相机上向局部阶跃",
+    "eye": "相机相对位置局部阶跃",
+    "repeat": "连续短周期候选",
+    "bands": "重复呈现档位，仅描述",
+    "tail": "段尾零回执，实际间隔未闭合",
+    "rate": "整段推进速率偏离",
+}
+SERIES = {"short": "推进短步", "long": "推进长步", "camera": "视向阶跃",
+          "stall": "长停顿", "cadence": "局部延长", "bands": "呈现档位"}
+FEATURES = {"cpu_ms": ("CPU", 3.), "gpu_ms": ("GPU", 4.), "g_ms": ("GPU完成间隔", 4.),
+            "gpu_queue_ms": ("GPU排队", 4.), "wait_ms": ("等待", 4.),
+            "delivery_ms": ("交付等待", 4.), "hud_ms": ("HUD", 1.), "poll_ms": ("轮询", 1.)}
+DECOMPOSITION = {"GPU完成间隔", "交付等待"}
+PUBLIC = """left right attempt t_s session_s display_s sim_s p_ms s_ms t_ms g_ms err_ms baseline_ms basis excess_ms
+distance_m speed_mps travel_ms travel_minus_sim_ms look_step look_rate look_display_rate
+look_residual look_wide up_residual body_residual eye_residual look_timing cpu_ms wait_ms gpu_ms gpu_queue_ms
+delivery_ms commit_lag_ms queued poll_ms hud_ms uploads upload_bytes stream callback_lag_ms zeros retries phase_residual_ms""".split()
+
+
+def event(leg, kind, e, **details):
+    out = dict(session=leg.session, run=leg.name, build=leg.condition["build"],
+               segment=leg.condition["segment"], thermal=leg.condition["thermal"],
+               kind=kind, label=LABEL[kind])
+    out.update({k: e[k] for k in PUBLIC if k in e})
+    out.update(details)
+    return out
+
+
+def submission_events(leg):
+    """Preserve first/last zero and callback failures independently of usable edge count."""
+    previous = None
+    for r in leg.rows:
+        record = dict(right=r.submission, attempt=r.attempt, sim_s=r.sim_s,
+                      t_s=round(r.begin_s-leg.rows[0].begin_s, 8), session_s=r.elapsed_ms/1000., **frame(r))
+        status = receipt(r)
+        if status != "shown":
+            yield event(leg, "receipt_zero" if status == "zero" else "receipt_missing", record)
+        if record["gpu_ms"] is None:
+            yield event(leg, "gpu_unknown", record)
+        if record["invalid_wait"]:
+            yield event(leg, "wait_invalid", record)
+        if previous:
+            z = submitted_phase(previous, r)
+            if z is not None and abs(z) > .01:
+                yield event(leg, "phase", record, left=previous.submission, phase_residual_ms=z,
+                            phase_before_ms=previous.phase_ms, phase_after_ms=r.phase_ms,
+                            raw_ms=r.raw_ms, step_ms=r.step_ms)
+        previous = r
+
+
+def local_band(block, i):
+    """A cluster of adjacent delays is one episode, not a recurring display band."""
+    e = block[i]
+    if not e["direct"]:
+        return False
+    tolerance = max(.35, .012*e["p_ms"])
+    episodes = matches = total = 0
+    for direction in (-1, 1):
+        inside = True
+        for offset in range(1, 17):
+            j = i + direction*offset
+            if j < 0 or j >= len(block):
+                break
+            near = block[j]
+            if not near["direct"] or abs(near["mid"] - e["mid"]) > .9:
+                break
+            total += 1
+            match = abs(near["p_ms"] - e["p_ms"]) <= tolerance
+            matches += match
+            episodes += match and not inside
+            inside = match
+    # Rare, very long repeated gaps deserve inspection even with no work counters.
+    # A common alternating cadence remains descriptive unless work also rises.
+    rare_large = (e["p_ms"] + 2.e-5 >= max(80., 2.*e["_upper"]) and matches*4 <= total)
+    return episodes >= 2 and not rare_large
+
+
+def display_side(block, i, direction):
+    """Select only measured direct neighbors, never cross a recording discontinuity."""
+    center = block[i]
+    result = []
+    for j in range(i + direction, len(block) if direction > 0 else -1, direction):
+        neighbor = block[j]
+        if abs(neighbor["mid"]-center["mid"]) > .55 + .0005*center["p_ms"]:
+            break
+        if neighbor["direct"]:
+            result.append(neighbor)
+        if len(result) >= 10:
+            break
+    return result
+
+
+def display_reference(block, i):
+    e = block[i]
+    left, right = display_side(block, i, -1), display_side(block, i, 1)
+    if min(len(left), len(right)) >= 3:
+        neighbors = [(a, b, (b["mid"]-e["mid"])/(b["mid"]-a["mid"]))
+                     for a, b in zip(left, right)]
+        base = predict(neighbors, "p_ms")
+        upper = max(base, median(values(left[:5], "p_ms")), median(values(right[:5], "p_ms")))
+        mode = "both"
+    elif max(len(left), len(right)) >= 5:
+        side, mode = (left, "before") if len(left) > len(right) else (right, "after")
+        base = median(values(side, "p_ms"))
+        upper = max(base, median(values(side[:5], "p_ms")))
+    else:
+        return
+    e["basis"] = mode
+    e["baseline_ms"] = base
+    e["excess_ms"] = e["p_ms"] - base
+    e["_upper"] = upper
+    e["_band"] = e["excess_ms"] > 4. and local_band(block, i)
+
+
+def references(es):
+    """Display comparisons can span explicit zero callbacks. Work and motion cannot."""
+    for block in continuous(es, direct=False):
+        for i, e in enumerate(block):
+            display_reference(block, i)
+    for block in continuous(es):
+        for i, e in enumerate(block):
+            neighbors = list(pairs(block, i, "mid", .55 + .0005*e["p_ms"], 10))
+            if len(neighbors) < 3:
+                continue
+            e["_s_base"] = predict(neighbors, "s_ms")
+            e["_marks"] = {}
+            for key, (label, threshold) in FEATURES.items():
+                center = predict(neighbors, key)
+                if center is not None and e[key] is not None:
+                    e["_marks"][label] = e[key] - center >= threshold
+            for axis in ("look", "up", "eye"):
+                key = axis + "_residual"
+                adjacent = [q[key] for a, b, _ in neighbors[:4] for q in (a, b)
+                            if q.get(key) is not None]
+                if len(adjacent) >= 4:
+                    e["_" + axis + "_floor"] = median(adjacent)
+
+
+def annotate(es):
+    camera_residuals(es)
+    references(es)
+    for block in continuous(es):
+        previous = None
+        for e in block:
+            marks = e.get("_marks", {})
+            for k, label, earlier in (("uploads", "上传", "前一帧上传"), ("stream", "流送", "前一帧流送")):
+                if e[k] is not None:
+                    marks[label] = e[k] > 0
+                if previous and previous[k] is not None:
+                    marks[earlier] = previous[k] > 0
+            e["_marks"] = marks
+            previous = e
+    for e in es:
+        p, s = e["p_ms"], e["s_ms"]
+        if "baseline_ms" in e:
+            ref = e["_upper"]
+            independent = (e.get("_marks", {}).get("GPU") or
+                           e.get("_marks", {}).get("CPU"))
+            # At an edge, a one-sided reference cannot distinguish a small
+            # rate change from a transient. Reserve it for clear long gaps.
+            bilateral = e["basis"] == "both"
+            inspect = bilateral or not e["direct"] or p + 2.e-5 >= max(100., 2.5*ref)
+            long_gap = inspect and p + 2.e-5 >= max(40., ref+18., 1.65*ref)
+            high = bilateral and p > max(ref+8., 1.25*ref) + 2.e-5
+            prolonged_wait = p + 2.e-5 >= max(80., 2.*ref) and e.get("_marks", {}).get("等待")
+            e["stall"] = bool(long_gap and (not e["_band"] or independent or prolonged_wait))
+            e["recurrent"] = bool(e["_band"] and not e["stall"])
+            e["cadence"] = bool(high and not e["_band"] and not e["stall"])
+        if not e["direct"]:
+            continue
+        e["same_sim"] = s == 0 and (e["speed_mps"] or 0.) >= 1.
+        travel_error = e["travel_minus_sim_ms"]
+        e["travel"] = travel_error is not None and abs(travel_error) > max(3., .15*s)
+        # A steady simulation sampled on alternating presentation bands is a display
+        # pattern. Do not label it as a variable simulation step.
+        ref = e.get("_s_base")
+        e["motion"] = (s > 0 and ref is not None and abs(e["err_ms"]) > max(8., .20*p)
+                       and abs(s-ref) > max(3., .10*ref))
+        intrinsic = e.get("look_residual")
+        body = e.get("body_residual")
+        floor = e.get("_look_floor")
+        oscillatory = e.get("_osc", {})
+        e["camera"] = (intrinsic is not None and body is not None and floor is not None
+                       and intrinsic > .01 and (intrinsic > 2.5*floor or "look" in oscillatory)
+                       and body < max(.003, .35*intrinsic))
+        up, eye = e.get("up_residual"), e.get("eye_residual")
+        e["roll"] = (not e["camera"] and up is not None and "_up_floor" in e and body is not None
+                     and up > .01 and (up > 2.5*e["_up_floor"] or "up" in oscillatory)
+                     and body < max(.003, .35*up))
+        e["eye"] = (not e["camera"] and not e["roll"] and eye is not None and "_eye_floor" in e
+                    and body is not None and body < .003 and eye > 10.
+                    and (eye > 3.*e["_eye_floor"] or "eye" in oscillatory))
+
+
+def clusters(block, series):
+    """Count successive above-threshold samples of one sign as one episode."""
+    hits = []
+    active = False
+    for e in block:
+        if series in ("short", "long"):
+            yes = e.get("motion") and (e["err_ms"] < 0) == (series == "short")
+        elif series == "camera" and "look" in e.get("_osc", {}):
+            yes = e.get("camera") and e["_osc"]["look"] == 0
+        elif series == "bands":
+            yes = e.get("recurrent")
+        else:
+            yes = e.get(series)
+        if yes and (not active or (series == "camera" and "look" in e.get("_osc", {}))):
+            hits.append(e)
+        active = yes
+    return hits
+
+
+def coherent(times, end):
+    """Check six adjacent spacings against a local, not lifetime, clock."""
+    if end < 6:
+        return False
+    start = end - 6
+    period = (times[end] - times[start])/6.
+    if not .012 <= period <= 2.5 + 1.e-6:
+        return False
+    for k in range(start + 1, end + 1):
+        dt = times[k] - times[k-1]
+        phase_error = times[k] - times[start] - (k-start)*period
+        if abs(dt-period) > .16*period or abs(phase_error) > .22*period:
+            return False
+    return True
+
+
+def regular(hits):
+    """Only accept contiguous, locally phase-consistent trains of at least six cycles."""
+    t = [h["display_s"] for h in hits]
+    i = 0
+    while i + 6 < len(t):
+        if not coherent(t, i+6):
+            i += 1
+            continue
+        j = i+6
+        while j+1 < len(t) and coherent(t, j+1):
+            j += 1
+        if t[j] - t[i] >= .55:
+            gaps = [(t[k+1]-t[k])*1000. for k in range(i, j)]
+            yield hits[i], dict(end_right=hits[j]["right"], end_s=hits[j]["t_s"],
+                                cycles=j-i, period_ms=median(gaps), period_min_ms=min(gaps),
+                                period_max_ms=max(gaps),
+                                example_submissions=" ".join(str(h["right"]) for h in hits[i:i+7]))
+        i = j
+
+
+def motion_periods(leg, block):
+    """Recognize adjacent opposite excursions first. Do not count both phases again."""
+    pairs_by_first = {}
+    starts = []
+    i = 0
+    while i+1 < len(block):
+        a, b = block[i:i+2]
+        if a.get("motion") and b.get("motion") and a["err_ms"]*b["err_ms"] < 0.:
+            starts.append(a)
+            pairs_by_first[a["right"]] = b
+            i += 2
+        else:
+            i += 1
+    consumed = set()
+    for anchor, detail in regular(starts):
+        end = pairs_by_first[detail["end_right"]]
+        detail["end_right"], detail["end_s"] = end["right"], end["t_s"]
+        consumed.update(range(anchor["right"], end["right"]+1))
+        yield event(leg, "repeat", anchor, series="推进长短步交替",
+                    partner_right=pairs_by_first[anchor["right"]]["right"], **detail)
+    for part in continuous(e for e in block if e["right"] not in consumed):
+        for series in ("short", "long"):
+            for anchor, detail in regular(clusters(part, series)):
+                yield event(leg, "repeat", anchor, series=SERIES[series], **detail)
+
+
+def periodic(leg, es):
+    # Presentations are observable through known non-presents. Motion derivatives
+    # require consecutive positive steps and direct edges without any such gap.
+    for block in continuous(es, direct=False):
+        for series in ("stall", "cadence"):
+            for anchor, detail in regular(clusters(block, series)):
+                yield event(leg, "repeat", anchor, series=SERIES[series], **detail)
+    for block in continuous(es, moving=True):
+        yield from motion_periods(leg, block)
+        for anchor, detail in regular(clusters(block, "bands")):
+            yield event(leg, "bands", anchor, series=SERIES["bands"], **detail)
+        for part in continuous(e for e in block if camera_ready(e, "look")):
+            for anchor, detail in regular(clusters(part, "camera")):
+                series = "视向往复" if "look" in anchor.get("_osc", {}) else SERIES["camera"]
+                yield event(leg, "repeat", anchor, series=series, **detail)
+
+
+def end_observations(leg, es):
+    """Do not turn a right-censored run of zero callbacks into a completed gap."""
+    tail = 0
+    for row in reversed(leg.rows):
+        if receipt(row) != "zero":
+            break
+        tail += 1
+    last = leg.rows[-1]
+    if tail and (tail >= 2 or len(leg.rows) > tail):
+        anchor = leg.rows[-tail-1] if len(leg.rows) > tail else None
+        delta = (last.begin_s - anchor.present_s)*1000. if anchor else None
+        info = dict(right=last.submission, attempt=last.attempt, sim_s=last.sim_s,
+                    session_s=last.elapsed_ms/1000., t_s=round(last.begin_s-leg.rows[0].begin_s, 8))
+        yield event(leg, "tail", info, zeros=tail, left=anchor.submission if anchor else None,
+                    tail_observed_ms=delta if delta is not None and delta > 0 else None)
+    if len(es) >= 6:
+        observed = sum(e["p_ms"] for e in es)
+        advanced = sum(e["s_ms"] for e in es)
+        # A whole-leg drift can exist without local step changes. A stationary
+        # clock remains a distinct zero-step observation, not a speed judgment.
+        if (observed >= 1000. and advanced > 0.
+                and abs(advanced-observed) >= max(.05*observed, 2.*median(values(es, "p_ms")))):
+            yield event(leg, "rate", es[-1], left=es[0]["left"], advance_ratio=advanced/observed,
+                        accumulated_ms=advanced-observed, rate_observed_s=observed/1000.)
+
+
+def findings(leg, es):
+    annotate(es)
+    result = list(submission_events(leg))
+    for e in es:
+        if not e["direct"]:
+            result.append(event(leg, "bridge", e))
+        for k in ("stall", "cadence", "motion", "same_sim", "travel", "camera", "roll", "eye"):
+            if e.get(k):
+                marks = e.get("_marks", {})
+                axis = {"camera":"look", "roll":"up", "eye":"eye"}.get(k)
+                flags = {"alternating": axis in e.get("_osc", {})} if axis else {}
+                active = [n for n, marked in marks.items() if marked]
+                result.append(event(leg, k, e, **flags,
+                                    concurrent="、".join(n for n in active if n not in DECOMPOSITION),
+                                    decomposition="、".join(n for n in active if n in DECOMPOSITION),
+                                    available_signals=sum(n not in DECOMPOSITION for n in marks)))
+    result.extend(periodic(leg, es))
+    result.extend(end_observations(leg, es))
+    return sorted(result, key=lambda x: (x["attempt"], x["kind"]))
+
+
+def associations(es):
+    """Count same-leg, same-thermal co-occurrence. A signal can be a consequence."""
+    direct = [e for e in es if e["direct"] and e["t_s"] >= .5 and "_s_base" in e]
+    signals = sorted({name for e in direct for name in e["_marks"]})
+    out = []
+    for kind in ("stall", "cadence", "motion", "camera", "roll", "eye"):
+        controls = direct
+        if kind == "motion":
+            controls = [e for e in direct if e["s_ms"] > 0]
+        if kind in ("camera", "roll", "eye"):
+            k = {"camera": "look", "roll": "up", "eye": "eye"}[kind]
+            controls = [e for e in direct if camera_ready(e, k)
+                        and (kind == "camera" or not e.get("camera"))
+                        and (kind != "eye" or not e.get("roll"))]
+        if not any(e.get(kind) for e in controls):
+            continue
+        for name in signals:
+            counts = Counter((bool(e.get(kind)), e["_marks"][name]) for e in controls
+                             if name in e["_marks"])
+            event_n = counts[True, True] + counts[True, False]
+            other_n = counts[False, True] + counts[False, False]
+            if not event_n:
+                continue
+            out.append(dict(kind=kind, signal=name,
+                            role="decomposition" if name in DECOMPOSITION else "coincidence",
+                            offset=-1 if name.startswith("前一帧") else 0,
+                            at_event=counts[True, True], event_n=event_n,
+                            elsewhere=counts[False, True], other_n=other_n,
+                            sufficient=min(event_n, other_n) >= 5))
+    return out

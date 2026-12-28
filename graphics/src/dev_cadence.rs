@@ -23,7 +23,7 @@ const FLUSH: Duration = Duration::from_millis(500);
 // Old and unknown slots are never migrated or claimed by a newer schema.
 macro_rules! schema {
     () => {
-        "v2"
+        "v3"
     };
 }
 const SLOT_PREFIX: &str = concat!("frames-", schema!(), "-");
@@ -34,7 +34,8 @@ const HEADER: &str = concat!(
     "before_request_ns,acquire_ns,input_prime_ns,sim_encode_submit_ns,notify_present_ns,",
     "update_elapsed_ns,tick,tick_delta,blend,paused,live,aircraft,preset,route,profile,camera,",
     "period,weather,visibility,rays_requested,hud,msaa,width,height,prime,",
-    "reloaded,idle,surface_timeouts,surface_recoveries,discarded_drawables,reconfigure,startup\n"
+    "reloaded,idle,surface_timeouts,surface_recoveries,discarded_drawables,reconfigure,startup,",
+    "gpu_adapter,gpu_backend,present_mode,run_order,exit_ns,stream_stats\n"
 );
 
 /// Only this scalar crosses the event/flight thread boundary. Each queued
@@ -100,6 +101,24 @@ pub struct Scene {
     pub prime: bool,
 }
 
+impl Scene {
+    fn same_configuration(&self, old: &Self) -> bool {
+        self.aircraft == old.aircraft
+            && self.live == old.live
+            && self.preset == old.preset
+            && self.route == old.route
+            && self.profile == old.profile
+            && self.camera == old.camera
+            && self.period == old.period
+            && self.weather == old.weather
+            && self.visibility == old.visibility
+            && self.rays == old.rays
+            && self.hud == old.hud
+            && self.msaa == old.msaa
+            && self.dim == old.dim
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct Events {
     pub reloaded: bool,
@@ -134,13 +153,50 @@ struct Run {
     unix_ns: u128,
     version: &'static str,
     build: &'static str,
+    device: String,
+    order: u128,
+}
+
+// Only static device metadata and the final renderer counters need strings.
+// Never send arbitrary CSV separators, paths or unbounded adapter labels.
+fn field(value: &str) -> String {
+    let mut label: String = value
+        .chars()
+        .take(384)
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | ' ' | '.' | '-' | '_' | '+' | '=' | '(' | ')' => c,
+            ',' => '|',
+            _ => '_',
+        })
+        .collect();
+    if label.trim_start().starts_with(['=', '+', '-']) {
+        label.truncate(383.min(label.len()));
+        label.insert(0, '_');
+    }
+    label
+}
+
+fn device_fields(name: &str, mode: &str) -> String {
+    let (adapter, backend) = name.rsplit_once(" / ").unwrap_or((name, ""));
+    format!("{},{},{}", field(adapter), field(backend), field(mode))
+}
+
+// Separate capacity for the final event, even when all frame slots are full.
+// It is not a frame, a successful acquisition or a presentation receipt.
+struct Exit {
+    at: Instant,
+    seq: u64,
+    reason: &'static str,
+    aircraft: &'static str,
+    events: Events,
+    stats: String,
 }
 
 pub struct Recorder {
     monitor: Monitor,
     tx: Option<SyncSender<Frame>>,
     done: Receiver<()>,
-    wait_for_tail: bool,
+    tail: Option<SyncSender<Exit>>,
     seq: u64,
     pub events: Events,
 }
@@ -150,7 +206,8 @@ impl Recorder {
         version: &'static str,
         build: &'static str,
         monitor: Monitor,
-        automated: bool,
+        adapter: &str,
+        present_mode: &str,
     ) -> Option<Self> {
         let run = Run {
             start: Instant::now(),
@@ -160,13 +217,16 @@ impl Recorder {
                 .as_nanos(),
             version,
             build,
+            device: device_fields(adapter, present_mode),
+            order: 0,
         };
         let (tx, rx) = mpsc::sync_channel(QUEUE);
+        let (tail, terminal) = mpsc::sync_channel(1);
         let (finish, done) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("skyarc-wgpu-cadence".into())
             .spawn(move || {
-                if let Err(error) = write_frames(rx, run, output_dir, FILE_LIMIT) {
+                if let Err(error) = write_frames(rx, terminal, run, output_dir, FILE_LIMIT) {
                     let _ = writeln!(io::stderr(), "Dev wgpu cadence disabled: {error}");
                 }
                 let _ = finish.send(());
@@ -176,7 +236,7 @@ impl Recorder {
             monitor,
             tx: Some(tx),
             done,
-            wait_for_tail: !automated,
+            tail: Some(tail),
             seq: 0,
             events: Events::default(),
         })
@@ -184,7 +244,22 @@ impl Recorder {
 
     // Let the tail drain concurrently with normal GPU retirement. Even an
     // abandoned renderer can then leave its last samples to the writer.
-    pub fn seal(&mut self) {
+    pub fn finish(&mut self, reason: &'static str, aircraft: &'static str, stats: String) {
+        if let Some(tx) = self.tail.take() {
+            let _ = tx.try_send(Exit {
+                at: Instant::now(),
+                seq: self.seq,
+                reason,
+                aircraft,
+                events: self.events,
+                stats,
+            });
+        }
+        self.seal();
+    }
+
+    fn seal(&mut self) {
+        drop(self.tail.take());
         drop(self.tx.take());
     }
 
@@ -216,9 +291,8 @@ impl Drop for Recorder {
     fn drop(&mut self) {
         self.seal();
         // Only after the flight exits. A stalled disk cannot hold up teardown.
-        if self.wait_for_tail && !std::thread::panicking() {
-            let _ = self.done.recv_timeout(Duration::from_millis(100));
-        }
+        // Explicitly enabled automated runs get the same bounded drain.
+        let _ = self.done.recv_timeout(Duration::from_millis(100));
     }
 }
 
@@ -233,7 +307,10 @@ impl History {
     fn row(&mut self, run: &Run, frame: Frame, row: &mut String) -> std::fmt::Result {
         use std::fmt::Write;
         let prev = self.previous.as_ref();
-        let [request, acquired, update, submitted, returned] = frame.times;
+        // Subtract once from a common origin before differencing. Pairwise
+        // Instant conversion can otherwise lose nanoseconds on fractional clocks.
+        let ns = |t: Instant| t.duration_since(run.start).as_nanos();
+        let [request, acquired, update, submitted, returned] = frame.times.map(ns);
         let s = frame.scene;
         let e = frame.events;
         let lost = frame.seq - prev.map_or(0, |p| p.seq) - 1;
@@ -260,10 +337,11 @@ impl History {
             _ if !reconfigure.is_empty() => "reconfigure",
             _ if prime => "prime",
             Some(p) if s.tick < p.scene.tick => "tick_reset",
-            Some(p) if returned <= p.times[4] => "clock_repeat",
+            Some(p) if returned <= ns(p.times[4]) => "clock_repeat",
             Some(p) if s.paused && !p.scene.paused => "pause",
             Some(p) if !s.paused && (p.scene.paused || !e.idle.is_empty()) => "resume",
             Some(p) if p.monitor_millihz != frame.monitor_millihz => "reference_change",
+            Some(p) if !s.same_configuration(&p.scene) => "scene_change",
             _ if s.update_elapsed.is_none() => "no_update",
             _ => "",
         };
@@ -280,11 +358,11 @@ impl History {
         row.clear();
         write!(row, "cpu_present_return,{},{},{},{},{},{},{},{boundary},{lost},{reference},{mhz},{budget},{},",
             run.version, run.build, env::consts::OS, run.unix_ns, std::process::id(),
-            frame.seq, self.segment, (returned - run.start).as_nanos())?;
+            frame.seq, self.segment, returned)?;
         let mut interval = None;
         if let Some(p) = prev {
-            let raw = (returned - p.times[4]).as_nanos();
-            write!(row, "{raw},{},", (submitted - p.times[3]).as_nanos())?;
+            let raw = returned.saturating_sub(ns(p.times[4]));
+            write!(row, "{raw},{},", submitted.saturating_sub(ns(p.times[3])))?;
             if boundary.is_empty() && !s.paused && !e.unfocused && raw != 0 {
                 interval = Some(raw);
             }
@@ -310,15 +388,15 @@ impl History {
             row.push_str(",,,,,,");
         }
         if let Some(p) = prev.filter(|_| lost == 0) {
-            write!(row, "{}", (request - p.times[4]).as_nanos())?;
+            write!(row, "{}", request.saturating_sub(ns(p.times[4])))?;
         }
         write!(
             row,
             ",{},{},{},{},",
-            (acquired - request).as_nanos(),
-            (update - acquired).as_nanos(),
-            (submitted - update).as_nanos(),
-            (returned - submitted).as_nanos()
+            acquired.saturating_sub(request),
+            update.saturating_sub(acquired),
+            submitted.saturating_sub(update),
+            returned.saturating_sub(submitted)
         )?;
         if let Some(dt) = s.update_elapsed {
             write!(row, "{}", dt.as_nanos())?;
@@ -329,7 +407,7 @@ impl History {
         }
         writeln!(
             row,
-            ",{:.6},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{reconfigure},{startup}",
+            ",{:.6},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{reconfigure},{startup},{},{},,",
             s.blend,
             s.paused,
             s.live,
@@ -351,12 +429,61 @@ impl History {
             if e.unfocused && e.idle.is_empty() { "unfocused" } else { e.idle },
             e.timeouts,
             e.recoveries,
-            e.discarded
+            e.discarded,
+            run.device,
+            run.order,
         )?;
         self.previous = Some(frame);
         self.previous_interval = interval;
         Ok(())
     }
+}
+
+fn exit_row(run: &Run, history: &History, end: Exit) -> String {
+    use std::fmt::Write;
+    let mut row = String::with_capacity(768);
+    let e = end.events;
+    let lost = end
+        .seq
+        .saturating_sub(history.previous.as_ref().map_or(0, |p| p.seq));
+    // Leave every CPU return, stage, tick and timing field empty. The frame
+    // number identifies the last attempted log, not a new successful return.
+    for (i, key) in HEADER.trim_end().split(',').enumerate() {
+        if i == 0 {
+            row.push_str("recorder_end");
+            continue;
+        }
+        row.push(',');
+        match key {
+            "version" => row.push_str(run.version),
+            "build" => row.push_str(run.build),
+            "os" => row.push_str(env::consts::OS),
+            "run_unix_ns" => write!(row, "{}", run.unix_ns).unwrap(),
+            "pid" => write!(row, "{}", std::process::id()).unwrap(),
+            "frame" => write!(row, "{}", end.seq).unwrap(),
+            "segment" => write!(row, "{}", history.segment + 1).unwrap(),
+            "boundary" => row.push_str(end.reason),
+            "queue_dropped" => write!(row, "{lost}").unwrap(),
+            "aircraft" => row.push_str(end.aircraft),
+            "idle" => row.push_str(if e.unfocused && e.idle.is_empty() {
+                "unfocused"
+            } else {
+                e.idle
+            }),
+            "surface_timeouts" => write!(row, "{}", e.timeouts).unwrap(),
+            "surface_recoveries" => write!(row, "{}", e.recoveries).unwrap(),
+            "discarded_drawables" => write!(row, "{}", e.discarded).unwrap(),
+            "gpu_adapter" => row.push_str(run.device.split(',').next().unwrap_or("")),
+            "gpu_backend" => row.push_str(run.device.split(',').nth(1).unwrap_or("")),
+            "present_mode" => row.push_str(run.device.split(',').nth(2).unwrap_or("")),
+            "run_order" => write!(row, "{}", run.order).unwrap(),
+            "exit_ns" => write!(row, "{}", end.at.duration_since(run.start).as_nanos()).unwrap(),
+            "stream_stats" => row.push_str(&field(&end.stats)),
+            _ => {}
+        }
+    }
+    row.push('\n');
+    row
 }
 
 fn default_root() -> io::Result<PathBuf> {
@@ -419,34 +546,31 @@ fn recording_dir(root: PathBuf) -> io::Result<PathBuf> {
         ));
     }
     let dir = root.join("Dev-wgpu");
+    // Validate each existing parent before creating its child. Never
+    // create a missing volume or follow a pre-existing symbolic link.
+    let mut path = dir.ancestors().last().unwrap().to_path_buf();
     #[cfg(target_os = "macos")]
     if let Ok(relative) = root.strip_prefix("/Volumes") {
-        let mount = Path::new("/Volumes").join(
+        path = Path::new("/Volumes").join(
             relative
                 .iter()
                 .next()
                 .ok_or_else(|| io::Error::other("missing volume"))?,
         );
-        if !mounted(&mount) {
+        if !mounted(&path) {
             return Err(io::Error::other("cadence volume unavailable"));
         }
-        // Do not recreate the mount point, even if it disappears mid-open.
-        let mut path = mount.clone();
-        for child in dir.strip_prefix(&mount).unwrap().iter() {
-            path.push(child);
-            match fs::create_dir(&path) {
-                Ok(()) => {}
-                Err(e)
-                    if e.kind() == io::ErrorKind::AlreadyExists
-                        && path.symlink_metadata()?.is_dir() => {}
-                Err(e) => return Err(e),
-            }
-        }
-        return Ok(dir);
     }
-    fs::create_dir_all(&dir)?;
-    if !dir.symlink_metadata()?.is_dir() {
-        return Err(io::Error::other("invalid cadence directory"));
+    for child in dir.strip_prefix(&path).unwrap().iter() {
+        path.push(child);
+        match fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        if !path.symlink_metadata()?.is_dir() {
+            return Err(io::Error::other("invalid cadence directory"));
+        }
     }
     Ok(dir)
 }
@@ -462,35 +586,80 @@ use std::fs::File;
 fn rank_row(first: &str) -> Option<(u128, u64)> {
     if !first.ends_with('\n') {
         return (first.len() < 2048
-            && ("cpu_present_return,".starts_with(&first)
-                || first.starts_with("cpu_present_return,")))
+            && ["cpu_present_return,", "recorder_end,"]
+                .iter()
+                .any(|tag| tag.starts_with(first) || first.starts_with(tag)))
         .then_some((0, 0));
     }
     let fields = first.trim_end().split(',').collect::<Vec<_>>();
-    if fields.len() != HEADER.split(',').count() || fields[0] != "cpu_present_return" {
+    if fields.len() != HEADER.split(',').count() {
         return None;
     }
-    let start: u128 = fields[4].parse().ok()?;
-    let seq = fields[6].parse().ok()?;
-    let elapsed = fields[13].parse().ok()?;
-    Some((start.checked_add(elapsed)?, seq))
+    let time = match fields[0] {
+        "cpu_present_return" => fields[13],
+        "recorder_end" => fields[58],
+        _ => return None,
+    };
+    time.parse::<u128>().ok()?;
+    fields[4].parse::<u128>().ok()?;
+    Some((fields[57].parse().ok()?, fields[6].parse().ok()?))
+}
+
+// A wall clock that moves backwards must not make the active writer
+// overwrite its own new slots before previously retained sessions.
+fn next_order(dir: &Path, now: u128) -> io::Result<u128> {
+    use std::io::{BufRead, BufReader, Read};
+    let mut order = now;
+    for i in 0..SLOTS {
+        let path = dir.join(format!("{SLOT_PREFIX}{i}.csv"));
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let Ok(file) = fs::File::open(path) else {
+            continue;
+        };
+        let mut reader = BufReader::new(file.take((HEADER.len() + 2048) as u64));
+        let mut header = String::new();
+        let mut row = String::new();
+        if reader.read_line(&mut header).is_ok()
+            && header == HEADER
+            && reader.read_line(&mut row).is_ok()
+        {
+            if let Some((age, _)) = rank_row(&row) {
+                order = order.max(
+                    age.checked_add(1)
+                        .ok_or_else(|| io::Error::other("cadence order overflow"))?,
+                );
+            }
+        }
+    }
+    Ok(order)
 }
 
 fn write_frames(
     rx: Receiver<Frame>,
-    run: Run,
+    terminal: Receiver<Exit>,
+    mut run: Run,
     output: impl FnOnce() -> io::Result<PathBuf>,
     file_limit: usize,
 ) -> io::Result<()> {
-    let Ok(first) = rx.recv() else { return Ok(()) };
+    let mut next_frame = rx.recv().ok();
+    let early_exit = if next_frame.is_none() {
+        let Ok(end) = terminal.try_recv() else {
+            return Ok(());
+        };
+        Some(end)
+    } else {
+        None
+    };
     let dir = output()?;
+    run.order = next_order(&dir, run.unix_ns)?;
     let mut writer = open_slot(&dir)?;
     let mut bytes = HEADER.len();
     let mut history = History::default();
     let mut row = String::with_capacity(512);
     let mut last_flush = Instant::now();
-    let mut frame = first;
-    loop {
+    while let Some(frame) = next_frame {
         let paused = frame.scene.paused;
         history
             .row(&run, frame, &mut row)
@@ -505,17 +674,24 @@ fn write_frames(
             writer.flush()?;
             last_flush = Instant::now();
         }
-        frame = match rx.recv_timeout(FLUSH) {
-            Ok(next) => next,
-            Err(RecvTimeoutError::Disconnected) => return writer.flush(),
+        next_frame = match rx.recv_timeout(FLUSH) {
+            Ok(next) => Some(next),
+            Err(RecvTimeoutError::Disconnected) => None,
             Err(RecvTimeoutError::Timeout) => {
                 writer.flush()?;
                 // Do not periodically wake a paused or occluded flight.
-                let Ok(next) = rx.recv() else { return Ok(()) };
-                next
+                rx.recv().ok()
             }
         };
     }
+    if let Some(end) = early_exit.or_else(|| terminal.try_recv().ok()) {
+        let row = exit_row(&run, &history, end);
+        if bytes + row.len() > file_limit {
+            rotate(&dir, &mut writer)?;
+        }
+        writer.write_all(row.as_bytes())?;
+    }
+    writer.flush()
 }
 
 #[cfg(test)]
@@ -529,6 +705,8 @@ mod tests {
             unix_ns: 42,
             version: "fixture",
             build: "0",
+            device: device_fields("Test / Metal", "AutoVsync"),
+            order: 42,
         }
     }
 
@@ -584,7 +762,7 @@ mod tests {
         let r = run();
         let mut h = History::default();
         let a = record(&mut h, &r, sample(&r, 1, 10_000));
-        assert_eq!(a["skyarc_wgpu_v2"], "cpu_present_return");
+        assert_eq!(a["skyarc_wgpu_v3"], "cpu_present_return");
         assert_eq!(a["boundary"], "start");
         assert_eq!(a["active_interval_ns"], "");
         assert_eq!(a["tick_delta"], "");
@@ -671,7 +849,7 @@ mod tests {
             monitor: Monitor::default(),
             tx: Some(tx),
             done: mpsc::channel().1,
-            wait_for_tail: false,
+            tail: None,
             seq: 0,
             events: Events::default(),
         };
@@ -713,7 +891,7 @@ mod tests {
     #[test]
     fn slots_are_bounded_parseable_and_preserve_other_files() {
         let dir = scratch("rotate");
-        let original = dir.join("frames-v2-0.csv");
+        let original = dir.join("frames-v3-0.csv");
         fs::write(&original, b"unrelated\n").unwrap();
         let saved = dir.join("my-export.csv");
         fs::write(&saved, HEADER).unwrap();
@@ -724,13 +902,13 @@ mod tests {
         }
         drop(tx);
         let cap = HEADER.len() + 1024;
-        write_frames(rx, r, || Ok(dir.clone()), cap).unwrap();
+        write_frames(rx, mpsc::channel().1, r, || Ok(dir.clone()), cap).unwrap();
         assert_eq!(fs::read(&original).unwrap(), b"unrelated\n");
         assert_eq!(fs::read_to_string(&saved).unwrap(), HEADER);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), SLOTS + 1);
         let mut frames = Vec::new();
         for i in 1..SLOTS {
-            let content = fs::read_to_string(dir.join(format!("frames-v2-{i}.csv"))).unwrap();
+            let content = fs::read_to_string(dir.join(format!("frames-v3-{i}.csv"))).unwrap();
             assert!(content.len() <= cap);
             assert!(content.starts_with(HEADER));
             for row in content.lines().skip(1) {
@@ -749,14 +927,14 @@ mod tests {
         let mut owned = open_slot(&dir).unwrap();
         owned.write_all(b"active\n").unwrap();
         owned.flush().unwrap();
-        let zero = dir.join("frames-v2-1.csv");
+        let zero = dir.join("frames-v3-1.csv");
         fs::write(&zero, "").unwrap();
         let manual = dir.join("archive.csv");
         fs::write(&manual, format!("{HEADER}saved\n")).unwrap();
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(&manual, dir.join("frames-v2-2.csv")).unwrap();
-            fs::hard_link(&manual, dir.join("frames-v2-3.csv")).unwrap();
+            std::os::unix::fs::symlink(&manual, dir.join("frames-v3-2.csv")).unwrap();
+            fs::hard_link(&manual, dir.join("frames-v3-3.csv")).unwrap();
             assert!(open_slot(&dir).is_err());
         }
         assert_eq!(
@@ -764,7 +942,7 @@ mod tests {
             format!("{HEADER}saved\n")
         );
         assert_eq!(fs::read_to_string(&zero).unwrap(), "");
-        assert!(fs::read_to_string(dir.join("frames-v2-0.csv"))
+        assert!(fs::read_to_string(dir.join("frames-v3-0.csv"))
             .unwrap()
             .ends_with("active\n"));
     }
@@ -773,7 +951,14 @@ mod tests {
     fn no_early_writes_no_relative_or_missing_volume_targets() {
         let (tx, rx) = mpsc::sync_channel(1);
         drop(tx);
-        write_frames(rx, run(), || panic!("no samples"), FILE_LIMIT).unwrap();
+        write_frames(
+            rx,
+            mpsc::channel().1,
+            run(),
+            || panic!("no samples"),
+            FILE_LIMIT,
+        )
+        .unwrap();
         assert!(recording_dir(PathBuf::from("missing/relative")).is_err());
         assert!(recording_dir(env::temp_dir().join("../escape")).is_err());
         #[cfg(target_os = "macos")]
@@ -862,7 +1047,7 @@ mod tests {
             monitor: reference.clone(),
             tx: Some(tx),
             done: mpsc::channel().1,
-            wait_for_tail: false,
+            tail: None,
             seq: 0,
             events: Events::default(),
         };
@@ -928,7 +1113,14 @@ mod tests {
             tx.send(sample(&r, n, n * 10_000)).unwrap();
         }
         drop(tx);
-        write_frames(rx, r, || Ok(dir.clone()), HEADER.len() + 405).unwrap();
+        write_frames(
+            rx,
+            mpsc::channel().1,
+            r,
+            || Ok(dir.clone()),
+            HEADER.len() + 405,
+        )
+        .unwrap();
         let sole = dir.join(format!("{SLOT_PREFIX}3.csv"));
         let raw = fs::read_to_string(&sole).unwrap();
         assert!(raw.starts_with(HEADER));
@@ -969,7 +1161,7 @@ mod tests {
         for i in 0..4 {
             fs::write(dir.join(format!("frames-v1-{i}.csv")), []).unwrap();
         }
-        let occupied = dir.join("frames-v2-0.csv");
+        let occupied = dir.join("frames-v3-0.csv");
         fs::write(&occupied, b"unrelated").unwrap();
         assert_eq!(
             publish_new(&occupied).unwrap_err().kind(),
@@ -978,7 +1170,7 @@ mod tests {
         let lease = open_slot(&dir).unwrap();
         assert_eq!(fs::read(&occupied).unwrap(), b"unrelated");
         assert_eq!(
-            fs::read_to_string(dir.join("frames-v2-1.csv")).unwrap(),
+            fs::read_to_string(dir.join("frames-v3-1.csv")).unwrap(),
             HEADER
         );
         drop(lease);
@@ -1048,7 +1240,7 @@ mod tests {
             monitor: Monitor::default(),
             tx: Some(tx),
             done: mpsc::channel().1,
-            wait_for_tail: false,
+            tail: None,
             seq: 0,
             events: Events::default(),
         };
@@ -1080,5 +1272,174 @@ mod tests {
                 assert_eq!(row["active_interval_ns"], "20000000");
             }
         }
+    }
+    #[test]
+    fn v3_scene_changes_keep_raw_time_but_cut_history() {
+        for change in 0..13 {
+            let (r, mut history) = (run(), History::default());
+            for n in 1..=3 {
+                record(&mut history, &r, sample(&r, n, n * 10_000));
+            }
+            let mut f = sample(&r, 4, 40_000);
+            let s = &mut f.scene;
+            match change {
+                0 => s.hud = false,
+                1 => s.rays = false,
+                2 => s.preset = 2,
+                3 => s.weather = 1,
+                4 => s.visibility = 2,
+                5 => s.period = "night",
+                6 => s.route = 2,
+                7 => s.camera = 4,
+                8 => s.msaa = 4,
+                9 => s.profile = "Legacy",
+                10 => s.dim[0] += 10,
+                11 => s.live = false,
+                _ => s.aircraft = "Other",
+            }
+            let mut next = sample(&r, 5, 50_000);
+            next.scene = f.scene;
+            let a = record(&mut history, &r, f);
+            assert_eq!(a["boundary"], "scene_change");
+            assert_eq!(a["segment"], "3");
+            assert_eq!(a["raw_return_gap_ns"], "10000000");
+            assert_eq!(a["active_interval_ns"], "");
+            let b = record(&mut history, &r, next);
+            assert_eq!(b["active_interval_ns"], "10000000");
+            assert_eq!(b["delta_interval_ns"], "");
+        }
+    }
+
+    #[test]
+    fn terminal_channel_survives_frame_backpressure_or_no_successful_frame() {
+        for sent in [0, 4] {
+            let dir = scratch("terminal");
+            let (tx, rx) = mpsc::sync_channel(1);
+            let (tail, terminal) = mpsc::sync_channel(1);
+            let mut recorder = Recorder {
+                monitor: Monitor::default(),
+                tx: Some(tx),
+                done: mpsc::channel().1,
+                tail: Some(tail),
+                seq: 0,
+                events: Events::default(),
+            };
+            let mut r = run();
+            r.start -= Duration::from_secs(1);
+            for seq in 1..=sent {
+                let f = sample(&r, seq, seq * 10_000);
+                recorder.frame(f.times, f.scene);
+            }
+            recorder.events.timeouts = 1;
+            recorder.events.recoveries = 2;
+            recorder.finish("gpu_stalled", "Arc07", String::new());
+            write_frames(rx, terminal, r, || Ok(dir.clone()), FILE_LIMIT).unwrap();
+            let raw = fs::read_to_string(dir.join(format!("{SLOT_PREFIX}0.csv"))).unwrap();
+            assert_eq!(raw.lines().count(), if sent > 0 { 3 } else { 2 });
+            let line = raw.lines().last().unwrap();
+            let fields = parse(line);
+            assert_eq!(fields["skyarc_wgpu_v3"], "recorder_end");
+            assert_eq!(fields["frame"], sent.to_string());
+            assert_eq!(fields["queue_dropped"], sent.saturating_sub(1).to_string());
+            assert_eq!(fields["boundary"], "gpu_stalled");
+            assert_eq!(fields["surface_timeouts"], "1");
+            assert_eq!(fields["surface_recoveries"], "2");
+            assert!(fields["exit_ns"].parse::<u128>().unwrap() >= 1_000_000_000);
+            for k in [
+                "present_return_ns",
+                "raw_return_gap_ns",
+                "active_interval_ns",
+                "tick",
+                "acquire_ns",
+            ] {
+                assert!(fields[k].is_empty());
+            }
+            assert!(rank_row(&format!("{line}\n")).is_some());
+        }
+    }
+
+    #[test]
+    fn rollback_orders_current_run_after_retained_older_sessions() {
+        let dir = scratch("rollback");
+        for i in 0..SLOTS {
+            let mut r = run();
+            r.order = 1_000 + i as u128;
+            let mut row = String::new();
+            History::default()
+                .row(&r, sample(&r, 1, 10_000), &mut row)
+                .unwrap();
+            fs::write(
+                dir.join(format!("{SLOT_PREFIX}{i}.csv")),
+                format!("{HEADER}{row}"),
+            )
+            .unwrap();
+        }
+        let r = run();
+        assert_eq!(next_order(&dir, 10).unwrap(), 1004);
+        let (tx, rx) = mpsc::sync_channel(30);
+        for seq in 1..=30 {
+            tx.send(sample(&r, seq, seq * 10_000)).unwrap();
+        }
+        drop(tx);
+        write_frames(
+            rx,
+            mpsc::channel().1,
+            r,
+            || Ok(dir.clone()),
+            HEADER.len() + 405,
+        )
+        .unwrap();
+        let mut retained = Vec::new();
+        for i in 0..SLOTS {
+            let text = fs::read_to_string(dir.join(format!("{SLOT_PREFIX}{i}.csv"))).unwrap();
+            let f = parse(text.lines().nth(1).unwrap());
+            assert_eq!(f["run_order"], "1004");
+            retained.push(f["frame"].parse::<u64>().unwrap());
+        }
+        retained.sort();
+        assert_eq!(retained, [27, 28, 29, 30]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_links_are_rejected_even_with_missing_children() {
+        let dir = scratch("links");
+        let target = dir.join("real");
+        fs::create_dir(&target).unwrap();
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        assert!(recording_dir(alias.join("missing")).is_err());
+        assert!(!target.join("missing").exists());
+    }
+
+    #[test]
+    fn bounded_shutdown_waits_for_writer_independent_of_retained_renderer() {
+        let (finish, done) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            finish.send(()).is_ok()
+        });
+        let log = Recorder {
+            monitor: Monitor::default(),
+            tx: None,
+            done,
+            tail: None,
+            seq: 0,
+            events: Events::default(),
+        };
+        drop(log);
+        assert!(worker.join().unwrap());
+        let (_stalled, done) = mpsc::channel();
+        let log = Recorder {
+            monitor: Monitor::default(),
+            tx: None,
+            done,
+            tail: None,
+            seq: 0,
+            events: Events::default(),
+        };
+        let start = Instant::now();
+        drop(log);
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }
