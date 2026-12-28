@@ -590,14 +590,22 @@ def band_phases(block, levels, bands, alternating=False):
         # Same samples as band_profile. Its rounded display string can lose
         # the distinction between 0.34999 and 0.35000 ms from a bin center.
         phases = [median(e["p_ms"] for e in block[lo+k:hi:width]) for k in range(width)]
-        pattern = [short_level(p) for p in phases]
-        if alternating and (1 not in pattern or 2 not in pattern):
-            continue
+        if alternating:
+            pattern = [short_level(p) for p in phases]
+            if 1 not in pattern or 2 not in pattern:
+                continue
 
         def matches(i):
             k = (i-lo) % width
             p = phases[k]
-            return levels[i] == pattern[k] and abs(block[i]["p_ms"]-p) <= max(.4, .025*p)
+            if alternating:
+                return levels[i] == pattern[k] and abs(block[i]["p_ms"]-p) <= max(.4, .025*p)
+            # Ordinary bands can straddle the 12.501/25.002 bins, but a
+            # newly short P must stay visible. A median can be half a tick.
+            sample = 2*round(block[i]["p_ms"]*100_000)
+            phase = round(p*200_000)
+            same_side = (sample < 2*SHORT_LIMIT) == (phase < 2*SHORT_LIMIT)
+            return same_side and abs(sample-phase) <= max(80_000, phase/40)
 
         # Complete a partial cycle. At the two ends of a direct block the
         # display reference can lack a full neighborhood and miss earlier
@@ -738,8 +746,7 @@ def short_presentations(leg, es, events):
         if bands:
             trains = [bands[e["right"]] for e in block if e["right"] in bands]
             if trains:
-                levels = [short_level(e["p_ms"]) for e in block]
-                for _, lo, hi, matches in band_phases(block, levels, trains):
+                for _, lo, hi, matches in band_phases(block, None, trains):
                     for n in range(lo, hi+1):
                         if ticks[n] < SHORT_LIMIT and matches(n):
                             measured[n] = 1

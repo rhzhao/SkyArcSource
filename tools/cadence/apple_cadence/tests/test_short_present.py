@@ -77,6 +77,60 @@ class Timing(unittest.TestCase):
         self.assertEqual((e["short_context"],e["short_squeeze"],e["right"]),("group",True,42))
         self.assertEqual((r["audit"]["short_uniform_n"],r["audit"]["short_isolated_n"]),(70,0))
 
+    def test_band_crossing_either_alternation_bin_edge_is_not_isolated(self):
+        for outside,inside in ((12.150,12.152),(12.151,12.15101),
+                               (12.852,12.850),(12.851,12.85099)):
+            for base,change in ((outside,inside),(inside,outside)):
+                seq = [base,20.]*40
+                seq[40] = change
+                r = read(tickets(seq))
+                self.assertEqual((r["audit"]["short_direct_n"],r["audit"]["short_band_n"]),(40,40))
+                self.assertEqual(r["audit"]["short_12_n"],1 if base == outside else 39)
+                self.assertFalse(details(r))
+
+    def test_band_adjacent_phases_and_genuine_dip(self):
+        seq = [12.150,20.]*40
+        seq[0] = seq[38] = seq[42] = seq[-2] = 12.152
+        seq[40] = F
+        r = read(tickets(seq))
+        e, = details(r)
+        self.assertEqual((e["right"],e["short_context"],e["short_squeeze"]),(42,"isolated",True))
+        self.assertEqual(r["audit"]["short_band_n"],39)
+
+    def test_band_threshold_crossing_and_inclusive_phase_tolerance(self):
+        for base,change,short,singles in ((14.5,14.49999,1,1),(14.501,14.499,1,1),
+                                          (14.49999,14.5,39,0),(14.49999,14.49998,40,0)):
+            seq = [base,20.]*40
+            seq[40] = change
+            r = read(tickets(seq))
+            self.assertEqual((r["audit"]["short_direct_n"],r["audit"]["short_isolated_n"]),(short,singles))
+        for sign in (-1,1):
+            for delta,isolated in ((.39999,0),(.4,0),(.40001,1)):
+                seq = [12.150,20.]*40
+                seq[40] += sign*delta
+                r = read(tickets(seq))
+                self.assertEqual(r["audit"]["short_isolated_n"],isolated)
+
+    def test_alternating_match_still_requires_exact_bin(self):
+        from findings import band_phases, short_level
+        for index,center in ((2,S),(3,L)):
+            for sign in (-1,1):
+                for delta,inside in ((.34999,True),(.35,False),(.35001,False)):
+                    seq = [S,L]*6
+                    seq[index] = center+sign*delta
+                    block = [dict(right=i,p_ms=p) for i,p in enumerate(seq)]
+                    levels = [short_level(p) for p in seq]
+                    bands = [dict(right=0,end_right=10,band_steps=2)]
+                    for strict in (True,False):
+                        _,_,_,matches = next(band_phases(block,levels,bands,alternating=strict))
+                        self.assertEqual(matches(index),inside if strict else True)
+
+    def test_uniform_spread_limit_does_not_classify_a_slower_frame_as_a_squeeze(self):
+        for delta,count in ((.69999,0),(.7,1),(.70001,1),(.75,1)):
+            r = read(tickets([F]*20+[F+delta]+[F]*20))
+            self.assertEqual(len(details(r)),count)
+            self.assertEqual(r["audit"]["short_squeeze_n"],0)
+
     def test_band_phase_outlier_remains_observable(self):
         seq = [S,L,S]*64
         seq[90] = F
