@@ -45,6 +45,8 @@ impl Arm {
             "--quality",
             "--j-live",
             "--only-period",
+            "--j-clock",
+            "--j-track",
             "--j-slot",
         ]
         .iter()
@@ -76,7 +78,7 @@ impl Arm {
                     }
                 }
                 "--quality" if it.next() == Some("1") => {}
-                "--only-period" if matches!(it.next(), Some("0" | "1" | "2" | "3")) => {}
+                "--only-period" if it.next() == Some("0") => {}
                 "--j-clock" if it.next() == Some("conserved") => {}
                 "--j-slot" => {
                     result = Some(match it.next()? {
@@ -110,7 +112,7 @@ mod tests {
     fn p(s: &str) -> Option<Arm> {
         Arm::parse(&s.split_whitespace().map(String::from).collect::<Vec<_>>())
     }
-    const BASE: &str = "app --quality 1 --scene-display-link --fly --j-live r1 --only-period 0";
+    const BASE: &str = "app --quality 1 --scene-display-link --fly --j-live r1 --only-period 0 --j-clock conserved --j-track";
 
     #[test]
     fn explicitly_named_pilot_only() {
@@ -119,10 +121,7 @@ mod tests {
         for (v, arm) in [("link", Arm::Link), ("min", Arm::Min), ("both", Arm::Both)] {
             let a = format!("{BASE} --j-slot {v}");
             assert_eq!(p(&a), Some(arm));
-            assert_eq!(
-                p(&format!("{a} --j-stick --j-clock conserved --j-track")),
-                Some(arm)
-            );
+            assert_eq!(p(&format!("{a} --j-stick")), Some(arm));
         }
         let a = format!("{BASE} --j-slot both");
         for extra in [
@@ -138,6 +137,14 @@ mod tests {
             "--j-stick --j-stick",
             "--arc49",
             "--town305",
+            "--townleaf305",
+            "--j-aq-wall",
+            "--j-leaf cone",
+            "--j-leaf-snap",
+            "--j-stages-sim",
+            "--j-ga3",
+            "--helper305",
+            "--glass305",
             "--j-agl",
         ] {
             assert_eq!(p(&format!("{a} {extra}")), None, "{extra}");
@@ -149,7 +156,11 @@ mod tests {
             ("r1", "../x"),
             ("r1", "-x"),
             ("--only-period 0", ""),
+            ("--only-period 0", "--only-period 1"),
             ("--only-period 0", "--only-period 4"),
+            ("--j-clock conserved", ""),
+            ("--j-clock conserved", "--j-clock target"),
+            ("--j-track", ""),
             ("--quality 1", "--quality 2"),
             ("--fly", ""),
             ("--j-live r1", ""),

@@ -79,8 +79,8 @@ else:
  p.update(plistlib.load(open(work+"/icons.plist","rb")))
  p.update(UIDeviceFamily=[1],MinimumOSVersion="17.0",LSRequiresIPhoneOS=True,UILaunchScreen={},UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False,UISceneConfigurations=dict(UIWindowSceneSessionRoleApplication=[dict(UISceneConfigurationName="Default",UISceneDelegateClassName="SkyArcSceneDelegate",UISceneClassName="UIWindowScene")])),
   UISupportedInterfaceOrientations=["UIInterfaceOrientationLandscapeRight","UIInterfaceOrientationLandscapeLeft"],UIStatusBarHidden=True,UIRequiresFullScreen=True)
- # Enable higher CADisplayLink hints only in the diagnostic iPhone package.
- if platform=="iPhoneOS" and os.environ.get("SKYARC_JITTER_LAB")=="1":
+ # The ProMotion key is a bundle-wide hint. Leave other lab builds unchanged.
+ if platform=="iPhoneOS" and os.environ.get("SKYARC_JITTER_LAB")=="1" and os.environ.get("SKYARC_SLOT_LAB")=="1":
   p["CADisableMinimumFrameDurationOnPhone"]=True
 with open(contents+'/Info.plist','wb') as f:plistlib.dump(p,f)
 PY

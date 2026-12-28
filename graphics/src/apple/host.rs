@@ -108,8 +108,42 @@ pub(super) fn text_input(on: bool) {
     TEXT_INPUT.store(on, Ordering::Relaxed);
 }
 
-/// Run the app. On iOS this never returns.
+// Reject a mixed or malformed arm before any diagnostic can initialize.
+// A lab package without the dedicated plist key remains a valid control.
+#[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+fn slot_preflight(args: &[String]) -> bool {
+    if !args.iter().any(|a| a == "--j-live" || a == "--j-slot") {
+        return true;
+    }
+    let Some(arm) = super::slot305::Arm::parse(args) else {
+        eprintln!("SkyArc j-live SKIP invalid or incompatible --j-slot");
+        return false;
+    };
+    // SAFETY: Foundation objects are borrowed only inside this autorelease
+    // pool. No application, window, renderer, or run loop is needed.
+    let unlocked = autoreleasepool(|| unsafe {
+        let bundle: Id = msg_send![class!(NSBundle), mainBundle];
+        let name = c"CADisableMinimumFrameDurationOnPhone";
+        let key: Id = msg_send![class!(NSString), stringWithUTF8String: name.as_ptr()];
+        let value: Id = msg_send![bundle, objectForInfoDictionaryKey: key];
+        if value.is_null() { return false; }
+        let enabled: objc::runtime::BOOL = msg_send![value, boolValue];
+        enabled == YES
+    });
+    eprintln!("SkyArc j-slot plist={unlocked} arm={arm:?}");
+    if !unlocked && arm != super::slot305::Arm::Off {
+        eprintln!("SkyArc j-live SKIP --j-slot needs SKYARC_SLOT_LAB=1");
+        return false;
+    }
+    true
+}
+
+/// A valid iOS launch stays inside the event loop.
 pub(super) fn run() {
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    if !slot_preflight(&std::env::args().collect::<Vec<_>>()) {
+        return;
+    }
     #[cfg(target_os = "ios")]
     {
         use objc::{declare::ClassDecl, runtime::Protocol};
