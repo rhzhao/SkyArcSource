@@ -67,6 +67,8 @@ pub(super) struct Geometry {
     tail: u32,
     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
     pub(super) leaf_bounds: super::j_leaf::Bounds,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) still: super::j_still::Tall,
     pub len: u32,
     pub cut: u32,
     pub glass_start: u32,
@@ -109,6 +111,8 @@ impl Geometry {
         Ok(Self{v,i,index_type:MTLIndexType::UInt32,tail:0,len:m.indices.len() as u32,
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
             leaf_bounds: Default::default(),
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            still: Default::default(),
             cut:m.cut,glass_start:m.glass_start,casters:m.casters,tiles:m.tiles,
             scenery:m.scenery,above_water,pure35:Default::default(),facade:true,occ,
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
@@ -145,6 +149,17 @@ impl Geometry {
                 tail.iter().map(|v| (v.p, v.n, v.paint[0], v.part))
             )).unwrap_or_else(super::j_leaf::Bounds::unsupported)
         } else { super::j_leaf::Bounds::unsupported() };
+        // Publish the page stamp with the same immutable records as the VBO.
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let still = if !super::j_still::enabled() || city || facade {
+            Default::default()
+        } else if m.tiles.is_empty() && m.scenery.is_empty() {
+            m.vertices.get(m.glass_start as usize..).map(|stems| super::j_still::Tall::scan(
+                crate::period::TimeOfDay::Day.sun().into(),
+                if stems.is_empty() { 0 } else { m.casters.end as usize },
+                stems.iter().map(|v| (v.p, v.n)),
+            )).unwrap_or_else(super::j_still::Tall::unsupported)
+        } else { super::j_still::Tall::unsupported() };
         drop(m.vertices);
         let (i, index_type) = if small {
             (pack(d, &m.indices, |&i| i as u16)?, MTLIndexType::UInt16)
@@ -158,6 +173,8 @@ impl Geometry {
             tail: (count as u32).saturating_sub(m.glass_start),
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
             leaf_bounds,
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            still,
             len: m.indices.len() as u32,
             cut: m.cut,
             glass_start: m.glass_start,
@@ -217,6 +234,20 @@ impl Geometry {
         }
         enc.set_vertex_buffer(0, Some(&self.v), u64::from(self.glass_start) * STRIDE);
         enc.draw_primitives_instanced(MTLPrimitiveType::Triangle, 0, 12, self.tail.into());
+    }
+    /// The leading 4 m and taller stems of a scanned page, or the rest.
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) fn shadow_stems(&self, enc: &RenderCommandEncoderRef, tall: bool) {
+        let split = match self.still {
+            super::j_still::Tall::Cards { count, .. } => count.min(self.tail),
+            _ => 0,
+        };
+        let stems = if tall { 0..split } else { split..self.tail };
+        if stems.is_empty() {
+            return;
+        }
+        enc.set_vertex_buffer(0, Some(&self.v), u64::from(self.glass_start + stems.start) * STRIDE);
+        enc.draw_primitives_instanced(MTLPrimitiveType::Triangle, 0, 12, stems.len() as u64);
     }
     /// Trees of a streamed tile. Vertex buffer 0 holds one 44 B `Vertex` per
     /// instance. `eye` is the absolute world position of the camera.

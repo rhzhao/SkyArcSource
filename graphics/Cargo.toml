@@ -6,8 +6,8 @@ rust-version = "1.89"
 publish = false
 
 [package.metadata.skyarc]
-dev_build = 344
-apple_build = 344
+dev_build = 345
+apple_build = 345
 
 [dependencies]
 serde_json={version="1", optional=true}

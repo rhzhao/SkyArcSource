@@ -62,7 +62,7 @@ fn choose(args: &[String], live: bool, nora: bool, configured: bool) -> Option<M
                     | "--j-ga3"
                     | "--leaf305"
                     | "--leafpre305"
-                    | "--j-leaf-snap"
+                    | "--j-leaf-snap" | "--j-still"
                     | "--cold"
                     | "--j-clock"
                     | "--j-track"

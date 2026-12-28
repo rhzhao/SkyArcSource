@@ -43,7 +43,7 @@ fn requested(args: &[String], live: bool, nora: bool) -> Option<u8> {
                     | "--verify-tour"
                     | "--period"
                     | "--cold"
-                    | "--j-leaf"
+                    | "--j-leaf" | "--j-still"
                     | "--j-ga3"
                     | "--town305"
                     | "--glass305"

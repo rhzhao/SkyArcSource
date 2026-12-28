@@ -639,6 +639,7 @@ impl Renderer {
                     if let Some(scene) = &mut self.scene {
                         // A stopped lab can still arrive inside a background Scene.
                         if !super::j_leaf::enabled() { scene.finish_leaf_lab(); }
+                        if !super::j_still::enabled() { scene.finish_still(); }
                         scene.leaf_snap = self.pending_leaf_snap.take();
                     }
                     #[cfg(target_os = "ios")]
@@ -665,7 +666,8 @@ impl Renderer {
     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
     pub(super) fn finish_leaf_lab(&mut self) {
         super::j_leaf::stop();
-        if let Some(scene) = self.scene.as_mut() { scene.finish_leaf_lab(); }
+        super::j_still::stop();
+        if let Some(scene) = self.scene.as_mut() { scene.finish_leaf_lab(); scene.finish_still(); }
     }
     pub fn supports_rt(&self) -> bool {
         !self.disable_rt && self.scene.as_ref().is_some_and(|s| s.supports_rt())

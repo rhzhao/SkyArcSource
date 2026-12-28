@@ -157,6 +157,29 @@ pub(super) fn facade_history(d: &DeviceRef) -> Result<Pipe, String> {
     let l = library!(d, "post")?;
     make(d, &l, "vs", "facade_history_fs", false)
 }
+/// O5: tall crowns, rectangle erase, and resolve. Depth only, no fallback mix.
+#[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+pub(super) fn still(d: &DeviceRef) -> Result<[Pipe; 3], String> {
+    let l = library!(d, "still")?;
+    let pipe = |vs: &str, fs: Option<&str>, stems: bool| -> Result<Pipe, String> {
+        let p = RenderPipelineDescriptor::new();
+        p.set_label(vs);
+        p.set_vertex_function(Some(&*l.get_function(vs, None)?));
+        if stems {
+            p.set_vertex_descriptor(descriptors("leaf_vs"));
+        }
+        if let Some(fs) = fs {
+            p.set_fragment_function(Some(&*l.get_function(fs, None)?));
+        }
+        p.set_depth_attachment_pixel_format(DEPTH);
+        d.new_render_pipeline_state(&p)
+    };
+    Ok([
+        pipe("still_vs", Some("still_fs"), true)?,
+        pipe("still_cover_vs", None, false)?,
+        pipe("still_cover_vs", Some("still_resolve_fs"), false)?,
+    ])
+}
 pub(super) fn compose(d: &DeviceRef) -> Result<Pipe, String> {
     let l = library!(d, "composite")?;
     make(d, &l, "compose_vs", "compose_fs", false)

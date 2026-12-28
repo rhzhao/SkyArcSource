@@ -103,10 +103,11 @@ pub(super) fn build(temporal: bool) {
         "composite",
     ].into_iter();
     let libraries = libraries.chain(temporal.then_some("t2b"));
+    let libraries = libraries.chain((temporal && cfg!(feature = "jitter-lab")).then_some("still"));
     for name in libraries.chain(clear305::LIBS.into_iter().filter(|_| temporal)) {
         let folder = match name {
             "composite" => apple,
-            "post" | "t2b" => msl.as_path(),
+            "post" | "t2b" | "still" => msl.as_path(),
             _ => variants.as_path(),
         };
         let src = folder.join(format!("{name}.metal"));

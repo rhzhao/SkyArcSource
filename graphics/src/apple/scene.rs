@@ -286,6 +286,8 @@ pub(super) struct Scene {
     leaves: Option<LeafKey>,
     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
     leaf_lab: Option<super::j_leaf::Cache<{ world::TILE_COUNT.div_ceil(64) }>>,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    still: Option<super::j_still_pass::Still>,
     #[cfg(all(feature = "jitter-lab", skyarc_t2))]
     pub(super) leaf_snap: Option<super::j_leaf_snap::Run>,
     #[cfg(test)]
@@ -744,6 +746,9 @@ impl Scene {
                 city.street_trees.iter().map(|v| (v.p, v.n, v.paint[0], v.part))
             ))
         } else { None };
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let still = super::j_still_pass::Still::create(
+            d, TimeOfDay::Day.sun().into(), &city.street_trees);
         let mut blocks = city.reflection_grid();
         let block_count = blocks.len();
         let vessels = std::mem::take(&mut city.vessels);
@@ -950,6 +955,8 @@ impl Scene {
             leaves: None,
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
             leaf_lab,
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            still,
             #[cfg(all(feature = "jitter-lab", skyarc_t2))]
             leaf_snap: None,
             #[cfg(test)]
@@ -993,6 +1000,7 @@ impl Scene {
     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
     pub(super) fn submit_leaf_lab(&mut self, marker: Option<u8>, temporal: bool) {
         if let Some(lab) = self.leaf_lab.as_mut() { lab.submit(marker, temporal); }
+        if let Some(still) = self.still.as_mut() { still.planner.submit(marker, temporal); }
     }
     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
     pub(super) fn finish_leaf_lab(&mut self) {
@@ -1001,7 +1009,17 @@ impl Scene {
             self.leaves = None;
         }
     }
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) fn finish_still(&mut self) {
+        if let Some(still) = self.still.take() {
+            still.planner.report();
+            self.leaves = None;
+            self.t2_epoch = self.t2_epoch.wrapping_add(1);
+        }
+    }
     pub fn invalidate_shadows(&mut self) {
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if let Some(still) = &mut self.still { still.planner.invalidate(); }
         #[cfg(skyarc_t2)]
         { self.t2_epoch = self.t2_epoch.wrapping_add(1); }
         #[cfg(feature = "facade-history")]
@@ -1582,6 +1600,21 @@ impl Scene {
             // neither the depth attachment nor the leaf confidence of this frame.
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
             if let Some(p) = &plan { key.tiles = p.pages; }
+            // A same-ID upload may change the depth attachment without changing
+            // the raw mask. Check it before publishing a hit or a T2 event.
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            let still_decision = self.still.as_mut().map(|still| {
+                let eligible = measured && super::j_still::enabled() && t2_active && flight07
+                    && v.camera == 0 && v.quality == 1 && time == TimeOfDay::Day
+                    && specialized && clear_contract && hardware.is_some() && u.sun[..3] == still.sun()
+                    && self.foliage.width() == 3072 && self.foliage.height() == 3072;
+                let stream = &self.stream.active;
+                let tiles = self.land.tiles.iter().filter(|t| key.contains(t.id))
+                    .map(|t| (t.id, stream[&t.id].still));
+                still.begin(measured, eligible, draw_foliage, u.sun, key.center, tiles)
+            });
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            let draw_foliage = still_decision.as_ref().map_or(draw_foliage, |d| d.redraw);
             if draw_foliage {
                 #[cfg(skyarc_t2)]
                 {
@@ -1598,7 +1631,8 @@ impl Scene {
                     });
                     leaf_event = if changed { 4 } else { 1 };
                     #[cfg(feature = "jitter-lab")]
-                    if plan.as_ref().is_some_and(|p| p.strong) { leaf_event = 4; }
+                    if plan.as_ref().is_some_and(|p| p.strong)
+                        || still_decision.as_ref().is_some_and(|d| d.strong) { leaf_event = 4; }
                 }
             }
             #[cfg(all(feature = "jitter-lab", skyarc_t2))]
@@ -1607,7 +1641,38 @@ impl Scene {
                     (old.center != key.center, old.tiles != key.tiles));
                 run.decision(audit.is_some(), t2_active, leaf_event, delta);
             }
-            if draw_foliage {
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            let still = still_decision.and_then(|d| d.work);
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            if let (Some(work), Some(still)) = (&still, &mut self.still) {
+                let stream = &self.stream.active;
+                still.strips(cmd, measured, work, &self.inputs, |id| &stream[&id]);
+                #[cfg(test)]
+                { self.rebuilt_foliage = true; }
+                let e = pass("Foliage sunlight", None, Some(&self.foliage));
+                still.resolve(e, work, key.center);
+                // Shrubs still thin from the moving hub, exactly as before.
+                e.set_depth_stencil_state(&self.shade);
+                send(e, &u);
+                self.inputs.bind(e);
+                e.set_render_pipeline_state(&pipes.foliage);
+                still.direct_streets(e, work);
+                for tile in self.land.tiles.iter().filter(|t| key.contains(t.id)) {
+                    let page = &self.stream.active[&tile.id];
+                    if work.direct.binary_search(&tile.id).is_ok() {
+                        page.shadow_grove(e);
+                    } else {
+                        page.shadow_stems(e, false);
+                    }
+                }
+                e.end_encoding();
+            }
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            let original = still.is_none();
+            #[cfg(not(all(skyarc_t2, feature = "jitter-lab")))]
+            let original = true;
+            // draw_foliage itself also decides whether the key is recorded.
+            if draw_foliage && original {
                 #[cfg(test)]
                 { self.rebuilt_foliage = true; }
                 let e = pass("Foliage sunlight", None, Some(&self.foliage));
@@ -1631,6 +1696,9 @@ impl Scene {
                     }
                 }
                 e.end_encoding();
+            }
+            // Either path has filled the map for exactly this key.
+            if draw_foliage {
                 self.leaves = Some(key);
             }
             #[cfg(all(feature = "jitter-lab", skyarc_t2))]

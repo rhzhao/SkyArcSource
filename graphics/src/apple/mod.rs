@@ -56,6 +56,10 @@ mod stages;
 mod j_stages;
 #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
 mod j_leaf;
+#[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+mod j_still;
+#[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+mod j_still_pass;
 #[cfg(all(feature = "jitter-lab", skyarc_t2))]
 mod j_leaf_snap;
 #[cfg(feature = "facade-history")]
@@ -355,6 +359,11 @@ impl Client {
         let label=trial.as_ref().and_then(trial::Trial::sample_label);
         #[cfg(feature="jitter-lab")]
         let label=label.or_else(||live305.as_ref().map(|r|r.label.as_str()));
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        j_still::init(&args, live305.is_some() && trial.is_none(),
+            trial.as_ref().is_some_and(trial::Trial::live_timing),
+            args.iter().any(|a| a == "--j-still") && label.is_some()
+                && t2::configured() && t2::mode() == t2::Mode::T2);
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         j_leaf::init(&args, live305.is_some() && trial.is_none(),
             trial.as_ref().is_some_and(trial::Trial::live_timing),
@@ -1517,7 +1526,7 @@ impl Client {
         }
         self.dirty = false;
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        let lab_marker = if fly && (self.gpu.ga3.is_some() || j_leaf::enabled()) {
+        let lab_marker = if fly && (self.gpu.ga3.is_some() || j_leaf::enabled() || j_still::enabled()) {
             self.live305.as_ref().map(live305::Run::marker)
                 .or_else(|| self.trial.as_ref().filter(|t| t.live_timing()).map(|_| 0))
         } else { None };

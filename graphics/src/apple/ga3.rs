@@ -298,7 +298,7 @@ impl Run {
                         | "--full-mirror"
                         | "--cold"
                         | "--period"
-                        | "--j-leaf"
+                        | "--j-leaf" | "--j-still"
                         | "--j-leaf-snap"
                         | "--helper305"
                         | "--town305"
