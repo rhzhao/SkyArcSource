@@ -439,13 +439,14 @@ impl Rim {
                     if let Some(fixed) = pure {
                         if is_pure != fast {
                             e.set_render_pipeline_state(if is_pure { fixed } else { town });
-                            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-                            if is_pure { if let Some(m) = mixed.as_deref_mut() { *m = true; } }
                             fast = is_pure;
                         }
                     }
                     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-                    { *pure_draws += u32::from(fast && !ix.is_empty()); }
+                    if fast && !ix.is_empty() {
+                        *pure_draws += 1;
+                        if let Some(m) = mixed.as_deref_mut() { *m = true; }
+                    }
                     if extra {
                         #[cfg(all(test, skyarc_t2))]
                         {

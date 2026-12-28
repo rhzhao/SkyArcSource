@@ -408,7 +408,7 @@ pub(super) struct Renderer {
     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
     pub(super) ga3: Option<super::ga3::Run>,
     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-    townleaf: Option<super::scene::TownLeafRun>,
+    pub(super) townleaf: Option<super::scene::TownLeafRun>,
     layer: MetalLayer,
     d: Device,
     q: CommandQueue,
@@ -764,7 +764,8 @@ impl Renderer {
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         let ga3_marker = lab_marker.filter(|_| self.ga3.is_some());
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        let townleaf_sample = self.townleaf.is_some() && trace.is_some();
+        // A stalled or missing cadence writer must never hide GPU submissions.
+        let townleaf_sample = self.townleaf.is_some() && lab_marker.is_some();
         if !self.has_frame_slot() {
             if let Some(f) = &mut trace { f.event = "slot_after_step"; }
             return false;
@@ -919,7 +920,7 @@ impl Renderer {
             if let Some(f) = &mut trace { f.acquired = super::pacing::seconds(); }
             if let Some(scene) = &mut self.scene {
                 #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-                { scene.ga3 = None; }
+                { scene.ga3 = None; scene.townleaf = None; }
                 scene.cancel_uploads(cmd);
                 #[cfg(all(feature = "jitter-lab", skyarc_t2))]
                 if let Some(run) = &mut scene.leaf_snap { run.dropped(); }

@@ -290,7 +290,9 @@ pub(super) struct TownLeafRun {
 impl TownLeafRun {
     pub(super) fn submit(&mut self, frame: Option<TownLeafFrame>, temporal: bool) {
         self.submitted += 1;
-        let Some(f) = frame else { return };
+        // Count every committed flight frame, including fallback. Only the
+        // actual Town + Leaf primary and a temporal resolve can prove work.
+        let Some(f) = frame.filter(|f| temporal && f.eligible) else { return };
         self.owners += u64::from(f.owners == 3);
         self.mixed += u64::from(f.mixed);
         self.mask += u64::from(f.pre > 0);
@@ -298,13 +300,31 @@ impl TownLeafRun {
         self.tiles += f.shade_tiles as u64;
         // A view without a mixed run is legal. The route must still
         // independently prove at least one real mixed dispatch.
-        self.complete += u64::from(temporal && f.eligible && f.owners == 3
+        self.complete += u64::from(f.owners == 3
             && f.pre > 0 && f.pre == f.shaded && f.mask_tiles == f.shade_tiles);
     }
     pub(super) fn finish(self, reason: &str) {
         eprintln!("Arc07 townleaf305 encoded end={reason} submitted={} complete={} owners={} mixed={} pre={} shade={} fine_tiles={}",
                   self.submitted, self.complete, self.owners, self.mixed, self.mask, self.shade, self.tiles);
     }
+}
+
+#[cfg(all(test, skyarc_t2, feature = "jitter-lab"))]
+#[test]
+fn townleaf_counts_submissions_without_crediting_fallback_draws() {
+    let mut run = TownLeafRun::default();
+    let frame = || TownLeafFrame { eligible: true, owners: 3, mixed: true, pre: 9, shaded: 9,
+                                  mask_tiles: 7, shade_tiles: 7 };
+    run.submit(None, true);
+    run.submit(Some(TownLeafFrame { eligible: false, ..frame() }), true);
+    run.submit(Some(frame()), false);
+    assert_eq!((run.submitted, run.complete, run.owners, run.mixed, run.mask, run.shade, run.tiles),
+               (3, 0, 0, 0, 0, 0, 0));
+    run.submit(Some(TownLeafFrame { mixed: false, ..frame() }), true);
+    assert_eq!((run.complete, run.mixed), (1, 0));
+    run.submit(Some(frame()), true);
+    assert_eq!((run.submitted, run.complete, run.owners, run.mixed, run.mask, run.shade, run.tiles),
+               (5, 2, 2, 1, 2, 2, 14));
 }
 
 pub(super) struct Scene {
@@ -560,14 +580,15 @@ fn mixed_subset<'a>(
     mixsets::runs(&m.scenery, &m.pure35, visible, |pure, ix| {
         if pure != bound {
             e.set_render_pipeline_state(if pure { fixed } else { town });
-            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-            if pure { if let Some(m) = mixed.as_deref_mut() { *m = true; } }
             bound = pure;
         }
         #[cfg(all(test, target_os = "macos"))]
         FIXED_RUNS[0].fetch_add(u32::from(pure), std::sync::atomic::Ordering::Relaxed);
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        { *pure_draws += u32::from(bound && !ix.is_empty()); }
+        if bound && !ix.is_empty() {
+            *pure_draws += 1;
+            if let Some(m) = mixed.as_deref_mut() { *m = true; }
+        }
         m.draw(e, ix);
     });
 }
