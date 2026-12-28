@@ -27,18 +27,20 @@ const PAGE: usize = 48;
 // hostage to one more drawable. Both times are already on the CA clock.
 const SLOW: f64 = 0.100;
 const QUEUE: usize = 8;
-// Keep one extra page for focus loss. Two suspend requests may follow,
-// leaving space for a terminal page, its seal and a final exit request.
-// Each request carries its own tail, including when the tail is empty.
+// Keep space for focus loss, two suspensions and terminal pages.
+// Page and Flush count towards pages. One exit Flush may exceed CAPACITY.
+// The launch's only Seal has its own slot, independent of the page count.
 const FOCUS: usize = QUEUE + 1;
 const SUSPEND: usize = FOCUS + 2;
-const RESERVED: usize = SUSPEND - QUEUE + 3;
-const CAPACITY: usize = QUEUE + RESERVED;
+const CAPACITY: usize = SUSPEND + 3;
+const EXIT_LIMIT: usize = CAPACITY + 1;
+const CHANNEL: usize = EXIT_LIMIT + 1;
 // Host::exiting uses 480 ms. Client::active(false) uses 0 or 80 ms.
 const EXIT_WAIT_MS: u64 = 480;
 #[derive(Default)]
 struct Backlog {
     pages: AtomicUsize,
+    named_through: AtomicU64,
     through: AtomicU64,
     closed: AtomicBool,
 }
@@ -342,16 +344,14 @@ impl Recorder {
         let stage_run = super::j_stages::Run::new(args, trial);
         let named = trial.is_some();
         let mut trial = trial.map(str::to_owned);
-        let (tx, rx) = sync_channel(QUEUE + RESERVED);
+        let (tx, rx) = sync_channel(CHANNEL);
         let backlog = Arc::new(Backlog::default());
         let reader = backlog.clone();
         if std::thread::Builder::new()
             .name("skyarc-cadence".into())
             .spawn(move || {
                 let mut run = || -> io::Result<()> {
-                    // A suspension or exit may waive rolling receipts. Never
-                    // apply that watermark to a named run still in this FIFO.
-                    let named_through = AtomicU64::new(0);
+                    let mut named_failed = false;
                     let mut output: Option<Log> = None;
                     while let Ok(msg) = rx.recv() {
                         let (rows, ack) = match msg {
@@ -362,10 +362,8 @@ impl Recorder {
                                 // services subsequent rolling pages and lifecycle
                                 // fences, so even an immediate exit covers this seal.
                                 let named = trial.take().is_some();
-                                let written = output.is_some();
-                                if let Some(mut w) = output.take() {
-                                    w.out.flush()?;
-                                }
+                                let written = output.take().is_some_and(|mut w| w.out.flush().is_ok());
+                                named_failed = false;
                                 if named && written && count > 0 && dropped == 0 {
                                     let seal = format!("SkyArc cadence sealed attempts={count} dropped={dropped}");
                                     if let Some(done) = done {
@@ -379,18 +377,30 @@ impl Recorder {
                                 continue;
                             }
                         };
+                        reader.pages.fetch_sub(1, Ordering::Relaxed);
+                        if named_failed {
+                            continue;
+                        }
                         if !rows.is_empty() {
-                            let w = match &mut output {
-                                Some(w) => w,
-                                None => output.insert(Log::new(trial.as_deref())?),
+                            // A bad diagnostic file must not retire the rolling writer.
+                            // Drain that run up to Seal without acknowledging lost rows.
+                            let write = || -> io::Result<()> {
+                                let w = match &mut output {
+                                    Some(w) => w,
+                                    None => output.insert(Log::new(trial.as_deref())?),
+                                };
+                                let through = if trial.is_some() { &reader.named_through } else { &reader.through };
+                                w.page(rows, through)
                             };
-                            reader.pages.fetch_sub(1, Ordering::Relaxed);
-                            // Log::page flushes before returning. An empty request
-                            // is a FIFO fence for earlier pages, not a new log.
-                            let through = if trial.is_some() { &named_through } else { &reader.through };
-                            w.page(rows, through)?;
-                        } else {
-                            reader.pages.fetch_sub(1, Ordering::Relaxed);
+                            if let Err(e) = write() {
+                                if trial.is_none() {
+                                    return Err(e);
+                                }
+                                output = None;
+                                named_failed = true;
+                                eprintln!("SkyArc cadence unavailable {:?}", e.kind());
+                                continue;
+                            }
                         }
                         if let Some(ack) = ack {
                             let _ = ack.try_send(());
@@ -644,9 +654,14 @@ impl Recorder {
             }
             return;
         }
-        let tail = self.page.is_empty() || self.send(CAPACITY, None);
+        if !self.page.is_empty() && !self.send(CAPACITY, None) {
+            // A short unsent tail cannot cross the file boundary. Report the
+            // loss at Seal and still let subsequent hand flights use the FIFO.
+            self.dropped += self.page.len() as u64;
+            self.page.clear();
+        }
         let msg = Msg::Seal(self.count, self.dropped, done);
-        if !tail || !self.tx.as_ref().is_some_and(|tx| tx.try_send(msg).is_ok()) {
+        if !self.tx.as_ref().is_some_and(|tx| tx.try_send(msg).is_ok()) {
             // Without the FIFO boundary no later hand flight may append
             // to the diagnostic file or announce this run as complete.
             self.tx = None;
@@ -654,6 +669,7 @@ impl Recorder {
             eprintln!("SkyArc cadence unavailable seal");
         }
         self.named = false;
+        self.stopping = false;
         self.advance();
         self.count = 0;
         self.submits = 0;
@@ -677,15 +693,35 @@ impl Recorder {
             self.send(FOCUS, None);
             return;
         }
-        self.backlog.through.store(self.count, Ordering::Release);
         if self.connected() {
+            let start = Instant::now();
+            let budget = Duration::from_millis(ms);
+            let exit = ms >= EXIT_WAIT_MS;
             let (ack, rx) = sync_channel(1);
-            let limit = if ms >= EXIT_WAIT_MS { CAPACITY } else { SUSPEND };
-            if !self.send(limit, Some(ack))
-                || rx.recv_timeout(Duration::from_millis(ms)).is_err()
-            {
-                eprintln!("SkyArc cadence flush incomplete");
+            if self.send(if exit { EXIT_LIMIT } else { SUSPEND }, Some(ack)) {
+                // Healthy receipts and writes return immediately. Keep half the
+                // existing budget for flushing even when CA time stops advancing.
+                match rx.recv_timeout((budget / 2).saturating_sub(start.elapsed())) {
+                    Ok(()) => return,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if self.named {
+                            self.backlog.named_through.store(self.count, Ordering::Release);
+                        } else {
+                            self.backlog.through.store(self.count, Ordering::Release);
+                            // After Seal a rolling serial never identifies a named
+                            // attempt. An exit fence covers both generations.
+                            if exit || self.count == 0 {
+                                self.backlog.named_through.store(u64::MAX, Ordering::Release);
+                            }
+                        }
+                        if rx.recv_timeout(budget.saturating_sub(start.elapsed())).is_ok() {
+                            return;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+                }
             }
+            eprintln!("SkyArc cadence flush incomplete");
         }
     }
     #[cfg(feature = "jitter-lab")]
@@ -978,6 +1014,7 @@ impl Log {
                 let limit = Instant::now() + Duration::from_millis(460);
                 loop {
                     let read = |t: &AtomicU64| f64::from_bits(t.load(Ordering::Acquire));
+                    let waived = through.load(Ordering::Acquire) >= f.serial;
                     let completion = read(&s.complete);
                     let presentation = read(&s.shown);
                     if valid(completion) {
@@ -991,7 +1028,7 @@ impl Log {
                         p = read(&s.present);
                     }
                     if (valid(done) && (valid(shown) || code == 5))
-                        || through.load(Ordering::Acquire) >= f.serial
+                        || waived
                         || pacing::seconds() - f.end >= 0.45
                         || Instant::now() >= limit
                     {
@@ -1336,7 +1373,7 @@ mod io_tests {
     }
     #[test]
     fn bounded_pages_split_before_a_stall_and_release_each_slow_frame() {
-        let (tx, rx) = sync_channel(QUEUE + RESERVED);
+        let (tx, rx) = sync_channel(CHANNEL);
         let mut r = Recorder::default();
         r.tx = Some(tx);
         let row = |begin, end| Frame { begin, end, ..Default::default() };
@@ -1362,7 +1399,7 @@ mod io_tests {
     }
 
     fn congested(pages: usize) -> (Recorder, std::sync::mpsc::Receiver<Msg>) {
-        let (tx, rx) = sync_channel(QUEUE + RESERVED);
+        let (tx, rx) = sync_channel(CHANNEL);
         let mut r = Recorder::default();
         r.tx = Some(tx);
         for _ in 0..pages {
@@ -1466,7 +1503,7 @@ mod io_tests {
         let reader = std::thread::spawn(move || {
             let Some(Msg::Flush(rows, ack)) = rx.iter().nth(QUEUE) else { panic!() };
             assert_eq!((rows.len(), rows[0].serial), (1, 15));
-            assert_eq!(backlog.through.load(Ordering::Acquire), 15);
+            assert_eq!(backlog.through.load(Ordering::Acquire), 0);
             ack.try_send(()).unwrap();
         });
         r.finish_io(80);
@@ -1494,21 +1531,46 @@ mod io_tests {
     }
 
     #[test]
-    fn unavailable_seal_cannot_append_reflight_or_keep_old_stamps() {
-        let (mut r, _rx) = congested(0);
+    fn lost_tail_fails_seal_without_disabling_hand_flight() {
+        let (mut r, rx) = congested(QUEUE);
         r.named = true;
+        for _ in QUEUE..CAPACITY {
+            r.page.push(Frame::default());
+            assert!(r.send(CAPACITY, None));
+        }
         let stamp = Arc::new(Stamp::default());
         r.page.push(Frame { stamp: Some(stamp.clone()), ..Frame::default() });
-        r.backlog.pages.store(CAPACITY, Ordering::Relaxed);
         r.seal(Some("must not announce".into()));
-        assert!(r.tx.is_none() && r.page.is_empty());
         assert_eq!(Arc::strong_count(&stamp), 1);
-        assert!(r.begin(None, 0, Duration::ZERO, 0).is_none());
+        assert!(r.page.is_empty());
+        let f = r.begin(None, 0, Duration::ZERO, 0).unwrap();
+        r.push(f);
+        let (ack, _wait) = sync_channel(1);
+        assert!(r.send(EXIT_LIMIT, Some(ack)));
+        let mut messages = rx.try_iter().skip(CAPACITY);
+        assert!(matches!(messages.next(), Some(Msg::Seal(_, 1, _))));
+        assert!(matches!(messages.next(), Some(Msg::Flush(rows, _))
+            if rows.len() == 1 && rows[0].serial == 1 && rows[0].dropped == 0));
+    }
+
+    #[test]
+    fn suspension_timeouts_do_not_share_serial_numbers_across_seal() {
+        let (mut r, _rx) = congested(0);
+        r.named = true;
+        r.count = 19;
+        r.finish_io(2);
+        assert_eq!(r.backlog.named_through.load(Ordering::Acquire), 19);
+        assert_eq!(r.backlog.through.load(Ordering::Acquire), 0);
+        r.seal(None);
+        r.count = 1;
+        r.finish_io(2);
+        assert_eq!(r.backlog.named_through.load(Ordering::Acquire), 19);
+        assert_eq!(r.backlog.through.load(Ordering::Acquire), 1);
     }
 
     #[test]
     fn writer_exit_stops_sampling_even_at_capacity() {
-        let (tx, _rx) = sync_channel(QUEUE + RESERVED);
+        let (tx, _rx) = sync_channel(CHANNEL);
         let mut r = Recorder::default();
         r.tx = Some(tx);
         r.page.push(Frame::default());
@@ -1521,7 +1583,7 @@ mod io_tests {
 
     #[test]
     fn terminal_page_survives_the_display_link_stop_before_trial_seal() {
-        let (tx, rx) = sync_channel(QUEUE + RESERVED);
+        let (tx, rx) = sync_channel(CHANNEL);
         let mut r = Recorder::default();
         r.tx = Some(tx);
         for _ in 0..QUEUE {
@@ -1545,7 +1607,7 @@ mod io_tests {
 
     #[test]
     fn link_stop_at_capacity_keeps_focus_tail_without_waiving_receipts() {
-        let (tx, rx) = sync_channel(QUEUE + RESERVED);
+        let (tx, rx) = sync_channel(CHANNEL);
         let mut r = Recorder::default();
         r.tx = Some(tx);
         for _ in 0..QUEUE {
@@ -1667,7 +1729,7 @@ mod io_tests {
 
     #[test]
     fn congestion_preserves_terminal_page_and_control_messages() {
-        let (tx, rx) = sync_channel(QUEUE + RESERVED);
+        let (tx, rx) = sync_channel(CHANNEL);
         let mut rec = Recorder::default();
         rec.tx = Some(tx);
         for _ in 0..QUEUE {
