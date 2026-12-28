@@ -577,6 +577,211 @@ def consecutive_stalls(slow):
     return [g for g in groups if g["count"] > 1]
 
 
+def short_return_shape(samples, points, start):
+    """Rescue four short cycles across a block seam only with a second feature."""
+    beat = points[start:start + 4]
+    p = beat[1].n - beat[0].n
+    if not 3 <= p <= 12 or any(b.n - a.n != p for a, b in zip(beat, beat[1:])):
+        return False
+    offset = beat[0].n - samples[0].n - p + 1
+    if offset < 0:
+        return False
+    shape = [s.dt for s in samples[offset:offset + p]]
+    floor = statistics.median(shape) * 1.25
+    return (sum(t >= floor for t in shape) >= 2 and
+            all(abs(samples[offset + i].dt - shape[i % p]) <= 0.35 * MS
+                for i in range(p, 4 * p)))
+
+
+def ordinary_spacing(histograms, count, stride, frames, period, tolerance):
+    """Conservative scan heuristic for a common spacing, not a p-value."""
+    n, by_frame, by_time = histograms
+    if n < 32 or count >= min(32, n / 2):
+        return False
+    hits = n
+    if frames:
+        hits = by_frame[frames] + (by_frame[2 * frames] if stride == 1 else 0)
+    if period:
+        # A bounded number of 10 ms bins, independent of the recording length.
+        targets = (period, 2 * period) if stride == 1 else (period,)
+        matching = 0
+        for gap in targets:
+            lo = int((gap - tolerance) // (10 * MS))
+            hi = int((gap + tolerance) // (10 * MS))
+            matching += sum(by_time[k] for k in range(lo, hi + 1))
+        hits = min(hits, matching)
+    # Exclude this run from the background. The first gap selected the model.
+    background = (max(0, hits - count + stride) + 1) / (n - count + 2)
+    return n * background ** (count - stride - 1) > 0.05
+
+
+def steady_return_clock(gaps, period, count):
+    """Reject sweeps and demand more observations at higher dispersion."""
+    half = len(gaps) // 2
+    drift = abs(sum(gaps[:half]) - sum(gaps[-half:])) / half
+    low, high = min(gaps), max(gaps)
+    monotone = (all(p <= q for p, q in zip(gaps, gaps[1:]))
+                or all(p >= q for p, q in zip(gaps, gaps[1:])))
+    two_levels = all(min(p - low, high - p) < MS for p in gaps)
+    limit = 0.12 if count >= 8 and two_levels else min(0.12, 0.01 * (count - 4))
+    return (drift <= max(MS, 0.035 * period)
+            and (not monotone or high - low <= max(MS, 0.01 * period))
+            and high - low <= max(MS, limit * period))
+
+
+def return_run(samples, points, start, stride, histograms):
+    """Fit a time period and an exact ordinal period in one forward pass."""
+    n = len(points)
+    seed = range(start + stride, min(n, start + stride + 5))
+    ts = statistics.median(points[j].end - points[j - stride].end for j in seed)
+    fs = statistics.median(points[j].n - points[j - stride].n for j in seed)
+    # A gap between two onsets includes the timing error at both ends.
+    eps = min(100 * MS, max(0.04 * ts, min(0.1 * ts, 16.667 * MS)))
+    first = points[start]
+    if stride == 1 and start + 6 < n:
+        # Avoid absorbing a stray onset immediately before a clean run.
+        if (points[start + 1].n - first.n != fs and
+                all(points[j].n - points[j - 1].n == fs for j in range(start + 2, start + 7))):
+            return start + 1, None
+        if all(abs(points[j].end - points[j - 1].end - ts) <= 0.01 * ts
+               for j in range(start + 3, start + 7)):
+            eps = min(eps, 0.02 * ts)
+            if abs(points[start + 1].end - first.end - ts) > eps:
+                return start + 1, None
+    lo, hi = 100 * MS, 2500 * MS
+    clock = frames = True
+    units = doubles = 0
+    last_double = -6
+    end = start + stride
+    for j in range(start + stride, n):
+        a, b = points[j - stride], points[j]
+        dt, dn = b.end - a.end, b.n - a.n
+        if dt > 5000 * MS:
+            break
+        # Only an isolated interior gap can represent two periods. Never
+        # invent an intermediate event, or bridge an actual record boundary.
+        f = 1 if dn == fs else 2 if dn == 2 * fs else 0
+        t = 2 if dt > 1.5 * ts else 1
+        bridge = stride == 1 and j > start + 1 and j + 1 < n and j - last_double >= 5
+        match_f = frames and (f == 1 or (f == 2 and bridge and points[j + 1].n - b.n == fs))
+        match_t = clock and (t == 1 or (bridge and abs(points[j + 1].end - b.end - ts) <= eps))
+        if match_t:
+            origin = points[start + (j - start) % stride]
+            cycles = units + t if stride == 1 else (j - start) // stride
+            elapsed = b.end - origin.end
+            # Intersect feasible period ranges for this gap and the accumulated phase.
+            lower = max(lo, (dt - eps) / t, (elapsed - eps) / cycles)
+            upper = min(hi, (dt + eps) / t, (elapsed + eps) / cycles)
+            match_t = lower <= upper
+        if not match_t and not match_f:
+            break
+        if (stride == 1 and clock and frames and j - start >= 6
+                and (not match_f or not match_t or t != f)):
+            break
+        if match_t and match_f and t != f:
+            match_t, match_f = t == 1, f == 1
+        clock, frames = match_t, match_f
+        if clock:
+            lo, hi = lower, upper
+        step = t if clock else f
+        if step == 2:
+            doubles += 1
+            last_double = j
+        units += step
+        end = j + 1
+    count = end - start
+    if count < 6 * stride:
+        if not (stride == 1 and count >= 4 and clock and frames and not doubles
+                and short_return_shape(samples, points, start)):
+            return end, None
+    last = points[end - 1]
+    if stride == 2:
+        units = (count - 1) // 2
+    final = points[start + 2 * units] if stride == 2 else last
+    mean = (final.end - first.end) / units
+    if not 100 * MS <= mean <= 2500 * MS:
+        return end, None
+    period = min(hi, max(lo, mean))
+    if stride == 2:
+        # The two phases must be distinct, not a harmonic of equally spaced peaks.
+        lead = [points[j + 1].end - points[j].end for j in range(start, end - 1, 2)]
+        if min(lead) < 0.56 * mean and max(lead) > 0.44 * mean:
+            return end, None
+        if 2 * (points[start + 1].n - first.n) == fs:
+            frames = False
+    gaps = [points[j].end - points[j - stride].end for j in range(start + stride, end)]
+    if clock:
+        clock = steady_return_clock([d for d in gaps if d <= 1.5 * ts], period, count)
+    if count < 6 and not clock:
+        return end, None
+    if not (clock or frames) or ordinary_spacing(histograms, count, stride, fs if frames else None,
+                                                 period if clock else None, eps):
+        return end, None
+    max_error = 0
+    if clock:
+        steps = 0
+        for j, gap in enumerate(gaps, stride):
+            steps = j // stride if stride == 2 else steps + (2 if gap > 1.5 * ts else 1)
+            origin = points[start + j % stride]
+            max_error = max(max_error, abs(points[start + j].end - origin.end - steps * period))
+    return end, dict(kind="cpu_recurrence", frame=first.n, tick=first.tick, time_s=sec(first.end),
+                     first_frame=first.n, last_frame=last.n, last_time_s=sec(last.end),
+                     basis="time_and_frames" if clock and frames else "time" if clock else "frames",
+                     onsets=count, onsets_per_cycle=stride, double_gaps=doubles, cycles=units,
+                     evidence="short_shape" if count < 6 else "spacing",
+                     period_frames=int(fs) if frames else None,
+                     period_ms=ms(period) if clock else None,
+                     time_tolerance_ms=ms(eps) if clock else None,
+                     max_phase_error_ms=ms(max_error) if clock else None,
+                     min_cycle_gap_ms=ms(min(gaps)), max_cycle_gap_ms=ms(max(gaps)),
+                     mean_onset_gap_ms=ms((last.end - first.end) / (count - 1)))
+
+
+def cpu_recurrences(samples, slow):
+    """Within this continuous CPU-return window, use one onset per stall group."""
+    points = []
+    previous = None
+    for event in slow:
+        if event["kind"] != "stall":
+            continue
+        frame = event["frame"]
+        if previous != frame - 1:
+            points.append(samples[frame - samples[0].n])
+        previous = frame
+    if len(points) < 4:
+        return
+
+    # Once per window, never once per candidate.
+    background = {}
+    for stride in (1, 2):
+        by_frame, by_time = Counter(), Counter()
+        if len(points) >= 32:
+            for i in range(stride, len(points)):
+                a, b = points[i - stride], points[i]
+                by_frame[b.n - a.n] += 1
+                by_time[(b.end - a.end) // (10 * MS)] += 1
+        background[stride] = len(points), by_frame, by_time
+
+    def runs(group, stride):
+        start = 0
+        while start + (4 if stride == 1 else 12) <= len(group):
+            end, hit = return_run(samples, group, start, stride, background[stride])
+            if hit:
+                yield start, end, hit
+            # Advance even across long rejected runs, retaining a short suffix.
+            start = max(start + 1, end - (1 if hit else 5))
+
+    # Prefer one onset per cycle. Only try the two-phase model in unclaimed gaps.
+    left = 0
+    for start, end, event in runs(points, 1):
+        for _, _, pair in runs(points[left:start], 2):
+            yield pair
+        yield event
+        left = end
+    for _, _, pair in runs(points[left:], 2):
+        yield pair
+
+
 def window_report(samples, run_id, index, segment, scene, reference, events):
     kind, rate, budget = reference
     first, last = samples[0], samples[-1]
@@ -620,8 +825,9 @@ def window_report(samples, run_id, index, segment, scene, reference, events):
             events.append(dict(pattern, kind=name, run_id=run_id, window_id=key,
                                frame=sample.n, time_s=sec(sample.end), tick=sample.tick))
     slow = list(slow_intervals(samples, steps, budget, bursts, changes))
-    for event in slow:
-        events.append(dict(event, run_id=run_id, window_id=key))
+    repeats = list(cpu_recurrences(samples, slow))
+    for group in (slow, repeats):
+        events.extend(dict(event, run_id=run_id, window_id=key) for event in group)
     phases = {name: distribution(a.phases[i] for a in samples) for i, name in enumerate(PHASES)}
     jump = [abs(a - b) for a, b in zip(lengths, lengths[1:])]
     multiple = round(statistics.median(lengths) / budget)
@@ -651,6 +857,7 @@ def window_report(samples, run_id, index, segment, scene, reference, events):
         tick_unchanged=sum(s.tick_delta == 0 for s in samples),
         stall_candidates=sum(e["kind"] == "stall" for e in slow), patterns=patterns,
         stall_clusters=consecutive_stalls(slow),
+        **({"cpu_recurrence_count": len(repeats)} if repeats else {}),
     )
 
 
@@ -962,6 +1169,23 @@ def summary(report, top):
                 f"基线 {e['baseline_ms']:.3f} ms（{e['baseline_method']}），"
                 f"估计错过 {e['missed_slots_est']} 个标称周期。分段耗时（ms）为{phases}。")
 
+    def describe_recurrence(e):
+        checks = []
+        if e["period_ms"] is not None:
+            checks.append(f"按返回时差约 {e['period_ms']:.3f} ms，"
+                          f"最大相位偏差 {e['max_phase_error_ms']:.3f} ms")
+        if e["period_frames"] is not None:
+            checks.append(f"按返回序号 {e['period_frames']} 帧")
+        if e["evidence"] == "short_shape":
+            checks.append("短样本，仅有局部轮廓支持")
+        if e["double_gaps"]:
+            checks.append(f"{e['double_gaps']} 处双倍间距，不能据此推断丢帧")
+        return (f"{e['window_id']} 帧 {e['first_frame']}–{e['last_frame']}，"
+                f"{e['time_s']:.6f}–{e['last_time_s']:.6f} s。"
+                f"{e['onsets']} 个慢组起点，每轮 {e['onsets_per_cycle']} 个。"
+                + "，".join(checks) + "。"
+                f"同相位起点间距 {e['min_cycle_gap_ms']:.3f}–{e['max_cycle_gap_ms']:.3f} ms。")
+
     def describe_transition(e):
         items = [e.get("reason", e["kind"])]
         if e.get("raw_gap_ms") is not None:
@@ -987,6 +1211,8 @@ def summary(report, top):
     changes = [e for e in events if e["kind"] in ("boundary", "receipt", "exit")]
     section("会话", runs, describe_run)
     section("连续段", windows, describe_window)
+    section("CPU 返回慢组重复候选（无实显时间）",
+            [e for e in events if e["kind"] == "cpu_recurrence"], describe_recurrence)
     rates = [e for e in events if e["kind"] == "rate_step"]
     if rates:
         section("CPU 返回间隔变化候选（局部取样）", rates,
@@ -994,7 +1220,9 @@ def summary(report, top):
                            f"间隔{'变长' if e['direction'] == 'longer' else '变短'}。"
                            f"较快侧基线 {e['baseline_ms']:.3f} ms，"
                            f"较慢侧取样帧 {e['first_frame']}–{e['last_frame']} 共 {e['sample_ms']:.3f} ms，"
-                           f"其中 {e['support']} 个间隔的中位数为 {e['level_ms']:.3f} ms。"))
+                           f"其中 {e['support']} 个间隔的中位数为 {e['level_ms']:.3f} ms。"
+                           + ("较慢侧显著降速，请核对原始间隔。"
+                              if e['level_ms'] >= 50 or e['level_ms'] >= 2.5 * e['baseline_ms'] else "")))
     for key, title in (("patterns", "CPU 返回周期候选"), ("motion_patterns", "仿真推进周期候选")):
         section(title, [(w["window_id"], p) for w in windows for p in w[key]],
                 lambda pair: (f"{pair[0]} 帧 {pair[1]['first_frame']}–{pair[1]['last_frame']}，"

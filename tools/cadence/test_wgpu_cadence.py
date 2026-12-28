@@ -2,6 +2,7 @@
 import csv
 import json
 import os
+import random
 import subprocess
 import sys
 import tempfile
@@ -584,6 +585,103 @@ class ReportTest(unittest.TestCase):
                 stalls = [(e["frame"], e["baseline_ms"], e["baseline_method"])
                           for e in wc.analyse([f])["events"] if e["kind"] == "stall"]
                 self.assertEqual(stalls, [(122, 40, "same_phase"), (123, 40, "same_phase")] if spike else [])
+
+    def test_recurring_cpu_returns_preserve_stalls_and_measured_times(self):
+        a = 16.667
+        cases = [
+            (120, ([a]*15 + [20.833, 29.167])*10, 17, 300.005, 10),
+            (120, ([8.333]*17 + [25])*12, 18, 166.661, 12),
+            (60, ([a]*14 + [33.333])*12, 15, 266.671, 12),
+            (120, [a]*98 + ([a]*8 + [25, 29.167])*4 + [a]*85, 10, 187.503, 4),
+        ]
+        rows = [r for i, (hz, dt, *_) in enumerate(cases) for r in flight(dt, run=i+1, rate=hz*1000)]
+        report = self.run_rows(rows)
+        self.assertEqual(len(report["windows"]), len(cases))
+        for w, (_, _, period, millis, count) in zip(report["windows"], cases):
+            self.assertEqual((w["cpu_recurrence_count"], w["stall_candidates"]), (1, count))
+            e, = [v for v in report["events"] if v.get("window_id") == w["window_id"]
+                  and v["kind"] == "cpu_recurrence"]
+            self.assertEqual((e["basis"], e["period_frames"], e["period_ms"]), ("time_and_frames", period, millis))
+            self.assertEqual((e["onsets"], e["cycles"], e["max_phase_error_ms"]), (count, count-1, 0))
+            self.assertEqual(e["evidence"], "short_shape" if count == 4 else "spacing")
+        data = self.run_cli(self.base / "input.csv", "--json", "--out", self.base / "out")
+        self.assertEqual(json.loads(data.stdout)["events"], report["events"])
+        with (self.base / "out" / "events.csv").open(encoding="utf-8", newline="") as source:
+            self.assertEqual(sum(e["kind"] == "cpu_recurrence" for e in csv.DictReader(source)), 4)
+        self.assertIn("CPU 返回慢组重复候选", wc.summary(report, 1))
+
+    def test_recurrence_axes_clusters_and_two_onset_cycles(self):
+        pulse = [10]*16 + [40]
+        cases = [
+            ((pulse + [15]*16 + [40])*6, "frames", 17, None, 12, 1, 0),
+            (([20]*13 + [40] + [13]*20 + [40])*6, "time", None, 300, 12, 1, 0),
+            (([10]*13 + [40] + [10]*26 + [40])*7, "time_and_frames", 41, 470, 14, 2, 0),
+            (pulse*3 + [10]*33 + [70] + pulse*5, "time_and_frames", 17, 200, 9, 1, 1),
+            ((pulse + [50])*10, "time_and_frames", 18, 250, 10, 1, 0),
+        ]
+        x = self.run_rows([r for i, (dt, *_) in enumerate(cases) for r in flight(dt, run=i+1, rate=120000)])
+        found = [(e["basis"], e["period_frames"], e["period_ms"], e["onsets"],
+                  e["onsets_per_cycle"], e["double_gaps"]) for e in x["events"] if e["kind"] == "cpu_recurrence"]
+        self.assertEqual(found, [c[1:] for c in cases])
+        self.assertEqual(x["windows"][-1]["stall_candidates"], 20)
+
+    def test_recurrence_small_timestamp_jitter_does_not_double_the_period(self):
+        # 970 and 1030 ms alternate with different frame counts.
+        rows = flight(([16]*58 + [42] + [16]*62 + [38])*7 + [16]*58 + [42])
+        x = self.run_rows(rows)
+        e, = [e for e in x["events"] if e["kind"] == "cpu_recurrence"]
+        self.assertEqual((e["basis"], e["period_frames"], e["period_ms"]), ("time", None, 1000))
+        self.assertEqual((e["onsets"], e["onsets_per_cycle"], e["max_phase_error_ms"]), (15, 1, 30))
+        self.assertLessEqual(e["max_phase_error_ms"], e["time_tolerance_ms"])
+
+    def test_recurrence_never_bridges_wa8_boundaries(self):
+        pulse = [10]*16 + [40]
+        records = []
+        for i, change in enumerate(({"surface_recoveries": 1}, {"paused": "true"}, {"idle": "unfocused"},
+                                    {"reloaded": "true"}, {"queue_dropped": 1}, "rate", "weather", None)):
+            rows = flight(pulse*7, run=i+1, rate=120000)
+            k = 2 + 3*len(pulse)
+            if change == "rate":
+                rows[k:] = flight(pulse*7, run=i+1, rate=60000)[k:]
+            elif change == "weather":
+                for row in rows[k:]:
+                    row["weather"] = 1
+            elif change:
+                rows[k].update(change)
+            else:
+                rows.pop(k)
+            records.extend(rows)
+        report = self.run_rows(records)
+        self.assertEqual([(r["windows"], r["stall_candidates"]) for r in report["runs"]], [(2, 7)]*8)
+        self.assertFalse(any(e["kind"] == "cpu_recurrence" for e in report["events"]))
+
+    def test_recurrence_short_shape_needs_clock_support(self):
+        shape = [10]*8 + [14, 40]
+        dt = [10]*98 + [t+j for j in (0, 0.3, -0.3, 0.3) for t in shape] + [10]*110
+        x = self.run_rows(flight(dt, rate=120000))
+        self.assertEqual(x["windows"][0]["stall_candidates"], 4)
+        self.assertFalse(any(e["kind"] == "cpu_recurrence" for e in x["events"]))
+
+    def test_recurrence_avoids_overtones_short_runs_and_rate_changes(self):
+        data = [([16]*16 + [40])*5, ([16]*5 + [40])*20, [16.667]*40 + [70]*25 + [16.667]*40]
+        x = self.run_rows([r for i, dt in enumerate(data) for r in flight(dt, run=i+1, rate=120000)])
+        self.assertFalse(any(e["kind"] == "cpu_recurrence" for e in x["events"]))
+        self.assertEqual([w["stall_candidates"] for w in x["windows"]], [5, 0, 0])
+        self.assertIn("较慢侧显著降速", wc.summary(x, 3))
+
+    def test_recurrence_time_limits_sweep_and_random_negative(self):
+        sweep = [d for i in range(24) for d in [(110+i)/(13+i%3)]*(13+i%3) + [40]]
+        rng = random.Random(52)
+        noise = [16.667*(1+rng.uniform(-0.05, 0.05)) for _ in range(2500)]
+        for i in range(10, len(noise)):
+            if rng.random() < 0.04:
+                noise[i] = 45
+        cases = [([5]*13 + [34])*8, ([5]*13 + [35])*8,
+                 ([20]*122 + [60])*8, ([20]*122 + [61])*8, sweep, noise]
+        x = self.run_rows([r for i, dt in enumerate(cases) for r in flight(dt, run=i+1, rate=120000)])
+        self.assertTrue(all(r["stall_candidates"] >= 8 for r in x["runs"]))
+        self.assertEqual([(e["run_id"], e["period_ms"]) for e in x["events"] if e["kind"] == "cpu_recurrence"],
+                         [("r2", 100), ("r3", 2500)])
 
     def test_v3_incomplete_evidence_still_exports_usable_intervals(self):
         rows = [dict(r, run_order=123) for r in flight([16]*10)]
