@@ -43,6 +43,7 @@ pub(super) fn policy(args: &[String]) -> Result<Option<Policy>, &'static str> {
             "--j-clock",
             "--j-track",
             "--j-agl",
+            "--j-slot",
             "--j-no-trace",
             "--j-stages", "--j-stages-sim", "--j-still", "--j-ga3", "--j-leaf", "--j-leaf-snap",
             "--clear305", "--town305", "--glass305", "--helper305", "--leaf305",
