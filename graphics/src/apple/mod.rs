@@ -26,10 +26,13 @@ use scene::runs;
 mod notes;
 #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
 mod aq;
-#[cfg(any(test, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
-#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+#[cfg(all(skyarc_autolink, not(all(target_os = "ios", feature = "a1-flight",
+                                  skyarc_t2, not(feature = "jitter-lab")))))]
+compile_error!("AutoLink is restricted to the separate iOS A1 flight build");
+#[cfg(any(test, skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+#[cfg_attr(any(not(target_os = "ios"), skyarc_autolink), allow(dead_code))]
 mod slot305;
-#[cfg(any(test, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+#[cfg(any(test, skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 mod slot_auto;
 mod pacing;
@@ -777,6 +780,10 @@ impl Client {
             self.fail_detached_run(None, "changed_flight");
         }
         self.cadence.boundary();
+        // Only entering a new flight retires the mailbox. Recenter,
+        // visibility, T2 invalidation and skipped steps are segment changes.
+        #[cfg(skyarc_autolink)]
+        { self.cadence.flight_id = self.cadence.flight_id.wrapping_add(1); }
         self.gpu.reset_history();
         self.ui.drone = next.is_quad();
         self.ui.arc49 = next.is_arc49();

@@ -117,10 +117,14 @@ pub(super) struct Control<T> {
     epoch: Option<u64>,
     pending: VecDeque<T>,
     window: Window,
-    cooldown: u8,
-    not_fine: u8,
-    guarded: bool,
-    blocked: bool,
+    cooldown: u16,
+    guarded: u16,
+    refused: u8,
+    missed: u16,
+    middle: u8,
+    settling: u8,
+    #[cfg(skyarc_autolink)]
+    budget: Budget,
 }
 
 impl<T: Receipt> Control<T> {
@@ -131,32 +135,55 @@ impl<T: Receipt> Control<T> {
             pending: VecDeque::with_capacity(PENDING),
             window: Window::default(),
             cooldown: 0,
-            not_fine: 0,
-            guarded: false,
-            blocked: false,
+            guarded: 0,
+            refused: 0,
+            missed: 0,
+            middle: 0,
+            settling: 0,
+            #[cfg(skyarc_autolink)]
+            budget: Budget::default(),
         }
     }
 
-    fn change(&mut self, reason: u8) {
-        let preferred = if reason == 1 { FINE } else { BASE };
+    fn clear_samples(&mut self) {
         self.window = Window::default();
         self.pending.clear();
-        self.not_fine = 0;
-        if matches!(reason, 5 | 6) {
-            self.blocked = true;
+    }
+
+    // reason is the current action, including a low-rate safety state.
+    // changes counts actual preference changes only, never metadata changes.
+    fn change(&mut self, reason: u8) {
+        let preferred = if reason == 1 { FINE } else { BASE };
+        let switched = self.mode.preferred != preferred;
+        self.clear_samples();
+        self.middle = 0;
+        self.missed = 0;
+        if switched {
+            self.settling = if preferred == BASE { 6 } else { 0 };
         }
-        if self.mode.preferred == preferred {
-            return;
+        if reason == 3 {
+            self.guarded = 240;
         }
-        self.guarded |= reason == 3;
-        self.cooldown = match reason {
+        let rest = match reason {
             1 => 0,
             3 => 72,
+            5 => {
+                // Only a denied *request* increases the retry backoff.
+                // A transient 80 Hz ramp at 60 must not poison this flight.
+                if switched {
+                    self.refused = (self.refused + 1).min(4);
+                }
+                if self.refused == 4 { 1800 } else { 48 << self.refused.saturating_sub(1) }
+            }
+            6 => 96,
+            #[cfg(skyarc_autolink)]
+            8 => 360,
             _ => 36,
         };
+        self.cooldown = self.cooldown.max(rest);
         self.mode = Mode {
             preferred,
-            changes: self.mode.changes + 1,
+            changes: self.mode.changes.saturating_add(u32::from(switched)),
             reason,
         };
     }
@@ -164,40 +191,51 @@ impl<T: Receipt> Control<T> {
     // Invoked after submission, never from a display or GPU callback.
     // A change affects the next ticket, never the one being recorded.
     pub fn update(&mut self, tick_ms: f64, frame: Option<Feedback<T>>) {
-        if self.blocked {
-            return;
-        }
         let fine = self.mode.preferred == FINE;
         let Some(frame) = frame else {
             return self.change(7);
         };
-        if !frame.power_ok {
-            return self.change(6);
-        }
-        // Intermediate requests can alias to 40 Hz. Stop on the first
-        // such grant, even if the OS or mailbox coalesced callbacks.
-        if !tick_ms.is_finite() || tick_ms <= 0. || (10.0..14.667).contains(&tick_ms) {
-            return self.change(5);
-        }
-        if fine {
-            if super::slot305::fine_tick(tick_ms) {
-                self.not_fine = 0;
-            } else {
-                self.not_fine += 1;
-                if self.not_fine >= 6 {
-                    return self.change(5);
-                }
-            }
-        }
         let changed = self
             .epoch
             .replace(frame.epoch)
             .is_some_and(|v| v != frame.epoch);
+        if !frame.power_ok {
+            return self.change(6);
+        }
         if changed || frame.reset {
             return self.change(7);
         }
-        if self.cooldown > 0 {
-            self.cooldown -= 1;
+        if !tick_ms.is_finite() || tick_ms <= 0. {
+            self.settling = 0;
+            return self.change(5);
+        }
+        let regular = (14.667..=18.667).contains(&tick_ms);
+        let received = super::slot305::fine_tick(tick_ms);
+        if fine {
+            // Allow a brief 60 -> 80 -> 120 ramp. Reject persistent 80
+            // and repeated denial, even with isolated fine grants interleaved.
+            self.middle = ((self.middle << 1) | u8::from((10.0..14.667).contains(&tick_ms))) & 0x3f;
+            self.missed = ((self.missed << 1) | u16::from(!received)) & 0xfff;
+            if self.middle.count_ones() >= 3 || self.missed.count_ones() >= 9 {
+                return self.change(5);
+            }
+            if !received {
+                // Never attribute in-flight baseline receipts to fine cadence.
+                self.clear_samples();
+                return;
+            }
+        } else if !regular {
+            // A finite in-flight high/intermediate tail after a downshift
+            // is neither a fresh refusal nor a valid baseline receipt.
+            if self.settling > 0 && tick_ms > 7. && tick_ms < 14.667 {
+                self.settling -= 1;
+                self.clear_samples();
+                return;
+            }
+            self.settling = 0;
+            return self.change(5);
+        } else {
+            self.settling = 0;
         }
         while let Some(stamp) = self.pending.front() {
             let Some((p, g)) = stamp.times() else { break };
@@ -205,8 +243,22 @@ impl<T: Receipt> Control<T> {
             if self.window.add(p, g).is_err() {
                 return self.change(7);
             }
-            let action = self.window.action(fine, self.guarded);
-            if action != 0 && self.cooldown == 0 && (fine || (14.667..=18.667).contains(&tick_ms)) {
+            if fine {
+                if self.window.count >= WINDOW {
+                    self.refused = 0;
+                }
+            } else {
+                self.guarded = self.guarded.saturating_sub(1);
+                if self.cooldown != 0 {
+                    self.cooldown -= 1;
+                    if self.cooldown == 0 {
+                        self.mode.reason = 0;
+                    }
+                    continue;
+                }
+            }
+            let action = self.window.action(fine, self.guarded != 0);
+            if action != 0 {
                 return self.change(action);
             }
         }
@@ -214,6 +266,74 @@ impl<T: Receipt> Control<T> {
             return self.change(7);
         }
         self.pending.push_back(frame.receipt);
+    }
+}
+
+// Bound a prolonged fine request by real callback time, including rejected
+// frames. There is no timer, per-flight script clock or input heuristic.
+// A full bucket permits 24 seconds. Coarse time refills at one second per
+// second and a depleted bucket must see 360 valid coarse receipts first.
+#[cfg(skyarc_autolink)]
+#[derive(Default)]
+struct Budget {
+    used: f64,
+    recovering: bool,
+    callback: Option<f64>,
+    submitted: Option<f64>,
+}
+
+#[cfg(skyarc_autolink)]
+impl<T: Receipt> Control<T> {
+    pub(super) fn resume((used, remaining): (f64, u16)) -> Self {
+        let mut fresh = Self::new();
+        fresh.budget.used = used;
+        // A link restart must not turn a depleted bucket into short probes.
+        if remaining > 0 {
+            fresh.cooldown = remaining;
+            fresh.budget.recovering = true;
+            eprintln!("SkyArc A1 AutoLink recovery remaining={remaining}");
+        }
+        fresh
+    }
+
+    pub(super) fn debt(&self) -> (f64, u16) {
+        (self.budget.used, if self.budget.recovering { self.cooldown } else { 0 })
+    }
+
+    pub(super) fn flight(
+        &mut self,
+        at: f64,
+        submitted: bool,
+        tick_ms: f64,
+        frame: Option<Feedback<T>>,
+    ) {
+        if !(at.is_finite() && at > 0.) {
+            self.budget.callback = None;
+            self.budget.submitted = None;
+            return self.change(7);
+        }
+        let elapsed = self.budget.callback.replace(at).map_or(0., |p| at - p);
+        if elapsed < 0. {
+            self.budget.submitted = None;
+            return self.change(7);
+        }
+        let stalled = self.budget.submitted.is_some_and(|t| at - t >= 0.5);
+        if submitted {
+            self.budget.submitted = Some(at);
+        }
+        if self.mode.preferred == FINE {
+            self.budget.used = (self.budget.used + elapsed).min(24.);
+            if stalled || self.budget.used >= 24. {
+                self.budget.recovering = true;
+                return self.change(8);
+            }
+        } else {
+            self.budget.used = (self.budget.used - elapsed).max(0.);
+        }
+        if submitted {
+            self.update(tick_ms, frame);
+            self.budget.recovering &= self.cooldown > 0;
+        }
     }
 }
 
@@ -297,6 +417,9 @@ mod auto_tests {
             assert_eq!(r.ctl.mode.preferred, 120);
             for _ in 0..78 {
                 r.push(d, d);
+                if r.ctl.mode.preferred == 60 {
+                    break;
+                }
             }
             assert_eq!(
                 r.ctl.mode,
@@ -306,6 +429,10 @@ mod auto_tests {
                     changes: 2
                 }
             );
+            for _ in 0..40 {
+                r.push(d, d);
+            }
+            assert_eq!(r.ctl.mode.reason, 0);
             r.load();
             assert_eq!(r.ctl.mode.changes, 3);
         }
@@ -353,15 +480,19 @@ mod auto_tests {
     #[test]
     fn monitor_intermediate_grants_thermal_and_low_power() {
         for (tick, ok, reason, n) in [
-            (12.501, true, 5, 1),
+            (12.501, true, 5, 3),
             (f64::NAN, true, 5, 1),
-            (16.668, true, 5, 6),
+            (16.668, true, 5, 9),
             (8.334, false, 6, 1),
         ] {
             let mut r = Rig::new();
             r.load();
-            for _ in 0..n {
+            for i in 0..n {
                 r.tick(24., 24., tick, ok, false);
+                if i + 1 < n {
+                    assert_eq!(r.ctl.mode.preferred, 120);
+                    assert!(r.ctl.pending.is_empty());
+                }
             }
             assert_eq!(
                 r.ctl.mode,
@@ -371,11 +502,114 @@ mod auto_tests {
                     changes: 2
                 }
             );
-            for i in 0..200 {
-                r.push([16.668, 20.835, 29.169][i % 3], 22.224);
+            for _ in 0..98 {
+                r.push(16.668, 16.668);
             }
-            assert_eq!(r.ctl.mode.changes, 2);
+            assert_eq!(
+                r.ctl.mode,
+                Mode {
+                    preferred: 60,
+                    reason: 0,
+                    changes: 2
+                }
+            );
+            r.load();
+            assert_eq!(r.ctl.mode.changes, 3);
         }
+    }
+    #[test]
+    fn ramp_skips_ungranted_samples_and_allows_six_legacy_ticks() {
+        let mut r = Rig::new();
+        r.load();
+        for tick in [16.668, 16.668, 16.668, 16.668, 16.668, 16.668, 12.501] {
+            r.tick(8.334, 8.334, tick, true, false);
+            assert!(r.ctl.pending.is_empty());
+        }
+        for _ in 0..40 {
+            r.push(20., 20.);
+        }
+        assert_eq!((r.ctl.mode.preferred, r.ctl.mode.changes), (120, 1));
+        for tick in [12.501, 8.334, 12.501, 8.334, 12.501] {
+            r.tick(22., 22., tick, true, false);
+        }
+        assert_eq!(
+            r.ctl.mode,
+            Mode {
+                preferred: 60,
+                changes: 2,
+                reason: 5
+            }
+        );
+    }
+    #[test]
+    fn same_rate_reset_heat_or_nonsteady_grant_are_visible_and_recoverable() {
+        let mut r = Rig::new();
+        for (tick, power, reset, reason) in [
+            (12.501, true, false, 5),
+            (16.668, false, false, 6),
+            (16.668, true, true, 7),
+        ] {
+            for _ in 0..4 {
+                r.tick(22., 22., tick, power, reset);
+            }
+            assert_eq!(
+                r.ctl.mode,
+                Mode {
+                    preferred: 60,
+                    changes: 0,
+                    reason
+                }
+            );
+        }
+        for _ in 0..100 {
+            r.push(16.668, 16.668);
+        }
+        assert_eq!(r.ctl.mode, Mode::default());
+        r.load();
+        assert_eq!(r.ctl.mode.changes, 1);
+    }
+    #[test]
+    fn persistent_denial_increases_backoff_without_permanent_disable() {
+        let mut r = Rig::new();
+        for wait in [48, 96, 192, 1800, 1800] {
+            r.load();
+            for _ in 0..9 {
+                r.tick(20., 20., 16.668, true, false);
+            }
+            assert_eq!(r.ctl.cooldown, wait);
+            for _ in 0..=wait {
+                r.push(16.668, 16.668);
+            }
+            assert_eq!(r.ctl.mode.reason, 0);
+        }
+        r.load();
+        for _ in 0..30 {
+            r.push(20., 20.);
+        }
+        assert_eq!(r.ctl.refused, 0);
+    }
+    #[test]
+    fn reentry_floor_decays_on_clean_coarse_receipts() {
+        let mut r = Rig::new();
+        r.load();
+        for d in [4., 3., 5., 4., 3., 5.] {
+            r.push(d * 4.167, 18.8);
+        }
+        assert_eq!(r.ctl.mode.reason, 3);
+        for i in 0..280 {
+            r.push([4., 5., 7., 4., 4., 4.][i % 6] * 4.167, 19.3);
+            if i < 230 {
+                assert_eq!(r.ctl.mode.preferred, 60);
+            }
+        }
+        assert_eq!(
+            r.ctl.mode,
+            Mode {
+                preferred: 120,
+                changes: 3,
+                reason: 1
+            }
+        );
     }
     #[test]
     fn no_artificial_halving_of_80_and_no_extra_hold_during_transition() {
@@ -485,5 +719,38 @@ mod auto_tests {
         first.set(Some((1., 1.)));
         assert!(ctl.pending.is_empty());
         assert!(ctl.window.last.is_none());
+    }
+    #[test]
+    fn downshift_tails_do_not_erase_a_valid_exit_or_multiply_backoff() {
+        for (code, rest) in [(2,36),(3,72),(4,36),(6,96),(7,36)] {
+            let mut r = Rig::new();
+            r.load();
+            r.ctl.refused = 4;
+            r.ctl.change(code);
+            for tick in [8.334,8.334,12.501,8.334,12.501,12.501] {
+                r.tick(22.,22.,tick,true,false);
+                assert_eq!(r.ctl.mode,Mode{preferred:60,changes:2,reason:code});
+                assert_eq!(r.ctl.cooldown,rest);
+                assert!(r.ctl.pending.is_empty());
+            }
+            r.tick(22.,22.,12.501,true,false);
+            assert_eq!(r.ctl.mode.reason,5);
+            assert_eq!(r.ctl.cooldown,1800);
+        }
+    }
+
+    #[test]
+    fn baseline_ends_tail_grace_and_an_invalid_grant_is_never_excused() {
+        for end in [16.668,6.99,30.,f64::NAN] {
+            let mut r = Rig::new();
+            r.load();
+            r.ctl.change(3);
+            r.tick(22.,22.,8.334,true,false);
+            assert_eq!(r.ctl.mode.reason,3);
+            r.tick(22.,22.,end,true,false);
+            assert_eq!(r.ctl.mode.reason,if end==16.668 {3} else {5});
+            r.tick(22.,22.,12.501,true,false);
+            assert_eq!(r.ctl.mode.reason,5);
+        }
     }
 }

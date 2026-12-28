@@ -781,6 +781,11 @@ impl Renderer {
     pub(super) fn aq_ready(&self) -> bool {
         self.aq_bootstrap() && self.surface.as_ref().is_some_and(|s| s.wants_t2 && s.targets.t2.is_some())
     }
+    #[cfg(skyarc_autolink)]
+    pub(super) fn autolink_ready(&self) -> bool {
+        self.supports_rt() && !self.t2_rejected && !self.no_fx && !self.revoked
+            && self.surface.as_ref().is_some_and(|s| s.wants_t2 && s.targets.t2.is_some())
+    }
     pub(super) fn has_frame_slot(&self) -> bool {
         // Do not mix retries with the tail of a failed Temporal batch.
         // poll() retires the old commands on later ticks without making

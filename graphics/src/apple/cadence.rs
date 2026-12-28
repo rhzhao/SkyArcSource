@@ -43,6 +43,8 @@ struct Backlog {
     named_through: AtomicU64,
     through: AtomicU64,
     closed: AtomicBool,
+    #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+    named_error: AtomicBool,
 }
 // Even an early open failure can leave pages at QUEUE, in which case a
 // normal send never reaches the channel to observe disconnection.
@@ -68,8 +70,10 @@ macro_rules! cadence_header {
 macro_rules! al7_header {
     ($tail:literal) => { cadence_header!(concat!(",town_eligible,town_library,town_twin,town_mixed,town_owners,town_masked,town_pure,ls_arm,ls_valid,ls_primary,ls_mirror,ls_crowns,ls_pre,ls_shaded,ls_mask_tiles,ls_shade_tiles,ls_same,ls_mixed_draw,ls_epoch,ls_publication,ls_cx,ls_cy,ls_cz,ls_pages,ls_added,ls_removed,ls_reloaded,ls_raw,ls_light,ls_event,ls_path,ls_ready,ls_private,ls_restore,ls_clear_only,ls_invalidated,ls_dropped", $tail)) };
 }
-#[cfg(target_os = "ios")]
+#[cfg(all(target_os = "ios", not(skyarc_autolink)))]
 const HEADER: &str = cadence_header!(",use_rate");
+#[cfg(skyarc_autolink)]
+const HEADER: &str = cadence_header!(",flight_mode,flight_tick_ms,flight_callbacks,flight_skipped,flight_hold_ms,flight_pref_hz,flight_changes,flight_reason,use_rate");
 #[cfg(not(target_os = "ios"))]
 const HEADER: &str = cadence_header!("");
 #[derive(Default)]
@@ -81,19 +85,23 @@ struct Stamp {
     present: AtomicU64,
     shown: AtomicU64,
 }
-#[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+#[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
 pub(super) struct SlotReceipt(Arc<Stamp>);
 
-#[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+#[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
 impl super::slot_auto::Receipt for SlotReceipt {
     fn times(&self) -> Option<(f64, f64)> {
         let s = &self.0;
         // Acquire the publication words before reading either payload.
-        if s.shown.load(Ordering::Acquire) == 0 || s.complete.load(Ordering::Acquire) == 0 {
+        if s.complete.load(Ordering::Acquire) == 0 {
             return None;
         }
         if s.status.load(Ordering::Relaxed) != 4 {
             return Some((0., 0.));
+        }
+        // An errored command may never produce a presented callback.
+        if s.shown.load(Ordering::Acquire) == 0 {
+            return None;
         }
         Some((f64::from_bits(s.present.load(Ordering::Relaxed)),
               f64::from_bits(s.gpu_end.load(Ordering::Relaxed))))
@@ -186,7 +194,7 @@ pub(super) struct Frame {
     pub use_rate: bool,
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     aq: super::aq::Times,
-    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
     pub(super) slot: super::slot305::Sample,
     stamp: Option<Arc<Stamp>>,
     #[cfg(feature = "jitter-lab")]
@@ -308,8 +316,12 @@ pub(super) struct Recorder {
     #[cfg(feature = "jitter-lab")]
     stage_bucket: u64,
     pub(super) segment: u64,
-    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    #[cfg(skyarc_autolink)]
+    pub(super) flight_id: u64,
+    #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
     pub(super) slot_feedback: Option<super::slot_auto::Feedback<SlotReceipt>>,
+    #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+    slot_faults: (u64, u64),
     dropped: u64,
     therm: (isize, i8),
     sampled: f64,
@@ -367,6 +379,8 @@ impl Recorder {
                                 let named = trial.take().is_some();
                                 let written = output.take().is_some_and(|mut w| w.out.flush().is_ok());
                                 named_failed = false;
+                                #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+                                reader.named_error.store(false, Ordering::Release);
                                 if named && written && count > 0 && dropped == 0 {
                                     let seal = format!("SkyArc cadence sealed attempts={count} dropped={dropped}");
                                     if let Some(done) = done {
@@ -401,6 +415,8 @@ impl Recorder {
                                 }
                                 output = None;
                                 named_failed = true;
+                                #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+                                reader.named_error.store(true, Ordering::Release);
                                 eprintln!("SkyArc cadence unavailable {:?}", e.kind());
                                 continue;
                             }
@@ -432,7 +448,7 @@ impl Recorder {
             reflight: run,
             tx: Some(tx),
             backlog,
-            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
             slot_feedback: None,
             #[cfg(feature = "jitter-lab")]
             stage_run,
@@ -460,6 +476,12 @@ impl Recorder {
             self.input_time = pacing::seconds();
             self.input_serial += 1
         }
+    }
+    #[cfg(skyarc_autolink)]
+    pub(super) fn link_open(&self) -> bool {
+        self.reflight.as_ref().is_none_or(|(_, stage)| self.named && *stage != 0)
+            && self.tx.is_some() && !self.backlog.closed.load(Ordering::Acquire)
+            && (!self.named || !self.backlog.named_error.load(Ordering::Acquire))
     }
     fn connected(&mut self) -> bool {
         if self.tx.is_some() && self.backlog.closed.load(Ordering::Acquire) {
@@ -518,7 +540,7 @@ impl Recorder {
             callback: update.map_or(0., |u| u.callback),
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             aq: update.and_then(|u| u.aq.as_ref()).map_or_else(Default::default, |a| a.times),
-            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
             slot: update.map_or_else(Default::default, |u| u.slot),
             replaced: update.map_or(0, |u| u.replaced),
             stale: update.map_or(0, |u| u.stale),
@@ -545,6 +567,8 @@ impl Recorder {
         }
     }
     pub fn push(&mut self, mut frame: Frame) {
+        #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+        let mut feedback = None;
         frame.end = pacing::seconds();
         frame.input_serial = self.input_serial;
         frame.input_time = self.input_time;
@@ -579,18 +603,31 @@ impl Recorder {
                 self.boundary();
             }
             self.latest = Some((key, frame.tick));
-            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
             if frame.slot.arm.adaptive() {
-                self.slot_feedback = frame.stamp.as_ref().map(|s| super::slot_auto::Feedback {
+                feedback = frame.stamp.as_ref().map(|s| (frame.errors, super::slot_auto::Feedback {
                     epoch: self.segment,
-                    reset: frame.history || frame.reset || frame.errors != 0
-                        || !frame.temporal || !frame.rt || self.dropped != 0,
+                    reset: frame.history || frame.reset || !frame.temporal || !frame.rt,
                     power_ok: matches!(frame.thermal, 0 | 1) && frame.low == 0,
                     receipt: SlotReceipt(s.clone()),
-                });
+                }));
             }
         }
         self.enqueue(frame);
+        #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+        {
+            // Count a whole dropped page once, including a page rejected by
+            // this enqueue. A cumulative counter must not poison later frames.
+            self.slot_feedback = feedback.filter(|_| {
+                self.tx.is_some() && !self.backlog.closed.load(Ordering::Acquire)
+                    && (!self.named || !self.backlog.named_error.load(Ordering::Acquire))
+            }).map(|(errors, mut value)| {
+                let totals = (self.dropped, errors);
+                value.reset |= self.slot_faults != totals;
+                self.slot_faults = totals;
+                value
+            });
+        }
     }
     fn enqueue(&mut self, mut frame: Frame) {
         let terminal = matches!(frame.event, "trial_end" | "nora_interrupted" | "live_end" | "live_fail");
@@ -712,6 +749,11 @@ impl Recorder {
         self.count = 0;
         self.submits = 0;
         self.dropped = 0;
+        #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+        {
+            self.slot_feedback = None;
+            self.slot_faults.0 = 0;
+        }
         self.input_serial = 0;
         self.input_time = 0.;
         self.backlog.through.store(0, Ordering::Release);
@@ -929,6 +971,8 @@ struct Log {
     slot_columns: bool,
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     auto_columns: bool,
+    #[cfg(skyarc_autolink)]
+    flight_columns: bool,
     session: u64,
     root: Option<PathBuf>,
     out: BufWriter<File>,
@@ -982,7 +1026,10 @@ impl Log {
             // old ring intact, even when all eight names are already occupied.
             #[cfg(target_os = "ios")]
             let root = {
+                #[cfg(not(skyarc_autolink))]
                 let dir = root.join("rate-v2");
+                #[cfg(skyarc_autolink)]
+                let dir = root.join("flight-v2");
                 fs::create_dir_all(&dir)?;
                 if !dir.symlink_metadata()?.is_dir() {
                     return Err(io::Error::other("rate directory"));
@@ -992,6 +1039,13 @@ impl Log {
             let f = open_slot(&root)?;
             (Some(root), f)
         };
+        // Keep named Tour/Nora schemas intact. Only this binary's own
+        // rolling directory and explicit hand reflight use the extended header.
+        #[cfg(skyarc_autolink)]
+        let flight_columns = root.is_some() || reflight;
+        #[cfg(skyarc_autolink)]
+        let header = if flight_columns { HEADER } else { cadence_header!(",use_rate") };
+        #[cfg(not(skyarc_autolink))]
         let header = HEADER;
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
         let extra = (root.is_none() && matches!(super::aq::policy(&std::env::args().collect::<Vec<_>>()), Ok(Some(_))))
@@ -1040,6 +1094,8 @@ impl Log {
             slot_columns: slot.is_some(),
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             auto_columns,
+            #[cfg(skyarc_autolink)]
+            flight_columns,
             prev: Prior {
                 gap: f64::NAN,
                 ..Prior::default()
@@ -1251,6 +1307,19 @@ impl Log {
                 emit!((valid(t.first_deadline) && t.delivered >= t.first_deadline) as u8);
                 emit!((valid(t.last_deadline) && t.delivered >= t.last_deadline) as u8);
             }
+            #[cfg(skyarc_autolink)]
+            if self.flight_columns {
+                // A disabled native link is also inactive. Do not expose
+                // global callback counters as evidence of an adaptive ticket.
+                let s = if f.slot.arm == super::slot305::Arm::AutoLink {
+                    f.slot
+                } else { Default::default() };
+                emit!(s.arm as u8);
+                time!(s.tick_ms);
+                emit!(s.callbacks, s.skipped);
+                time!(s.hold_ms);
+                emit!(s.pref_hz, s.changes, s.reason);
+            }
             #[cfg(target_os = "ios")]
             writeln!(x, "{}", f.use_rate as u8)?;
             #[cfg(not(target_os = "ios"))]
@@ -1367,6 +1436,8 @@ mod io_tests {
             slot_columns: false,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             auto_columns: false,
+            #[cfg(skyarc_autolink)]
+            flight_columns: true,
             out: BufWriter::new(File::create(&path).unwrap()),
             bytes: 0,
             prev: Prior {
@@ -1718,6 +1789,8 @@ mod io_tests {
             slot_columns: false,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             auto_columns: false,
+            #[cfg(skyarc_autolink)]
+            flight_columns: true,
             out: BufWriter::new(File::create(path).unwrap()),
             bytes: 0,
             prev: Prior {

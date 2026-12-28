@@ -108,6 +108,62 @@ pub(super) fn text_input(on: bool) {
     TEXT_INPUT.store(on, Ordering::Relaxed);
 }
 
+#[cfg(skyarc_autolink)]
+fn hand_launch(args: &[String]) -> bool {
+    // Only ordinary game flags are eligible. Never reinterpret an unknown or
+    // partially specified diagnostic as hand flight just because it has no Trial.
+    let mut it = args.iter().skip(1).map(String::as_str);
+    while let Some(arg) = it.next() {
+        if args.iter().skip(1).filter(|a| a.as_str() == arg).count() != 1 {
+            return false;
+        }
+        match arg {
+            "--quality" if matches!(it.next(), Some("0" | "1" | "2")) => {}
+            "--period" if matches!(it.next(), Some("0" | "1" | "2" | "3")) => {}
+            "--fly" | "--scene-display-link" | "--map" | "--cold" | "--rt-off"
+            | "--arc49" | "--drone" => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[cfg(skyarc_autolink)]
+fn autolink_launch(args: &[String]) -> bool {
+    // SAFETY: main-thread Foundation calls. No object leaves this pool.
+    let unlocked = autoreleasepool(|| unsafe {
+        let bundle: Id = msg_send![class!(NSBundle), mainBundle];
+        let name = c"CADisableMinimumFrameDurationOnPhone";
+        let key: Id = msg_send![class!(NSString), stringWithUTF8String: name.as_ptr()];
+        let value: Id = msg_send![bundle, objectForInfoDictionaryKey: key];
+        if value.is_null() { return false; }
+        let numeric: objc::runtime::BOOL = msg_send![value, isKindOfClass: class!(NSNumber)];
+        if numeric != YES { return false; }
+        let enabled: objc::runtime::BOOL = msg_send![value, boolValue];
+        enabled == YES
+    });
+    let allowed = hand_launch(args) || matches!(super::reflight::capture(args), Ok(Some(_)));
+    let on = unlocked && allowed && env!("SKYARC_A1_PACING") == "autolink";
+    eprintln!(concat!("SkyArc A1 AutoLink build=", env!("SKYARC_APPLE_BUILD"),
+                      " key={} mode={} schema=flight-v2"),
+              u8::from(unlocked), if on { "auto" } else { "native" });
+    on
+}
+
+#[cfg(skyarc_autolink)]
+fn flight_eligible(c: &Client) -> bool {
+    c.can_link() && c.trial.is_none() && (c.reflight.is_none() || c.cadence.capturing_reflight())
+        && c.options.input_source == 0 && c.cadence.link_open()
+        && c.ui.quality == 1 && c.ui.period == 0 && c.ui.view == 0
+        && c.orbit == glam::Vec2::ZERO && c.ui.flyout == 0
+        && !c.ui.arc49 && !c.ui.drone && !c.ui.finished
+        && c.preview.is_none() && c.rt && c.gpu.autolink_ready()
+        && super::t2::configured() && super::t2::mode() == super::t2::Mode::T2
+        && c.session.as_ref().is_some_and(|s| {
+            s.demo == 0 && s.live && !s.finished() && !s.is_arc49() && !s.is_quad() && s.weather == 0
+        })
+}
+
 // Reject a mixed or malformed arm before any diagnostic can initialize.
 // A lab package without the dedicated plist key remains a valid control.
 #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
@@ -175,6 +231,8 @@ pub(super) fn run() {
         || std::env::args_os().any(|arg| arg == "--metal-display-link")
     {
         host.display = Some(pacing::Driver::new(events.create_proxy()));
+        #[cfg(skyarc_autolink)]
+        { host.autolink = autolink_launch(&std::env::args().collect::<Vec<_>>()); }
     }
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     if host.display.is_some() && !matches!(aq::policy(&std::env::args().collect::<Vec<_>>()), Ok(None)) {
@@ -511,6 +569,10 @@ fn aq_layout(placed: (Rect, f64), view: Rect, scale: f64, window: Rect, scene: R
 struct Host {
     // Stop consuming drawables before dropping the scene or the window.
     display: Option<pacing::Driver>,
+    #[cfg(skyarc_autolink)]
+    autolink: bool,
+    #[cfg(skyarc_autolink)]
+    flight_epoch: u64,
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     aq_wake: Option<winit::event_loop::EventLoopProxy<()>>,
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
@@ -536,6 +598,10 @@ impl Default for Host {
     fn default() -> Self {
         Self {
             display: None,
+            #[cfg(skyarc_autolink)]
+            autolink: false,
+            #[cfg(skyarc_autolink)]
+            flight_epoch: 0,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             aq_wake: None,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
@@ -605,6 +671,31 @@ impl Host {
         }
     }
 
+    #[cfg(skyarc_autolink)]
+    fn select_flight(&mut self, now: Instant) -> Option<()> {
+        use super::slot305::Arm;
+        let c = self.client.as_ref()?;
+        let arm = if self.autolink && flight_eligible(c) { Arm::AutoLink } else { Arm::Off };
+        let id = c.cadence.flight_id;
+        let next = self.flight_epoch != id;
+        self.flight_epoch = id;
+        let driver = self.display.as_ref()?;
+        if driver.slot_arm != arm || (next && arm == Arm::AutoLink) {
+            // A cold launch can install the normal 60 Hz link before the
+            // first actual T2 surface. Keep its timeline and all counters.
+            // Already queued tickets retain their original inactive arm.
+            let attach = !next && driver.active() && driver.slot_arm == Arm::Off;
+            if !attach && driver.active() {
+                self.stop_display(now);
+            }
+            self.client.as_mut()?.cadence.slot_feedback = None;
+            let driver = self.display.as_mut()?;
+            driver.slot_arm = arm;
+            if attach { driver.attach_flight(); }
+        }
+        Some(())
+    }
+
     fn display_deadline(&mut self, now: Instant) -> Option<Instant> {
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
         {
@@ -663,6 +754,8 @@ impl Host {
                 self.display.as_mut()?.slot_arm = arm;
             }
         }
+        #[cfg(skyarc_autolink)]
+        self.select_flight(now)?;
         let driver = self.display.as_mut()?;
         let was_active = driver.active();
         let stage = self.stage.as_ref()?;
@@ -670,7 +763,7 @@ impl Host {
         { driver.observing = self.aq.as_ref().is_some_and(Acquirer::outstanding); }
         let Some((watchdog, update)) = driver.poll(
             &stage.layer, stage.view, now,
-            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
             &self.client.as_ref()?.timeline,
         ) else {
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
@@ -718,6 +811,21 @@ impl Host {
             if frame.slot.arm.adaptive() && outcome == Frame::Submitted {
                 let feedback = self.client.as_mut()?.cadence.slot_feedback.take();
                 self.display.as_mut()?.adapt(&frame, feedback);
+            }
+            #[cfg(skyarc_autolink)]
+            if frame.slot.arm.adaptive() {
+                let c = self.client.as_mut()?;
+                // The feedback epoch handles all non-flight boundaries.
+                // Recheck the asynchronous writer after tick as well.
+                let open = c.cadence.link_open();
+                let feedback = c.cadence.slot_feedback.take().filter(|_| open);
+                self.display.as_mut()?.adapt(&frame, feedback, outcome == Frame::Submitted);
+                if !open {
+                    eprintln!("SkyArc A1 AutoLink inactive reason=recorder");
+                    drop(frame);
+                    self.stop_display(outcome.timer_start(now));
+                    return None;
+                }
             }
             // Pause, trial completion or a crash can end flight inside tick.
             if !self.client.as_ref().is_some_and(Client::can_link) {
@@ -784,7 +892,7 @@ impl Host {
             return Frame::Skipped;
         };
         c.cadence.submission_end=None;
-        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
         { c.cadence.slot_feedback = None; }
         c.cadence.host = pacing::seconds();
         c.cadence.safe = 0;

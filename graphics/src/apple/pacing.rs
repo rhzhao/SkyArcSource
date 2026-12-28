@@ -55,7 +55,7 @@ const RATE: RateRange = RateRange {
     preferred: 60.,
 };
 const WATCHDOG: Duration = Duration::from_millis(150);
-#[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+#[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
 const RATE_FINE: RateRange = RateRange { minimum: 30., maximum: 120., preferred: 120. };
 const RESIZE_SETTLE: Duration = Duration::from_millis(120);
 use super::motion_clock::MAX_STEP;
@@ -80,7 +80,7 @@ pub(super) struct Update {
     pub drawable: Option<MetalDrawable>,
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     pub(super) aq: Option<super::aq::Delivery>,
-    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
     pub(super) slot: super::slot305::Sample,
     pub presentation: f64,
     pub(super) deadline: f64,
@@ -254,8 +254,8 @@ impl Availability {
 }
 
 struct Mailbox {
-    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
-    arm: super::slot305::Arm,
+    #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+    arm: Cell<super::slot305::Arm>,
     link: Id,
     wake: Rc<EventLoopProxy<()>>,
     pending: Cell<Option<Update>>,
@@ -294,8 +294,8 @@ extern "C" fn display_tick(_: &Object, _: Sel, link: Id) {
     // SAFETY: only the registered CADisplayLink can reach this point.
     let target: f64 = unsafe { msg_send![link, targetTimestamp] };
     if target.is_finite() && target > 0. {
-        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
-        let tick_ms = if slot.arm != super::slot305::Arm::Off {
+        #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+        let tick_ms = if slot.arm.get() != super::slot305::Arm::Off {
             // SAFETY: this is the registered iOS CADisplayLink. Its
             // timestamp and targetTimestamp share the same media clock.
             let stamp: f64 = unsafe { msg_send![link, timestamp] };
@@ -307,8 +307,8 @@ extern "C" fn display_tick(_: &Object, _: Sel, link: Id) {
             drawable: None,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             aq: None,
-            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
-            slot: super::slot305::Sample { arm: slot.arm, tick_ms, ..Default::default() },
+            #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+            slot: super::slot305::Sample { arm: slot.arm.get(), tick_ms, ..Default::default() },
             callback: seconds(), replaced: 0, stale: 0, late: 0,
             presentation: target,
             deadline: target,
@@ -385,7 +385,7 @@ impl Link {
         view: Id,
         wake: Rc<EventLoopProxy<()>>,
         _latency: f32,
-        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
         arm: super::slot305::Arm,
     ) -> Option<Self> {
         let clock_only =
@@ -443,8 +443,8 @@ impl Link {
                 return None;
             }
             let slot = Rc::new(Mailbox {
-                #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
-                arm,
+                #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+                arm: Cell::new(arm),
                 link: *raw,
                 wake,
                 pending: Cell::new(None),
@@ -499,11 +499,14 @@ pub(super) struct Driver {
     last_target: f64,
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     pub(super) observing: bool,
-    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
     pub(super) slot_arm: super::slot305::Arm,
-    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    // Energy debt belongs to this driver, never to a scene or a link.
+    #[cfg(skyarc_autolink)]
+    flight_debt: (f64, u16),
+    #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
     slot_skipped: u64,
-    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
     adaptive: Option<Box<super::slot_auto::Control<super::cadence::SlotReceipt>>>,
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     observed: u64,
@@ -531,11 +534,13 @@ impl Driver {
             last_target: 0.,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             observing: false,
-            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
             slot_arm: Default::default(),
-            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            #[cfg(skyarc_autolink)]
+            flight_debt: (0., 0),
+            #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
             slot_skipped: 0,
-            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
             adaptive: None,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             observed: 0,
@@ -557,11 +562,15 @@ impl Driver {
     }
 
     fn report(&self, reason: &str) {
-        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
         if self.slot_arm != super::slot305::Arm::Off {
             let request = self.adaptive.as_ref().map_or(
                 if self.slot_arm.link() { 120 } else { 60 }, |a| a.mode.preferred);
+            #[cfg(not(skyarc_autolink))]
             eprintln!("SkyArc j-slot {reason} arm={:?} preferred={request} skipped={}",
+                      self.slot_arm, self.slot_skipped);
+            #[cfg(skyarc_autolink)]
+            eprintln!("SkyArc A1 AutoLink {reason} arm={:?} preferred={request} skipped={}",
                       self.slot_arm, self.slot_skipped);
         }
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
@@ -576,24 +585,52 @@ impl Driver {
             self.taken, self.submitted, self.stale, self.late, self.fallbacks);
     }
 
-    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
     pub(super) fn adapt(
         &mut self,
         ticket: &Update,
         feedback: Option<super::slot_auto::Feedback<super::cadence::SlotReceipt>>,
+        #[cfg(skyarc_autolink)] submitted: bool,
     ) {
         let (Some(state), Some(link)) = (self.adaptive.as_mut(), self.link.as_ref()) else { return };
         let previous = state.mode;
+        #[cfg(skyarc_autolink)]
+        {
+            state.flight(ticket.callback, submitted, ticket.slot.tick_ms, feedback);
+            self.flight_debt = state.debt();
+        }
+        #[cfg(not(skyarc_autolink))]
         state.update(ticket.slot.tick_ms, feedback);
         if state.mode != previous {
             let m = state.mode;
+            if previous.preferred == m.preferred {
+                #[cfg(not(skyarc_autolink))]
+                eprintln!("SkyArc j-slot state preferred={} changes={} reason={} arm={:?}",
+                          m.preferred, m.changes, m.reason, self.slot_arm);
+                #[cfg(skyarc_autolink)]
+                eprintln!("SkyArc A1 AutoLink state preferred={} changes={} reason={} arm={:?}",
+                          m.preferred, m.changes, m.reason, self.slot_arm);
+                return;
+            }
             let rate = if m.preferred == 120 { RATE_FINE } else { RATE };
             // SAFETY: main run loop, live CADisplayLink retained by this Driver.
             // No invalidation, timeline reset, callback work or synchronous wait.
             unsafe { let _: () = msg_send![*link.raw, setPreferredFrameRateRange: rate]; }
+            #[cfg(not(skyarc_autolink))]
             eprintln!("SkyArc j-slot switch preferred={} changes={} reason={} arm={:?}",
                       m.preferred, m.changes, m.reason, self.slot_arm);
+            #[cfg(skyarc_autolink)]
+            eprintln!("SkyArc A1 AutoLink switch preferred={} changes={} reason={} arm={:?}",
+                      m.preferred, m.changes, m.reason, self.slot_arm);
         }
+    }
+
+    #[cfg(skyarc_autolink)]
+    pub(super) fn attach_flight(&mut self) {
+        let Some(link) = self.link.as_ref() else { return };
+        link.slot.arm.set(self.slot_arm);
+        self.adaptive = Some(Box::new(super::slot_auto::Control::resume(self.flight_debt)));
+        self.report("attached");
     }
 
     pub fn stop(&mut self) {
@@ -602,7 +639,7 @@ impl Driver {
             self.link = None;
         }
         self.availability.resume();
-        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
         { self.adaptive = None; }
     }
 
@@ -617,7 +654,7 @@ impl Driver {
         layer: &MetalLayer,
         view: Id,
         now: Instant,
-        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
         timeline: &Timeline,
     ) -> Option<(Instant, Option<Update>)> {
         if !self.availability.ready(now) {
@@ -626,6 +663,8 @@ impl Driver {
         if self.link.is_none() {
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             { self.observed = 0; self.slot_skipped = 0; }
+            #[cfg(skyarc_autolink)]
+            { self.slot_skipped = 0; }
             self.taken = 0;
             self.submitted = 0;
             self.stale = 0;
@@ -633,7 +672,7 @@ impl Driver {
             self.last_target = 0.;
             self.link = Link::install(
                 layer, view, self.wake.clone(), self.latency,
-                #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+                #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
                 self.slot_arm,
             );
             if self.link.is_none() {
@@ -642,10 +681,13 @@ impl Driver {
                 self.report("unsupported");
                 return None;
             }
-            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
             {
-                self.adaptive = self.slot_arm.adaptive()
-                    .then(|| Box::new(super::slot_auto::Control::new()));
+                #[cfg(not(skyarc_autolink))]
+                let new = super::slot_auto::Control::new;
+                #[cfg(skyarc_autolink)]
+                let new = || super::slot_auto::Control::resume(self.flight_debt);
+                self.adaptive = self.slot_arm.adaptive().then(|| Box::new(new()));
             }
             self.expires = Instant::now() + WATCHDOG;
             if self.link.as_ref()?.clock_only {
@@ -660,19 +702,19 @@ impl Driver {
             // SAFETY: both timestamps are on Core Animation's media clock.
             let valid = ticket.presentation > self.last_target
                 && ticket.deadline > unsafe { CACurrentMediaTime() };
-            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
             let skip = valid && ticket.slot.skip(timeline.target, ticket.presentation);
-            #[cfg(not(all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+            #[cfg(not(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2))))]
             let skip = false;
             if !valid {
                 self.stale += 1;
             } else if skip {
                 // Suppress before tick, never rearm the watchdog for a skipped
                 // target. Stale, duplicate and expired updates stay observable.
-                #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+                #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
                 { self.slot_skipped += 1; }
             } else {
-                #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+                #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
                 {
                     ticket.slot.callbacks = slot.callbacks.get();
                     ticket.slot.skipped = self.slot_skipped;
@@ -697,7 +739,7 @@ impl Driver {
         if now >= self.expires {
             self.fallbacks += 1;
             self.report("timeout");
-            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
             { self.adaptive = None; }
             self.link = None;
             self.availability = Availability::UntilResume;
