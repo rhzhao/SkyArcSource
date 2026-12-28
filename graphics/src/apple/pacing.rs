@@ -77,7 +77,7 @@ pub(super) struct Update {
     pub late: u64,
     pub drawable: Option<MetalDrawable>,
     pub presentation: f64,
-    deadline: f64,
+    pub(super) deadline: f64,
 }
 
 // Use differences of targetPresentationTimestamp, not the CPU deadline,
@@ -125,7 +125,9 @@ impl Timeline {
         self.raw_ms=dt.as_secs_f64()*1e3;
         if use_rate {
             dt=self.filter.apply(dt,wall,mode);
-        } else if mode!=super::motion_clock::Mode::Conserved {
+        } else if mode == super::motion_clock::Mode::Conserved {
+            self.filter.forget_rate();
+        } else {
             self.filter=Default::default();
         }
         // A rejected or delayed timestamp inside the same flight passes through
@@ -504,14 +506,15 @@ impl Driver {
         Some((self.expires, None))
     }
 
-    pub fn finished(&mut self, frame: &Update, submitted: bool) {
+    pub fn finished(&mut self, frame: &Update, submitted: bool, cpu_end: Option<f64>) {
         if !submitted {
             return;
         }
         self.submitted += 1;
-        // A conservative upper bound on missed present deadlines. Includes
-        // the CPU work between presenting the drawable and ending the tick.
-        if unsafe { CACurrentMediaTime() } > frame.deadline {
+        // Same CPU endpoint as late_current for sampled frames. The CPU
+        // deadline can differ from target presentation on CAMetalDisplayLink.
+        // Passing it does not prove that an image missed a refresh.
+        if cpu_end.unwrap_or_else(seconds) > frame.deadline {
             self.late += 1;
         }
         if self.submitted == 1 {
@@ -523,6 +526,24 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conserved_restarts_rate_after_skipped_callback_without_rewinding() {
+        use super::super::motion_clock::Mode::Conserved;
+        let mut t=Timeline::default();
+        let now=Instant::now();
+        let mut stamp=100.;
+        for _ in 0..10 {
+            stamp+=0.040;
+            t.follow(now,Duration::from_millis(40),Some(stamp),Conserved);
+        }
+        stamp+=0.2;
+        let (step,prev)=t.follow(now,Duration::from_millis(200),Some(stamp),Conserved);
+        assert_eq!(step,MAX_STEP);
+        let dt=Duration::from_nanos(16_666_667);
+        let (step,next)=t.follow(now,dt,Some(stamp+dt.as_secs_f64()),Conserved);
+        assert_eq!((step,next-prev),(dt,dt));
+    }
 
     #[test]
     fn latency_override_is_discrete_and_opt_in() {

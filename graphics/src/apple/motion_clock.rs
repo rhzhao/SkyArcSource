@@ -23,6 +23,10 @@ pub(super) struct Filter {
     count: usize,
 }
 impl Filter {
+    pub fn forget_rate(&mut self) {
+        self.conserved.forget_rate();
+    }
+
     pub fn offset(&self) -> f64 {
         if self.last==Mode::Conserved {self.conserved.offset()} else {self.debt as f64 / 1e6}
     }

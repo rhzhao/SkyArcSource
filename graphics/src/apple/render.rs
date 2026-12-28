@@ -746,6 +746,8 @@ impl Renderer {
             f.prepare = super::pacing::seconds();
             f.input = input; f.output = out; f.event = "pre_acquire";
         }
+        #[cfg(feature = "jitter-lab")]
+        let _probe = trace.as_ref().and_then(|f| f.probe.as_ref()?.begin(&self.d, cmd));
         if let Some(scene) = &mut self.scene {
             v.rays &= !self.disable_rt;
             let before = std::time::Instant::now();
@@ -828,6 +830,8 @@ impl Renderer {
         dst.set_load_action(MTLLoadAction::DontCare);
         dst.set_store_action(MTLStoreAction::Store);
         super::stages::attach(pass, "Composite");
+        #[cfg(feature = "jitter-lab")]
+        super::j_stages::attach(cmd, pass, "Composite");
         let enc = cmd.new_render_command_encoder(pass);
         #[cfg(skyarc_t2)]
         let overlay = s.targets.t2_composite(base, &self.overlay);

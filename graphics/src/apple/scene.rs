@@ -431,6 +431,8 @@ fn begin_with_depth<'a>(
         #[cfg(all(test, target_os = "macos"))]
         super::review::observe(pass, name);
         super::stages::attach(pass, name);
+        #[cfg(feature = "jitter-lab")]
+        super::j_stages::attach(cmd, pass, name);
     }
     let e = cmd.new_render_command_encoder(pass);
     e.set_label(name);

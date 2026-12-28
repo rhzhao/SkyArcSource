@@ -48,6 +48,8 @@ mod t2;
 mod route;
 mod scene;
 mod stages;
+#[cfg(feature = "jitter-lab")]
+mod j_stages;
 #[cfg(feature = "facade-history")]
 mod windows;
 mod trace;
@@ -407,9 +409,7 @@ impl Client {
         c
     }
     fn active(&mut self, on: bool) {
-        if self.active != on {
-            if on {self.cadence.boundary()}else{self.cadence.finish_io(80)}
-        }
+        let transition=self.active != on;
         #[cfg(feature="jitter-lab")]
         if !on { if let Some(r) = self.live305.as_mut() { r.interrupt(); } }
         self.active = on;
@@ -417,6 +417,13 @@ impl Client {
         self.last_fps = Instant::now();
         if cfg!(target_os = "ios") {
             self.gpu.foreground(on);
+        }
+        // The iOS foreground gate has drained scheduled GPU commands, so
+        // completed times have a chance to arrive before suspension. macOS
+        // can keep drawing after focus loss and must not wait on the disk.
+        if transition {
+            if on {self.cadence.boundary()}
+            else {self.cadence.finish_io(if cfg!(target_os="ios"){80}else{0})}
         }
         // Visible, unfocused windows can still draw on macOS. Drop both
         // histories at both edges, without blocking the host on a drain.

@@ -516,9 +516,10 @@ impl Host {
                 self.resizing(now);
                 return None;
             }
+            let cpu_end=self.client.as_mut().and_then(|c| c.cadence.submission_end.take());
             self.display
                 .as_mut()?
-                .finished(&frame, outcome == Frame::Submitted);
+                .finished(&frame, outcome == Frame::Submitted, cpu_end);
             // Pause, trial completion or a crash can end flight inside tick.
             if !self.client.as_ref().is_some_and(Client::can_link) {
                 drop(frame);
@@ -572,6 +573,7 @@ impl Host {
         let (Some(c), Some(stage)) = (&mut self.client, &mut self.stage) else {
             return Frame::Skipped;
         };
+        c.cadence.submission_end=None;
         c.cadence.host = pacing::seconds();
         c.cadence.safe = 0;
         let (w, h, scale) = stage.fit();

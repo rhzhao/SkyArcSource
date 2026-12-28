@@ -19,6 +19,11 @@ fn eighth(x: i64) -> i64 {
 }
 
 impl Clock {
+    /// Keep the exact phase balance across a same-flight timing gap.
+    pub fn forget_rate(&mut self) {
+        self.rate_ns = 0;
+    }
+
     pub fn offset(&self) -> f64 {
         self.debt_ns as f64 * 1e-6
     }

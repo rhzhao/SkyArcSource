@@ -102,11 +102,13 @@ impl Programs {
                     let (result, helper) = {
                         let build = |arm| base.clear_pair(&device, period, &permit, arm);
                         if period == TimeOfDay::Day && DAY_HELPER.get() == Some(&true) {
-                            match build(true) {
+                            match objc::rc::autoreleasepool(|| build(true)) {
                                 Ok(pair) => (Ok(pair), true),
                                 Err(err) => {
-                                    eprintln!("Arc07 helper305 fallback: {err}");
-                                    (permit().and_then(|_| build(false)), false)
+                                    (permit().and_then(|_| {
+                                        eprintln!("Arc07 helper305 fallback: {err}");
+                                        build(false)
+                                    }), false)
                                 }
                             }
                         } else {

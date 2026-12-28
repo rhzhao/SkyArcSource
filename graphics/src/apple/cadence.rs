@@ -13,11 +13,10 @@ use objc::{
 };
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufWriter, Read, Write},
-    os::unix::fs::MetadataExt,
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{sync_channel, SyncSender, TrySendError},
         Arc,
     },
@@ -25,6 +24,15 @@ use std::{
 };
 const PAGE: usize = 48;
 const QUEUE: usize = 8;
+// Spare entries for a partially filled final page, seal and suspension/exit.
+// The render thread never waits for a writer. A saturated data lane reports
+// its losses, while the next lifecycle marker can still request a flush.
+const RESERVED: usize = 4;
+#[derive(Default)]
+struct Backlog {
+    pages: AtomicUsize,
+    through: AtomicU64,
+}
 const SLOT_BYTES: u64 = 8 * 1024 * 1024;
 const SLOTS: usize = 8;
 const HEADER:&str=concat!(
@@ -62,6 +70,7 @@ pub(super) struct Frame {
     end: f64,
     host: f64,
     target: f64,
+    deadline: f64,
     callback: f64,
     queued: u64,
     replaced: u64,
@@ -123,6 +132,8 @@ pub(super) struct Frame {
     pub pending: bool,
     pub source: u8,
     stamp: Option<Arc<Stamp>>,
+    #[cfg(feature = "jitter-lab")]
+    pub(super) probe: Option<Arc<super::j_stages::Probe>>,
 }
 impl Frame {
     pub fn pose(&mut self, v: &View, s: &Session, input: sky_sim::PilotInput) {
@@ -223,10 +234,14 @@ type StampKey = (
 #[derive(Default)]
 pub(super) struct Recorder {
     tx: Option<SyncSender<Msg>>,
+    backlog: Arc<Backlog>,
+    pub(super) submission_end: Option<f64>,
     latest: Option<(StampKey, u32)>,
     page: Vec<Frame>,
     count: u64,
     submits: u64,
+    #[cfg(feature = "jitter-lab")]
+    stage_run: Option<Arc<super::j_stages::Run>>,
     segment: u64,
     dropped: u64,
     therm: (isize, i8),
@@ -241,7 +256,12 @@ impl Recorder {
         if args.iter().any(|a| {
             matches!(
                 a.as_str(),
-                "--verify" | "--verify-tour" | "--check-reflight" | "--map-only" | "--no-frame-log"
+                "--verify"
+                    | "--verify-tour"
+                    | "--check-reflight"
+                    | "--map-only"
+                    | "--no-frame-log"
+                    | "--no-cadence"
             )
         }) || (trial.is_none()
             && args
@@ -254,8 +274,12 @@ impl Recorder {
         if args.iter().any(|a| a == "--j-no-trace") {
             return Self::default();
         }
+        #[cfg(feature = "jitter-lab")]
+        let stage_run = super::j_stages::Run::new(args, trial);
         let trial = trial.map(str::to_owned);
-        let (tx, rx) = sync_channel(QUEUE);
+        let (tx, rx) = sync_channel(QUEUE + RESERVED);
+        let backlog = Arc::new(Backlog::default());
+        let reader = backlog.clone();
         if std::thread::Builder::new()
             .name("skyarc-cadence".into())
             .spawn(move || {
@@ -268,7 +292,8 @@ impl Recorder {
                                     Some(w) => w,
                                     None => output.insert(Log::new(trial.as_deref())?),
                                 };
-                                w.page(rows)?;
+                                reader.pages.fetch_sub(1, Ordering::Relaxed);
+                                w.page(rows, &reader.through)?;
                             }
                             Msg::Flush(ack) => {
                                 if let Some(w) = &mut output {
@@ -300,6 +325,9 @@ impl Recorder {
         }
         Self {
             tx: Some(tx),
+            backlog,
+            #[cfg(feature = "jitter-lab")]
+            stage_run,
             page: Vec::with_capacity(PAGE),
             ..Self::default()
         }
@@ -340,6 +368,7 @@ impl Recorder {
             thermal: self.therm.0,
             low: self.therm.1,
             target: update.map_or(0., |u| u.presentation),
+            deadline: update.map_or(0., |u| u.deadline),
             callback: update.map_or(0., |u| u.callback),
             replaced: update.map_or(0, |u| u.replaced),
             stale: update.map_or(0, |u| u.stale),
@@ -361,6 +390,7 @@ impl Recorder {
         frame.input_serial = self.input_serial;
         frame.input_time = self.input_time;
         if frame.stamp.is_some() {
+            self.submission_end = Some(frame.end);
             self.submits += 1;
             frame.submit = self.submits;
             let key = (
@@ -387,19 +417,29 @@ impl Recorder {
         }
         frame.segment = self.segment;
         frame.dropped = self.dropped;
+        let terminal = matches!(frame.event, "trial_end" | "live_end" | "live_fail");
         self.page.push(frame);
         if self.page.len() >= PAGE {
-            self.send()
+            self.send(terminal)
         }
     }
-    fn send(&mut self) {
+    fn send(&mut self, terminal: bool) {
         if self.page.is_empty() {
             return;
         }
         let rows = std::mem::replace(&mut self.page, Vec::with_capacity(PAGE));
         if let Some(tx) = &self.tx {
             let n = rows.len() as u64;
-            match tx.try_send(Msg::Page(rows)) {
+            let busy = self.backlog.pages.fetch_add(1, Ordering::Relaxed);
+            let result = if !terminal && busy >= QUEUE {
+                Err(TrySendError::Full(Msg::Page(rows)))
+            } else {
+                tx.try_send(Msg::Page(rows))
+            };
+            if result.is_err() {
+                self.backlog.pages.fetch_sub(1, Ordering::Relaxed);
+            }
+            match result {
                 Ok(()) => {}
                 Err(TrySendError::Full(_)) => {
                     self.dropped += n;
@@ -416,12 +456,15 @@ impl Recorder {
         }
     }
     pub fn boundary(&mut self) {
-        self.send();
+        self.split(false)
+    }
+    fn split(&mut self, terminal: bool) {
+        self.send(terminal);
         self.segment += 1;
         self.latest = None;
     }
     pub fn seal(&mut self) {
-        self.boundary();
+        self.split(true);
         if let Some(tx) = &self.tx {
             if tx.try_send(Msg::Seal(self.count, self.dropped)).is_err() {
                 eprintln!("SkyArc cadence unavailable seal");
@@ -430,7 +473,13 @@ impl Recorder {
     }
     // Only on suspension or exit. Never wait for I/O while a frame can be drawn.
     pub fn finish_io(&mut self, ms: u64) {
-        self.boundary();
+        // Only unfinished receipts up to this attempt may be abandoned.
+        // Later flights have higher serial numbers and always get a full wait.
+        self.backlog.through.store(self.count, Ordering::Release);
+        self.split(true);
+        if ms == 0 {
+            return;
+        }
         if let Some(tx) = &self.tx {
             let (ack, rx) = sync_channel(1);
             if tx.try_send(Msg::Flush(ack)).is_err()
@@ -442,11 +491,15 @@ impl Recorder {
     }
     pub fn mark(&self, f: &mut Frame, marker: u8) {
         f.marker = marker;
+        #[cfg(feature = "jitter-lab")]
+        if let Some(run) = &self.stage_run {
+            f.probe = run.select(self.submits, marker);
+        }
     }
 }
 impl Drop for Recorder {
     fn drop(&mut self) {
-        self.boundary();
+        self.finish_io(0);
     }
 }
 #[derive(Default)]
@@ -506,6 +559,7 @@ fn dir() -> io::Result<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     {
+        use std::os::unix::fs::MetadataExt;
         let root = if let Some(p) = std::env::var_os("SKYARC_CADENCE_DIR") {
             PathBuf::from(p)
         } else if Path::new("/Volumes/SkyArcStorage")
@@ -546,62 +600,34 @@ fn dir() -> io::Result<PathBuf> {
         }))
     }
 }
-// Publish only complete named slots, and never truncate the identity header.
-// Another process may hold an older slot, so skip locked or unknown files.
-fn slot(root: &Path) -> io::Result<File> {
-    let mut paths: Vec<_> = (0..SLOTS)
-        .map(|i| {
-            let p = root.join(format!("frames-v2-{i}.csv"));
-            (p.symlink_metadata().and_then(|m| m.modified()).ok(), p)
-        })
-        .collect();
-    paths.sort_by_key(|t| t.0);
-    for (_, p) in paths {
-        if !p.try_exists()? {
-            let tmp = root.join(format!(".frame-{}-{}.part", std::process::id(), next_id()));
-            let mut f = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?;
-            let mut init = || {
-                f.try_lock().map_err(io::Error::from)?;
-                f.write_all(HEADER.as_bytes())?;
-                fs::hard_link(&tmp, &p)
-            };
-            let r = (init)();
-            fs::remove_file(&tmp)?;
-            match r {
-                Ok(()) => return Ok(f),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        let Ok(named) = p.symlink_metadata() else {
-            continue;
-        };
-        if !named.is_file() {
-            continue;
-        }
-        let Ok(mut f) = OpenOptions::new().read(true).write(true).open(&p) else {
-            continue;
-        };
-        if f.try_lock().is_err() {
-            continue;
-        }
-        let opened = f.metadata()?;
-        if opened.nlink() != 1 || named.dev() != opened.dev() || named.ino() != opened.ino() {
-            continue;
-        }
-        let mut h = [0u8; HEADER.len()];
-        if f.read_exact(&mut h).is_err() || h != HEADER.as_bytes() {
-            continue;
-        }
-        f.set_len(HEADER.len() as u64)?;
-        return Ok(f);
+const SLOT_PREFIX: &str = "frames-v2-";
+#[path = "../cadence_slots.rs"]
+mod slots;
+use slots::{open_slot, rotate};
+
+// Prefer the oldest session and attempt, even if the volume's mtimes tie.
+// Reclaim only our v2 rows or a recognizable interrupted first write.
+fn rank_row(first: &str) -> Option<(u128, u64)> {
+    let part = first.split(',').next()?;
+    let prefix = !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit() || c == b'.');
+    if !prefix {
+        return None;
     }
-    Err(io::Error::other("no free pacing log slots"))
+    if !first.ends_with('\n') {
+        return (first.len() < 2048).then_some((0, 0));
+    }
+    let mut cells = first.trim_end().split(',');
+    if cells.clone().count() != HEADER.split(',').count() {
+        return None;
+    }
+    let attempt = cells.clone().nth(3)?.parse().ok()?;
+    let started = cells
+        .nth(HEADER.split(',').position(|c| c == "session_ns")?)?
+        .parse()
+        .ok()?;
+    Some((started, attempt))
 }
+
 fn next_id() -> u64 {
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     let unix = std::time::SystemTime::now()
@@ -619,31 +645,36 @@ struct Log {
     prev: Prior,
     origin: f64,
 }
+fn create_trial(dir: &Path) -> io::Result<File> {
+    let fresh = |p| OpenOptions::new().create_new(true).write(true).open(p);
+    match fresh(dir.join("cadence.csv")) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let name = format!("cadence-{}-{}.csv", std::process::id(), next_id());
+            let file = fresh(dir.join(&name))?;
+            eprintln!("SkyArc cadence repeated run file={name}");
+            Ok(file)
+        }
+        result => result,
+    }
+}
 impl Log {
     fn new(label: Option<&str>) -> io::Result<Self> {
-        let (root, file) = if let Some(label) = label {
+        let (root, mut out) = if let Some(label) = label {
             let dir = home()?.join("Documents/SkyTrials").join(label);
             fs::create_dir_all(&dir)?;
             if !dir.symlink_metadata()?.is_dir() {
                 return Err(io::Error::other("invalid run directory"));
             }
-            (
-                None,
-                OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(dir.join("cadence.csv"))?,
-            )
+            (None, BufWriter::with_capacity(65536, create_trial(&dir)?))
         } else {
             let root = dir()?;
             fs::create_dir_all(&root)?;
             if !root.symlink_metadata()?.is_dir() {
                 return Err(io::Error::other("pacing directory"));
             }
-            let f = slot(&root)?;
+            let f = open_slot(&root)?;
             (Some(root), f)
         };
-        let mut out = BufWriter::with_capacity(65536, file);
         if root.is_none() {
             out.write_all(HEADER.as_bytes())?;
             out.flush()?
@@ -660,7 +691,13 @@ impl Log {
             origin: 0.,
         })
     }
-    fn page(&mut self, rows: Vec<Frame>) -> io::Result<()> {
+    fn page(&mut self, rows: Vec<Frame>, through: &AtomicU64) -> io::Result<()> {
+        if self.bytes >= SLOT_BYTES && !rows.is_empty() {
+            if let Some(dir) = &self.root {
+                rotate(dir, &mut self.out)?;
+                self.bytes = HEADER.len() as u64;
+            }
+        }
         for f in rows {
             let mut p = f64::NAN;
             let mut shown = f64::NAN;
@@ -687,6 +724,7 @@ impl Log {
                         p = read(&s.present);
                     }
                     if (valid(done) && (valid(shown) || code == 5))
+                        || through.load(Ordering::Acquire) >= f.serial
                         || pacing::seconds() - f.end >= 0.45
                         || Instant::now() >= limit
                     {
@@ -800,7 +838,7 @@ impl Log {
             emit!(
                 f.prior_tick,
                 f.errors,
-                (valid(f.target) && f.end > f.target && f.submit != 0) as u8,
+                (valid(f.deadline) && f.end > f.deadline && f.submit != 0) as u8,
                 f.clock
             );
             time!(f.phase_ms);
@@ -821,16 +859,24 @@ impl Log {
                 f.pending as u8
             );
             writeln!(x, "{}", f.source)?;
+            #[cfg(feature = "jitter-lab")]
+            if let Some(probe) = f.probe.as_ref().filter(|_| f.submit != 0) {
+                x.flush()?; // Never publish a row for a missing cadence submission.
+                let key = [self.session, f.segment, f.serial, f.submit];
+                let target = f.live
+                    && f.jet == 7
+                    && f.view == 0
+                    && f.quality == 1
+                    && f.weather == 0
+                    && f.rt
+                    && f.temporal
+                    && f.clear;
+                probe.record(home, key, code, target, f.planar);
+            }
         }
         self.out.flush()?;
         self.bytes = self.out.get_ref().metadata()?.len();
-        if self.bytes >= SLOT_BYTES {
-            if let Some(dir) = &self.root {
-                self.out = BufWriter::with_capacity(65536, slot(dir)?);
 
-                self.bytes = HEADER.len() as u64;
-            }
-        }
         Ok(())
     }
 }
@@ -886,15 +932,23 @@ mod io_tests {
         std::os::unix::fs::symlink(path(1), path(5)).unwrap();
         let mut open = Vec::new();
         for _ in 0..(SLOTS - 3) {
-            let mut file = slot(&root).unwrap();
-            assert_eq!(file.metadata().unwrap().len() as usize, HEADER.len());
-            file.write_all(b"x\n").unwrap();
+            let mut file = open_slot(&root).unwrap();
+            assert_eq!(
+                file.get_ref().metadata().unwrap().len() as usize,
+                HEADER.len()
+            );
+            file.write_all(b"0.10.92,").unwrap();
             open.push(file);
         }
-        assert!(slot(&root).is_err());
+        assert!(open_slot(&root).is_err());
         drop(open.pop());
         assert_eq!(
-            slot(&root).unwrap().metadata().unwrap().len() as usize,
+            open_slot(&root)
+                .unwrap()
+                .get_ref()
+                .metadata()
+                .unwrap()
+                .len() as usize,
             HEADER.len()
         );
         assert_eq!(fs::read(path(1)).unwrap(), b"personal");
@@ -934,17 +988,20 @@ mod io_tests {
                 ..Default::default()
             }
         };
-        log.page(vec![
-            record(1, -1., 0.),
-            record(2, 20., 19000.),
-            record(3, 20.025, 19000.025),
-            record(4, 0., 19000.05),
-            record(5, 20.075, 19000.075),
-            Frame {
-                event: "live_end",
-                ..Default::default()
-            },
-        ])
+        log.page(
+            vec![
+                record(1, -1., 0.),
+                record(2, 20., 19000.),
+                record(3, 20.025, 19000.025),
+                record(4, 0., 19000.05),
+                record(5, 20.075, 19000.075),
+                Frame {
+                    event: "live_end",
+                    ..Default::default()
+                },
+            ],
+            &AtomicU64::new(0),
+        )
         .unwrap();
         let content = fs::read_to_string(&path).unwrap();
         let cols: Vec<_> = HEADER.trim().split(',').collect();
@@ -981,10 +1038,139 @@ mod io_tests {
             "--duo",
             "--verify",
             "--no-frame-log",
+            "--no-cadence",
             "--j-live",
             "--check-reflight",
         ] {
             assert!(Recorder::new(&[flag.into()], None).tx.is_none())
         }
+    }
+
+    fn fake_output(path: &Path) -> Log {
+        Log {
+            session: next_id(),
+            root: None,
+            out: BufWriter::new(File::create(path).unwrap()),
+            bytes: 0,
+            prev: Prior {
+                gap: f64::NAN,
+                ..Prior::default()
+            },
+            origin: 0.,
+        }
+    }
+
+    #[test]
+    fn only_owned_slot_recycles_when_all_others_are_busy() {
+        let dir = temp("held");
+        let _held: Vec<_> = (1..SLOTS).map(|_| open_slot(&dir).unwrap()).collect();
+        let mut log = Log {
+            out: open_slot(&dir).unwrap(),
+            root: Some(dir.clone()),
+            ..fake_output(&dir.join("extra.csv"))
+        };
+        let path = dir.join(format!("{SLOT_PREFIX}{}.csv", SLOTS - 1));
+        let mut rec = Frame {
+            serial: 14,
+            begin: 12.,
+            event: "old",
+            ..Frame::default()
+        };
+        let flag = AtomicU64::new(0);
+        log.page(vec![rec], &flag).unwrap();
+        log.bytes = SLOT_BYTES;
+        assert!(fs::read_to_string(&path).unwrap().contains(",old,"));
+        rec = Frame {
+            serial: 15,
+            begin: 13.,
+            event: "new",
+            ..Frame::default()
+        };
+        log.page(vec![rec], &flag).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.starts_with(HEADER) && raw.contains(",new,") && !raw.contains(",old,"));
+        assert_eq!(
+            rank_row(raw.split_inclusive('\n').nth(1).unwrap()),
+            Some((log.session as u128, 15))
+        );
+        assert!(open_slot(&dir).is_err());
+        let saved = dir.join("archive.csv");
+        fs::rename(&path, &saved).unwrap();
+        fs::write(&path, b"personal").unwrap();
+        log.bytes = SLOT_BYTES;
+        assert!(log.page(vec![Frame::default()], &flag).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"personal");
+        assert_eq!(fs::read_to_string(saved).unwrap(), raw);
+    }
+
+    #[test]
+    fn repeated_run_labels_never_overwrite_old_results() {
+        let dir = temp("repeat");
+        create_trial(&dir).unwrap().write_all(b"first").unwrap();
+        create_trial(&dir).unwrap().write_all(b"second").unwrap();
+        assert_eq!(fs::read(dir.join("cadence.csv")).unwrap(), b"first");
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn congestion_preserves_terminal_page_and_control_messages() {
+        let (tx, rx) = sync_channel(QUEUE + RESERVED);
+        let mut rec = Recorder::default();
+        rec.tx = Some(tx);
+        for _ in 0..QUEUE + 1 {
+            rec.push(Frame::default());
+            rec.boundary();
+        }
+        assert_eq!(rec.dropped, 1);
+        rec.push(Frame {
+            event: "live_end",
+            ..Frame::default()
+        });
+        rec.seal();
+        for _ in 0..QUEUE {
+            assert!(matches!(rx.try_recv(), Ok(Msg::Page(_))));
+        }
+        assert!(
+            matches!(rx.try_recv(),Ok(Msg::Page(rows)) if rows.last().unwrap().event=="live_end")
+        );
+        assert!(matches!(rx.try_recv(), Ok(Msg::Seal(0, 1))));
+    }
+
+    #[test]
+    fn suspend_waives_only_old_receipts_and_keeps_delayed_new_times() {
+        let root = temp("waiver");
+        let path = root.join("late.csv");
+        let mut log = fake_output(&path);
+        let through = AtomicU64::new(4);
+        let stamp = Arc::new(Stamp::default());
+        let new = stamp.clone();
+        let make = |id, state| Frame {
+            serial: id,
+            submit: id,
+            stamp: Some(state),
+            begin: pacing::seconds(),
+            end: pacing::seconds(),
+            ..Frame::default()
+        };
+        let rows = vec![make(4, Arc::default()), make(5, stamp)];
+        let before = Instant::now();
+        let job = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(12));
+            new.status.store(4, Ordering::Relaxed);
+            new.complete.store(7.0f64.to_bits(), Ordering::Release);
+            new.present.store(8.0f64.to_bits(), Ordering::Relaxed);
+            new.shown.store(9.0f64.to_bits(), Ordering::Release);
+        });
+        log.page(rows, &through).unwrap();
+        job.join().unwrap();
+        assert!(before.elapsed() < Duration::from_millis(400));
+        let raw = fs::read_to_string(path).unwrap();
+        let col = HEADER.split(',').position(|x| x == "present_s").unwrap();
+        assert_eq!(
+            raw.lines()
+                .map(|s| s.split(',').nth(col).unwrap())
+                .collect::<Vec<_>>(),
+            ["NaN", "8.00000000"]
+        );
     }
 }

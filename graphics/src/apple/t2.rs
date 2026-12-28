@@ -483,6 +483,8 @@ fn quad(
         a.set_load_action(MTLLoadAction::DontCare);
         a.set_store_action(MTLStoreAction::Store);
     }
+    #[cfg(feature = "jitter-lab")]
+    super::j_stages::attach(cmd, pass, "T2 prep");
     let e = cmd.new_render_command_encoder(pass);
     e.set_label(label);
     e.set_render_pipeline_state(pipe);

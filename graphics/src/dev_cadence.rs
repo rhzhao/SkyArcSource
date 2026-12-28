@@ -2,9 +2,8 @@
 //! observation. wgpu does not tell us when this frame reached the screen.
 //! No renderer handles, strings to allocate, disk I/O or waits on the hot path.
 use std::{
-    env,
-    fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    env, fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -53,16 +52,15 @@ impl Monitor {
             target_os = "ios",
             target_os = "visionos",
             target_os = "android"
-        )) || args.iter().any(|s| s == "--no-cadence")
+        )) || args
+            .iter()
+            .any(|s| s == "--no-cadence" || s == "--no-frame-log")
         {
             return None;
         }
         match dir {
-            Some(value)
-                if value.is_empty() || value == "0" || value.eq_ignore_ascii_case("off") =>
-            {
-                None
-            }
+            // Also rejects empty, "off" and "0" before creating a monitor.
+            Some(value) if !valid_root(Path::new(value)) => None,
             None if args.iter().any(|s| s == "--smoke" || s == "--soak") => None,
             _ => Some(Self::default()),
         }
@@ -112,6 +110,15 @@ pub struct Events {
     pub timeouts: u64,
     pub recoveries: u64,
     pub discarded: u64,
+    unfocused: bool,
+    focus_changed: bool,
+}
+
+impl Events {
+    pub fn focus(&mut self, focused: bool) {
+        self.focus_changed |= self.unfocused == focused;
+        self.unfocused = !focused;
+    }
 }
 
 struct Frame {
@@ -191,7 +198,12 @@ impl Recorder {
             scene,
             events: self.events,
         }) {
-            Ok(()) => self.events = Events::default(),
+            Ok(()) => {
+                self.events = Events {
+                    unfocused: self.events.unfocused,
+                    ..Events::default()
+                }
+            }
             // Carry pending boundaries to the next recorded sample. Its frame
             // number reveals the exact number of missing observations.
             Err(TrySendError::Full(_)) => {}
@@ -238,6 +250,11 @@ impl History {
         let boundary = match prev {
             _ if lost > 0 => "queue_gap",
             None => "start",
+            // Lost/outdated surfaces require a synchronous drain and rebuild.
+            // A timeout alone remains a real flight pacing observation.
+            _ if e.recoveries > 0 => "surface_recovery",
+            _ if e.focus_changed && e.unfocused => "focus_lost",
+            _ if e.focus_changed => "focus_regained",
             _ if e.reloaded => "restart",
             _ if startup => "startup",
             _ if !reconfigure.is_empty() => "reconfigure",
@@ -268,7 +285,7 @@ impl History {
         if let Some(p) = prev {
             let raw = (returned - p.times[4]).as_nanos();
             write!(row, "{raw},{},", (submitted - p.times[3]).as_nanos())?;
-            if boundary.is_empty() && !s.paused && raw != 0 {
+            if boundary.is_empty() && !s.paused && !e.unfocused && raw != 0 {
                 interval = Some(raw);
             }
         } else {
@@ -331,7 +348,7 @@ impl History {
             s.dim[1],
             prime,
             e.reloaded,
-            e.idle,
+            if e.unfocused && e.idle.is_empty() { "unfocused" } else { e.idle },
             e.timeouts,
             e.recoveries,
             e.discarded
@@ -388,12 +405,15 @@ fn output_dir() -> io::Result<PathBuf> {
     recording_dir(root)
 }
 
-fn recording_dir(root: PathBuf) -> io::Result<PathBuf> {
-    if !root.is_absolute()
-        || root
+fn valid_root(root: &Path) -> bool {
+    root.is_absolute()
+        && !root
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
+}
+
+fn recording_dir(root: PathBuf) -> io::Result<PathBuf> {
+    if !valid_root(&root) {
         return Err(io::Error::other(
             "cadence root must be an absolute path without '..'",
         ));
@@ -431,71 +451,15 @@ fn recording_dir(root: PathBuf) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-// Confirm the path still refers to the regular file we opened. In particular,
-// never rotate a symlink or a Unix file with another retained name.
-fn owns_path(file: &File, path: &Path, links: u64) -> bool {
-    let (Ok(current), Ok(named)) = (file.metadata(), path.symlink_metadata()) else {
-        return false;
-    };
-    if !current.is_file() || !named.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        current.dev() == named.dev() && current.ino() == named.ino() && current.nlink() == links
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = links;
-        true
-    }
-}
+#[path = "cadence_slots.rs"]
+mod slots;
+#[cfg(test)]
+use slots::publish_new;
+use slots::{open_slot, rotate};
+#[cfg(test)]
+use std::fs::File;
 
-// A canonical slot is never visible until its locked file has a complete,
-// written header. hard_link is create-if-absent: it cannot replace a file
-// another window or the user created while this writer was preparing.
-fn publish_new(path: &Path) -> io::Result<File> {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_nanos();
-    let staging = path.with_extension(format!("init-{}-{nonce}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&staging)?;
-    let published = (|| {
-        file.try_lock().map_err(io::Error::other)?;
-        file.write_all(HEADER.as_bytes())?;
-        fs::hard_link(&staging, path)
-    })();
-    // Only release the temporary name made by this very call. Existing
-    // files, interrupted staging names and unrecognized slots are untouched.
-    if owns_path(&file, &staging, if published.is_ok() { 2 } else { 1 }) {
-        fs::remove_file(&staging)?;
-    }
-    published?;
-    if !owns_path(&file, path, 1) {
-        return Err(io::Error::other("cadence slot identity changed"));
-    }
-    Ok(file)
-}
-
-// Rank by the first recorded frame's time, then sequence. Filesystem mtime
-// can tie for several rotations and does not order retained observations.
-fn slot_age(file: &mut File) -> Option<(u128, u64)> {
-    let mut check = [0; HEADER.len()];
-    file.read_exact(&mut check).ok()?;
-    if check != HEADER.as_bytes() {
-        return None;
-    }
-    let mut first = String::new();
-    BufReader::new(file.take(2048)).read_line(&mut first).ok()?;
-    if first.is_empty() {
-        return Some((0, 0));
-    }
+fn rank_row(first: &str) -> Option<(u128, u64)> {
     if !first.ends_with('\n') {
         return (first.len() < 2048
             && ("cpu_present_return,".starts_with(&first)
@@ -510,46 +474,6 @@ fn slot_age(file: &mut File) -> Option<(u128, u64)> {
     let seq = fields[6].parse().ok()?;
     let elapsed = fields[13].parse().ok()?;
     Some((start.checked_add(elapsed)?, seq))
-}
-
-fn open_slot(dir: &Path) -> io::Result<BufWriter<File>> {
-    let mut oldest: Option<((u128, u64), File, PathBuf)> = None;
-    for i in 0..SLOTS {
-        let path = dir.join(format!("{SLOT_PREFIX}{i}.csv"));
-        match path.symlink_metadata() {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => match publish_new(&path) {
-                Ok(file) => return Ok(BufWriter::with_capacity(64 * 1024, file)),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            },
-            Ok(m) if m.is_file() => {}
-            _ => continue,
-        }
-        let Ok(mut file) = OpenOptions::new().read(true).write(true).open(&path) else {
-            continue;
-        };
-        if file.try_lock().is_err() || !owns_path(&file, &path, 1) {
-            continue;
-        }
-        let Some(age) = slot_age(&mut file) else {
-            continue;
-        };
-        if oldest.as_ref().is_none_or(|(time, _, _)| age < *time) {
-            oldest = Some((age, file, path));
-        }
-    }
-    let Some((_, mut file, path)) = oldest else {
-        return Err(io::Error::other("all cadence slots busy or unrecognized"));
-    };
-    if !owns_path(&file, &path, 1) {
-        return Err(io::Error::other("cadence slot identity changed"));
-    }
-    // Recycle in place *after* the header. Even a crash at this boundary
-    // leaves a recognized slot, never an orphaned zero-length file.
-    let offset = HEADER.len() as u64;
-    file.seek(SeekFrom::Start(offset))?;
-    file.set_len(offset)?;
-    Ok(BufWriter::with_capacity(64 * 1024, file))
 }
 
 fn write_frames(
@@ -572,10 +496,7 @@ fn write_frames(
             .row(&run, frame, &mut row)
             .map_err(io::Error::other)?;
         if bytes + row.len() > file_limit {
-            writer.flush()?;
-            // Release this lease so a single available slot can roll over.
-            drop(writer);
-            writer = open_slot(&dir)?;
+            rotate(&dir, &mut writer)?;
             bytes = HEADER.len();
         }
         writer.write_all(row.as_bytes())?;
@@ -1096,5 +1017,68 @@ mod tests {
             );
         }
         assert_eq!(fs::read_dir(&dir).unwrap().count(), SLOTS);
+    }
+
+    #[test]
+    fn recovery_drain_breaks_cadence_but_timeout_alone_counts() {
+        let (r, mut h) = (run(), History::default());
+        for n in 1..=3 {
+            record(&mut h, &r, sample(&r, n, n * 10_000));
+        }
+        let mut recovery = sample(&r, 4, 430_000);
+        recovery.events.recoveries = 2;
+        let a = record(&mut h, &r, recovery);
+        assert_eq!(a["boundary"], "surface_recovery");
+        assert_eq!(a["raw_return_gap_ns"], "400000000");
+        assert_eq!(a["surface_recoveries"], "2");
+        assert_eq!(a["active_interval_ns"], "");
+        assert_eq!(a["missed_slots_est"], "");
+        let mut timeout = sample(&r, 5, 830_000);
+        timeout.events.timeouts = 1;
+        let b = record(&mut h, &r, timeout);
+        assert_eq!(b["active_interval_ns"], "400000000");
+        assert_eq!(b["missed_slots_est"], "23");
+        assert_eq!(b["delta_interval_ns"], "");
+    }
+
+    #[test]
+    fn replay_losing_focus_preserves_raw_gaps_until_focus_returns() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut log = Recorder {
+            monitor: Monitor::default(),
+            tx: Some(tx),
+            done: mpsc::channel().1,
+            wait_for_tail: false,
+            seq: 0,
+            events: Events::default(),
+        };
+        let (r, mut h) = (run(), History::default());
+        for n in 1..=7 {
+            let mut f = sample(&r, n, n * 20_000);
+            f.scene.live = false;
+            if n == 4 || n == 6 {
+                log.events.focus(n == 6);
+            }
+            log.frame(f.times, f.scene);
+            let row = record(&mut h, &r, rx.try_recv().unwrap());
+            if (4..=6).contains(&n) {
+                assert_eq!(row["raw_return_gap_ns"], "20000000");
+                assert_eq!(row["active_interval_ns"], "");
+                assert_eq!(
+                    row["boundary"],
+                    match n {
+                        4 => "focus_lost",
+                        6 => "focus_regained",
+                        _ => "",
+                    }
+                );
+            }
+            if n == 5 {
+                assert_eq!(row["idle"], "unfocused");
+            }
+            if n == 7 {
+                assert_eq!(row["active_interval_ns"], "20000000");
+            }
+        }
     }
 }

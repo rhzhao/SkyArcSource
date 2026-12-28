@@ -795,6 +795,10 @@ impl Game {
                 d.last = Instant::now();
             }
         }
+        #[cfg(not(feature = "apple-native"))]
+        if let (WindowEvent::Focused(focused), Some(log)) = (&e, &mut self.cadence) {
+            log.events.focus(*focused);
+        }
         match e {
             WindowEvent::Occluded(hidden) if self.soak.is_none() && !self.smoke => {
                 d.hidden = hidden;
