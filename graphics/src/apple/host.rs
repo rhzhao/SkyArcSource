@@ -112,9 +112,6 @@ pub(super) fn text_input(on: bool) {
 // A lab package without the dedicated plist key remains a valid control.
 #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
 fn slot_preflight(args: &[String]) -> bool {
-    if !args.iter().any(|a| matches!(a.as_str(), "--j-live" | "--j-slot" | "--duo")) {
-        return true;
-    }
     // SAFETY: Foundation objects are borrowed only inside this autorelease
     // pool. No application, window, renderer, or run loop is needed.
     let unlocked = autoreleasepool(|| unsafe {
@@ -126,6 +123,10 @@ fn slot_preflight(args: &[String]) -> bool {
         let enabled: objc::runtime::BOOL = msg_send![value, boolValue];
         enabled == YES
     });
+    if !args.iter().any(|a| matches!(a.as_str(), "--j-live" | "--j-slot" | "--duo")) {
+        if unlocked { eprintln!("SkyArc j-slot plist=true arm=Off unscripted"); }
+        return true;
+    }
     let arm = if unlocked {
         super::slot305::Arm::dedicated(args)
     } else {

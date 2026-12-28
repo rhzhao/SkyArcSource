@@ -495,6 +495,28 @@ impl Client {
         if let Some(t) = self.trial.as_mut().filter(|t| t.live_timing()) { t.interrupt(); }
         self.gpu.abort_labs(reason);
     }
+    // Home/Map may be the final callback. A revoked GPU cannot draw again.
+    // Retire the script now without claiming a completed flight or submission.
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    fn fail_detached_run(&mut self, trace: Option<cadence::Frame>, event: &'static str) {
+        if self.live305.is_none() && self.trial.is_none() { return; }
+        let mut trace = trace.or_else(||
+            self.cadence.begin(None, self.gpu.pending_frames(), self.last.elapsed(), 0));
+        if let Some(f) = &mut trace {
+            f.source = self.options.input_source;
+            f.errors = self.gpu.submission_errors();
+        }
+        self.cadence.finish(trace, event);
+        self.cadence.seal(None);
+        self.options = Default::default();
+        if let Some(r) = self.live305.take() {
+            eprintln!("SkyArc j-live failed {} {event}", r.label);
+        }
+        if self.trial.take().is_some() {
+            stages::reset();
+            eprintln!("Duo aborted interrupted=true reason={event}");
+        }
+    }
     fn action(&mut self, a: Action) {
         use Action::*;
         if matches!(a, Home | Map | Aircraft(_) | Station(_) | Instruments | Track | Recenter |
@@ -512,7 +534,10 @@ impl Client {
         match a {
             Home | Map => {
                 #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-                self.abort_diagnostics("home_or_map");
+                {
+                    self.abort_diagnostics("home_or_map");
+                    self.fail_detached_run(None, "no_session");
+                }
                 self.release_controls();
                 self.session = None;
                 self.timeline = Default::default();
@@ -1181,6 +1206,7 @@ impl Client {
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         if self.gpu.submission_errors() != errors {
             // A recoverable Metal error still invalidates this timing run.
+            if let Some(r) = &mut self.live305 { r.interrupt(); }
             if let Some(t) = self.trial.as_mut().filter(|t| t.live_timing()) { t.interrupt(); }
         }
         let polled = pacing::seconds();
@@ -1195,6 +1221,16 @@ impl Client {
             f.begin=before_poll; f.polled=polled; f.before=pending;
             f.source=self.options.input_source;
             f.errors=self.gpu.submission_errors();
+        }
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if (self.live305.is_some() || self.trial.is_some())
+            && (self.gpu.access_revoked() || self.session.is_none())
+        {
+            let event = if self.gpu.access_revoked() { "revoked" } else { "no_session" };
+            self.abort_diagnostics(event);
+            self.fail_detached_run(trace, event);
+            self.action(Action::Home);
+            return false;
         }
         if self.gpu.access_revoked() {
             if let Some(mut f) = trace { f.event = "revoked"; self.cadence.push(f); }

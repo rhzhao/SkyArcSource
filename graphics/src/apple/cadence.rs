@@ -549,6 +549,8 @@ impl Recorder {
     }
     fn enqueue(&mut self, mut frame: Frame) {
         let terminal = matches!(frame.event, "trial_end" | "nora_interrupted" | "live_end" | "live_fail");
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let terminal = terminal || matches!(frame.event, "revoked" | "no_session");
         let slow = (valid(frame.begin) && frame.end - frame.begin >= SLOW)
             || (valid(self.last_end) && frame.end - self.last_end >= SLOW);
         if slow
