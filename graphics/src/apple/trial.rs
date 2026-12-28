@@ -689,9 +689,9 @@ impl Trial {
         }
         Ok(())
     }
-    pub fn finished(&mut self, now: Instant) -> bool {
+    pub fn finished(&mut self, now: Instant) -> Option<io::Result<String>> {
         if now.duration_since(*self.end.get_or_insert(now)) < Duration::from_millis(800) {
-            return false;
+            return None;
         }
         super::stages::reset();
         #[cfg(skyarc_t2)]
@@ -699,15 +699,12 @@ impl Trial {
             eprintln!("{} temporal={} resets={} submitted={}", self.timing_name(),
                 self.temporal.0, self.temporal.1, self.frames.len());
         }
-        match self.flush() {
-            Ok(()) => eprintln!(
-                "Duo done rows={} interrupted={}",
-                self.frames.len(),
-                self.interrupted
-            ),
-            Err(e) => eprintln!("Duo save error {e}"),
-        }
-        true
+        // The cadence writer publishes this line only after the named
+        // stream has also flushed. Preserve the existing done/sealed order.
+        Some(self.flush().map(|()| format!(
+            "Duo done rows={} interrupted={}",
+            self.frames.len(), self.interrupted
+        )))
     }
     fn flush(&self) -> io::Result<()> {
         if self.continuous.is_some() {

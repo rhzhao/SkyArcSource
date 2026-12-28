@@ -246,7 +246,7 @@ impl Frame {
 
 enum Msg {
     Page(Vec<Frame>),
-    Seal(u64, u64),
+    Seal(u64, u64, Option<String>),
     Flush(Vec<Frame>, SyncSender<()>),
 }
 type StampKey = (
@@ -266,6 +266,7 @@ type StampKey = (
 #[derive(Default)]
 pub(super) struct Recorder {
     tx: Option<SyncSender<Msg>>,
+    named: bool,
     backlog: Arc<Backlog>,
     pub(super) submission_end: Option<f64>,
     latest: Option<(StampKey, u32)>,
@@ -314,27 +315,41 @@ impl Recorder {
         }
         #[cfg(feature = "jitter-lab")]
         let stage_run = super::j_stages::Run::new(args, trial);
-        let trial = trial.map(str::to_owned);
+        let named = trial.is_some();
+        let mut trial = trial.map(str::to_owned);
         let (tx, rx) = sync_channel(QUEUE + RESERVED);
         let backlog = Arc::new(Backlog::default());
         let reader = backlog.clone();
         if std::thread::Builder::new()
             .name("skyarc-cadence".into())
             .spawn(move || {
-                let run = || -> io::Result<()> {
+                let mut run = || -> io::Result<()> {
+                    // A suspension or exit may waive rolling receipts. Never
+                    // apply that watermark to a named run still in this FIFO.
+                    let named_through = AtomicU64::new(0);
                     let mut output: Option<Log> = None;
                     while let Ok(msg) = rx.recv() {
                         let (rows, ack) = match msg {
                             Msg::Page(rows) => (rows, None),
                             Msg::Flush(rows, ack) => (rows, Some(ack)),
-                            Msg::Seal(count, dropped) => {
-                                if let Some(w) = &mut output {
-                                    w.out.flush()?
+                            Msg::Seal(count, dropped, done) => {
+                                // Retire the old file in FIFO order. The same worker
+                                // services subsequent rolling pages and lifecycle
+                                // fences, so even an immediate exit covers this seal.
+                                let named = trial.take().is_some();
+                                let written = output.is_some();
+                                if let Some(mut w) = output.take() {
+                                    w.out.flush()?;
                                 }
-                                if trial.is_some() {
-                                    eprintln!(
-                                        "SkyArc cadence sealed attempts={count} dropped={dropped}"
-                                    )
+                                if named && written && count > 0 && dropped == 0 {
+                                    let seal = format!("SkyArc cadence sealed attempts={count} dropped={dropped}");
+                                    if let Some(done) = done {
+                                        eprintln!("{done}\n{seal}");
+                                    } else {
+                                        eprintln!("{seal}");
+                                    }
+                                } else {
+                                    eprintln!("SkyArc cadence unavailable seal attempts={count} dropped={dropped}");
                                 }
                                 continue;
                             }
@@ -347,7 +362,8 @@ impl Recorder {
                             reader.pages.fetch_sub(1, Ordering::Relaxed);
                             // Log::page flushes before returning. An empty request
                             // is a FIFO fence for earlier pages, not a new log.
-                            w.page(rows, &reader.through)?;
+                            let through = if trial.is_some() { &named_through } else { &reader.through };
+                            w.page(rows, through)?;
                         } else {
                             reader.pages.fetch_sub(1, Ordering::Relaxed);
                         }
@@ -367,9 +383,13 @@ impl Recorder {
             })
             .is_err()
         {
-            return Self::default();
+            // An unavailable named writer must not look like an opt-out.
+            let mut failed = Self::default();
+            failed.named = named;
+            return failed;
         }
         Self {
+            named,
             tx: Some(tx),
             backlog,
             #[cfg(feature = "jitter-lab")]
@@ -493,7 +513,7 @@ impl Recorder {
         self.enqueue(frame);
     }
     fn enqueue(&mut self, mut frame: Frame) {
-        let terminal = matches!(frame.event, "trial_end" | "live_end" | "live_fail");
+        let terminal = matches!(frame.event, "trial_end" | "nora_interrupted" | "live_end" | "live_fail");
         let slow = (valid(frame.begin) && frame.end - frame.begin >= SLOW)
             || (valid(self.last_end) && frame.end - self.last_end >= SLOW);
         if slow
@@ -575,13 +595,37 @@ impl Recorder {
         self.stopping = stopping;
         self.advance();
     }
-    pub fn seal(&mut self) {
-        self.send(CAPACITY, None);
-        self.advance();
-        if let Some(tx) = &self.tx {
-            if tx.try_send(Msg::Seal(self.count, self.dropped)).is_err() {
-                eprintln!("SkyArc cadence unavailable seal");
+    // The launch owns at most one named run. Seal is the boundary between
+    // that run and ordinary play. Never wait on the frame thread.
+    pub fn seal(&mut self, done: Option<String>) {
+        if !self.named {
+            // Photos, stage captures and explicit no-trace runs have no CSV.
+            if let Some(done) = done {
+                eprintln!("{done}");
             }
+            return;
+        }
+        let tail = self.page.is_empty() || self.send(CAPACITY, None);
+        let msg = Msg::Seal(self.count, self.dropped, done);
+        if !tail || !self.tx.as_ref().is_some_and(|tx| tx.try_send(msg).is_ok()) {
+            // Without the FIFO boundary no later hand flight may append
+            // to the diagnostic file or announce this run as complete.
+            self.tx = None;
+            self.page.clear();
+            eprintln!("SkyArc cadence unavailable seal");
+        }
+        self.named = false;
+        self.advance();
+        self.count = 0;
+        self.submits = 0;
+        self.dropped = 0;
+        self.input_serial = 0;
+        self.input_time = 0.;
+        self.backlog.through.store(0, Ordering::Release);
+        #[cfg(feature = "jitter-lab")]
+        {
+            self.stage_run = None;
+            self.stage_bucket = 0;
         }
     }
     // Zero is a nonblocking split (including macOS focus loss). Only a
@@ -1345,13 +1389,14 @@ mod io_tests {
         }
         assert_eq!((r.dropped, r.backlog.through.load(Ordering::Acquire)), (0, 0));
         r.enqueue(Frame { serial: 6, event: "live_end", ..Default::default() });
-        r.seal();
+        r.named = true;
+        r.seal(None);
         let mut messages = rx.try_iter().skip(QUEUE);
         assert!(matches!(messages.next(), Some(Msg::Page(rows)) if rows[0].serial == 1));
         let Some(Msg::Page(rows)) = messages.next() else { panic!() };
         assert_eq!(rows.len(), 5);
         assert!(rows.windows(2).all(|p| p[0].segment < p[1].segment));
-        assert!(matches!(messages.next(), Some(Msg::Seal(_, 0))));
+        assert!(matches!(messages.next(), Some(Msg::Seal(_, 0, None))));
     }
 
     #[test]
@@ -1373,6 +1418,37 @@ mod io_tests {
         reader.join().unwrap();
         assert!(r.page.is_empty());
         assert_eq!(r.dropped, 0);
+    }
+
+    #[test]
+    fn seal_orders_tail_completion_and_reflight_on_one_queue() {
+        let (mut r, rx) = congested(0);
+        r.named = true;
+        r.count = 7;
+        r.submits = 6;
+        r.input_serial = 3;
+        r.page.push(Frame { serial: 7, event: "trial_end", ..Frame::default() });
+        r.seal(Some("done".into()));
+        assert_eq!((r.segment, r.count, r.submits, r.input_serial), (1, 0, 0, 0));
+        r.enqueue(Frame { serial: 1, begin: 2., end: 2.01, ..Frame::default() });
+        r.finish_io(0);
+        assert!(matches!(rx.try_recv(), Ok(Msg::Page(rows)) if rows[0].serial == 7));
+        assert!(matches!(rx.try_recv(), Ok(Msg::Seal(7, 0, Some(done))) if done == "done"));
+        assert!(matches!(rx.try_recv(), Ok(Msg::Page(rows))
+            if rows[0].serial == 1 && rows[0].segment == 1));
+    }
+
+    #[test]
+    fn unavailable_seal_cannot_append_reflight_or_keep_old_stamps() {
+        let (mut r, _rx) = congested(0);
+        r.named = true;
+        let stamp = Arc::new(Stamp::default());
+        r.page.push(Frame { stamp: Some(stamp.clone()), ..Frame::default() });
+        r.backlog.pages.store(CAPACITY, Ordering::Relaxed);
+        r.seal(Some("must not announce".into()));
+        assert!(r.tx.is_none() && r.page.is_empty());
+        assert_eq!(Arc::strong_count(&stamp), 1);
+        assert!(r.begin(None, 0, Duration::ZERO, 0).is_none());
     }
 
     #[test]
@@ -1403,12 +1479,13 @@ mod io_tests {
             serial: 10, begin: 1.02, end: 1.03, event: "trial_end", ..Default::default()
         });
         r.boundary(); // Link stopped while Trial::finished is waiting.
-        r.seal();
+        r.named = true;
+        r.seal(None);
         assert_eq!(r.dropped, 0);
         let mut messages = rx.try_iter().skip(QUEUE);
         assert!(matches!(messages.next(), Some(Msg::Page(rows))
             if rows.len() == 2 && rows[1].event == "trial_end"));
-        assert!(matches!(messages.next(), Some(Msg::Seal(10, 0))));
+        assert!(matches!(messages.next(), Some(Msg::Seal(10, 0, None))));
     }
 
     #[test]
@@ -1548,14 +1625,15 @@ mod io_tests {
             event: "live_end",
             ..Frame::default()
         });
-        rec.seal();
+        rec.named = true;
+        rec.seal(None);
         for _ in 0..QUEUE {
             assert!(matches!(rx.try_recv(), Ok(Msg::Page(_))));
         }
         assert!(
             matches!(rx.try_recv(),Ok(Msg::Page(rows)) if rows.last().unwrap().event=="live_end")
         );
-        assert!(matches!(rx.try_recv(), Ok(Msg::Seal(0, n)) if n == PAGE as u64));
+        assert!(matches!(rx.try_recv(), Ok(Msg::Seal(0, n, None)) if n == PAGE as u64));
     }
 
     #[test]

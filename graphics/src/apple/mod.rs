@@ -1331,10 +1331,8 @@ impl Client {
                 #[cfg(all(feature = "jitter-lab", skyarc_t2))]
                 self.gpu.abort_labs("no_session");
                 self.cadence.finish(trace,"no_session");
-                if t.tour258_timing() {
-                    self.options = Default::default();
-                    self.cadence = cadence::Recorder::new(&[], None);
-                }
+                self.cadence.seal(None);
+                self.options = Default::default();
                 self.trial = None;
                 return false;
             };
@@ -1356,14 +1354,12 @@ impl Client {
                 #[cfg(not(all(skyarc_t2, feature = "jitter-lab")))]
                 let event = "trial_end";
                 self.cadence.finish(trace,event);
-                if t.finished(now) {
-                    self.cadence.seal();
-                    if t.tour258_timing() {
-                        // Retire the named writer after its FIFO seal. Any later
-                        // hand flight uses the ordinary clock and rolling logs.
-                        self.options = Default::default();
-                        self.cadence = cadence::Recorder::new(&[], None);
-                    }
+                if let Some(result) = t.finished(now) {
+                    self.cadence.seal(match result {
+                        Ok(done) => Some(done),
+                        Err(e) => { eprintln!("Duo save error {e}"); None }
+                    });
+                    self.options = Default::default();
                     self.trial = None;
                     self.action(Action::Home);
                 }
@@ -1382,10 +1378,10 @@ impl Client {
                     #[cfg(all(feature = "jitter-lab", skyarc_t2))]
                     { self.gpu.finish_leaf_snap("live_end"); self.gpu.finish_leaf_lab(); }
                     self.cadence.finish(trace,"live_end");
-                    self.cadence.seal();
                     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
                     self.gpu.finish_ga3("live_end");
-                    eprintln!("SkyArc j-live done {}", r.label);
+                    self.cadence.seal(Some(format!("SkyArc j-live done {}", r.label)));
+                    self.options = Default::default();
                     self.action(Action::Home);
                     return false;
                 }
@@ -1393,7 +1389,8 @@ impl Client {
                     #[cfg(all(feature = "jitter-lab", skyarc_t2))]
                     self.gpu.abort_labs("live_fail");
                     self.cadence.finish(trace,"live_fail");
-                    self.cadence.seal();
+                    self.cadence.seal(None);
+                    self.options = Default::default();
                     eprintln!("SkyArc j-live failed {} {why}", r.label);
                     self.action(Action::Home);
                     return false;
