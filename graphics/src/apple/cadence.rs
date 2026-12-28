@@ -417,6 +417,8 @@ impl Recorder {
             named,
             tx: Some(tx),
             backlog,
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            slot_feedback: None,
             #[cfg(feature = "jitter-lab")]
             stage_run,
             page: Vec::with_capacity(PAGE),
