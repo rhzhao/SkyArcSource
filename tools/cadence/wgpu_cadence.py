@@ -593,6 +593,41 @@ def short_return_shape(samples, points, start):
                 for i in range(p, 4 * p)))
 
 
+def repeated_spacings(points, by_frame):
+    """Find frame spacings that recur in distinct, unusually long streaks."""
+    def log_choose(n, k):
+        return math.lgamma(n + 1) - math.lgamma(k + 1) - math.lgamma(n - k + 1)
+
+    runs = defaultdict(list)
+    m = len(points) - 1
+    previous = 0
+    for i in range(m):
+        gap = points[i + 1].n - points[i].n
+        if by_frame[gap] >= 10:  # two bursts of at least six onsets
+            if gap == previous:
+                runs[gap][-1] += 1
+            else:
+                runs[gap].append(1)
+        previous = gap
+
+    supported = {}
+    for gap, sizes in runs.items():
+        bursts = [length for length in sizes if length >= 5]
+        if len(bursts) < 2:
+            continue
+        h, r, k, w = by_frame[gap], len(sizes), len(bursts), min(bursts)
+        # For k streaks to reach width w, reserve w matches in each of k
+        # slots among m-h+1. Also condition on r nonempty streaks, where
+        # each already owns one match. Both bounds must be small.
+        shuffled = log_choose(m - h + 1, k) + log_choose(m - k*w, h - k*w) - log_choose(m, h)
+        clustered = (log_choose(r, k) + log_choose(h - 1 - k*(w - 1), r - 1)
+                     - log_choose(h - 1, r - 1))
+        # Split the scan budget across spacings and possible short-run counts.
+        if max(clustered, shuffled) <= math.log(0.005 * h / m) - (r - k + 1) * math.log(2):
+            supported[gap] = w
+    return supported
+
+
 def ordinary_spacing(histograms, count, stride, frames, period, tolerance):
     """Conservative scan heuristic for a common spacing, not a p-value."""
     n, by_frame, by_time = histograms
@@ -629,7 +664,7 @@ def steady_return_clock(gaps, period, count):
             and high - low <= max(MS, limit * period))
 
 
-def return_run(samples, points, start, stride, histograms):
+def return_run(samples, points, start, stride, histograms, supported):
     """Fit a time period and an exact ordinal period in one forward pass."""
     n = len(points)
     seed = range(start + stride, min(n, start + stride + 5))
@@ -714,9 +749,14 @@ def return_run(samples, points, start, stride, histograms):
         clock = steady_return_clock([d for d in gaps if d <= 1.5 * ts], period, count)
     if count < 6 and not clock:
         return end, None
-    if not (clock or frames) or ordinary_spacing(histograms, count, stride, fs if frames else None,
-                                                 period if clock else None, eps):
+    if not (clock or frames):
         return end, None
+    evidence = "short_shape" if count < 6 else "spacing"
+    if ordinary_spacing(histograms, count, stride, fs if frames else None, period if clock else None, eps):
+        width = supported.get(fs)
+        if not (stride == 1 and frames and clock and not doubles and width and count - 1 >= width):
+            return end, None
+        evidence = "burst_spacing"
     max_error = 0
     if clock:
         steps = 0
@@ -728,7 +768,7 @@ def return_run(samples, points, start, stride, histograms):
                      first_frame=first.n, last_frame=last.n, last_time_s=sec(last.end),
                      basis="time_and_frames" if clock and frames else "time" if clock else "frames",
                      onsets=count, onsets_per_cycle=stride, double_gaps=doubles, cycles=units,
-                     evidence="short_shape" if count < 6 else "spacing",
+                     evidence=evidence,
                      period_frames=int(fs) if frames else None,
                      period_ms=ms(period) if clock else None,
                      time_tolerance_ms=ms(eps) if clock else None,
@@ -762,10 +802,12 @@ def cpu_recurrences(samples, slow):
                 by_time[(b.end - a.end) // (10 * MS)] += 1
         background[stride] = len(points), by_frame, by_time
 
+    supported = repeated_spacings(points, background[1][1]) if len(points) >= 32 else {}
+
     def runs(group, stride):
         start = 0
         while start + (4 if stride == 1 else 12) <= len(group):
-            end, hit = return_run(samples, group, start, stride, background[stride])
+            end, hit = return_run(samples, group, start, stride, background[stride], supported)
             if hit:
                 yield start, end, hit
             # Advance even across long rejected runs, retaining a short suffix.
@@ -1178,6 +1220,8 @@ def summary(report, top):
             checks.append(f"按返回序号 {e['period_frames']} 帧")
         if e["evidence"] == "short_shape":
             checks.append("短样本，仅有局部轮廓支持")
+        if e["evidence"] == "burst_spacing":
+            checks.append("相同返回序号间距在本段多次成组出现")
         if e["double_gaps"]:
             checks.append(f"{e['double_gaps']} 处双倍间距，不能据此推断丢帧")
         return (f"{e['window_id']} 帧 {e['first_frame']}–{e['last_frame']}，"

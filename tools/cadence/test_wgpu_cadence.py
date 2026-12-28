@@ -610,6 +610,40 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(sum(e["kind"] == "cpu_recurrence" for e in csv.DictReader(source)), 4)
         self.assertIn("CPU 返回慢组重复候选", wc.summary(report, 1))
 
+    def test_repeated_bursts_do_not_suppress_one_another(self):
+        pulse = [10]*16 + [40]
+        cases = [(1, 8), (10, 8), (6, 10)]
+        rows = [row for i, (groups, size) in enumerate(cases)
+                for row in flight([10]*20 + (pulse*size + [10]*60)*groups, run=i+1, rate=120000)]
+        report = self.run_rows(rows)
+        self.assertEqual(len(report["windows"]), len(cases))
+        for window, (groups, size) in zip(report["windows"], cases):
+            self.assertEqual(window["stall_candidates"], groups*size)
+            self.assertEqual(window["cpu_recurrence_count"], groups)
+            hits = [e for e in report["events"] if e["kind"] == "cpu_recurrence"
+                    and e["window_id"] == window["window_id"]]
+            starts = [39 + i*(17*size + 60) for i in range(groups)]
+            self.assertEqual([(e["first_frame"], e["last_frame"]) for e in hits],
+                             [(start, start + 17*(size-1)) for start in starts])
+            for e in hits:
+                self.assertEqual((e["basis"], e["period_frames"], e["period_ms"]), ("time_and_frames", 17, 200))
+                self.assertEqual((e["onsets"], e["double_gaps"]), (size, 0))
+                self.assertEqual(e["evidence"], "spacing" if groups == 1 else "burst_spacing")
+        self.assertIn("相同返回序号间距", wc.summary(report, None))
+
+    def test_common_irregular_spacing_is_not_burst_evidence(self):
+        # Keep 70 gaps of 17 frames and nine of 77, but shuffle their order.
+        gaps = [17]*70 + [77]*9
+        random.Random(0).shuffle(gaps)
+        shuffled = [10]*20 + [40]
+        for gap in gaps:
+            shuffled.extend([10]*(gap-1) + [40])
+        # Repeated frame spacing alone has no stable time support.
+        variable = [10]*20 + (([10]*16 + [40] + [15]*16 + [40])*4 + [10]*60)*10
+        report = self.run_rows(flight(shuffled, run=1, rate=120000) + flight(variable, run=2, rate=120000))
+        self.assertEqual([w["stall_candidates"] for w in report["windows"]], [80, 80])
+        self.assertFalse(any(e["kind"] == "cpu_recurrence" for e in report["events"]))
+
     def test_recurrence_axes_clusters_and_two_onset_cycles(self):
         pulse = [10]*16 + [40]
         cases = [
