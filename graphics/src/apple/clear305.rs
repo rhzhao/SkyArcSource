@@ -8,6 +8,41 @@ use std::sync::{Arc, OnceLock};
 
 type Pair = OnceLock<Box<Programs>>;
 
+#[cfg(feature = "jitter-lab")]
+static DAY_HELPER: OnceLock<bool> = OnceLock::new();
+
+#[cfg(feature = "jitter-lab")]
+fn choose_day_helper(args: &[String], timed_run: bool) -> bool {
+    let count = |flag: &str| args.iter().filter(|x| x.as_str() == flag).count();
+    let value = |flag: &str| args.windows(2).find(|p| p[0] == flag).map(|p| p[1].as_str());
+    timed_run
+        && count("--helper305") == 1
+        && count("--only-period") == 1
+        && value("--only-period") == Some("0")
+        && (count("--quality") == 0 || (count("--quality") == 1 && value("--quality") == Some("1")))
+        && !args.iter().any(|v| matches!(v.as_str(),
+            "--rt-off" | "--arc49" | "--drone" | "--experiment218" | "--full-mirror"))
+}
+
+#[cfg(all(test, feature = "jitter-lab"))]
+#[test]
+fn day_helper_requires_a_single_explicit_timed_day_run() {
+    let check = |line: &str, timed| {
+        let args = line.split_whitespace().map(String::from).collect::<Vec<_>>();
+        choose_day_helper(&args, timed)
+    };
+    let yes = "--only-period 0 --quality 1 --helper305";
+    assert!(check(yes, true));
+    assert!(!check(yes, false));
+    assert!(!check("--only-period 0 --quality 1", true));
+    assert!(!check("--only-period 1 --helper305", true));
+    assert!(!check("--only-period 0 --quality 2 --helper305", true));
+    for bad in ["--rt-off", "--arc49", "--drone", "--experiment218 A",
+                "--full-mirror", "--only-period 0", "--quality 1", "--helper305"] {
+        assert!(!check(&format!("{yes} {bad}"), true));
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::apple) struct Slot {
     time: TimeOfDay,
@@ -15,6 +50,14 @@ pub(in crate::apple) struct Slot {
 }
 
 impl Programs {
+    // Set once, before Renderer::new can spawn the loader. No frame-time
+    // argument parsing or switch inside an existing temporal history.
+    #[cfg(feature = "jitter-lab")]
+    pub(in crate::apple) fn select_day_helper(args: &[String], timed_run: bool) {
+        let requested = *DAY_HELPER.get_or_init(|| choose_day_helper(args, timed_run));
+        eprintln!("Arc07 helper305 requested={}", u8::from(requested));
+    }
+
     // Queue once on the scene loader, after all base programs are valid.
     // One worker bounds transient library memory. It owns no scene and only
     // weak destinations, so a late job can never replace a newer scene's pair.
@@ -53,7 +96,24 @@ impl Programs {
                 }
                 objc::rc::autoreleasepool(|| {
                     let start = std::time::Instant::now();
-                    match base.clear_pair(&device, period, permit) {
+                    #[cfg(not(feature = "jitter-lab"))]
+                    let result = base.clear_pair(&device, period, permit);
+                    #[cfg(feature = "jitter-lab")]
+                    let (result, helper) = {
+                        let build = |arm| base.clear_pair(&device, period, &permit, arm);
+                        if period == TimeOfDay::Day && DAY_HELPER.get() == Some(&true) {
+                            match build(true) {
+                                Ok(pair) => (Ok(pair), true),
+                                Err(err) => {
+                                    eprintln!("Arc07 helper305 fallback: {err}");
+                                    (permit().and_then(|_| build(false)), false)
+                                }
+                            }
+                        } else {
+                            (build(false), false)
+                        }
+                    };
+                    match result {
                         Ok(pair) => {
                             // Keep ownership outside the lock until a slot is
                             // reachable. Even a rejected pair owns Metal objects.
@@ -69,6 +129,10 @@ impl Programs {
                                     "Arc07 clear {period:?} RT pair ready {:?}",
                                     start.elapsed()
                                 );
+                                #[cfg(feature = "jitter-lab")]
+                                if period == TimeOfDay::Day {
+                                    eprintln!("Arc07 helper305 day_published={}", u8::from(helper));
+                                }
                             }
                         }
                         Err(e) => eprintln!("Arc07 clear {period:?} using base RT pair: {e}"),
@@ -101,6 +165,7 @@ impl Programs {
         d: &DeviceRef,
         period: TimeOfDay,
         permit: impl Fn() -> Result<(), String>,
+        #[cfg(feature = "jitter-lab")] helper: bool,
     ) -> Result<Box<Self>, String> {
         let (main, reflection) = match period {
             TimeOfDay::Day => (library!(d, "day_primary")?, {
@@ -117,10 +182,27 @@ impl Programs {
                 library!(d, "sunset_reflection")?
             }),
         };
+        // Use the original Day programs for terrain, tree, aircraft, sea,
+        // traffic, sky and the entire mirror. The helper twin is only for
+        // the primary city pages. A failed load rejects the entire pair.
+        #[cfg(feature = "jitter-lab")]
+        let city = if helper {
+            assert_eq!(period, TimeOfDay::Day);
+            permit()?;
+            Some(library!(d, "day_primary_helper")?)
+        } else {
+            None
+        };
         let mut pair = Box::new(self.clone());
         let p = pair.t2b.as_deref_mut().ok_or("no temporal primary")?;
         let opaque = |vs: &str, fs: &str| {
             permit()?;
+            #[cfg(feature = "jitter-lab")]
+            if matches!(fs, "land_fs" | "k14_fs" | "mixed_facade_fs") {
+                if let Some(lib) = &city {
+                    return make_variant(d, lib, vs, fs, false, true);
+                }
+            }
             make_variant(d, &main, vs, fs, false, true)
         };
         p.town = opaque("settlement_vs", "land_fs")?;

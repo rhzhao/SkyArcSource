@@ -25,6 +25,7 @@ mod notes;
 mod pacing;
 mod cadence;
 mod motion_clock;
+mod rate340;
 #[cfg(feature="jitter-lab")]
 mod live305;
 mod reflight;
@@ -344,6 +345,11 @@ impl Client {
         let label=trial.as_ref().and_then(trial::Trial::sample_label);
         #[cfg(feature="jitter-lab")]
         let label=label.or_else(||live305.as_ref().map(|r|r.label.as_str()));
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        pipeline::Programs::select_day_helper(
+            &args,
+            live305.is_some() || trial.as_ref().is_some_and(trial::Trial::live_timing),
+        );
         let mut c = Self {
             options: motion_clock::Options::for_run(&args,label.is_some()),
             cadence: cadence::Recorder::new(&args,label),
@@ -1318,23 +1324,29 @@ impl Client {
                 self.ui.view = 1;
                 self.dirty = true;
             }
-            let f = s.sample();
+            let f;
             // While shaders load there is a Session but no active trial frame yet.
             let (eye, local, view) = if let Some(t) = self.trial.as_ref().filter(|_| fly) {
+                f = s.sample();
                 t.camera(&f, w / h)
             } else {
                 #[cfg(feature="jitter-lab")]
                 if fly && self.options.camera!=0 && self.live305.is_some() && s.live && !s.is_arc49() && !s.is_quad()
                       && self.ui.view==0 && self.ui.quality==1 && v.rays {
                     if let Some(t)=&mut trace{t.camera=self.options.camera;}
-                    let (eye,vp)=s.arc07_initial_camera(&f,self.orbit,w/h,self.options.camera&1!=0,self.options.camera&2!=0);
+                    let (pose, (eye, vp)) = s.arc07_initial_camera(
+                        self.orbit, w / h, self.options.camera & 1 != 0, self.options.camera & 2 != 0,
+                    );
+                    f = pose;
                     (eye,vp,0)
                 } else {
+                    f = s.sample();
                     let (eye,vp)=camera::flight(&f, self.ui.view, self.orbit, w/h);
                     (eye,vp,self.ui.view)
                 }
                 #[cfg(not(feature="jitter-lab"))]
                 {
+                    f = s.sample();
                     let (eye,vp)=camera::flight(&f,self.ui.view,self.orbit,w/h);
                     (eye,vp,self.ui.view)
                 }

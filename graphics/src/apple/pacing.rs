@@ -123,7 +123,13 @@ impl Timeline {
         }
         self.target = target;
         self.raw_ms=dt.as_secs_f64()*1e3;
-        if use_rate {dt=self.filter.apply(dt,wall,mode);} else {self.filter=Default::default();}
+        if use_rate {
+            dt=self.filter.apply(dt,wall,mode);
+        } else if mode!=super::motion_clock::Mode::Conserved {
+            self.filter=Default::default();
+        }
+        // A rejected or delayed timestamp inside the same flight passes through
+        // without losing outstanding phase. Explicit link hand-offs call reset().
         // Never jump backwards to the wall clock if a previous display
         // target ran ahead. Rejected frames leave both anchors untouched.
         let at = self.motion.map_or(now, |previous| previous + dt);

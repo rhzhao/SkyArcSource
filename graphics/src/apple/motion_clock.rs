@@ -10,10 +10,12 @@ pub(super) enum Mode {
     Locked = 1,
     Window = 2,
     Host = 3,
+    Conserved = 4,
 }
 #[derive(Default)]
 pub(super) struct Filter {
     last: Mode,
+    conserved: super::rate340::Clock,
     // exact nanosecond debt; sum(input - output) == debt on a continuous leg
     debt: i64,
     rate: f64,
@@ -22,9 +24,13 @@ pub(super) struct Filter {
 }
 impl Filter {
     pub fn offset(&self) -> f64 {
-        self.debt as f64 / 1e6
+        if self.last==Mode::Conserved {self.conserved.offset()} else {self.debt as f64 / 1e6}
     }
     pub fn apply(&mut self, raw: Duration, wall: Duration, mode: Mode) -> Duration {
+        if mode == Mode::Conserved {
+            if self.last != mode { *self = Self { last: mode, ..Default::default() }; }
+            return self.conserved.step(raw);
+        }
         let v = raw.as_nanos() as i64;
         if mode == Mode::Target
             || !(8_000_000..=60_000_000).contains(&v)
@@ -78,7 +84,7 @@ impl Options {
         };
         #[cfg(feature = "jitter-lab")]
         if _test {
-            let input_source = if args.iter().any(|a| a == "--j-stick") {
+            let input_source = if source==1 {1} else if args.iter().any(|a| a == "--j-stick") {
                 3
             } else if args.iter().any(|a| a == "--j-live") {
                 2
@@ -92,6 +98,7 @@ impl Options {
                 .map(|a| a[1].as_str())
             {
                 Some("locked") => Mode::Locked,
+                Some("conserved") => Mode::Conserved,
                 Some("window") => Mode::Window,
                 Some("host") => Mode::Host,
                 _ => Mode::Target,

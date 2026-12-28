@@ -501,25 +501,23 @@ impl Session {
 
 #[cfg(all(feature = "apple-native", any(test, feature = "jitter-lab")))]
 impl Session {
-    /// Diagnostic view 0 only. Pass the unmodified sample for this same tick
-    /// and blend. Keep that sample for geometry, shadows, gear, HUD and RT.
+    /// Sample once for diagnostic view 0. Return the untouched pose and
+    /// camera from this same session, tick and blend, including on rewind.
     pub(crate) fn arc07_initial_camera(
         &self,
-        sample: &Sample,
         orbit: glam::Vec2,
         aspect: f32,
         h329: bool,
         interpolate_agl: bool,
-    ) -> (Vec3, Mat4) {
-        if (!h329 && !interpolate_agl) || !self.live || self.is_quad() || self.is_arc49()
-            || sample.quad || sample.arc49
-        {
-            return sample.camera_at(0, orbit.x, orbit.y, aspect);
+    ) -> (Sample, (Vec3, Mat4)) {
+        let sample = self.sample();
+        if (!h329 && !interpolate_agl) || !self.live || sample.quad || sample.arc49 {
+            return (sample, sample.camera_at(0, orbit.x, orbit.y, aspect));
         }
         let b = self.cur();
         let a = &self.frames[self.frames.len().saturating_sub(2)];
         let t = self.blend;
-        let mut camera = *sample;
+        let mut camera = sample;
         if h329 {
             camera.track = display_track(self.tracking, attitude(a), attitude(b), t);
         }
@@ -528,7 +526,7 @@ impl Session {
         if interpolate_agl && t < 1. {
             camera.power[3] = (a.extra[7] + f64::from(t) * (b.extra[7] - a.extra[7])) as f32;
         }
-        camera.camera_at(0, orbit.x, orbit.y, aspect)
+        (sample, camera.camera_at(0, orbit.x, orbit.y, aspect))
     }
 }
 
@@ -913,7 +911,7 @@ mod tests {
         let mut s = Session::new(0, true);
         let orbit = glam::Vec2::new(0.03, 0.01);
         let f = s.sample();
-        assert_eq!(s.arc07_initial_camera(&f, orbit, 1.42, false, true),
+        assert_eq!(s.arc07_initial_camera(orbit, 1.42, false, true).1,
             f.camera_at(0, orbit.x, orbit.y, 1.42));
         s.tick(Default::default());
         s.frames[0].extra[7] = 18.;
@@ -932,7 +930,7 @@ mod tests {
                     if agl {
                         expected.power[3] = 18. + 23. * t;
                     }
-                    assert_eq!(s.arc07_initial_camera(&f, orbit, 1.42, h, agl),
+                    assert_eq!(s.arc07_initial_camera(orbit, 1.42, h, agl).1,
                         expected.camera_at(0, orbit.x, orbit.y, 1.42));
                     assert_eq!(s.sample().power[3], 41.);
                     assert_eq!(s.sample().visual_gear(Some(&s)), gear);
@@ -941,8 +939,33 @@ mod tests {
         }
         let replay = Session::new(0, false);
         let f = replay.sample();
-        assert_eq!(replay.arc07_initial_camera(&f, orbit, 1.42, true, true),
+        assert_eq!(replay.arc07_initial_camera(orbit, 1.42, true, true).1,
             f.camera_at(0, orbit.x, orbit.y, 1.42));
+    }
+
+    #[cfg(feature = "apple-native")]
+    #[test]
+    fn initial_camera_pairs_pose_and_view_even_when_the_time_repeats() {
+        let orbit = glam::Vec2::ZERO;
+        let mut s = Session::new(0, true);
+        s.tick(Default::default());
+        s.frames[1].extra[7] = 18.;
+        s.blend = 1.;
+        let old = s.sample();
+        s.tick(Default::default());
+        s.frames[2].extra[7] = 41.;
+        s.blend = 0.;
+        let (pose, view) = s.arc07_initial_camera(orbit, 1.42, false, true);
+        // The prior right end and current left end share a time, but only
+        // the new pose carries the current tick's non-interpolated AGL.
+        assert_eq!(old.time, pose.time);
+        assert_eq!(old.power[3], 18.);
+        assert_eq!(pose.power[3], 41.);
+        assert_eq!(pose.power, s.sample().power);
+        let mut expected = pose;
+        expected.power[3] = 18.;
+        assert_eq!(view, expected.camera_at(0, 0., 0., 1.42));
+        assert_ne!(view.0, pose.camera_at(0, 0., 0., 1.42).0);
     }
 
     #[cfg(feature = "apple-native")]
@@ -958,8 +981,7 @@ mod tests {
             };
             s.tick(PilotInput { axes, ..Default::default() });
             let next = transport(previous, attitude(s.cur()) * Vec3::NEG_Z);
-            let f = s.sample();
-            let (eye, vp) = s.arc07_initial_camera(&f, glam::Vec2::ZERO, 1.42, true, true);
+            let (f, (eye, vp)) = s.arc07_initial_camera(glam::Vec2::ZERO, 1.42, true, true);
             assert!(eye.is_finite() && vp.is_finite());
             assert_eq!(s.tracking, [previous, next]);
             assert_eq!(s.sample().track, f.track);
