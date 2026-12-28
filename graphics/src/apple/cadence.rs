@@ -529,6 +529,15 @@ impl Recorder {
             ..Frame::default()
         })
     }
+    // An action outside Host::frame has no poll or callback of its own.
+    // Never attribute the previous drawable's host time to this event.
+    pub(super) fn detached(&mut self, queued: u64, wall: Duration) -> Option<Frame> {
+        let mut f = self.begin(None, queued, wall, 0)?;
+        f.host = f.begin;
+        f.polled = f.begin;
+        f.safe = 0;
+        Some(f)
+    }
     pub fn finish(&mut self, trace: Option<Frame>, event: &'static str) {
         if let Some(mut f) = trace {
             f.event = event;
@@ -585,8 +594,8 @@ impl Recorder {
     }
     fn enqueue(&mut self, mut frame: Frame) {
         let terminal = matches!(frame.event, "trial_end" | "nora_interrupted" | "live_end" | "live_fail");
-        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        let terminal = terminal || matches!(frame.event, "revoked" | "no_session");
+        let terminal = terminal || self.named && matches!(frame.event,
+            "revoked" | "gpu_failed" | "no_session" | "changed_flight" | "app_exit" | "trial_interrupted");
         let slow = (valid(frame.begin) && frame.end - frame.begin >= SLOW)
             || (valid(self.last_end) && frame.end - self.last_end >= SLOW);
         if slow

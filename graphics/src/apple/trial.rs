@@ -343,14 +343,14 @@ impl Trial {
             * Mat4::look_at_rh(eye, target, sample.q * Vec3::Y);
         (eye, vp, 0)
     }
-    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    #[cfg(skyarc_t2)]
     pub(super) fn interrupted_timing(&self) -> bool {
         self.live_timing() && self.interrupted
     }
     pub fn interrupt(&mut self) {
         // A paused diagnostic cannot restart after its arms were retired,
         // even if the first scene had not yet established an epoch.
-        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        #[cfg(skyarc_t2)]
         if self.live_timing() { self.interrupted = true; }
         if self.epoch.is_some() {
             self.interrupted = true;

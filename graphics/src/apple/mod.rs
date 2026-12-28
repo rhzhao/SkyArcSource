@@ -309,6 +309,37 @@ fn first_finger_owns_its_axis() {
     assert!(!same_axis(None, None)); // two-finger map zoom
 }
 
+// Reject an unstartable script before it can disable ordinary flight logging.
+// Trial::new may reserve a fresh run directory, so consume its result exactly once.
+#[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+use launch305::Checked as CheckedLaunch;
+
+#[cfg(not(all(skyarc_t2, feature = "jitter-lab")))]
+struct CheckedLaunch {
+    trial: Option<trial::Trial>,
+    #[cfg(feature = "jitter-lab")]
+    live305: Option<live305::Run>,
+}
+#[cfg(not(all(skyarc_t2, feature = "jitter-lab")))]
+impl CheckedLaunch {
+    fn prepare(args: &[String]) -> Result<Self, &'static str> {
+        let duo = args.iter().any(|a| a == "--duo");
+        let live = args.iter().any(|a| a == "--j-live");
+        if live && (duo || !cfg!(feature = "jitter-lab")) { return Err("j-live"); }
+        #[cfg(feature = "jitter-lab")]
+        let live305 = live305::Run::new(args);
+        #[cfg(feature = "jitter-lab")]
+        if live != live305.is_some() { return Err("j-live"); }
+        let trial = trial::Trial::new(args);
+        if duo != trial.is_some() { return Err("duo"); }
+        Ok(Self {
+            trial,
+            #[cfg(feature = "jitter-lab")]
+            live305,
+        })
+    }
+}
+
 struct Client {
     gpu: Renderer,
     ui: Ui,
@@ -350,14 +381,11 @@ impl Client {
     #[cfg(test)]
     fn new(layer: metal::MetalLayer, scale: f32) -> Self {
         Self::open(layer, scale,
-            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-            launch305::Checked::prepare(&std::env::args().collect::<Vec<_>>()).expect("test launch"),
+            CheckedLaunch::prepare(&std::env::args().collect::<Vec<_>>()).expect("test launch"),
         )
     }
 
-    fn open(layer: metal::MetalLayer, scale: f32,
-        #[cfg(all(skyarc_t2, feature = "jitter-lab"))] checked: launch305::Checked,
-    ) -> Self {
+    fn open(layer: metal::MetalLayer, scale: f32, checked: CheckedLaunch) -> Self {
         let now = Instant::now();
         let args: Vec<_> = std::env::args().collect();
         let arg = |name: &str| {
@@ -365,10 +393,15 @@ impl Client {
                 .find(|a| a[0] == name)
                 .and_then(|a| a[1].parse::<u8>().ok())
         };
-        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        let launch305::Checked { trial, live305, ga3, leaf_snap } = checked;
-        #[cfg(not(all(skyarc_t2, feature = "jitter-lab")))]
-        let trial = trial::Trial::new(&args);
+        let CheckedLaunch {
+            trial,
+            #[cfg(feature = "jitter-lab")]
+            live305,
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            ga3,
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            leaf_snap,
+        } = checked;
         #[cfg(not(all(skyarc_t2, feature = "jitter-lab")))]
         lab218::init(&args, trial.is_some());
         let drone = trial.is_none() && args.iter().any(|s| s == "--drone");
@@ -376,8 +409,6 @@ impl Client {
             || args.iter().any(|s| s == "--arc49"), |t| t.inspecting_arc49());
         let reflight = reflight::Check::new(&args);
         let period = arg("--period").unwrap_or(0).min(3);
-        #[cfg(all(feature = "jitter-lab", not(skyarc_t2)))]
-        let live305 = live305::Run::new(&args);
         #[cfg(feature="jitter-lab")]
         let period = live305.as_ref().map_or(period, |r| r.period);
         let label=trial.as_ref().and_then(trial::Trial::sample_label);
@@ -496,13 +527,16 @@ impl Client {
         if let Some(t) = self.trial.as_mut().filter(|t| t.live_timing()) { t.interrupt(); }
         self.gpu.abort_labs(reason);
     }
-    // Home/Map may be the final callback. A revoked GPU cannot draw again.
-    // Retire the script now without claiming a completed flight or submission.
-    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    fn scripted(&self) -> bool {
+        #[cfg(feature = "jitter-lab")]
+        if self.live305.is_some() { return true; }
+        self.trial.is_some()
+    }
+    // Retire the script in its own segment, even if there is no next drawable.
     fn fail_detached_run(&mut self, trace: Option<cadence::Frame>, event: &'static str) {
-        if self.live305.is_none() && self.trial.is_none() { return; }
+        if !self.scripted() { return; }
         let mut trace = trace.or_else(||
-            self.cadence.begin(None, self.gpu.pending_frames(), self.last.elapsed(), 0));
+            self.cadence.detached(self.gpu.pending_frames(), self.last.elapsed()));
         if let Some(f) = &mut trace {
             f.source = self.options.input_source;
             f.errors = self.gpu.submission_errors();
@@ -510,6 +544,7 @@ impl Client {
         self.cadence.finish(trace, event);
         self.cadence.seal(None);
         self.options = Default::default();
+        #[cfg(feature = "jitter-lab")]
         if let Some(r) = self.live305.take() {
             eprintln!("SkyArc j-live failed {} {event}", r.label);
         }
@@ -520,6 +555,11 @@ impl Client {
     }
     fn action(&mut self, a: Action) {
         use Action::*;
+        if matches!(a, Home | Map) {
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            self.abort_diagnostics("home_or_map");
+            self.fail_detached_run(None, "no_session");
+        }
         if matches!(a, Home | Map | Aircraft(_) | Station(_) | Instruments | Track | Recenter |
             View | Pause | ZoomIn | ZoomOut | RT | Period(_) | Weather(_) | Visibility(_) |
             Quality | SetQuality(_) | Takeover) { self.cadence.boundary(); }
@@ -534,11 +574,6 @@ impl Client {
         self.points.clear();
         match a {
             Home | Map => {
-                #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-                {
-                    self.abort_diagnostics("home_or_map");
-                    self.fail_detached_run(None, "no_session");
-                }
                 self.release_controls();
                 self.session = None;
                 self.timeline = Default::default();
@@ -724,8 +759,11 @@ impl Client {
     /// weather and visibility across restarts.
     fn enter(&mut self, next: Session) {
         // Reset, Replay, Route, Fly and Start converge here, including nested actions.
-        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        if self.session.is_some() { self.abort_diagnostics("changed_flight"); }
+        if self.session.is_some() {
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            self.abort_diagnostics("changed_flight");
+            self.fail_detached_run(None, "changed_flight");
+        }
         self.cadence.boundary();
         self.gpu.reset_history();
         self.ui.drone = next.is_quad();
@@ -1204,14 +1242,22 @@ impl Client {
                 self.message("场景初始化失败，请重新启动".into())
             }
         }
-        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        #[cfg(skyarc_t2)]
         if self.gpu.submission_errors() != errors {
             // A recoverable Metal error still invalidates this timing run.
+            #[cfg(feature = "jitter-lab")]
             if let Some(r) = &mut self.live305 { r.interrupt(); }
             if let Some(t) = self.trial.as_mut().filter(|t| t.live_timing()) { t.interrupt(); }
         }
         let polled = pacing::seconds();
-        if self.gpu.submission_errors()!=errors || self.size!=Vec2::new(w,h) || scale!=self.scale {
+        let detached = if !self.scripted() { None }
+            else if self.gpu.access_revoked() { Some("revoked") }
+            else if self.gpu.failed { Some("gpu_failed") }
+            else if self.session.is_none() { Some("no_session") }
+            else { None };
+        if detached.is_none()
+            && (self.gpu.submission_errors()!=errors || self.size!=Vec2::new(w,h) || scale!=self.scale)
+        {
             self.cadence.boundary();
         }
         let mut trace = if self.session.is_some() && self.active && !self.ui.paused && self.gpu.ready() &&
@@ -1223,11 +1269,8 @@ impl Client {
             f.source=self.options.input_source;
             f.errors=self.gpu.submission_errors();
         }
-        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        if (self.live305.is_some() || self.trial.is_some())
-            && (self.gpu.access_revoked() || self.session.is_none())
-        {
-            let event = if self.gpu.access_revoked() { "revoked" } else { "no_session" };
+        if let Some(event) = detached {
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
             self.abort_diagnostics(event);
             self.fail_detached_run(trace, event);
             self.action(Action::Home);
@@ -1369,10 +1412,7 @@ impl Client {
             let Some(s) = self.session.as_mut() else {
                 #[cfg(all(feature = "jitter-lab", skyarc_t2))]
                 self.gpu.abort_labs("no_session");
-                self.cadence.finish(trace,"no_session");
-                self.cadence.seal(None);
-                self.options = Default::default();
-                self.trial = None;
+                self.fail_detached_run(trace, "no_session");
                 return false;
             };
             let ready = t.advance(s, motion);
@@ -1390,7 +1430,9 @@ impl Client {
                     self.gpu.finish_ga3("nora_end");
                     "trial_end"
                 };
-                #[cfg(not(all(skyarc_t2, feature = "jitter-lab")))]
+                #[cfg(all(skyarc_t2, not(feature = "jitter-lab")))]
+                let event = if t.interrupted_timing() { "trial_interrupted" } else { "trial_end" };
+                #[cfg(not(skyarc_t2))]
                 let event = "trial_end";
                 self.cadence.finish(trace,event);
                 if let Some(result) = t.finished(now) {
