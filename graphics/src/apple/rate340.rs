@@ -11,6 +11,8 @@ const ONE_TICK: i64 = 8_333_334;
 pub struct Clock {
     rate_ns: i64,
     debt_ns: i64,
+    // Recent near-cap pressure, in ns. Negative during a disputed exit.
+    pressure_ns: i64,
 }
 
 fn eighth(x: i64) -> i64 {
@@ -22,6 +24,33 @@ impl Clock {
     /// Keep the exact phase balance across a same-flight timing gap.
     pub fn forget_rate(&mut self) {
         self.rate_ns = 0;
+        self.pressure_ns = 0;
+    }
+
+    // This is for a 30–60 Hz display link under back-pressure.
+    // Only shorten an old estimate on the way out. A single spike or
+    // alternating long/short pair must not drag the estimate to the peak.
+    fn release(&mut self, d: i64) {
+        const START: i64 = CAP - BOUND - ONE_TICK;
+        const RETRY: i64 = -6 * ONE_TICK;
+        if d > START {
+            let evidence = (d - START).min(ONE_TICK);
+            self.pressure_ns = (self.pressure_ns + evidence).min(2 * ONE_TICK);
+            return;
+        }
+        let weight = (self.pressure_ns - ONE_TICK).min(START - d);
+        if weight > 0 && self.rate_ns > d {
+            self.rate_ns -= (self.rate_ns - d) * weight / ONE_TICK;
+        }
+        // A return straight back to the cap suggests a repeating pattern.
+        // Rearm on two ordinary samples, or a full eight strong slow ones.
+        self.pressure_ns = if self.pressure_ns == RETRY {
+            0
+        } else if weight > 0 || self.pressure_ns < 0 {
+            RETRY
+        } else {
+            0
+        };
     }
 
     pub fn offset(&self) -> f64 {
@@ -48,14 +77,8 @@ impl Clock {
         if self.rate_ns == 0 {
             self.rate_ns = d;
         }
-        // Inside one phase bound of the host cap, fade old rate over
-        // one physical tick. Include the old rate on the way out.
-        const FADE: i64 = BOUND - ONE_TICK;
-        let room = (CAP - d.max(self.rate_ns) - ONE_TICK).clamp(0, FADE);
         self.rate_ns += eighth(d - self.rate_ns);
-        if room < FADE {
-            self.rate_ns = d + (self.rate_ns - d) * room / FADE;
-        }
+        self.release(d);
         let correction = eighth(self.debt_ns);
         let wanted = if bypass {
             d + correction.clamp(-1_000_000, 1_000_000)
@@ -158,11 +181,83 @@ mod tests {
         c.step(ns(16_666_667));
         c.step(ns(50_000_000));
         assert_eq!(c.debt_ns, BOUND);
-        assert_eq!(c.step(ns(99_000_000)), ns(99_500_000));
+        assert_eq!(c.step(ns(99_000_000)), ns(99_000_000));
         let e = c.debt_ns;
         assert_eq!(c.step(ns(100_000_000)), ns(100_000_000));
         assert_eq!(c.debt_ns, e);
         assert_eq!(c.step(ns(16_666_667)), ns(16_666_667 + eighth(e) as u64));
+    }
+
+    #[test]
+    fn no_rate_poisoning_on_one_slow_callback() {
+        for ms in 50..=100 {
+            let mut c = Clock::default();
+            for _ in 0..30 {
+                c.step(ns(16_666_667));
+            }
+            c.step(ns(ms * 1_000_000));
+            let first = c.step(ns(16_666_667));
+            assert!(first <= ns(28_000_000));
+        }
+    }
+
+    #[test]
+    fn short_and_sustained_caps_exit_without_erasing_phase() {
+        for n in [2, 4, 10, 30, 300] {
+            for target in [16_666_667, 33_333_333] {
+                let mut c = Clock::default();
+                c.step(ns(16_666_667));
+                for _ in 0..n {
+                    c.step(ns(100_000_000));
+                }
+                let e = c.debt_ns;
+                assert_eq!(e, BOUND);
+                assert_eq!(c.step(ns(target)), ns(target + eighth(e) as u64));
+                assert_eq!(c.debt_ns, e - eighth(e));
+                for _ in 0..256 {
+                    c.step(ns(target));
+                }
+                assert_eq!(c.debt_ns, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn alternating_backpressure_does_not_repeatedly_reseed_rate() {
+        for (a, b) in [(84, 66), (88, 80), (99, 66), (100, 65), (95, 25)] {
+            let mut c = Clock::default();
+            let expected = (a + b) * 500_000;
+            for k in 0..160 {
+                let d = if k % 2 == 0 { a } else { b };
+                let y = c.step(ns(d * 1_000_000)).as_nanos() as u64;
+                if k >= 80 {
+                    assert!(y.abs_diff(expected) < 2_000_000);
+                }
+            }
+        }
+        let mut c = Clock::default();
+        for _ in 0..128 {
+            for d in [95, 95, 25] {
+                c.step(ns(d * 1_000_000));
+            }
+        }
+        assert!(c.rate_ns > 60_000_000);
+    }
+
+    #[test]
+    fn retained_debt_can_use_half_the_remaining_cap_headroom() {
+        let mut c = Clock {
+            rate_ns: 99_000_000,
+            debt_ns: BOUND,
+            ..Default::default()
+        };
+        assert_eq!(c.step(ns(99_000_000)), ns(99_500_000));
+        assert_eq!(c.debt_ns, BOUND - 500_000);
+        c.forget_rate();
+        assert_eq!(
+            (c.rate_ns, c.pressure_ns, c.debt_ns),
+            (0, 0, BOUND - 500_000)
+        );
     }
 
     #[test]
@@ -171,8 +266,9 @@ mod tests {
         c.step(ns(16_666_667));
         c.step(ns(33_333_333));
         let inherited = c.debt_ns;
-        c.step(ns(100_000_000));
-        assert_eq!(c.debt_ns, inherited);
+        let y = c.step(ns(100_000_000)).as_nanos() as i64;
+        assert_eq!(c.debt_ns, inherited + CAP - y);
+        assert_eq!(c.debt_ns, BOUND);
         for _ in 0..350 {
             c.step(ns(100_000_000));
         }

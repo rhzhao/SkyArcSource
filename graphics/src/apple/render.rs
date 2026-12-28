@@ -116,6 +116,8 @@ fn clear_publication_obeys_suspend_close_and_scene_retirement() {
 
 impl Drop for Renderer {
     fn drop(&mut self) {
+        #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+        self.finish_leaf_snap("drop");
         self.gate.close();
     }
 }
@@ -403,6 +405,8 @@ pub(super) struct Renderer {
     surface: Option<Surface>,
     ui: Hud,
     scene: Option<Scene>,
+    #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+    pub(super) pending_leaf_snap: Option<super::j_leaf_snap::Run>,
     pending: Receiver<Scene>,
     gate: Gate,
     pub failed: bool,
@@ -422,6 +426,16 @@ pub(super) struct Renderer {
     no_fx: bool,
 }
 impl Renderer {
+    #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+    pub(super) fn finish_leaf_snap(&mut self, reason: &str) {
+        if let Some(run) = self.pending_leaf_snap.take() { run.finish(reason); }
+        if let Some(scene) = &mut self.scene {
+            if let Some(run) = scene.leaf_snap.take() {
+                scene.invalidate_shadows();
+                run.finish(reason);
+            }
+        }
+    }
     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
     pub(super) fn finish_ga3(&mut self, reason: &str) {
         if let Some(run) = self.ga3.take() {
@@ -486,6 +500,8 @@ impl Renderer {
                 pending: None,
             },
             scene: None,
+            #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+            pending_leaf_snap: None,
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
             ga3,
             pending,
@@ -548,6 +564,10 @@ impl Renderer {
                 scene.stop_early_uploads();
             }
             self.drain();
+            #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+            if let Some(scene) = self.scene.as_mut().filter(|s| s.leaf_snap.is_some()) {
+                scene.invalidate_shadows();
+            }
         }
     }
     pub fn drain(&mut self) {
@@ -615,6 +635,10 @@ impl Renderer {
             match self.pending.try_recv() {
                 Ok(s) => {
                     self.scene = Some(s);
+                    #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+                    if let Some(scene) = &mut self.scene {
+                        scene.leaf_snap = self.pending_leaf_snap.take();
+                    }
                     #[cfg(target_os = "ios")]
                     if let Some(scene) = &mut self.scene {
                         scene.display_queue(&self.q);
@@ -635,6 +659,11 @@ impl Renderer {
     }
     pub fn ready(&self) -> bool {
         self.scene.is_some()
+    }
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) fn finish_leaf_lab(&mut self) {
+        super::j_leaf::stop();
+        if let Some(scene) = self.scene.as_mut() { scene.finish_leaf_lab(); }
     }
     pub fn supports_rt(&self) -> bool {
         !self.disable_rt && self.scene.as_ref().is_some_and(|s| s.supports_rt())
@@ -834,6 +863,8 @@ impl Renderer {
                 #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
                 { scene.ga3 = None; }
                 scene.cancel_uploads(cmd);
+                #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+                if let Some(run) = &mut scene.leaf_snap { run.dropped(); }
                 scene.invalidate_shadows();
             }
             return false;

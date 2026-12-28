@@ -65,6 +65,8 @@ pub(super) struct Geometry {
     index_type: MTLIndexType,
     /// Records from `glass_start` to the end: the tree instances of a near tile.
     tail: u32,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) leaf_bounds: super::j_leaf::Bounds,
     pub len: u32,
     pub cut: u32,
     pub glass_start: u32,
@@ -105,6 +107,8 @@ impl Geometry {
         let above_water=MirrorFlags::new(&m,true);
         let occ=super::lab218::tile_boxes(&m.vertices,&m.indices,&m.scenery,true);
         Ok(Self{v,i,index_type:MTLIndexType::UInt32,tail:0,len:m.indices.len() as u32,
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            leaf_bounds: Default::default(),
             cut:m.cut,glass_start:m.glass_start,casters:m.casters,tiles:m.tiles,
             scenery:m.scenery,above_water,pure35:Default::default(),facade:true,occ,
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
@@ -133,6 +137,14 @@ impl Geometry {
         } else {
             store(d, &m.vertices)?
         };
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let leaf_bounds = if super::j_leaf::enabled() && !city && !facade
+            && m.tiles.is_empty() && m.scenery.is_empty()
+        {
+            m.vertices.get(m.glass_start as usize..).map(|tail| super::j_leaf::Bounds::scan(
+                tail.iter().map(|v| (v.p, v.n, v.paint[0], v.part))
+            )).unwrap_or_default()
+        } else { Default::default() };
         drop(m.vertices);
         let (i, index_type) = if small {
             (pack(d, &m.indices, |&i| i as u16)?, MTLIndexType::UInt16)
@@ -144,6 +156,8 @@ impl Geometry {
             i,
             index_type,
             tail: (count as u32).saturating_sub(m.glass_start),
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            leaf_bounds,
             len: m.indices.len() as u32,
             cut: m.cut,
             glass_start: m.glass_start,

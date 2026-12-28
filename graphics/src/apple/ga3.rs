@@ -296,6 +296,16 @@ impl Run {
                         | "--verify-tour"
                         | "--check-reflight"
                         | "--full-mirror"
+                        | "--cold"
+                        | "--period"
+                        | "--j-leaf"
+                        | "--j-leaf-snap"
+                        | "--helper305"
+                        | "--town305"
+                        | "--glass305"
+                        | "--leaf305"
+                        | "--leafpre305"
+                        | "--j-aq"
                 )
             });
         let mode = match (ok, live, nora) {

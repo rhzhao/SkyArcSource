@@ -57,6 +57,8 @@ pub(super) fn build(temporal: bool) {
         "key294.rs",
         "clear305.rs",
         "town305.rs",
+        #[cfg(feature = "jitter-lab")]
+        "leaf305.rs",
         "glass_shader294.rs",
     ] {
         println!("cargo:rerun-if-changed={source}");

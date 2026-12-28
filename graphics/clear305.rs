@@ -5,8 +5,11 @@ use std::{fs, path::Path};
 #[cfg(feature = "jitter-lab")]
 #[path = "town305.rs"]
 mod town305;
+#[cfg(feature = "jitter-lab")]
+#[path = "leaf305.rs"]
+mod leaf305;
 
-pub(super) const LIBS: [&str; 6 + 3 * cfg!(feature = "jitter-lab") as usize] = [
+pub(super) const LIBS: [&str; 6 + 4 * cfg!(feature = "jitter-lab") as usize] = [
     "day_primary",
     "day_reflection",
     "dusk_primary",
@@ -19,6 +22,8 @@ pub(super) const LIBS: [&str; 6 + 3 * cfg!(feature = "jitter-lab") as usize] = [
     "day_primary_town",
     #[cfg(feature = "jitter-lab")]
     "day_primary_glass",
+    #[cfg(feature = "jitter-lab")]
+    "day_primary_leaf",
 ];
 
 fn filter(code: &str, mirror: bool, period: &str) -> String {
@@ -166,6 +171,7 @@ pub(super) fn generate(out: &Path, name: &str) -> String {
             "helper" => day_helper(day),
             "town" => town305::twin(&day, true),
             "glass" => town305::twin(&day, false),
+            "leaf" => leaf305::twin(&day),
             _ => unreachable!(),
         };
     }

@@ -132,12 +132,57 @@ pub(super) struct Program {
     pub clear_contract: bool,
 }
 
+// Keep the 120 Hz frame and its substep separate. Subtracting absolute
+// f32 seconds loses the distinction between 100 ms and a longer gap.
+#[derive(Clone, Copy)]
+struct HistoryTime {
+    tick: u32,
+    phase: f32,
+}
+
+impl HistoryTime {
+    fn read(s: &crate::session::Session, pose_time: f32) -> Option<Self> {
+        let mut frames = s.frames.iter().rev();
+        let b = frames.next()?.tick;
+        let a = match frames.next() {
+            None => b,
+            Some(f) if f.tick.checked_add(1) == Some(b) => f.tick,
+            Some(_) => return None,
+        };
+        let phase = s.blend;
+        // This is only a consistency check against Session::sample. The
+        // rounded shader time is never used to measure the interval.
+        let sec = (a as f32 + (b - a) as f32 * phase) / sky_sim::HZ as f32;
+        if !(0.0..=1.0).contains(&phase) || sec != pose_time {
+            return None;
+        }
+        // A single start frame and the right endpoint are exact ticks.
+        if a == b || phase == 1. {
+            Some(Self { tick: b, phase: 0. })
+        } else {
+            Some(Self { tick: a, phase })
+        }
+    }
+
+    fn follows(self, old: Self) -> bool {
+        const _: () = assert!(sky_sim::HZ % 10 == 0);
+        const LIMIT: u32 = sky_sim::HZ / 10;
+        match self.tick.checked_sub(old.tick) {
+            Some(0) => self.phase > old.phase,
+            Some(LIMIT) => self.phase <= old.phase,
+            Some(n) => n < LIMIT,
+            None => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Camera {
     vp: Mat4,
     body: Mat4,
     origin: Vec3,
     eye: Vec3,
+    stamp: Option<HistoryTime>,
     sec: f32,
     mode: [u8; 3],
     program: Program,
@@ -188,6 +233,7 @@ impl Camera {
             body,
             origin: v.pose.p,
             eye: v.eye,
+            stamp: None,
             sec: v.pose.time,
             mode: [v.camera, v.period, v.quality],
             program,
@@ -203,13 +249,22 @@ impl Camera {
         })
     }
     fn prior(self, old: Self) -> Option<Projection> {
-        let dt = self.sec - old.sec;
+        let continuous = match (self.stamp, old.stamp) {
+            (Some(now), Some(previous)) => now.follows(previous),
+            // Other cameras retain their original seconds clock. Recorded
+            // test paths can also override this clock for negative pre-roll.
+            (None, None) if self.mode[0] != 0 || cfg!(test) => {
+                let dt = self.sec - old.sec;
+                dt > 0. && dt <= 0.10
+            }
+            _ => false,
+        };
         let station = self.mode[0] >= 8;
         // A station's eye is relative to the moving aircraft. Its absolute
         // location must stay fixed even when the aircraft advances >32 m.
         let world_step = (self.origin - old.origin) + (self.eye - old.eye);
         let max_step = if station { 0.05 } else { 100. };
-        if !(dt > 0. && dt <= 0.10)
+        if !continuous
             || self.mode != old.mode
             || self.program != old.program
             || self.epoch != old.epoch
@@ -697,13 +752,14 @@ impl Trial {
         eligible: bool,
         program: Program,
         epoch: u64,
+        session: Option<&crate::session::Session>,
     ) -> Option<Uniforms> {
         let mut s = self.state.get();
         s.resolved = false;
         if s.pending.take().is_some() {
             s.last = None;
         }
-        let Some(camera) =
+        let Some(mut camera) =
             Camera::read(v, u, program, epoch).filter(|_| eligible && size == self.input)
         else {
             s.last = None;
@@ -712,15 +768,16 @@ impl Trial {
             self.state.set(s);
             return None;
         };
+        if v.camera == 0 {
+            camera.stamp = session.and_then(|s| HistoryTime::read(s, v.pose.time));
+        }
         #[cfg(test)]
-        let camera = Camera {
-            sec: if self.warming() {
-                camera.sec
-            } else {
-                self.clock.take().unwrap_or(camera.sec)
-            },
-            ..camera
-        };
+        if !self.warming() {
+            if let Some(seconds) = self.clock.take() {
+                camera.sec = seconds;
+                camera.stamp = None;
+            }
+        }
         let prior = s.last.and_then(|old| camera.prior(old));
         if prior.is_none() {
             s.phase = 0;
@@ -860,6 +917,7 @@ mod tests {
             body: Mat4::IDENTITY,
             origin: Vec3::ZERO,
             eye: Vec3::ZERO,
+            stamp: None,
             sec: 1.,
             mode: [0, 0, 1],
             program: BASE,
@@ -1086,6 +1144,68 @@ mod tests {
         assert!(post.contains("(position.xy + f.lens.zw) / size"));
         assert!(post.contains("(oldUV - uv) * size * f.state.z"));
     }
+    #[test]
+    fn exact_history_time_keeps_the_inclusive_cap_and_all_camera_guards() {
+        let base = camera();
+        let at = |tick, phase| Camera {
+            stamp: Some(HistoryTime { tick, phase }),
+            ..base
+        };
+        let other = Camera { mode: [1, 0, 1], sec: 0., ..base };
+        assert!(Camera { sec: 0.1, ..other }.prior(other).is_some());
+        assert!(Camera { sec: 0.101, ..other }.prior(other).is_none());
+        let start = u32::MAX - 100;
+        let old = at(start, 0.5);
+        let above = f32::from_bits(0.5f32.to_bits() + 1);
+        let below = f32::from_bits(0.5f32.to_bits() - 1);
+        for (step, phase, valid) in [
+            (0, below, false), (0, 0.5, false), (0, above, true),
+            (1, 0., true), (11, 0.99, true), (12, below, true),
+            (12, 0.5, true), (12, above, false), (13, 0., false),
+        ] {
+            assert_eq!(at(start + step, phase).prior(old).is_some(), valid);
+        }
+        assert!(at(start - 1, 0.99).prior(old).is_none());
+        assert!(at(0, 0.).prior(old).is_none());
+        let now = at(start + 12, 0.5);
+        for cut in [
+            Camera { epoch: old.epoch + 1, ..now },
+            Camera { program: Program { library: 2, ..BASE }, ..now },
+            Camera { origin: Vec3::X * 101., ..now },
+            Camera { eye: Vec3::X * 33., ..now },
+            Camera { body: Mat4::from_rotation_y(0.32), ..now },
+            Camera { vp: now.vp * Mat4::from_rotation_y(0.32), ..now },
+            Camera { stamp: None, ..now },
+        ] {
+            assert!(cut.prior(old).is_none());
+        }
+    }
+
+    #[test]
+    fn history_time_uses_session_phase_through_wrap_and_variable_steps() {
+        let mut s = crate::session::Session::new(0, true);
+        let read = |s: &crate::session::Session| HistoryTime::read(s, s.sample().time).unwrap();
+        let initial = read(&s);
+        s.tick(Default::default());
+        s.blend = 0.;
+        assert!(!read(&s).follows(initial));
+        s.blend = 1.;
+        let end = read(&s);
+        s.tick(Default::default());
+        s.blend = 0.;
+        assert!(!read(&s).follows(end));
+        let mut previous = read(&s);
+        for ns in [8_333_334, 100_000_000, 99_999_999, 100_000_001, 25_000_000] {
+            s.update(std::time::Duration::from_nanos(ns), Default::default());
+            let current = read(&s);
+            assert_eq!(current.follows(previous), ns <= 100_000_000);
+            previous = current;
+        }
+        assert!(HistoryTime::read(&s, -1.).is_none());
+        s.blend = f32::NAN;
+        assert!(HistoryTime::read(&s, 0.).is_none());
+    }
+
     #[test]
     fn prior_rejects_timing_transitions_and_light_changes() {
         let old = camera();

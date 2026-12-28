@@ -284,6 +284,10 @@ pub(super) struct Scene {
     cover: super::mirror_crop::Cover,
     rects: Vec<[f32; 4]>,
     leaves: Option<LeafKey>,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    leaf_lab: Option<super::j_leaf::Cache<{ world::TILE_COUNT.div_ceil(64) }>>,
+    #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+    pub(super) leaf_snap: Option<super::j_leaf_snap::Run>,
     #[cfg(test)]
     pub(super) rebuilt_foliage: bool,
     #[cfg(test)]
@@ -319,6 +323,8 @@ pub(super) struct Scene {
     water: Vec<world::water::Patch>,
     grid: Buffer,
     opaque: DepthStencilState,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    settled: DepthStencilState,
     alpha: DepthStencilState,
     shade: DepthStencilState,
     #[cfg(feature = "facade-history")]
@@ -732,6 +738,12 @@ impl Scene {
             )?;
         let beacons = buffer(d, bytemuck::cast_slice(&city.lights));
         let avenues = buffer(d, bytemuck::cast_slice(&city.street_trees));
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let leaf_lab = if super::j_leaf::enabled() {
+            super::j_leaf::Cache::create(super::j_leaf::Bounds::scan(
+                city.street_trees.iter().map(|v| (v.p, v.n, v.paint[0], v.part))
+            ))
+        } else { None };
         let mut blocks = city.reflection_grid();
         let block_count = blocks.len();
         let vessels = std::mem::take(&mut city.vessels);
@@ -912,6 +924,13 @@ impl Scene {
             water,
             grid,
             opaque: depth(d, true, true),
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            settled: {
+                let z = DepthStencilDescriptor::new();
+                z.set_depth_compare_function(MTLCompareFunction::Equal);
+                z.set_depth_write_enabled(false);
+                d.new_depth_stencil_state(&z)
+            },
             alpha: depth(d, false, true),
             shade: depth(d, true, false),
             #[cfg(feature = "facade-history")]
@@ -927,6 +946,10 @@ impl Scene {
             vessel_depth: texture(d, [vessel_side; 2], DEPTH, false).ok_or("vessel depth")?,
             cell: None,
             leaves: None,
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            leaf_lab,
+            #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+            leaf_snap: None,
             #[cfg(test)]
             rebuilt_foliage: false,
             #[cfg(test)]
@@ -965,6 +988,13 @@ impl Scene {
         self.car_upload.cancel(cmd);
         self.effects.cancel_uploads(cmd);
     }
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) fn finish_leaf_lab(&mut self) {
+        if let Some(lab) = self.leaf_lab.take() {
+            lab.report();
+            self.leaves = None;
+        }
+    }
     pub fn invalidate_shadows(&mut self) {
         #[cfg(skyarc_t2)]
         { self.t2_epoch = self.t2_epoch.wrapping_add(1); }
@@ -972,6 +1002,10 @@ impl Scene {
         self.windows.clear();
         self.cell = None;
         self.leaves = None;
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if let Some(lab) = self.leaf_lab.as_mut() { lab.invalidate(); }
+        #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+        if let Some(run) = &mut self.leaf_snap { run.invalidate(); }
     }
     pub fn supports_rt(&self) -> bool {
         self.rt.is_some()
@@ -1333,13 +1367,30 @@ impl Scene {
             let enabled = early.flatten().is_some() && hardware.is_some()
                 && !cabin && !v.pose.arc49 && !quad && !arc49 && !map;
             let program = super::t2::Program { library, clear_contract };
-            trial.begin(v, &u, t.size, enabled, program, self.t2_epoch)
+            trial.begin(v, &u, t.size, enabled, program, self.t2_epoch, session)
         });
         // Sample the pair once for both passes, after validating eligibility.
         #[cfg(skyarc_t2)]
         let pair = if t2_uniforms.is_some() && clear_contract { pipes.optimized(time) } else { None };
         #[cfg(skyarc_t2)]
         let t2_active = t2_uniforms.is_some();
+        // T2 has confirmed this frame. Publish one center to the depth pass,
+        // temporal receiver copy and mirror before any encoder reads either.
+        #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+        let (leaf_plan, t2_uniforms) = {
+            let mut temporal = t2_uniforms;
+            let plan = self.leaf_snap.as_mut().and_then(|run| {
+                let eligible = t2_active && flight07 && v.camera == 0 && v.quality == 1
+                    && time == TimeOfDay::Day && clear_contract && hardware.is_some()
+                    && super::t2::mode() == super::t2::Mode::T2;
+                run.plan(eligible, measured, time.sun(), absolute, u.leaf_center)
+            });
+            if let (Some(plan), Some(jittered)) = (&plan, &mut temporal) {
+                u.leaf_center = plan.center;
+                jittered.leaf_center = plan.center;
+            }
+            (plan, temporal)
+        };
         #[cfg(all(test, skyarc_t2))]
         { self.clear_pair = t2_active && pair.is_some(); }
         #[cfg(skyarc_t2)]
@@ -1469,14 +1520,50 @@ impl Scene {
                 time,
                 tiles: [0; world::TILE_COUNT.div_ceil(64)],
             };
-            for tile in &self.land.tiles {
-                if tile.center.distance_squared(absolute) <= (tile.radius + 2060.).powi(2)
-                    && self.stream.active.get(&tile.id).is_some_and(|g| !clear || g.has_trees())
-                {
-                    key.mark(tile.id);
+            let original = |key: &mut LeafKey| {
+                for tile in &self.land.tiles {
+                    if tile.center.distance_squared(absolute) <= (tile.radius + 2060.).powi(2)
+                        && self.stream.active.get(&tile.id).is_some_and(|g| !clear || g.has_trees())
+                    {
+                        key.mark(tile.id);
+                    }
                 }
-            }
-            if self.leaves.as_ref() != Some(&key) {
+            };
+            #[cfg(not(all(feature = "jitter-lab", skyarc_t2)))]
+            original(&mut key);
+            #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+            let audit = if let Some(plan) = leaf_plan {
+                let selection = plan.select(&self.land.tiles, |id|
+                    self.stream.active.get(&id).map(|g| g.has_trees()));
+                key.tiles = selection.tiles;
+                Some(selection)
+            } else {
+                original(&mut key);
+                None
+            };
+            let raw_changed = self.leaves.as_ref() != Some(&key);
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            let plan = self.leaf_lab.as_mut().map(|lab| {
+                let same = self.leaves.as_ref().is_some_and(|old| old.center == key.center
+                    && old.specialized == specialized && old.clear == clear && old.time == time);
+                let view = (super::j_leaf::enabled() && flight07 && v.camera == 0 && v.quality == 1 && hardware.is_some()
+                    && t2_active && time == TimeOfDay::Day && specialized && clear_contract
+                    && Vec3::from_slice(&u.sun) == Vec3::new(0.63, 0.92, 0.42).normalize()
+                    && self.foliage.width() == 3072 && self.foliage.height() == 3072)
+                    .then(|| super::j_leaf::View {
+                        eye: eye.to_array(), absolute: absolute.to_array(), center: key.center,
+                        sun: Vec3::from_slice(&u.sun).to_array(), sides: clip.map(|p| p.to_array()),
+                    });
+                // Receivers include visible groves outside the caster scheduler.
+                let verified = self.stream.active.values().all(|g| g.leaf_bounds.known());
+                lab.plan(measured, u.sun, view, verified, raw_changed, same, &key.tiles, |id|
+                    self.stream.active.get(&id).map(|g| g.leaf_bounds).unwrap_or_default())
+            });
+            let draw_foliage = raw_changed;
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            let draw_foliage = plan.as_ref().map_or(draw_foliage, |p| p.redraw);
+            // Raw transitions still notify T2, even on a proven irrelevant tile change.
+            if raw_changed {
                 #[cfg(skyarc_t2)]
                 {
                     // A snapped center changes filtering. A caster-set change
@@ -1492,9 +1579,17 @@ impl Scene {
                     });
                     leaf_event = if changed { 4 } else { 1 };
                 }
+            }
+            if draw_foliage {
                 #[cfg(test)]
                 { self.rebuilt_foliage = true; }
                 let e = pass("Foliage sunlight", None, Some(&self.foliage));
+                #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                if let Some([x, y, w, h]) = plan.as_ref().and_then(|p| p.scissor) {
+                    e.set_scissor_rect(MTLScissorRect {
+                        x: x.into(), y: y.into(), width: w.into(), height: h.into(),
+                    });
+                }
                 e.set_depth_stencil_state(&self.shade);
                 send(e, &u);
                 self.inputs.bind(e);
@@ -1505,11 +1600,21 @@ impl Scene {
                 }
                 for tile in &self.land.tiles {
                     if key.contains(tile.id) {
+                        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                        if plan.as_ref().is_some_and(|p| p.pages[tile.id / 64] & (1 << (tile.id % 64)) == 0) {
+                            continue;
+                        }
                         self.stream.active[&tile.id].shadow_grove(e);
                     }
                 }
                 e.end_encoding();
+            }
+            if raw_changed {
                 self.leaves = Some(key);
+            }
+            #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+            if let (Some(run), Some(selection)) = (&mut self.leaf_snap, audit) {
+                run.record(selection, leaf_event, measured);
             }
         }
         let mut sea =
@@ -1677,6 +1782,32 @@ impl Scene {
         if t2_active {
             // Read only by translucent PSOs. Opaque output never blends.
             e.set_blend_color(0.,0.,0.,128./255.);
+        }
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let trees294 = flight.map(|_| &self.trees294);
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let leaf = pipes.leaf305.as_ref(); // only ever set on the T2 primary
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let street_mask = |mask: &RenderPipelineStateRef| {
+            e.set_render_pipeline_state(mask);
+            if let Some(a) = &self.avenues {
+                e.set_vertex_buffer(0, Some(a), 0);
+                if let Some(trees)=trees294 {trees.draw(e,0..24,a.length()/44)}
+                else {e.draw_primitives_instanced(TRI, 0, 24, a.length() / 44)}
+            }
+        };
+        // Mask first: crowns settle depth before anything opaque is shaded.
+        // Same tiles, buffers and order as the shading draw further down.
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if let Some((mask, true)) = leaf {
+            street_mask(mask);
+            for t in &self.land.tiles {
+                if visible(&clip, t) && t.center.distance_squared(focus) < geometry::DETAIL.powi(2) {
+                    if let Some(m) = self.stream.active.get(&t.id) {
+                        m.grove(e, t, absolute, trees294);
+                    }
+                }
+            }
         }
         let aircraft = !map && !(quad && v.camera == 0) && clip.iter().all(|a| a.w >= -15.);
         let body = if quad {
@@ -1864,7 +1995,27 @@ impl Scene {
             e.draw_primitives_instanced(TRI, 0, 30, n);
             e.set_depth_stencil_state(&self.opaque);
         }
+        #[cfg(not(all(skyarc_t2, feature = "jitter-lab")))]
         let trees294=flight.map(|_|&self.trees294);
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if let Some((mask, first)) = leaf {
+            if !first {
+                street_mask(mask);
+                for (tile, m) in &fine {
+                    m.grove(e, tile, absolute, trees294);
+                }
+            }
+            e.set_depth_stencil_state(&self.settled);
+            if measured {
+                // Exclude warm-up. This proves encoder selection, not RT hit count.
+                static FIRST_MASK: std::sync::Once = std::sync::Once::new();
+                FIRST_MASK.call_once(|| {
+                    let name = if *first { "leafpre305" } else { "leaf305" };
+                    let avenues = self.avenues.as_ref().map_or(0, |a| a.length() / 44);
+                    eprintln!("Arc07 {name} mask_encoded avenues={avenues} fine_tiles={}", fine.len());
+                });
+            }
+        }
         e.set_render_pipeline_state(&pipes.grove);
         if let Some(a) = &self.avenues {
             e.set_vertex_buffer(0, Some(a), 0);

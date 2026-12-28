@@ -25,12 +25,17 @@ use std::{
 const PAGE: usize = 48;
 // A long attempt or a long gap between attempts should not hold older rows
 // hostage to one more drawable. Both times are already on the CA clock.
-const SLOW: f64 = 0.150;
+const SLOW: f64 = 0.100;
 const QUEUE: usize = 8;
-// Spare entries for a partially filled final page, seal and suspension/exit.
-// The render thread never waits for a writer. A saturated data lane reports
-// its losses, while the next lifecycle marker can still request a flush.
-const RESERVED: usize = 4;
+// Keep one extra page for focus loss. Two suspend requests may follow,
+// leaving space for a terminal page, its seal and a final exit request.
+// Each request carries its own tail, including when the tail is empty.
+const FOCUS: usize = QUEUE + 1;
+const SUSPEND: usize = FOCUS + 2;
+const RESERVED: usize = SUSPEND - QUEUE + 3;
+const CAPACITY: usize = QUEUE + RESERVED;
+// Host::exiting uses 480 ms. Client::active(false) uses 0 or 80 ms.
+const EXIT_WAIT_MS: u64 = 480;
 #[derive(Default)]
 struct Backlog {
     pages: AtomicUsize,
@@ -227,7 +232,7 @@ impl Frame {
 enum Msg {
     Page(Vec<Frame>),
     Seal(u64, u64),
-    Flush(SyncSender<()>),
+    Flush(Vec<Frame>, SyncSender<()>),
 }
 type StampKey = (
     bool,
@@ -250,6 +255,7 @@ pub(super) struct Recorder {
     pub(super) submission_end: Option<f64>,
     latest: Option<(StampKey, u32)>,
     page: Vec<Frame>,
+    stopping: bool,
     last_end: f64,
     page_due: f64,
     page_phase: u32,
@@ -299,23 +305,11 @@ impl Recorder {
             .name("skyarc-cadence".into())
             .spawn(move || {
                 let run = || -> io::Result<()> {
-                    let mut output = None;
+                    let mut output: Option<Log> = None;
                     while let Ok(msg) = rx.recv() {
-                        match msg {
-                            Msg::Page(rows) => {
-                                let w = match &mut output {
-                                    Some(w) => w,
-                                    None => output.insert(Log::new(trial.as_deref())?),
-                                };
-                                reader.pages.fetch_sub(1, Ordering::Relaxed);
-                                w.page(rows, &reader.through)?;
-                            }
-                            Msg::Flush(ack) => {
-                                if let Some(w) = &mut output {
-                                    w.out.flush()?
-                                }
-                                let _ = ack.try_send(());
-                            }
+                        let (rows, ack) = match msg {
+                            Msg::Page(rows) => (rows, None),
+                            Msg::Flush(rows, ack) => (rows, Some(ack)),
                             Msg::Seal(count, dropped) => {
                                 if let Some(w) = &mut output {
                                     w.out.flush()?
@@ -325,7 +319,23 @@ impl Recorder {
                                         "SkyArc cadence sealed attempts={count} dropped={dropped}"
                                     )
                                 }
+                                continue;
                             }
+                        };
+                        if !rows.is_empty() {
+                            let w = match &mut output {
+                                Some(w) => w,
+                                None => output.insert(Log::new(trial.as_deref())?),
+                            };
+                            reader.pages.fetch_sub(1, Ordering::Relaxed);
+                            // Log::page flushes before returning. An empty request
+                            // is a FIFO fence for earlier pages, not a new log.
+                            w.page(rows, &reader.through)?;
+                        } else {
+                            reader.pages.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        if let Some(ack) = ack {
+                            let _ = ack.try_send(());
                         }
                     }
                     Ok(())
@@ -382,7 +392,7 @@ impl Recorder {
             && (begin >= self.page_due || begin - self.last_end >= SLOW)
             && self.backlog.pages.load(Ordering::Relaxed) < QUEUE
         {
-            self.send(false);
+            self.send(QUEUE, None);
             self.tx.as_ref()?;
         }
         if begin - self.sampled >= 0.5 || self.sampled == 0. {
@@ -459,14 +469,24 @@ impl Recorder {
         let terminal = matches!(frame.event, "trial_end" | "live_end" | "live_fail");
         let slow = (valid(frame.begin) && frame.end - frame.begin >= SLOW)
             || (valid(self.last_end) && frame.end - self.last_end >= SLOW);
-        if slow && !terminal && !self.page.is_empty() {
-            self.send(false);
+        if slow
+            && !terminal
+            && !self.page.is_empty()
+            && self.backlog.pages.load(Ordering::Relaxed) < QUEUE - 1
+        {
+            self.send(QUEUE, None);
+        }
+        // A stamp boundary or the split above may have observed writer exit
+        // after begin(). Do not leave the in-flight stamp/probe in a dead page.
+        if !self.connected() {
+            self.dropped += 1;
+            return;
         }
         if self.page.is_empty() {
-            // Stagger deadlines over 350–440 ms, independent of refresh rate.
+            // Stagger deadlines over 350–400 ms. A normal gap adds <100 ms.
             // One deterministic golden-ratio increment per page, no timer.
             self.page_phase = self.page_phase.wrapping_add(0x9e37_79b9);
-            self.page_due = frame.end + 0.350 + f64::from(self.page_phase) * (0.090 / 4294967296.);
+            self.page_due = frame.end + 0.350 + f64::from(self.page_phase) * (0.050 / 4294967296.);
         }
         self.last_end = frame.end;
         frame.segment = self.segment;
@@ -475,53 +495,62 @@ impl Recorder {
         // Trial::finished waits 800 ms before seal(). The link stops first
         // and its normal, non-terminal boundary must not consume this page.
         if terminal || slow || self.last_end >= self.page_due || self.page.len() >= PAGE {
-            self.send(terminal)
+            self.send(if terminal { CAPACITY } else { QUEUE }, None);
         }
     }
-    fn send(&mut self, terminal: bool) {
-        if !self.connected() || self.page.is_empty() {
-            return;
+    fn send(&mut self, limit: usize, ack: Option<SyncSender<()>>) -> bool {
+        if !self.connected() || (self.page.is_empty() && ack.is_none()) {
+            return false;
+        }
+        // Only this producer adds pages. A reader can only free space.
+        // Keep a short page across brief pressure, even across a boundary:
+        // segment, dropped and stamp belong to each row independently.
+        if self.backlog.pages.load(Ordering::Relaxed) >= limit {
+            if self.page.len() >= PAGE {
+                self.dropped += self.page.len() as u64;
+                self.page.clear();
+            }
+            return false;
         }
         let rows = std::mem::replace(&mut self.page, Vec::with_capacity(PAGE));
-        if let Some(tx) = &self.tx {
-            let n = rows.len() as u64;
-            let busy = self.backlog.pages.fetch_add(1, Ordering::Relaxed);
-            let result = if !terminal && busy >= QUEUE {
-                Err(TrySendError::Full(Msg::Page(rows)))
-            } else {
-                tx.try_send(Msg::Page(rows))
-            };
-            if result.is_err() {
+        let n = rows.len() as u64;
+        let msg = match ack {
+            Some(ack) => Msg::Flush(rows, ack),
+            None => Msg::Page(rows),
+        };
+        self.backlog.pages.fetch_add(1, Ordering::Relaxed);
+        match self.tx.as_ref().unwrap().try_send(msg) {
+            Ok(()) => true,
+            Err(err) => {
                 self.backlog.pages.fetch_sub(1, Ordering::Relaxed);
-            }
-            match result {
-                Ok(()) => {}
-                Err(TrySendError::Full(_)) => {
-                    self.dropped += n;
-                    if self.dropped == n {
-                        eprintln!("SkyArc cadence page queue full");
-                    }
-                }
-                Err(TrySendError::Disconnected(_)) => {
-                    self.dropped += n;
+                self.dropped += n;
+                if matches!(err, TrySendError::Disconnected(_)) {
                     self.tx = None;
-                    eprintln!("SkyArc cadence stopped");
                 }
+                false
             }
         }
+    }
+    fn advance(&mut self) {
+        self.segment += 1;
+        self.latest = None;
+        self.last_end = 0.;
     }
     pub fn boundary(&mut self) {
         self.split(false)
     }
-    // Host stops the link before Client::active(false). Give that first
-    // transition access to the reserved tail even if the data lane is full.
-    pub(super) fn split(&mut self, terminal: bool) {
-        self.send(terminal);
-        self.segment += 1;
-        self.latest = None;
+    // Invalidate the link's epoch now. Client::active(false) sends the
+    // tail after the iOS GPU drain, or without waiting on macOS.
+    pub(super) fn split(&mut self, stopping: bool) {
+        if !stopping {
+            self.send(QUEUE, None);
+        }
+        self.stopping = stopping;
+        self.advance();
     }
     pub fn seal(&mut self) {
-        self.split(true);
+        self.send(CAPACITY, None);
+        self.advance();
         if let Some(tx) = &self.tx {
             if tx.try_send(Msg::Seal(self.count, self.dropped)).is_err() {
                 eprintln!("SkyArc cadence unavailable seal");
@@ -531,16 +560,18 @@ impl Recorder {
     // Zero is a nonblocking split (including macOS focus loss). Only a
     // drained suspension or exit may waive receipts through this attempt.
     pub fn finish_io(&mut self, ms: u64) {
-        if ms != 0 {
-            self.backlog.through.store(self.count, Ordering::Release);
+        if !std::mem::take(&mut self.stopping) {
+            self.advance();
         }
-        self.split(true);
         if ms == 0 {
+            self.send(FOCUS, None);
             return;
         }
-        if let Some(tx) = &self.tx {
+        self.backlog.through.store(self.count, Ordering::Release);
+        if self.connected() {
             let (ack, rx) = sync_channel(1);
-            if tx.try_send(Msg::Flush(ack)).is_err()
+            let limit = if ms >= EXIT_WAIT_MS { CAPACITY } else { SUSPEND };
+            if !self.send(limit, Some(ack))
                 || rx.recv_timeout(Duration::from_millis(ms)).is_err()
             {
                 eprintln!("SkyArc cadence flush incomplete");
@@ -557,7 +588,7 @@ impl Recorder {
 }
 impl Drop for Recorder {
     fn drop(&mut self) {
-        self.finish_io(0);
+        self.send(CAPACITY, None);
     }
 }
 #[derive(Default)]
@@ -1103,6 +1134,119 @@ mod io_tests {
         assert_eq!(r.dropped, 0);
     }
 
+    fn congested(pages: usize) -> (Recorder, std::sync::mpsc::Receiver<Msg>) {
+        let (tx, rx) = sync_channel(QUEUE + RESERVED);
+        let mut r = Recorder::default();
+        r.tx = Some(tx);
+        for _ in 0..pages {
+            r.page.push(Frame::default());
+            r.boundary();
+        }
+        (r, rx)
+    }
+
+    #[test]
+    fn begin_dispatches_a_due_page_before_the_next_attempt() {
+        let (mut r, rx) = congested(0);
+        r.page.push(Frame::default());
+        r.sampled = pacing::seconds();
+        r.last_end = r.sampled;
+        r.page_due = r.sampled;
+        let _attempt = r.begin(None, 0, Duration::ZERO, 0).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Msg::Page(rows)) if rows.len() == 1));
+    }
+
+    #[test]
+    fn slow_attempt_shares_last_free_page_with_older_rows() {
+        let (mut r, rx) = congested(QUEUE - 1);
+        r.page.resize_with(5, Frame::default);
+        r.page_due = 3.;
+        r.enqueue(Frame { serial: 6, begin: 1., end: 1.2, ..Default::default() });
+        assert_eq!(r.dropped, 0);
+        assert!(matches!(rx.try_iter().nth(QUEUE - 1),
+            Some(Msg::Page(rows)) if rows.len() == 6 && rows[5].serial == 6));
+    }
+
+    #[test]
+    fn due_partial_page_survives_pressure_until_link_stop() {
+        let (mut r, rx) = congested(QUEUE);
+        for i in 0..26 {
+            let begin = 1. + i as f64 / 60.;
+            r.enqueue(Frame { begin, end: begin + 0.005, ..Default::default() });
+        }
+        assert_eq!((r.dropped, r.page.len()), (0, 26));
+        r.split(true);
+        r.finish_io(0);
+        assert!(matches!(rx.try_iter().nth(QUEUE), Some(Msg::Page(rows)) if rows.len() == 26));
+    }
+
+    #[test]
+    fn pause_does_not_make_the_next_attempt_slow() {
+        let (mut r, _rx) = congested(0);
+        r.enqueue(Frame { begin: 1., end: 1.005, ..Default::default() });
+        r.boundary();
+        r.enqueue(Frame { begin: 2., end: 2.005, ..Default::default() });
+        assert_eq!(r.page.len(), 1);
+    }
+
+    #[test]
+    fn closing_mid_attempt_releases_both_old_and_current_stamps() {
+        let (mut r, _rx) = congested(0);
+        let stamp = Arc::new(Stamp::default());
+        r.page.push(Frame { stamp: Some(stamp.clone()), ..Default::default() });
+        drop(CloseWriter(&r.backlog));
+        r.enqueue(Frame {
+            stamp: Some(stamp.clone()), begin: 1., end: 1.2, ..Default::default()
+        });
+        assert!(r.tx.is_none() && r.page.is_empty());
+        assert_eq!((Arc::strong_count(&stamp), r.dropped), (1, 2));
+    }
+
+    #[test]
+    fn repeated_focus_loss_keeps_rows_separate_by_segment() {
+        let (mut r, rx) = congested(QUEUE);
+        for i in 1..=5 {
+            let segment = r.segment;
+            r.enqueue(Frame {
+                serial: i, begin: i as f64, end: i as f64 + 0.005, ..Default::default()
+            });
+            r.split(true);
+            r.finish_io(0);
+            assert_eq!(r.segment, segment + 1);
+            r.boundary();
+        }
+        assert_eq!((r.dropped, r.backlog.through.load(Ordering::Acquire)), (0, 0));
+        r.enqueue(Frame { serial: 6, event: "live_end", ..Default::default() });
+        r.seal();
+        let mut messages = rx.try_iter().skip(QUEUE);
+        assert!(matches!(messages.next(), Some(Msg::Page(rows)) if rows[0].serial == 1));
+        let Some(Msg::Page(rows)) = messages.next() else { panic!() };
+        assert_eq!(rows.len(), 5);
+        assert!(rows.windows(2).all(|p| p[0].segment < p[1].segment));
+        assert!(matches!(messages.next(), Some(Msg::Seal(_, 0))));
+    }
+
+    #[test]
+    fn suspension_dispatches_after_the_drain_and_waits_for_the_tail() {
+        let (mut r, rx) = congested(QUEUE);
+        r.count = 15;
+        r.page.push(Frame { serial: 15, ..Default::default() });
+        r.split(true);
+        assert_eq!(r.page.len(), 1);
+        assert_eq!(r.backlog.through.load(Ordering::Acquire), 0);
+        let backlog = r.backlog.clone();
+        let reader = std::thread::spawn(move || {
+            let Some(Msg::Flush(rows, ack)) = rx.iter().nth(QUEUE) else { panic!() };
+            assert_eq!((rows.len(), rows[0].serial), (1, 15));
+            assert_eq!(backlog.through.load(Ordering::Acquire), 15);
+            ack.try_send(()).unwrap();
+        });
+        r.finish_io(80);
+        reader.join().unwrap();
+        assert!(r.page.is_empty());
+        assert_eq!(r.dropped, 0);
+    }
+
     #[test]
     fn writer_exit_stops_sampling_even_at_capacity() {
         let (tx, _rx) = sync_channel(QUEUE + RESERVED);
@@ -1256,11 +1400,14 @@ mod io_tests {
         let (tx, rx) = sync_channel(QUEUE + RESERVED);
         let mut rec = Recorder::default();
         rec.tx = Some(tx);
-        for _ in 0..QUEUE + 1 {
+        for _ in 0..QUEUE {
             rec.push(Frame::default());
             rec.boundary();
         }
-        assert_eq!(rec.dropped, 1);
+        for _ in 0..PAGE {
+            rec.push(Frame::default());
+        }
+        assert_eq!(rec.dropped, PAGE as u64);
         rec.push(Frame {
             event: "live_end",
             ..Frame::default()
@@ -1272,7 +1419,7 @@ mod io_tests {
         assert!(
             matches!(rx.try_recv(),Ok(Msg::Page(rows)) if rows.last().unwrap().event=="live_end")
         );
-        assert!(matches!(rx.try_recv(), Ok(Msg::Seal(0, 1))));
+        assert!(matches!(rx.try_recv(), Ok(Msg::Seal(0, n)) if n == PAGE as u64));
     }
 
     #[test]

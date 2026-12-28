@@ -16,14 +16,18 @@ enum City {
     Helper,
     Town,
     Glass,
+    Leaf,
+    LeafFirst,
 }
 
 #[cfg(feature = "jitter-lab")]
 impl City {
-    const TRIALS: [(Self, &'static str); 3] = [
+    const TRIALS: [(Self, &'static str); 5] = [
         (Self::Helper, "helper305"),
         (Self::Town, "town305"),
         (Self::Glass, "glass305"),
+        (Self::Leaf, "leaf305"),
+        (Self::LeafFirst, "leafpre305"),
     ];
 }
 
@@ -42,12 +46,21 @@ fn choose_day_city(args: &[String], timed_run: bool) -> City {
         (Some(arm), None) => arm,
         _ => return City::Base,
     };
-    let valid = timed_run
+    let nora = count("--duo") == 1 && value("--duo") == Some("nora")
+        && count("--j-live") == 0 && count("--fly") == 0 && count("--j-stick") == 0
+        && count("--j-stages") == 0;
+    let live = count("--j-live") == 1 && count("--fly") == 1 && count("--duo") == 0
+        && count("--j-stick") <= 1 && count("--j-stages") <= 1;
+    let valid = timed_run && (live || nora)
         && count("--only-period") == 1
         && value("--only-period") == Some("0")
         && (count("--quality") == 0 || (count("--quality") == 1 && value("--quality") == Some("1")))
         && !args.iter().any(|v| matches!(v.as_str(),
-            "--rt-off" | "--arc49" | "--drone" | "--experiment218" | "--full-mirror"));
+            "--rt-off" | "--arc49" | "--drone" | "--experiment218" | "--full-mirror"
+            | "--map" | "--map-only" | "--cold" | "--period" | "--only-shot" | "--mist-test"
+            | "--photo-weather" | "--verify" | "--verify-tour" | "--check-reflight"
+            | "--j-clock" | "--j-track" | "--j-agl" | "--j-no-trace"
+            | "--j-leaf" | "--j-leaf-snap" | "--j-ga3"));
     if valid { arm } else { City::Base }
 }
 
@@ -59,17 +72,25 @@ fn day_city_requires_a_single_explicit_timed_day_run() {
         choose_day_city(&args, timed)
     };
     for (arm, name) in City::TRIALS {
-        let yes = format!("--only-period 0 --quality 1 --{name}");
+        let yes = format!("--duo nora --only-period 0 --quality 1 --{name}");
+        let live = format!("--fly --j-live test --only-period 0 --{name}");
+        assert_eq!(check(&live, true), arm);
+        assert_eq!(check(&format!("{live} --j-stick --j-stages"), true), arm);
+        assert_eq!(check(&format!("{live} --duo nora"), true), City::Base);
+        assert_eq!(check(&format!("--only-period 0 --{name}"), true), City::Base);
         assert_eq!(check(&yes, true), arm);
         assert_eq!(check(&yes, false), City::Base);
-        assert_eq!(check(&format!("--only-period 1 --{name}"), true), City::Base);
-        assert_eq!(check(&format!("--only-period 0 --quality 2 --{name}"), true), City::Base);
+        assert_eq!(check(&format!("--duo nora --only-period 1 --{name}"), true), City::Base);
+        assert_eq!(check(&format!("--duo nora --only-period 0 --quality 2 --{name}"), true), City::Base);
         for bad in ["--rt-off", "--arc49", "--drone", "--experiment218 A", "--full-mirror",
-                    "--only-period 0", "--quality 1", "--helper305", "--town305", "--glass305"] {
+                    "--only-period 0", "--quality 1", "--helper305", "--town305", "--glass305",
+                    "--leaf305", "--leafpre305", "--j-leaf pages", "--j-leaf-snap 48", "--j-ga3",
+                    "--cold", "--period 0", "--j-track", "--j-agl", "--j-clock conserved",
+                    "--only-shot 0", "--map", "--j-no-trace", "--j-live x"] {
             assert_eq!(check(&format!("{yes} {bad}"), true), City::Base);
         }
     }
-    assert_eq!(check("--only-period 0 --quality 1", true), City::Base);
+    assert_eq!(check("--duo nora --only-period 0 --quality 1", true), City::Base);
 }
 
 #[derive(Clone)]
@@ -217,9 +238,9 @@ impl Programs {
                 library!(d, "sunset_reflection")?
             }),
         };
-        // Use the original Day programs for terrain, tree, aircraft, sea,
-        // traffic, sky and the entire mirror. The selected twin is only for
-        // the primary city pages. A failed load rejects the entire pair.
+        // The chosen twin only supplies its named primary PSOs. All other
+        // draws and the entire mirror use the original Day programs.
+        // Reject the entire pair if even one new pipeline fails.
         #[cfg(feature = "jitter-lab")]
         let city = if arm == City::Base {
             None
@@ -230,6 +251,7 @@ impl Programs {
                 City::Helper => library!(d, "day_primary_helper")?,
                 City::Town => library!(d, "day_primary_town")?,
                 City::Glass => library!(d, "day_primary_glass")?,
+                City::Leaf | City::LeafFirst => library!(d, "day_primary_leaf")?,
                 City::Base => unreachable!(),
             })
         };
@@ -238,10 +260,13 @@ impl Programs {
         let opaque = |vs: &str, fs: &str| {
             permit()?;
             #[cfg(feature = "jitter-lab")]
-            if matches!(fs, "k14_fs" | "mixed_facade_fs")
-                || (arm == City::Helper && fs == "land_fs")
-            {
-                if let Some(lib) = &city {
+            if let Some(lib) = &city {
+                let selected = match arm {
+                    City::Leaf | City::LeafFirst => matches!(fs, "tree_fs" | "leaf_mask_fs"),
+                    _ => matches!(fs, "k14_fs" | "mixed_facade_fs")
+                        || (arm == City::Helper && fs == "land_fs"),
+                };
+                if selected {
                     return make_variant(d, lib, vs, fs, false, true);
                 }
             }
@@ -250,6 +275,10 @@ impl Programs {
         p.town = opaque("settlement_vs", "land_fs")?;
         p.k14 = opaque("k14_vs", "k14_fs")?;
         p.grove = opaque("grove_vs", "tree_fs")?;
+        #[cfg(feature = "jitter-lab")]
+        if matches!(arm, City::Leaf | City::LeafFirst) {
+            p.leaf305 = Some((opaque("grove_vs", "leaf_mask_fs")?, arm == City::LeafFirst));
+        }
         p.land = opaque("land_vs", "terrain_fs")?;
         p.ridge = opaque("ridge_vs", "ridge_fs")?;
         p.sea = opaque("sea_vs", "sea_fs")?;

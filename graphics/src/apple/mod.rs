@@ -52,6 +52,10 @@ mod scene;
 mod stages;
 #[cfg(feature = "jitter-lab")]
 mod j_stages;
+#[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+mod j_leaf;
+#[cfg(all(feature = "jitter-lab", skyarc_t2))]
+mod j_leaf_snap;
 #[cfg(feature = "facade-history")]
 mod windows;
 mod trace;
@@ -344,6 +348,8 @@ impl Client {
         let period = arg("--period").unwrap_or(0).min(3);
         #[cfg(feature="jitter-lab")]
         let live305 = live305::Run::new(&args);
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        j_leaf::init(&args, live305.is_some(), trial.as_ref().is_some_and(trial::Trial::live_timing));
         #[cfg(feature="jitter-lab")]
         let period = live305.as_ref().map_or(period, |r| r.period);
         let label=trial.as_ref().and_then(trial::Trial::sample_label);
@@ -360,6 +366,9 @@ impl Client {
             trial.as_ref().is_some_and(trial::Trial::live_timing),
             args.iter().any(|s| s == "--j-ga3") && t2::configured(),
         );
+        #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+        let leaf_snap = j_leaf_snap::Run::new(&args, label, live305.is_some(),
+            trial.as_ref().is_some_and(trial::Trial::live_timing));
         let mut c = Self {
             options: motion_clock::Options::for_run(&args,label.is_some()),
             cadence: cadence::Recorder::new(&args,label),
@@ -407,6 +416,8 @@ impl Client {
             preview: None,
             toast: None,
         };
+        #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+        { c.gpu.pending_leaf_snap = leaf_snap; }
         #[cfg(target_os = "ios")]
         if c.trial.is_none() && !c.verify {
             c.ui.left = host::control_default(true, None);
@@ -425,7 +436,11 @@ impl Client {
         #[cfg(feature="jitter-lab")]
         if !on { if let Some(r) = self.live305.as_mut() { r.interrupt(); } }
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        if !on && transition { self.gpu.finish_ga3("suspended"); }
+        if !on && transition {
+            self.gpu.finish_ga3("suspended");
+            self.gpu.finish_leaf_snap("suspended");
+            self.gpu.finish_leaf_lab();
+        }
         self.active = on;
         self.frames = 0;
         self.last_fps = Instant::now();
@@ -475,6 +490,8 @@ impl Client {
         self.points.clear();
         match a {
             Home | Map => {
+                #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                self.gpu.finish_leaf_lab();
                 self.release_controls();
                 self.session = None;
                 self.timeline = Default::default();
@@ -1132,6 +1149,8 @@ impl Client {
             self.last_fps = now;
             self.frames = 0;
             if self.gpu.failed {
+                #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+                { self.gpu.finish_leaf_snap("gpu_failed"); self.gpu.finish_leaf_lab(); }
                 self.message("场景初始化失败，请重新启动".into())
             }
         }
@@ -1246,6 +1265,8 @@ impl Client {
         }
         if let Some(t) = self.trial.as_mut().filter(|_| self.gpu.ready()) {
             let Some(s) = self.session.as_mut() else {
+                #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+                { self.gpu.finish_leaf_snap("no_session"); self.gpu.finish_leaf_lab(); }
                 self.cadence.finish(trace,"no_session");
                 #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
                 self.gpu.finish_ga3("no_session");
@@ -1257,6 +1278,8 @@ impl Client {
             // accounting, UI refresh, FPS and timeouts stay on wall time.
             t.cpu = now;
             if !ready {
+                #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+                { self.gpu.finish_leaf_snap("trial_end"); self.gpu.finish_leaf_lab(); }
                 self.cadence.finish(trace,"trial_end");
                 #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
                 self.gpu.finish_ga3("nora_end");
@@ -1274,6 +1297,8 @@ impl Client {
             use live305::Event;
             match r.step(self, fly) {
                 Event::End => {
+                    #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+                    { self.gpu.finish_leaf_snap("live_end"); self.gpu.finish_leaf_lab(); }
                     self.cadence.finish(trace,"live_end");
                     self.cadence.seal();
                     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
@@ -1283,6 +1308,8 @@ impl Client {
                     return false;
                 }
                 Event::Fail(why) => {
+                    #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+                    { self.gpu.finish_leaf_snap("live_fail"); self.gpu.finish_leaf_lab(); }
                     self.cadence.finish(trace,"live_fail");
                     self.cadence.seal();
                     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]

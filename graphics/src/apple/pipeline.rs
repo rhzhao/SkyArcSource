@@ -108,6 +108,10 @@ fn make_variant(d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool
         } else {
             COLOR
         });
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if fs == "leaf_mask_fs" {
+            a.set_write_mask(MTLColorWriteMask::empty());
+        }
         #[cfg(feature = "facade-history")]
         if fs == "facade_history_fs" {
             p.color_attachments().object_at(1).unwrap().set_pixel_format(COLOR);
@@ -204,6 +208,10 @@ pub(super) struct Programs {
     pub ridge: Pipe,
     pub sea: Pipe,
     pub grove: Pipe,
+    // Tree mask PSO and whether it runs before the opaque scene. Only the
+    // published Day T2 primary of a leaf305 lab run carries it.
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub leaf305: Option<(Pipe, bool)>,
     pub foliage: Pipe,
     pub mirror_land: Pipe,
     pub mirror_ridge: Pipe,
@@ -433,6 +441,8 @@ impl Programs {
             ridge: pipe("ridge_vs", "ridge_fs")?,
             sea: pipe("sea_vs", "sea_fs")?,
             grove: pipe("grove_vs", "tree_fs")?,
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            leaf305: None,
             foliage: pipe("leaf_vs", "leaf_fs")?,
             mirror_land: pipe("settlement_vs", "mirror_land_fs")?,
             mirror_ridge: pipe("ridge_vs", "mirror_ridge_fs")?,

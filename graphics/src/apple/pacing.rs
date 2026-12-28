@@ -116,9 +116,20 @@ impl Timeline {
         let mut use_rate=false;
         if let (Some(t), Some(previous)) = (target, self.target) {
             let delta = t - previous;
-            if dt < MAX_STEP && delta > 0. && delta <= MAX_STEP.as_secs_f64() {
-                dt = Duration::from_secs_f64(delta);
-                use_rate=true;
+            if dt < MAX_STEP && delta > 0. {
+                if mode == super::motion_clock::Mode::Conserved {
+                    // Compare at the same precision as the simulation. A nominal
+                    // 100 ms delta can straddle the f64 cutoff at different uptimes.
+                    if let Ok(step) = Duration::try_from_secs_f64(delta) {
+                        if !step.is_zero() && step <= MAX_STEP {
+                            dt = step;
+                            use_rate = true;
+                        }
+                    }
+                } else if delta <= MAX_STEP.as_secs_f64() {
+                    dt = Duration::from_secs_f64(delta);
+                    use_rate = true;
+                }
             }
         }
         self.target = target;
@@ -126,6 +137,8 @@ impl Timeline {
         if use_rate {
             dt=self.filter.apply(dt,wall,mode);
         } else if mode == super::motion_clock::Mode::Conserved {
+            // Missing tickets invalidate the cadence estimate only. Clearing
+            // phase on each gap would lose real time on repeated same-sign gaps.
             self.filter.forget_rate();
         } else {
             self.filter=Default::default();
@@ -543,6 +556,44 @@ mod tests {
         let dt=Duration::from_nanos(16_666_667);
         let (step,next)=t.follow(now,dt,Some(stamp+dt.as_secs_f64()),Conserved);
         assert_eq!((step,next-prev),(dt,dt));
+    }
+
+    #[test]
+    fn conserved_uses_duration_precision_at_the_cap() {
+        use super::super::motion_clock::Mode::Conserved;
+        let now = Instant::now();
+        for start in [100.0, 1000.0, 1_000_000.0] {
+            for (d, want) in [(0.1, 100), (0.100_000_002, 99), (0.000_000_000_1, 99)] {
+                let mut t = Timeline::default();
+                t.follow(now, Duration::ZERO, Some(start), Conserved);
+                let wall = Duration::from_millis(99);
+                let (step, _) = t.follow(now, wall, Some(start + d), Conserved);
+                assert_eq!(step, Duration::from_millis(want));
+            }
+        }
+    }
+
+    #[test]
+    fn conserved_keeps_phase_through_repeated_gaps_until_reset() {
+        use super::super::motion_clock::Mode::Conserved;
+        let mut t = Timeline::default();
+        let now = Instant::now();
+        let mut stamp = 100.;
+        let mut gap = 0i64;
+        t.follow(now, Duration::ZERO, Some(stamp), Conserved);
+        for _ in 0..128 {
+            for ms in [17, 50, 120] {
+                let wall = Duration::from_millis(ms);
+                stamp += wall.as_secs_f64();
+                let (step, _) = t.follow(now, wall, Some(stamp), Conserved);
+                gap += wall.min(MAX_STEP).as_nanos() as i64 - step.as_nanos() as i64;
+                assert!(gap.abs() <= 16_666_667);
+                assert_eq!(gap, (t.offset() * 1e6).round() as i64);
+            }
+        }
+        assert!(gap > 0);
+        t.reset();
+        assert_eq!(t.offset(), 0.);
     }
 
     #[test]

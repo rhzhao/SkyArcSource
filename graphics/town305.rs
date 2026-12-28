@@ -57,6 +57,64 @@ fn retarget(mut out: String) -> String {
     out
 }
 
+// These are the only statements moved under the [47, 53] range check.
+// A fifth statement outside the four leaves would acquire a new predicate.
+fn check_lead(mut lead: &str) {
+    for head in UNLIT {
+        lead = lead.trim_start();
+        assert!(lead.starts_with(head), "unexpected pre-classification statement");
+        let end = close(lead, head.len() - 1);
+        let leaf = &lead[..end];
+        assert_eq!(leaf.matches("return ").count(), 1, "unlit exit");
+        assert!(leaf.trim_end().lines().last().unwrap().trim_start().starts_with("return "));
+        lead = &lead[end + 1..];
+    }
+    assert!(lead.trim().is_empty(), "text before material classification");
+}
+
+// This checks the closed syntax emitted by the 342 generator. Reject new
+// captures or effects instead of treating a by-value parameter as writable.
+fn check_town_state(prefix: &str, city: &str, suffix: &str) {
+    use std::collections::BTreeSet;
+    let separator = |c: char| !c.is_ascii_alphanumeric() && c != '_';
+    let names: BTreeSet<_> = city.split(separator).filter(|s| !s.is_empty()).collect();
+    let mut captures = BTreeSet::new();
+    for line in prefix.lines() {
+        if let Some((lhs, _)) = line.split_once(" = ") {
+            if let Some((_, var)) = lhs.trim().rsplit_once(' ') {
+                if names.contains(var) {
+                    captures.insert(var);
+                }
+            }
+        }
+    }
+    let expected: BTreeSet<_> = LIVE.split(", ").chain(["finish"]).collect();
+    assert_eq!(captures, expected, "material captures changed");
+    assert!(!suffix.split(separator).any(|s| s == "finish"), "finish escapes");
+    let mut writes = [0; 2];
+    for s in city.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        assert!(!s.contains("++") && !s.contains("--"), "increment in material");
+        if (s.starts_with("if (") && s.ends_with(") {")) || s == "}" || s == "} else {" {
+            continue;
+        }
+        assert_eq!(s.matches(';').count(), 1, "unexpected statement {s}");
+        if s.starts_with("return ") {
+            continue;
+        }
+        let (lhs, _) = s.split_once(" = ").expect("unexpected material statement");
+        match lhs {
+            "finish" => writes[0] += 1,
+            "c_23" => writes[1] += 1,
+            _ => {
+                let (kind, name) = lhs.split_once(' ').expect("unexpected write to outer state");
+                assert!(matches!(kind, "bool" | "float" | "metal::float2" | "metal::float3" | "metal::float4")
+                    && !name.contains(separator) && !expected.contains(name), "new write {lhs}");
+            }
+        }
+    }
+    assert_eq!(writes, [5, 2], "material writes changed");
+}
+
 // This skip is valid only for these consumers of visibility. Stop generation
 // on a changed material gate, a new light use or a different shading normal.
 fn check_glass(src: &str, f: &str) {
@@ -68,9 +126,8 @@ fn check_glass(src: &str, f: &str) {
     let g = once(f, GATE) + GATE.len();
     let city = &f[g..close(f, g - 2)];
     let unlit = &city[..once(city, RINT)];
-    for h in UNLIT {
-        once(unlit, h);
-    }
+    check_lead(unlit);
+    once(f, "float vis_3 = 0.0;");
     assert_eq!(unlit.matches("return ").count(), UNLIT.len());
     for name in ["vis_3", "city_1", "jet_1", "share_2"] {
         assert!(!unlit.contains(name), "unlit branch now reads {name}");
@@ -123,7 +180,8 @@ pub(super) fn twin(src: &str, town: bool) -> String {
     assert_eq!(block.matches("return ").count(), 9);
     let i = once(block, RINT);
     let (lead, rest) = (&block[..i], &block[i + RINT.len()..]);
-    UNLIT.iter().for_each(|h| { once(lead, h); });
+    check_lead(lead);
+    check_town_state(&f[..g], block, &f[z..]);
     let cuts = CLASSES.map(|h| {
         let p = once(rest, h);
         (p, close(rest, p + h.len() - 1) + 1)
