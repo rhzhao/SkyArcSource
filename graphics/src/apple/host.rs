@@ -146,6 +146,10 @@ fn slot_preflight(args: &[String]) -> bool {
 
 /// A valid iOS launch stays inside the event loop.
 pub(super) fn run() {
+    if super::reflight::capture(&std::env::args().collect::<Vec<_>>()).is_err() {
+        eprintln!("SkyArc reflight SKIP invalid capture");
+        return;
+    }
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     if !slot_preflight(&std::env::args().collect::<Vec<_>>()) {
         return;

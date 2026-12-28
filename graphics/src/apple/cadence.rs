@@ -292,6 +292,7 @@ type StampKey = (
 pub(super) struct Recorder {
     tx: Option<SyncSender<Msg>>,
     named: bool,
+    reflight: Option<(String, u8)>, // label and active PLAN stage, zero outside flight
     backlog: Arc<Backlog>,
     pub(super) submission_end: Option<f64>,
     latest: Option<(StampKey, u32)>,
@@ -319,16 +320,16 @@ pub(super) struct Recorder {
 }
 impl Recorder {
     pub fn new(args: &[String], trial: Option<&str>) -> Self {
+        let Ok(capture) = super::reflight::capture(args) else { return Self::default() };
         if args.iter().any(|a| {
             matches!(
                 a.as_str(),
                 "--verify"
                     | "--verify-tour"
-                    | "--check-reflight"
                     | "--map-only"
                     | "--no-frame-log"
                     | "--no-cadence"
-            )
+            ) || (a == "--check-reflight" && capture.is_none())
         }) || (trial.is_none()
             && args
                 .iter()
@@ -342,8 +343,10 @@ impl Recorder {
         }
         #[cfg(feature = "jitter-lab")]
         let stage_run = super::j_stages::Run::new(args, trial);
+        let mut trial = capture.or(trial).map(str::to_owned);
         let named = trial.is_some();
-        let mut trial = trial.map(str::to_owned);
+        let reflight = capture.is_some();
+        let run = capture.map(|label| (label.to_owned(), 0));
         let (tx, rx) = sync_channel(CHANNEL);
         let backlog = Arc::new(Backlog::default());
         let reader = backlog.clone();
@@ -387,7 +390,7 @@ impl Recorder {
                             let write = || -> io::Result<()> {
                                 let w = match &mut output {
                                     Some(w) => w,
-                                    None => output.insert(Log::new(trial.as_deref())?),
+                                    None => output.insert(Log::new(trial.as_deref(), reflight)?),
                                 };
                                 let through = if trial.is_some() { &reader.named_through } else { &reader.through };
                                 w.page(rows, through)
@@ -421,10 +424,12 @@ impl Recorder {
             // An unavailable named writer must not look like an opt-out.
             let mut failed = Self::default();
             failed.named = named;
+            failed.reflight = run;
             return failed;
         }
         Self {
             named,
+            reflight: run,
             tx: Some(tx),
             backlog,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
@@ -433,6 +438,21 @@ impl Recorder {
             stage_run,
             page: Vec::with_capacity(PAGE),
             ..Self::default()
+        }
+    }
+    pub(super) fn capturing_reflight(&self) -> bool {
+        self.named && self.reflight.is_some()
+    }
+    pub(super) fn reflight_stage(&mut self, marker: u8) {
+        if let Some((_, stage)) = &mut self.reflight {
+            *stage = marker;
+        }
+    }
+    pub(super) fn finish_reflight(&mut self, passed: bool) {
+        if self.capturing_reflight() {
+            let done = self.reflight.as_ref().filter(|_| passed)
+                .map(|(run, _)| format!("SkyArc reflight captured run={run}"));
+            self.seal(done);
         }
     }
     pub fn input(&mut self) {
@@ -456,6 +476,10 @@ impl Recorder {
         wall: Duration,
         marker: u8,
     ) -> Option<Frame> {
+        // Keep the FIFO exit fence after seal, but never fall back to the cache.
+        if self.reflight.as_ref().is_some_and(|(_, stage)| !self.named || *stage == 0) {
+            return None;
+        }
         if !self.connected() {
             return None;
         }
@@ -585,6 +609,11 @@ impl Recorder {
             self.page_due = frame.end + 0.350 + f64::from(self.page_phase) * (0.050 / 4294967296.);
         }
         self.last_end = frame.end;
+        // Recording provenance only. Clock, controls and renderer saw hand input.
+        if let Some((_, stage)) = &self.reflight {
+            frame.source = 5;
+            frame.marker = *stage;
+        }
         frame.segment = self.segment;
         frame.dropped = self.dropped;
         self.page.push(frame);
@@ -911,8 +940,23 @@ fn create_trial(dir: &Path) -> io::Result<File> {
     }
 }
 impl Log {
-    fn new(label: Option<&str>) -> io::Result<Self> {
-        let (root, mut out) = if let Some(label) = label {
+    fn new(label: Option<&str>, reflight: bool) -> io::Result<Self> {
+        let (root, mut out) = if reflight {
+            let label = label.ok_or_else(|| io::Error::other("missing reflight label"))?;
+            let docs = home()?.join("Documents");
+            if !docs.symlink_metadata()?.is_dir() {
+                return Err(io::Error::other("invalid documents directory"));
+            }
+            let root = docs.join("SkyReflight");
+            fs::create_dir_all(&root)?;
+            if !root.symlink_metadata()?.is_dir() {
+                return Err(io::Error::other("invalid reflight directory"));
+            }
+            let dir = root.join(label);
+            fs::create_dir(&dir)?; // A repeated label must never select an old CSV.
+            let file = File::create_new(dir.join("cadence.csv"))?;
+            (None, BufWriter::with_capacity(65536, file))
+        } else if let Some(label) = label {
             let dir = home()?.join("Documents/SkyTrials").join(label);
             fs::create_dir_all(&dir)?;
             if !dir.symlink_metadata()?.is_dir() {

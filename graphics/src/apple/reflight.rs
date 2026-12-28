@@ -51,6 +51,26 @@ const PLAN: &[(Action, State, u64)] = &[
     (Home, Menu, 700),
 ];
 
+// An explicit recorder for the ordinary iOS route. Never make this a
+// Trial or a scripted clock. Reject mixed launches before opening a window.
+pub(super) fn capture(args: &[String]) -> Result<Option<&str>, ()> {
+    if !args.iter().any(|s| s.starts_with("--capture-reflight")) {
+        return Ok(None);
+    }
+    if cfg!(all(target_os = "ios", feature = "a1-flight", skyarc_t2, not(feature = "jitter-lab"))) {
+        if let [_, q, one, link, check, capture, label] = args {
+            if q == "--quality" && one == "1" && link == "--scene-display-link"
+                && check == "--check-reflight" && capture == "--capture-reflight"
+                && (1..=48).contains(&label.len()) && !label.starts_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Ok(Some(label));
+            }
+        }
+    }
+    Err(())
+}
+
 pub(super) struct Check {
     index: usize,
     started: Option<Instant>,
@@ -107,6 +127,7 @@ impl Check {
         if self.started.is_some() {
             c.action(Period(self.original_period));
         }
+        c.cadence.finish_reflight(false);
         false
     }
 
@@ -171,6 +192,7 @@ impl Check {
             if self.index == PLAN.len() {
                 eprintln!("SkyArc reflight PASS aircraft=Arc07 stages={} ms={} completed={completed} presented={shown} errors=0",
                     PLAN.len(), (now - start).as_millis());
+                c.cadence.finish_reflight(true);
                 return false;
             }
         } else {
@@ -193,7 +215,8 @@ impl Check {
         self.last_shown = shown;
         self.since = now;
         self.last_present = now;
-        let action = PLAN[self.index].0;
+        let (action, state, _) = PLAN[self.index];
+        c.cadence.reflight_stage(if state == Flying { (self.index + 1) as u8 } else { 0 });
         eprintln!("SkyArc reflight begin stage={} action={action:?} completed={completed} presented={shown}", self.index + 1);
         c.action(action);
         if self.index + 1 == PLAN.len() {
