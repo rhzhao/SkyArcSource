@@ -396,7 +396,7 @@ impl Rim {
         continuous: bool,
         visible: impl Fn(&Tile) -> bool,
         near: impl Fn(&Tile) -> bool,
-        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        #[cfg(any(skyarc_day_townleaf, all(skyarc_t2, feature = "jitter-lab")))]
         mut mixed: Option<&mut bool>,
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))] pure_draws: &mut u32,
     ) -> bool {
@@ -442,9 +442,10 @@ impl Rim {
                             fast = is_pure;
                         }
                     }
-                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    #[cfg(any(skyarc_day_townleaf, all(skyarc_t2, feature = "jitter-lab")))]
                     if fast && !ix.is_empty() {
-                        *pure_draws += 1;
+                        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                        { *pure_draws += 1; }
                         if let Some(m) = mixed.as_deref_mut() { *m = true; }
                     }
                     if extra {

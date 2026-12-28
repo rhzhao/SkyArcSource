@@ -38,6 +38,8 @@ fn run(command: &mut Command) -> String {
 
 pub(super) fn build(temporal: bool) {
     println!("cargo:rustc-check-cfg=cfg(skyarc_day_proof)");
+    println!("cargo:rustc-check-cfg=cfg(skyarc_day_townleaf)");
+    println!("cargo:rerun-if-env-changed=SKYARC_A1_DAY_TOWNLEAF");
     let target = env::var("TARGET").unwrap();
     let (sdk, air) = match target.as_str() {
         "aarch64-apple-darwin" | "x86_64-apple-darwin" => ("macosx", "air64-apple-macos13.0"),
@@ -58,7 +60,7 @@ pub(super) fn build(temporal: bool) {
         "key294.rs",
         "clear305.rs",
         "town305.rs",
-        #[cfg(feature = "jitter-lab")]
+        #[cfg(any(feature = "jitter-lab", all(feature = "a1-flight", not(feature = "a1-bake"))))]
         "leaf305.rs",
         "glass_shader294.rs",
     ] {
@@ -151,15 +153,22 @@ pub(super) fn build(temporal: bool) {
             let variant = match (
                 code.matches("= o3_landscape(").count(),
                 code.contains("inline O3Town o3_forward("),
-                code.contains("t2b_leaf_mask_fs("),
+                code.matches("t2b_leaf_mask_fs(").count(),
+                code.matches("vertex grove_pre_vsOutput grove_pre_vs(").count(),
             ) {
-                (0, false, false) => "base",
-                (2, true, false) => "town",
+                (0, false, 0, 0) => "base",
+                (2, true, 0, 0) => "town",
+                (2, true, 1, 1) if temporal => "townleaf",
                 _ => panic!("unverified ordinary Day program"),
             };
             assert!(!code.contains("simd_is_helper_thread") && !code.contains("o3_unread"));
             let rollback = env::var("SKYARC_A1_DAY_TOWN").as_deref() == Ok("0");
             assert_eq!(variant == "base", rollback, "Day policy and generated program disagree");
+            assert_eq!(variant == "townleaf", clear305::day_crowns_requested(),
+                "Day crowns policy and generated program disagree");
+            if variant == "townleaf" {
+                println!("cargo:rustc-cfg=skyarc_day_townleaf");
+            }
             println!("cargo:rustc-cfg=skyarc_day_proof");
             println!("cargo:rustc-env=SKYARC_DAY_PROGRAM={variant}");
         }

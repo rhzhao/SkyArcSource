@@ -423,8 +423,10 @@ pub(super) struct Renderer {
     pub failed: bool,
     pub disable_rt: bool,
     submitted: VecDeque<Submitted>,
-    #[cfg(skyarc_day_proof)]
+    #[cfg(all(skyarc_day_proof, not(skyarc_day_townleaf)))]
     last_day_job: u64,
+    #[cfg(skyarc_day_townleaf)]
+    last_day_job: super::lab218::DayProgress,
     #[cfg(skyarc_t2)]
     t2_rejected: bool,
     // Submitted Temporal frames and history resets within the current
@@ -530,7 +532,7 @@ impl Renderer {
             disable_rt: false,
             submitted: VecDeque::new(),
             #[cfg(skyarc_day_proof)]
-            last_day_job: 0,
+            last_day_job: Default::default(),
             #[cfg(skyarc_t2)]
             t2_rejected: false,
             #[cfg(skyarc_t2)]
@@ -760,6 +762,8 @@ impl Renderer {
         mut trace: Option<&mut super::cadence::Frame>,
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         lab_marker: Option<u8>,
+        #[cfg(skyarc_day_townleaf)]
+        day_initial: bool,
     ) -> bool {
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         let ga3_marker = lab_marker.filter(|_| self.ga3.is_some());
@@ -863,6 +867,8 @@ impl Renderer {
             { scene.ga3 = ga3_marker.map(|_| super::ga3::Frame::default()); }
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
             { scene.townleaf = townleaf_sample.then(Default::default); }
+            #[cfg(skyarc_day_townleaf)]
+            { scene.day_initial = day_initial; }
             scene.mist_test = trial.as_ref().map(|t| t.mist_test).unwrap_or_default();
             scene.full_mirror = trial.as_ref().is_some_and(|t| t.full_mirror);
             scene.encode(
@@ -1083,9 +1089,13 @@ impl Renderer {
         }
         self.submitted.push_back(Submitted {
             cmd: cmd.to_owned(),
-            #[cfg(skyarc_day_proof)]
+            #[cfg(all(skyarc_day_proof, not(skyarc_day_townleaf)))]
             day: self.scene.as_ref().filter(|_| temporal)
                 .map(|s| s.experiment218.day).unwrap_or_default(),
+            #[cfg(skyarc_day_townleaf)]
+            day: self.scene.as_ref().map(|s| super::lab218::DayReceipt {
+                resolved: temporal, ..s.experiment218.day
+            }).unwrap_or_default(),
             #[cfg(skyarc_t2)]
             temporal,
             #[cfg(skyarc_t2)]

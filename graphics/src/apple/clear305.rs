@@ -530,6 +530,10 @@ impl Programs {
             permit()?;
             Some(library!(d, "day_primary_leaf")?)
         } else { None };
+        #[cfg(skyarc_day_townleaf)]
+        if period == TimeOfDay::Day && self.pure35.is_none() {
+            return Err("Day crowns require a complete mirror".into());
+        }
         let mut pair = Box::new(self.clone());
         let p = pair.t2b.as_deref_mut().ok_or("no temporal primary")?;
         let opaque = |vs: &str, fs: &str| {
@@ -554,6 +558,14 @@ impl Programs {
         p.town = opaque("settlement_vs", "land_fs")?;
         p.k14 = opaque("k14_vs", "k14_fs")?;
         p.grove = opaque("grove_vs", "tree_fs")?;
+        #[cfg(skyarc_day_townleaf)]
+        if period == TimeOfDay::Day {
+            if p.pure35.is_none() { return Err("Day crowns require both city entries".into()); }
+            let mask = opaque("grove_pre_vs", "leaf_mask_fs")?;
+            let shade = opaque("grove_pre_vs", "tree_fs")?;
+            permit()?;
+            p.day_crowns = Some(DayCrowns { mask, shade, settled: settled_crowns(d)? });
+        }
         #[cfg(feature = "jitter-lab")]
         if matches!(arm, City::Leaf | City::LeafFirst | City::TownLeaf) {
             p.leaf305 = Some((opaque("grove_vs", "leaf_mask_fs")?, arm != City::Leaf));

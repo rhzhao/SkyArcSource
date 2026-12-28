@@ -1565,6 +1565,9 @@ impl Client {
             self.live305.as_ref().map(live305::Run::marker)
                 .or_else(|| self.trial.as_ref().filter(|t| t.live_timing()).map(|_| 0))
         } else { None };
+        #[cfg(skyarc_day_townleaf)]
+        let day_initial = fly && self.ui.view == 0 && self.orbit == Vec2::ZERO
+            && (ordinary || self.trial.as_ref().is_some_and(trial::Trial::live_timing));
         self.redraw = !self.gpu.draw(
             out,
             v,
@@ -1575,6 +1578,8 @@ impl Client {
             trace.as_mut(),
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
             lab_marker,
+            #[cfg(skyarc_day_townleaf)]
+            day_initial,
         );
         if let Some(f) = trace { self.cadence.push(f); }
         if fly && self.ui.paused { self.cadence.boundary(); }

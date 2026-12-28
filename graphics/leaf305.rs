@@ -1,4 +1,4 @@
-//! Lab-only Day tree depth prepass. Keep t2b_tree_fs byte-for-byte intact.
+//! Day tree depth prepass. Keep t2b_tree_fs byte-for-byte intact.
 //! Equal depth does not identify a tree. The exact original cut-out must
 //! run again on the shading draw, including all ties with other geometry.
 
@@ -46,4 +46,28 @@ pub(super) fn twin(src: &str) -> String {
     once(prefix, unused);
     let mask = prefix.replacen(unused, "", 1);
     format!("{}{MASK}{mask}}}\n{}", &src[..z], &src[z..])
+}
+
+// Preserve the entire T program. Only the initial camera binds the extra
+// invariant vertex entry. Both its draws use the original instance layout.
+#[cfg(all(feature = "a1-flight", not(any(feature = "jitter-lab", feature = "a1-bake"))))]
+pub(super) fn append_day(town: &str) -> String {
+    assert!(!town.contains("grove_pre_vs"));
+    assert_eq!(town.matches("= o3_landscape(").count(), 2);
+    let p = twin(town);
+    let block = |tag: &str| {
+        let a = once(&p, tag);
+        let z = a + p[a..].find("\n}\n").expect("end of crown entry") + 3;
+        &p[a..z]
+    };
+    let original = block("struct grove_vsOutput {\n");
+    assert_eq!(original.matches("grove_vsOutput").count(), 4);
+    once(original, "vertex grove_vsOutput grove_vs(\n");
+    once(original, "grove_vsInput varyings_3 [[stage_in]]");
+    once(original, "clip [[position, invariant]]");
+    let pre = original.replace("grove_vsOutput", "grove_pre_vsOutput")
+        .replacen(" grove_vs(\n", " grove_pre_vs(\n", 1);
+    assert_eq!(pre.replace("grove_pre_vs", "grove_vs"), original);
+    let mask = block(MASK);
+    format!("{town}\n{pre}\n{mask}")
 }

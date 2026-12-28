@@ -332,6 +332,8 @@ pub(super) struct Scene {
     t2_epoch: u64,
     pub(super) mist_test: MistTest,
     pub(super) full_mirror: bool,
+    #[cfg(skyarc_day_townleaf)]
+    pub(super) day_initial: bool,
     proof218: Option<sea_proof::Relief>,
     pub(super) experiment218: super::lab218::Stats,
     pub(super) planar_encoded: bool,
@@ -571,7 +573,7 @@ fn mixed_subset<'a>(
     town: &RenderPipelineStateRef,
     fixed: &RenderPipelineStateRef,
     visible: impl FnMut(&'a Tile) -> bool,
-    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    #[cfg(any(skyarc_day_townleaf, all(skyarc_t2, feature = "jitter-lab")))]
     mut mixed: Option<&mut bool>,
     #[cfg(all(skyarc_t2, feature = "jitter-lab"))] pure_draws: &mut u32,
 ) {
@@ -584,9 +586,10 @@ fn mixed_subset<'a>(
         }
         #[cfg(all(test, target_os = "macos"))]
         FIXED_RUNS[0].fetch_add(u32::from(pure), std::sync::atomic::Ordering::Relaxed);
-        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        #[cfg(any(skyarc_day_townleaf, all(skyarc_t2, feature = "jitter-lab")))]
         if bound && !ix.is_empty() {
-            *pure_draws += 1;
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            { *pure_draws += 1; }
             if let Some(m) = mixed.as_deref_mut() { *m = true; }
         }
         m.draw(e, ix);
@@ -964,6 +967,8 @@ impl Scene {
         let mut scene = Self {
             mist_test: MistTest::Normal,
             full_mirror: false,
+            #[cfg(skyarc_day_townleaf)]
+            day_initial: false,
             proof218: super::lab218::arm().sea().then(||sea_proof::Relief::new(heights)),
             experiment218: Default::default(),
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
@@ -1486,8 +1491,11 @@ impl Scene {
         // Sample the pair once for both passes, after validating eligibility.
         #[cfg(skyarc_t2)]
         let pair = if t2_uniforms.is_some() && clear_contract { pipes.optimized(time) } else { None };
-        #[cfg(skyarc_day_proof)]
+        #[cfg(all(skyarc_day_proof, not(skyarc_day_townleaf)))]
         let day_job = if pair.is_some() && time == TimeOfDay::Day { pipes.day_job() } else { 0 };
+        // Keep the job even when its pair was late for the current frame.
+        #[cfg(skyarc_day_townleaf)]
+        let day_job = if time == TimeOfDay::Day { pipes.day_job() } else { 0 };
         #[cfg(skyarc_t2)]
         let t2_active = t2_uniforms.is_some();
         // T2 has confirmed this frame. Publish one center to the depth pass,
@@ -1976,13 +1984,25 @@ impl Scene {
             // Read only by translucent PSOs. Opaque output never blends.
             e.set_blend_color(0.,0.,0.,128./255.);
         }
-        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        #[cfg(any(skyarc_day_townleaf, all(skyarc_t2, feature = "jitter-lab")))]
         let trees294 = flight.map(|_| &self.trees294);
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         let leaf = pipes.leaf305.as_ref(); // only ever set on the T2 primary
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         let mut receipt = self.townleaf.as_mut().filter(|_| measured);
-        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        #[cfg(skyarc_day_townleaf)]
+        let day_scope = self.day_initial && day_job != 0 && flight07 && selected.is_some() && session.is_some()
+            && t2_active && clear_contract && library == 2 && v.camera == 0 && v.quality == 1
+            && hardware.is_some() && window.is_none();
+        #[cfg(skyarc_day_townleaf)]
+        let crowns = pipes.day_crowns.as_ref().filter(|_| day_scope && pair.is_some());
+        #[cfg(skyarc_day_townleaf)]
+        let leaf = crowns.map(|p| (&p.mask, true));
+        #[cfg(skyarc_day_townleaf)]
+        let mut day_draws = super::lab218::CrownDraws::default();
+        #[cfg(skyarc_day_townleaf)]
+        let mut receipt = (measured && crowns.is_some()).then_some(&mut day_draws);
+        #[cfg(any(skyarc_day_townleaf, all(skyarc_t2, feature = "jitter-lab")))]
         let street_mask = |mask: &RenderPipelineStateRef| {
             e.set_render_pipeline_state(mask);
             if let Some(a) = &self.avenues {
@@ -1993,7 +2013,7 @@ impl Scene {
         };
         // Mask first: crowns settle depth before anything opaque is shaded.
         // Same tiles, buffers and order as the shading draw further down.
-        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        #[cfg(any(skyarc_day_townleaf, all(skyarc_t2, feature = "jitter-lab")))]
         if let Some((mask, true)) = leaf {
             street_mask(mask);
             if let Some(f) = receipt.as_deref_mut() {
@@ -2118,7 +2138,7 @@ impl Scene {
                 if use_rim && flight.is_some_and(|c| c.rim.draw(
                     e,m,town,pipes.pure35.as_ref().map(|p| &*p.main),rim_view,rim_size,s.p,eye,continuous_rim,
                     |t| visible(&clip,t),|t| primary(id, t, continuous_rim),
-                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    #[cfg(any(skyarc_day_townleaf, all(skyarc_t2, feature = "jitter-lab")))]
                     receipt.as_deref_mut().map(|f| &mut f.mixed),
                     #[cfg(all(skyarc_t2, feature = "jitter-lab"))] &mut audit.pure,
                 )) {continue}
@@ -2151,7 +2171,7 @@ impl Scene {
             let shown = |t: &Tile| visible(&clip, t) && primary(id, t, false);
             if let Some(p) = pipes.pure35.as_ref().filter(|_| !m.facade) {
                 mixed_subset(m, e, town, &p.main, shown,
-                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    #[cfg(any(skyarc_day_townleaf, all(skyarc_t2, feature = "jitter-lab")))]
                     receipt.as_deref_mut().map(|f| &mut f.mixed),
                     #[cfg(all(skyarc_t2, feature = "jitter-lab"))] &mut audit.pure,
                 );
@@ -2161,7 +2181,7 @@ impl Scene {
                 else if m.facade { &pipes.facade } else { town });
             subset(m, e, &m.scenery, shown);
         }
-        #[cfg(skyarc_day_proof)]
+        #[cfg(all(skyarc_day_proof, not(skyarc_day_townleaf)))]
         if day_job != 0 && measured && session.is_some() && flight07 && selected.is_some()
             && t2_active && clear_contract && v.quality == 1 && v.camera == 0 && library == 2
         {
@@ -2241,7 +2261,7 @@ impl Scene {
             e.draw_primitives_instanced(TRI, 0, 30, n);
             e.set_depth_stencil_state(&self.opaque);
         }
-        #[cfg(not(all(skyarc_t2, feature = "jitter-lab")))]
+        #[cfg(not(any(skyarc_day_townleaf, all(skyarc_t2, feature = "jitter-lab"))))]
         let trees294=flight.map(|_|&self.trees294);
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         if let Some((mask, first)) = leaf {
@@ -2263,19 +2283,36 @@ impl Scene {
                 });
             }
         }
+        #[cfg(skyarc_day_townleaf)]
+        if let Some(p) = crowns {
+            e.set_depth_stencil_state(&p.settled);
+            e.set_render_pipeline_state(&p.shade);
+        } else {
+            e.set_render_pipeline_state(&pipes.grove);
+        }
+        #[cfg(not(skyarc_day_townleaf))]
         e.set_render_pipeline_state(&pipes.grove);
         if let Some(a) = &self.avenues {
             e.set_vertex_buffer(0, Some(a), 0);
             if let Some(trees)=trees294 {trees.draw(e,0..24,a.length()/44)}
             else {e.draw_primitives_instanced(TRI, 0, 24, a.length() / 44)}
         }
-        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        #[cfg(any(skyarc_day_townleaf, all(skyarc_t2, feature = "jitter-lab")))]
         if let Some(f) = receipt.as_deref_mut() {
             f.shaded = self.avenues.as_ref().map_or(0, |a| a.length() / 44);
             f.shade_tiles = fine.len();
         }
         for (tile, m) in fine {
             m.grove(e, tile, absolute,trees294);
+        }
+        #[cfg(skyarc_day_townleaf)]
+        if day_scope && measured {
+            self.experiment218.day = super::lab218::DayReceipt {
+                job: day_job, owners: day_owners,
+                main: pair.is_some() && pipes.pure35.is_some(),
+                mirror: pair.is_some_and(|p| p.pure35.is_some()),
+                pair: pair.is_some(), resolved: false, crowns: day_draws,
+            };
         }
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         if let Some(f) = receipt {

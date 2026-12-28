@@ -60,9 +60,110 @@ pub(super) struct DayReceipt {
     pub owners: u8,
     pub main: bool,
     pub mirror: bool,
+    #[cfg(skyarc_day_townleaf)]
+    pub pair: bool,
+    #[cfg(skyarc_day_townleaf)]
+    pub resolved: bool,
+    #[cfg(skyarc_day_townleaf)]
+    pub crowns: CrownDraws,
 }
 
-#[cfg(skyarc_day_proof)]
+#[cfg(skyarc_day_townleaf)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct CrownDraws {
+    pub mixed: bool,
+    pub pre: u64,
+    pub shaded: u64,
+    pub mask_tiles: usize,
+    pub shade_tiles: usize,
+}
+
+#[cfg(skyarc_day_townleaf)]
+#[derive(Default)]
+pub(super) struct DayProgress {
+    job: u64,
+    first: bool,
+    mixed: bool,
+    fallback: bool,
+    partial: bool,
+    failed: bool,
+}
+
+#[cfg(skyarc_day_townleaf)]
+impl DayReceipt {
+    fn event(self, success: bool, last: &mut DayProgress) -> Option<&'static str> {
+        if self.job == 0 || self.job < last.job { return None; }
+        if self.job > last.job {
+            *last = DayProgress { job: self.job, ..Default::default() };
+        }
+        let c = self.crowns;
+        // Record early base frames even when this job publishes and succeeds
+        // later. A late publication never upgrades the earlier command.
+        if !success {
+            return (!std::mem::replace(&mut last.failed, true)).then_some("gpu_failed");
+        }
+        if !self.pair {
+            return (!std::mem::replace(&mut last.fallback, true)).then_some("fallback_complete");
+        }
+        if !self.resolved || self.owners != 3 || !self.main || !self.mirror
+            || c.pre == 0 || c.pre != c.shaded || c.mask_tiles != c.shade_tiles
+        {
+            return (!std::mem::replace(&mut last.partial, true)).then_some("partial_complete");
+        }
+        if !last.first {
+            last.first = true;
+            last.mixed = c.mixed;
+            return Some("first_complete");
+        }
+        if c.mixed && !last.mixed {
+            last.mixed = true;
+            return Some("mixed_complete");
+        }
+        None
+    }
+
+    pub(super) fn retire(self, success: bool, last: &mut DayProgress) {
+        let Some(event) = self.event(success, last) else { return };
+        let c = self.crowns;
+        eprintln!("SkyArc A1 Day build={} job={} variant={} event={event} mixed_main={} mixed_mirror={} owners={} mixed_draw={} pre={} shade={} fine_pre={} fine_shade={}",
+            env!("SKYARC_APPLE_BUILD"), self.job, env!("SKYARC_DAY_PROGRAM"),
+            u8::from(self.main), u8::from(self.mirror), self.owners, u8::from(c.mixed),
+            c.pre, c.shaded, c.mask_tiles, c.shade_tiles);
+    }
+}
+
+#[cfg(all(test, skyarc_day_townleaf))]
+#[test]
+fn day_crown_receipts_keep_early_fallback_and_require_a_single_command() {
+    let mut last = DayProgress::default();
+    let ok = DayReceipt {
+        job: 4, owners: 3, main: true, mirror: true, pair: true, resolved: true,
+        crowns: CrownDraws { mixed: true, pre: 9, shaded: 9, mask_tiles: 2, shade_tiles: 2 },
+    };
+    let pending = DayReceipt { pair: false, ..ok };
+    assert_eq!(pending.event(true, &mut last), Some("fallback_complete"));
+    assert_eq!(pending.event(true, &mut last), None);
+    let missing = DayReceipt { crowns: CrownDraws { mixed: false, ..ok.crowns }, ..ok };
+    assert_eq!(missing.event(true, &mut last), Some("first_complete"));
+    assert_eq!(ok.event(true, &mut last), Some("mixed_complete"));
+    assert_eq!(ok.event(true, &mut last), None);
+    assert_eq!(ok.event(false, &mut last), Some("gpu_failed"));
+    assert!(last.fallback && last.failed);
+    for partial in [
+        DayReceipt { main: false, ..ok }, DayReceipt { mirror: false, ..ok },
+        DayReceipt { owners: 1, ..ok }, DayReceipt { resolved: false, ..ok },
+        DayReceipt { crowns: CrownDraws { shaded: 8, ..ok.crowns }, ..ok },
+        DayReceipt { crowns: CrownDraws { shade_tiles: 1, ..ok.crowns }, ..ok },
+        DayReceipt { crowns: CrownDraws { pre: 0, shaded: 0, ..ok.crowns }, ..ok },
+    ] {
+        assert_eq!(partial.event(true, &mut DayProgress::default()), Some("partial_complete"));
+    }
+    assert_eq!(DayReceipt { job: 5, ..ok }.event(true, &mut last), Some("first_complete"));
+    assert_eq!(ok.event(false, &mut last), None);
+    assert!(!last.fallback && !last.partial && !last.failed);
+}
+
+#[cfg(all(skyarc_day_proof, not(skyarc_day_townleaf)))]
 impl DayReceipt {
     pub(super) fn retire(self, success: bool, last: &mut u64) {
         if self.job == 0 || (success && self.job <= *last) { return; }

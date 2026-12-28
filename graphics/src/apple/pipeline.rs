@@ -27,6 +27,8 @@ fn descriptors(vs: &str) -> Option<&VertexDescriptorRef> {
             a.set_buffer_index(slot);
         }
     };
+    #[cfg(skyarc_day_townleaf)]
+    let vs = if vs == "grove_pre_vs" { "grove_vs" } else { vs };
     let vs = vs.strip_prefix("water_").unwrap_or(vs);
     match vs {
         "covered_vs" => stream(0, true, 16, &[(Float4, 0)]),
@@ -108,7 +110,7 @@ fn make_variant(d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool
         } else {
             COLOR
         });
-        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        #[cfg(any(skyarc_day_townleaf, all(skyarc_t2, feature = "jitter-lab")))]
         if fs == "leaf_mask_fs" {
             a.set_write_mask(MTLColorWriteMask::empty());
         }
@@ -199,6 +201,31 @@ impl Pure35 {
         })
     }
 }
+// Keep the tested initial-camera pair separate from the original T grove.
+#[cfg(skyarc_day_townleaf)]
+#[derive(Clone)]
+pub(super) struct DayCrowns {
+    pub mask: Pipe,
+    pub shade: Pipe,
+    pub settled: DepthStencilState,
+}
+
+#[cfg(skyarc_day_townleaf)]
+fn settled_crowns(d: &DeviceRef) -> Result<DepthStencilState, String> {
+    use foreign_types::ForeignType;
+    use objc::{msg_send, runtime::Object, sel, sel_impl};
+    let z = DepthStencilDescriptor::new();
+    z.set_depth_compare_function(MTLCompareFunction::Equal);
+    z.set_depth_write_enabled(false);
+    // The new method transfers ownership. Check nil before constructing
+    // the typed owner so the entire candidate can be dropped on failure.
+    unsafe {
+        let state: *mut Object = msg_send![d, newDepthStencilStateWithDescriptor: &*z];
+        if state.is_null() { return Err("Day crown depth allocation failed".into()); }
+        Ok(DepthStencilState::from_ptr(state.cast()))
+    }
+}
+
 #[cfg_attr(skyarc_t2,derive(Clone))]
 pub(super) struct Programs {
     #[cfg(skyarc_t2)]
@@ -233,6 +260,8 @@ pub(super) struct Programs {
     pub ridge: Pipe,
     pub sea: Pipe,
     pub grove: Pipe,
+    #[cfg(skyarc_day_townleaf)]
+    pub day_crowns: Option<DayCrowns>,
     // Tree mask PSO and whether it runs before the opaque scene. Only the
     // published Day T2 primary of a leaf305 lab run carries it.
     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
@@ -470,6 +499,8 @@ impl Programs {
             grove: pipe("grove_vs", "tree_fs")?,
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
             leaf305: None,
+            #[cfg(skyarc_day_townleaf)]
+            day_crowns: None,
             foliage: pipe("leaf_vs", "leaf_fs")?,
             mirror_land: pipe("settlement_vs", "mirror_land_fs")?,
             mirror_ridge: pipe("ridge_vs", "mirror_ridge_fs")?,

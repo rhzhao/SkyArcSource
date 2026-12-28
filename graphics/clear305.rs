@@ -5,7 +5,7 @@ use std::{fs, path::Path};
 #[cfg(any(feature = "jitter-lab", all(feature = "a1-flight", not(feature = "a1-bake"))))]
 #[path = "town305.rs"]
 mod town305;
-#[cfg(feature = "jitter-lab")]
+#[cfg(any(feature = "jitter-lab", all(feature = "a1-flight", not(feature = "a1-bake"))))]
 #[path = "leaf305.rs"]
 mod leaf305;
 
@@ -173,6 +173,15 @@ fn day_helper(mut code: String) -> String {
     code
 }
 
+#[cfg(all(feature = "a1-flight", not(any(feature = "jitter-lab", feature = "a1-bake"))))]
+pub(super) fn day_crowns_requested() -> bool {
+    match std::env::var("SKYARC_A1_DAY_TOWNLEAF").as_deref() {
+        Ok("1") => true,
+        Ok("0") | Err(std::env::VarError::NotPresent) => false,
+        _ => panic!("SKYARC_A1_DAY_TOWNLEAF must be 0 or 1"),
+    }
+}
+
 pub(super) fn generate(out: &Path, name: &str) -> String {
     #[cfg(feature = "jitter-lab")]
     if let Some(arm) = name.strip_prefix("day_primary_") {
@@ -249,8 +258,11 @@ pub(super) fn generate(out: &Path, name: &str) -> String {
     if name == "day_primary" && std::env::var("TARGET").as_deref() == Ok("aarch64-apple-ios") {
         println!("cargo:rerun-if-env-changed=SKYARC_A1_DAY_TOWN");
         match std::env::var("SKYARC_A1_DAY_TOWN").as_deref() {
-            Ok("0") => {}
-            Ok("1") | Err(std::env::VarError::NotPresent) => return town305::twin(&code, true),
+            Ok("0") => assert!(!day_crowns_requested(), "Day crowns require Town"),
+            Ok("1") | Err(std::env::VarError::NotPresent) => {
+                let town = town305::twin(&code, true);
+                return if day_crowns_requested() { leaf305::append_day(&town) } else { town };
+            }
             _ => panic!("SKYARC_A1_DAY_TOWN must be 0 or 1"),
         }
     }
