@@ -125,6 +125,8 @@ def frame(r, order=None):
     if bad_commit and order is not None:
         order.update(clock_order="commit_before_begin" if early_commit else "commit_after_present",
                      commit_minus_begin_ms=(start-r.begin_s)*1000.)
+        if not early_commit:
+            order["commit_minus_present_ms"] = (start-r.present_s)*1000.
     if shown and (r.gpu_end_s or 0.) > r.present_s+tol:
         # An observed presentation is independent evidence. Keep the reported
         # duration for review, but do not attribute work or bridge G across it.

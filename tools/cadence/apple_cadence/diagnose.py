@@ -16,7 +16,8 @@ if __name__ == "__main__":
 from experiments import summary as experiment_summary, ticket_info
 from findings import LABEL, associations, findings
 from intake import INTERRUPTED, InputIssue, Limits, legs, load, receipt
-from metrics import edges, frame, policy_timings, rate_counts, submitted_phase, summarize, windows
+from metrics import (CLOCK_TOL_S, edges, frame, policy_timings, rate_counts, submitted_phase,
+                     summarize, windows)
 
 SCHEMA = "apple_cadence/2"
 BACKEND = "apple_native"
@@ -162,7 +163,7 @@ def analyze(paths, arc07=False, limits=Limits()):
     partial = any(audit[k] for k in ("empty_files", "invalid_rows", "unterminated_tails", "missing_attempts",
                                      "conflicts", "reused_submissions", "missing", "prefix_unknown", "dropped_sessions",
                                      "gpu_unavailable", "invalid_wait", "clock_breaks", "experiment_issues"))
-    if audit.get("mixed_source_sessions"):
+    if audit.get("mixed_source_sessions") or audit.get("unattributed") or audit.get("legacy_source_column"):
         partial = True
     if audit.get("gpu_fault_sessions") or any(audit["non_submission"].get(k) for k in INTERRUPTED):
         partial = True
@@ -221,11 +222,19 @@ def intro(report):
         unconfirmed = sum(len(x["day_without_active"] or []) for x in reflights)
         if unconfirmed:
             result.append(f"有 {unconfirmed} 个带普通票据的重飞日间阶段未见活动提交。")
+    if a.get("legacy_source_column"):
+        result.append("旧版 v1 带有非原生来源列。仅按其变化切段，不用它确认录制来源。")
     if a.get("mixed_source_sessions"):
-        result.append(f"来源混用或缺失的会话 {a['mixed_source_sessions']} 个，已按来源切段。请核对原始快照。")
+        result.append(f"来源混用的会话 {a['mixed_source_sessions']} 个，已按来源切段。请核对原始快照。")
+    if a.get("unattributed"):
+        u = a["unattributed"]
+        result.append(f"来源不明的输入 {u['rows']} 行，含提交 {u['submitted']} 行、"
+                      f"未提交 {u['rows']-u['submitted']} 行，布局拒收且来源为默认值的有 {u['default_layout']} 行。"
+                      f"其中 {u['same_attempt_rows']} 行与保留尝试同号。已单列，未据此合并、去重或认定冲突。")
     if a.get("gpu_fault_sessions"):
-        result.append(f"有 GPU 失败或累计错误的会话 {a['gpu_fault_sessions']} 个。"
-                      "累计值可能包含记录起点之前的错误。")
+        failures = sum(s.get("gpu_failed_submissions") or 0 for s in a["sessions"])
+        result.append(f"有 GPU 失败或累计错误的会话 {a['gpu_fault_sessions']} 个，"
+                      f"保留记录中明确失败的提交 {failures} 次。累计值可能包含记录起点之前的错误。")
     for c in a.get("controllers", []):
         result.append(f"{SOURCES[c['input_source']]} {c['experiment']} 偏好 60 Hz 的提交 {c['slot_pref_60_n']}，"
                       f"120 Hz 的提交 {c['slot_pref_120_n']}，连续票据内观察到换档 {c['slot_switch_n']} 次，"
@@ -244,12 +253,22 @@ def intro(report):
     orders = a.get("clock_order", {})
     if orders.get("commit_before_begin"):
         result.append(f"提交时标早于本次开始 {orders['commit_before_begin']} 次，已排除相关耗时。")
+    if orders.get("commit_after_present"):
+        result.append(f"提交时标晚于呈现时标 {orders['commit_after_present']} 次，已排除相关耗时。")
     if orders.get("present_before_gpu_end"):
+        note = ("GPU 失败或累计错误另计，时标顺序无法说明故障原因。" if a.get("gpu_fault_sessions")
+                else "不能据此认定故障。")
         result.append(f"呈现时标早于 GPU 结束时标 {orders['present_before_gpu_end']} 次。"
-                      "保留呈现间隔，GPU 时序待核，不能据此认定故障。")
+                      "保留呈现间隔，GPU 时序待核。" + note)
     if a["event_counts"].get("callback_order"):
-        result.append(f"呈现回调早于呈现时标或完成回调晚于呈现时标 {a['event_counts']['callback_order']} 次。"
-                      "回调顺序单独记录，不据此排除 GPU 计时。")
+        result.append(f"回调顺序单列 {a['event_counts']['callback_order']} 条，不据此排除 GPU 计时。")
+        for k, sign, label in (("present_cb_minus_present_ms", -1, "呈现回调最多提前"),
+                               ("complete_cb_minus_present_ms", 1, "完成回调最多晚到")):
+            samples = ((e[k]*sign, e) for e in report["events"] if e["kind"] == "callback_order"
+                       and e.get(k) is not None)
+            dt, row = max(samples, key=lambda item: item[0], default=(0., None))
+            if dt > 1000.*CLOCK_TOL_S:
+                result.append(f"相对呈现时标，{label} {fmt(dt, 5)} ms（{row['session']}，尝试 {row['attempt']}）。")
     if a["empty_files"]:
         result.append(f"空文件或仅有表头 {a['empty_files']} 份，未据此推算遗漏时长。")
     if a["excluded"]:
@@ -297,7 +316,7 @@ def detail(e):
     if e.get("clock_order") == "commit_before_begin":
         return f"提交时标早于开始 {fmt(-e['commit_minus_begin_ms'], 5)} ms"
     if e.get("clock_order") == "commit_after_present":
-        return "提交时标晚于呈现"
+        return f"提交时标晚于呈现 {fmt(e.get('commit_minus_present_ms'), 5)} ms"
     if e["kind"] == "callback_order":
         return (f"相对呈现时标，呈现回调 {fmt(e['present_cb_minus_present_ms'], 5)} ms，"
                 f"完成回调 {fmt(e['complete_cb_minus_present_ms'], 5)} ms")
