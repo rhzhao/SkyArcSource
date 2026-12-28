@@ -11,4 +11,4 @@
 
 - [Apple 原生记录诊断](apple_cadence/README.md)覆盖 iOS A1 和原生 Mac。获取应用缓存的静止快照后，将同一批次的滚动文件一并交给工具。请同时查看回执覆盖率、末尾缺报与时段变化。
 - [桌面 Dev wgpu 记录诊断](wgpu_cadence.md)处理应用侧提交返回和输入时标。此路径没有实际显示回执，请保留这个限制。
-- 在此目录可运行 `python3 -B -S -m unittest discover` 和 `python3 -B -S -m unittest discover -s apple_cadence/tests`。性能改动仍需用目标设备的运行记录核实。
+- 在此目录可运行 `python3 -B -S -m unittest discover` 和 `(cd apple_cadence && python3 -B -S -m unittest discover -s tests)`。性能改动仍需用目标设备的运行记录核实。
