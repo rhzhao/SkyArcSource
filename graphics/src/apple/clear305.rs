@@ -35,6 +35,8 @@ impl City {
 
 #[cfg(feature = "jitter-lab")]
 static DAY_CITY: OnceLock<City> = OnceLock::new();
+#[cfg(feature = "jitter-lab")]
+static DAY_SEABED: OnceLock<Option<bool>> = OnceLock::new();
 
 // GA4 accepts just the two known timed routes. Parse the entire argument
 // list so a second arm, a malformed option value or a future experiment
@@ -61,6 +63,10 @@ fn townleaf_route(args: &[String]) -> bool {
         if count(k) != 1 { return false; }
         let ok = match k {
             "--townleaf305" | "--scene-display-link" => true,
+            "--seabed305" => {
+                use super::super::j_al7;
+                !args.iter().any(|s| s == "--j-slot") && j_al7::route(args) == Some(j_al7::Arm::L)
+            }
             // Only the exact, labelled day Nora timing route may add Cone.
             "--j-leaf" => !live && it.next() == Some("cone") && count("--run") == 1
                 && count("--quality") == 1 && count("--scene-display-link") == 1,
@@ -301,6 +307,16 @@ impl Programs {
                 || super::super::j_still::enabled());
             choose_day_city(args, timed_run && eligible)
         });
+        let want_sea = args.iter().any(|s| s == "--seabed305");
+        let sea = *DAY_SEABED.get_or_init(|| {
+            use super::super::j_al7;
+            let has = |name: &str| args.iter().any(|k| k == name);
+            (cfg!(all(target_os = "ios", target_arch = "aarch64", not(target_abi = "sim")))
+                && requested == City::TownLeaf && has("--j-live") && !has("--j-slot")
+                && has("--j-clock") && has("--j-track") && j_al7::route(args) == Some(j_al7::Arm::L))
+                .then_some(want_sea)
+        });
+        if let Some(on) = sea { eprintln!("Arc07 seabed305 requested={}", u8::from(on)); }
         if let Some((period, want)) = PERIOD_TOWN.get_or_init(|| {
             use super::super::t2;
             choose_period_town(args, timed_run && t2::configured() && t2::mode() == t2::Mode::T2)
@@ -318,6 +334,7 @@ impl Programs {
     // None is not a city arm. Some(false) is a refused city request.
     #[cfg(feature = "jitter-lab")]
     pub(in crate::apple) fn city_selected(flag: &str) -> Option<bool> {
+        if flag == "--seabed305" { return Some(Self::seabed_requested()); }
         let key = flag.strip_prefix("--")?;
         let &(arm, _) = City::TRIALS.iter().find(|(_, name)| *name == key)?;
         Some(DAY_CITY.get() == Some(&arm)
@@ -327,6 +344,16 @@ impl Programs {
     #[cfg(feature = "jitter-lab")]
     pub(in crate::apple) fn townleaf_requested() -> bool {
         DAY_CITY.get() == Some(&City::TownLeaf)
+    }
+
+    #[cfg(feature = "jitter-lab")]
+    pub(in crate::apple) fn seabed_requested() -> bool {
+        Self::seabed_trial() == Some(true)
+    }
+
+    #[cfg(feature = "jitter-lab")]
+    pub(in crate::apple) fn seabed_trial() -> Option<bool> {
+        DAY_SEABED.get().copied().flatten()
     }
 
     #[cfg(feature = "jitter-lab")]
@@ -435,6 +462,8 @@ impl Programs {
                             // reachable. Even a rejected pair owns Metal objects.
                             #[cfg(skyarc_day_proof)]
                             let mixed = (pair.t2b.as_ref().is_some_and(|p| p.pure35.is_some()), pair.pure35.is_some());
+                            #[cfg(feature = "jitter-lab")]
+                            let sea = pair.t2b.as_ref().is_some_and(|p| p.seabed305.is_some());
                             let mut candidate = Some(pair);
                             let published = gate.while_active(alive, || {
                                 target.upgrade().map(|cell| {
@@ -463,6 +492,9 @@ impl Programs {
                                 }
                                 #[cfg(feature = "jitter-lab")]
                                 if period == TimeOfDay::Day {
+                                    if Self::seabed_trial().is_some() {
+                                        eprintln!("Arc07 seabed305 day_published={}", u8::from(sea));
+                                    }
                                     for (arm, name) in City::TRIALS {
                                         if arm == City::TownLeaf && !Self::townleaf_requested() { continue; }
                                         eprintln!("Arc07 {name} day_published={}", u8::from(city == arm));
@@ -612,6 +644,13 @@ impl Programs {
         p.land = opaque("land_vs", "terrain_fs")?;
         p.ridge = opaque("ridge_vs", "ridge_fs")?;
         p.sea = opaque("sea_vs", "sea_fs")?;
+        #[cfg(feature = "jitter-lab")]
+        if period == TimeOfDay::Day && arm == City::TownLeaf && Self::seabed_requested() {
+            permit()?;
+            let seabed = library!(d, "day_primary_seabed")?;
+            permit()?;
+            p.seabed305 = Some(make_variant(d, &seabed, "sea_vs", "sea_fs", false, true)?);
+        }
         p.sky = opaque("sky_vs", "sky_fs")?;
         p.air = opaque("air_vs", "air_fs")?;
         p.skin = opaque("air_vs", "skin_fs")?;

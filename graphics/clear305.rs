@@ -8,8 +8,11 @@ mod town305;
 #[cfg(any(feature = "jitter-lab", all(feature = "a1-flight", not(feature = "a1-bake"))))]
 #[path = "leaf305.rs"]
 mod leaf305;
+#[cfg(feature = "jitter-lab")]
+#[path = "seabed305.rs"]
+mod seabed305;
 
-pub(super) const LIBS: [&str; 6 + 7 * cfg!(feature = "jitter-lab") as usize] = [
+pub(super) const LIBS: [&str; 6 + 8 * cfg!(feature = "jitter-lab") as usize] = [
     "day_primary",
     "day_reflection",
     "dusk_primary",
@@ -24,6 +27,8 @@ pub(super) const LIBS: [&str; 6 + 7 * cfg!(feature = "jitter-lab") as usize] = [
     "day_primary_glass",
     #[cfg(feature = "jitter-lab")]
     "day_primary_leaf",
+    #[cfg(feature = "jitter-lab")]
+    "day_primary_seabed",
     #[cfg(feature = "jitter-lab")]
     "dusk_primary_town",
     #[cfg(feature = "jitter-lab")]
@@ -191,6 +196,7 @@ pub(super) fn generate(out: &Path, name: &str) -> String {
             "town" => town305::twin(&day, true),
             "glass" => town305::twin(&day, false),
             "leaf" => leaf305::twin(&day),
+            "seabed" => seabed305::twin(retain_entries(&day, vec!["sea_vs", "t2b_sea_fs"])),
             _ => unreachable!(),
         };
     }

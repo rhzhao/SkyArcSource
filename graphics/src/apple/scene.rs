@@ -266,6 +266,8 @@ impl LeafKey {
 #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
 #[derive(Default)]
 pub(super) struct TownLeafFrame {
+    seabed: bool,
+    wet: bool,
     eligible: bool,
     owners: u8,
     mixed: bool,
@@ -278,6 +280,8 @@ pub(super) struct TownLeafFrame {
 #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
 #[derive(Default)]
 pub(super) struct TownLeafRun {
+    seabed: u64,
+    wet: u64,
     submitted: u64,
     complete: u64,
     owners: u64,
@@ -293,6 +297,8 @@ impl TownLeafRun {
         // Count every committed flight frame, including fallback. Only the
         // actual Town + Leaf primary and a temporal resolve can prove work.
         let Some(f) = frame.filter(|f| temporal && f.eligible) else { return };
+        self.seabed += u64::from(f.seabed);
+        self.wet += u64::from(f.wet);
         self.owners += u64::from(f.owners == 3);
         self.mixed += u64::from(f.mixed);
         self.mask += u64::from(f.pre > 0);
@@ -306,6 +312,10 @@ impl TownLeafRun {
     pub(super) fn finish(self, reason: &str) {
         eprintln!("Arc07 townleaf305 encoded end={reason} submitted={} complete={} owners={} mixed={} pre={} shade={} fine_tiles={}",
                   self.submitted, self.complete, self.owners, self.mixed, self.mask, self.shade, self.tiles);
+        if Programs::seabed_trial().is_some() {
+            eprintln!("Arc07 seabed305 encoded end={reason} submitted={} bound={} drawn={}",
+                      self.submitted, self.seabed, self.wet);
+        }
     }
 }
 
@@ -314,7 +324,7 @@ impl TownLeafRun {
 fn townleaf_counts_submissions_without_crediting_fallback_draws() {
     let mut run = TownLeafRun::default();
     let frame = || TownLeafFrame { eligible: true, owners: 3, mixed: true, pre: 9, shaded: 9,
-                                  mask_tiles: 7, shade_tiles: 7 };
+                                  mask_tiles: 7, shade_tiles: 7, ..Default::default() };
     run.submit(None, true);
     run.submit(Some(TownLeafFrame { eligible: false, ..frame() }), true);
     run.submit(Some(frame()), false);
@@ -2070,6 +2080,8 @@ impl Scene {
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         let leaf = pipes.leaf305.as_ref(); // only ever set on the T2 primary
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let seabed_trial = Programs::seabed_trial().filter(|_| self.townleaf.is_some());
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         let mut receipt = self.townleaf.as_mut().filter(|_| measured);
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         let mut mask_ids = (measured && al7_arm.is_some_and(|a| a.town()))
@@ -2344,7 +2356,24 @@ impl Scene {
         for (_, m) in &fine {
             m.draw(e, 0..m.cut);
         }
-        e.set_render_pipeline_state(&pipes.sea);
+        // One immutable clear-pair snapshot for primary and reflection.
+        // Use the same guarded path for a matching warm encoder.
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let sea_pipe = pipes.seabed305.as_ref().filter(|_| {
+            al7_arm == Some(super::j_al7::Arm::L) && seabed_trial == Some(true)
+                && time == TimeOfDay::Day && library == 2 && clear_contract && t2_active
+                && hardware.is_some() && flight07 && selected.is_some() && window.is_none()
+                && v.camera == 0 && v.quality == 1 && pipes.town_twin && pipes.pure35.is_some()
+                && matches!(leaf, Some((_, true))) && u.climate[0] == 0. && u.atmosphere[0] == 0.
+                && pair.and_then(|p| p.t2b.as_deref()).is_some_and(|p| std::ptr::eq(p, pipes))
+        });
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let bound_sea = sea_pipe.unwrap_or(&pipes.sea);
+        #[cfg(not(all(skyarc_t2, feature = "jitter-lab")))]
+        let bound_sea = &pipes.sea;
+        e.set_render_pipeline_state(bound_sea);
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let first_range = seabed_trial.is_some() && sea.peek().is_some_and(|i| !i.is_empty());
         for i in sea {
             e.draw_indexed_primitives(
                 TRI,
@@ -2353,6 +2382,11 @@ impl Scene {
                 &self.grid,
                 i.start as u64 * 4,
             );
+        }
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if let Some(f) = receipt.as_deref_mut() {
+            f.seabed = sea_pipe.is_some();
+            f.wet = first_range;
         }
         if let Some((batch, n)) = traffic.filter(|_| night) {
             e.set_render_pipeline_state(&pipes.headlights);
@@ -2442,6 +2476,7 @@ impl Scene {
                 && selected.is_some() && window.is_none() && v.camera == 0 && v.quality == 1
                 && pipes.town_twin && pipes.pure35.is_some() && matches!(leaf, Some((_, true)))
                 && u.climate[0] == 0. && u.atmosphere[0] == 0.;
+            f.eligible &= f.seabed == (seabed_trial == Some(true));
             al7.pre = f.pre;
             al7.mask_tiles = f.mask_tiles;
             al7.mixed_draw = f.mixed;

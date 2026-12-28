@@ -56,6 +56,10 @@ pub(super) fn route(args: &[String]) -> Option<Arm> {
             "--j-live" if live && label(it.next()?) => {}
             "--j-clock" if live && it.next()? == "conserved" => {}
             "--scene-display-link" | "--townleaf305" => {}
+            // The same timed L recorder as the control. No new clock or slot.
+            "--seabed305" if cfg!(all(target_os = "ios", target_arch = "aarch64", not(target_abi = "sim")))
+                && live && has("--townleaf305") && has("--j-clock") && has("--j-track")
+                && !has("--j-slot") && !has("--j-still") => {}
             "--j-still" if it.next()? == "strips" => {}
             _ => return None,
         }
