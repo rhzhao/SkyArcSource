@@ -1021,6 +1021,23 @@ impl Renderer {
             cmd.commit();
             drawable.present();
         } else {
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            if let Some(f) = trace.as_deref_mut().filter(|f| {
+                f.slot.arm.hold() && f.live && f.jet == 7 && f.view == 0 && f.quality == 1
+                    && f.weather == 0 && f.rt && f.temporal && matches!(f.source, 2 | 3)
+            }) {
+                let next: &metal::DrawableRef = drawable;
+                // SAFETY: iOS 17+ and the same command buffer/drawable as
+                // present_drawable, called exactly once, before commit.
+                unsafe {
+                    let _: () = msg_send![cmd, presentDrawable: next
+                                               afterMinimumDuration: super::slot305::HOLD];
+                }
+                f.slot.hold_ms = super::slot305::HOLD * 1e3;
+            } else {
+                cmd.present_drawable(drawable);
+            }
+            #[cfg(not(all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
             cmd.present_drawable(drawable);
             if let Some(f) = trace { f.commit=super::pacing::seconds(); }
             cmd.commit();

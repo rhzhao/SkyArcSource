@@ -161,6 +161,8 @@ pub(super) struct Frame {
     pub use_rate: bool,
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     aq: super::aq::Times,
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    pub(super) slot: super::slot305::Sample,
     stamp: Option<Arc<Stamp>>,
     #[cfg(feature = "jitter-lab")]
     pub(super) probe: Option<Arc<super::j_stages::Probe>>,
@@ -435,6 +437,8 @@ impl Recorder {
             callback: update.map_or(0., |u| u.callback),
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             aq: update.and_then(|u| u.aq.as_ref()).map_or_else(Default::default, |a| a.times),
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            slot: update.map_or_else(Default::default, |u| u.slot),
             replaced: update.map_or(0, |u| u.replaced),
             stale: update.map_or(0, |u| u.stale),
             late: update.map_or(0, |u| u.late),
@@ -762,6 +766,8 @@ struct Log {
     aq_columns: bool,
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     town_columns: bool,
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    slot_columns: bool,
     session: u64,
     root: Option<PathBuf>,
     out: BufWriter<File>,
@@ -821,6 +827,12 @@ impl Log {
             .then_some(cadence_header!(",town_eligible,town_library,town_twin,town_mixed,town_owners,town_masked,town_pure,use_rate"));
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
         let header = town.unwrap_or(header);
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        let slot = (root.is_none() && extra.is_none() && town.is_none()
+            && std::env::args_os().any(|arg| arg == "--j-slot"))
+            .then_some(cadence_header!(",slot_mode,slot_tick_ms,slot_callbacks,slot_skipped,slot_hold_ms,use_rate"));
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        let header = slot.unwrap_or(header);
         if root.is_none() {
             out.write_all(header.as_bytes())?;
             out.flush()?
@@ -834,6 +846,8 @@ impl Log {
             aq_columns: extra.is_some(),
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             town_columns: town.is_some(),
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            slot_columns: slot.is_some(),
             prev: Prior {
                 gap: f64::NAN,
                 ..Prior::default()
@@ -1016,6 +1030,12 @@ impl Log {
                 // attempts, non-submit events and any later Home redraws.
                 let t = if f.submit != 0 && f.event == "submitted" { f.town } else { Default::default() };
                 emit!(t.eligible as u8, t.library, t.twin as u8, t.mixed as u8, t.owners, t.masked, t.pure);
+            } else if self.slot_columns {
+                let s = f.slot;
+                emit!(s.arm as u8);
+                time!(s.tick_ms);
+                emit!(s.callbacks, s.skipped);
+                time!(s.hold_ms);
             } else if self.aq_columns {
                 let t = f.aq;
                 emit!(t.policy);
@@ -1136,6 +1156,8 @@ mod io_tests {
             aq_columns: false,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             town_columns: false,
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            slot_columns: false,
             out: BufWriter::new(File::create(&path).unwrap()),
             bytes: 0,
             prev: Prior {
@@ -1423,6 +1445,8 @@ mod io_tests {
             aq_columns: false,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             town_columns: false,
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            slot_columns: false,
             out: BufWriter::new(File::create(path).unwrap()),
             bytes: 0,
             prev: Prior {

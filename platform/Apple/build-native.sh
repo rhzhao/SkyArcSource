@@ -65,7 +65,7 @@ else
   xcrun --sdk "$sdk" actool "$assets" --compile "$app" --platform "$sdk" --target-device iphone --minimum-deployment-target 17.0 --app-icon AppIcon --output-partial-info-plist "$work/icons.plist" >&2
 fi
 python3 - "$contents" "$platform" "$work" "$product" <<'PY'
-import plistlib,sys,re
+import os,plistlib,sys,re
 contents,platform,work,product=sys.argv[1:]
 dev=product=="SkyArc Dev"
 kind="dev_build" if dev else "apple_build"
@@ -79,6 +79,9 @@ else:
  p.update(plistlib.load(open(work+"/icons.plist","rb")))
  p.update(UIDeviceFamily=[1],MinimumOSVersion="17.0",LSRequiresIPhoneOS=True,UILaunchScreen={},UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False,UISceneConfigurations=dict(UIWindowSceneSessionRoleApplication=[dict(UISceneConfigurationName="Default",UISceneDelegateClassName="SkyArcSceneDelegate",UISceneClassName="UIWindowScene")])),
   UISupportedInterfaceOrientations=["UIInterfaceOrientationLandscapeRight","UIInterfaceOrientationLandscapeLeft"],UIStatusBarHidden=True,UIRequiresFullScreen=True)
+ # Enable higher CADisplayLink hints only in the diagnostic iPhone package.
+ if platform=="iPhoneOS" and os.environ.get("SKYARC_JITTER_LAB")=="1":
+  p["CADisableMinimumFrameDurationOnPhone"]=True
 with open(contents+'/Info.plist','wb') as f:plistlib.dump(p,f)
 PY
 res="$contents"

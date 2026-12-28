@@ -26,6 +26,9 @@ use scene::runs;
 mod notes;
 #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
 mod aq;
+#[cfg(any(test, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+mod slot305;
 mod pacing;
 mod cadence;
 mod motion_clock;
@@ -391,6 +394,9 @@ impl Client {
                     && (!args.iter().any(|s| s == "--j-still") || j_still::enabled());
                 #[cfg(not(all(skyarc_t2, feature = "jitter-lab")))]
                 let valid = true;
+                #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+                let valid = valid && (!args.iter().any(|s| s == "--j-slot")
+                    || live305.as_ref().is_some_and(|r| r.slot != slot305::Arm::Off));
                 valid
             }),
             cadence: cadence::Recorder::new(&args,label),

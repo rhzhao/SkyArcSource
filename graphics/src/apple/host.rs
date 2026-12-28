@@ -592,12 +592,33 @@ impl Host {
             self.stop_display(now);
             return None;
         }
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        {
+            // The pilot owns the arm. A terminal row, focus loss or a new
+            // ordinary flight cannot inherit the previous link preference.
+            let c = self.client.as_mut()?;
+            let mut arm = c.live305.as_ref().map_or(super::slot305::Arm::Off, |r| r.slot);
+            if arm != super::slot305::Arm::Off &&
+                (!c.gpu.aq_bootstrap() || !super::t2::configured() || super::t2::mode() != super::t2::Mode::T2)
+            {
+                if let Some(r) = &mut c.live305 { r.interrupt(); }
+                arm = super::slot305::Arm::Off;
+            }
+            if self.display.as_ref()?.slot_arm != arm {
+                self.stop_display(now);
+                self.display.as_mut()?.slot_arm = arm;
+            }
+        }
         let driver = self.display.as_mut()?;
         let was_active = driver.active();
         let stage = self.stage.as_ref()?;
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
         { driver.observing = self.aq.as_ref().is_some_and(Acquirer::outstanding); }
-        let Some((watchdog, update)) = driver.poll(&stage.layer, stage.view, now) else {
+        let Some((watchdog, update)) = driver.poll(
+            &stage.layer, stage.view, now,
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            &self.client.as_ref()?.timeline,
+        ) else {
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             if self.aq.is_some() {
                 if was_active { self.reset_timer(now); }

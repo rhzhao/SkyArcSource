@@ -24,6 +24,8 @@ pub(super) enum Event {
 }
 
 pub(super) struct Run {
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    pub(super) slot: super::slot305::Arm,
     pub(super) label: String,
     pub(super) period: u8,
     marker: u8,
@@ -91,16 +93,30 @@ impl Run {
             return None;
         }
         let city_stick = count("--j-stick") == 1;
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        let (slot, interrupted) = match super::slot305::Arm::parse(args) {
+            Some(arm) => (arm, false),
+            None => {
+                // Retain the pilot identity on rejected arms. Its first step
+                // emits a failure instead of entering regular flight timing.
+                eprintln!("SkyArc j-live SKIP invalid or incompatible --j-slot");
+                (super::slot305::Arm::Off, true)
+            }
+        };
+        #[cfg(not(all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+        let interrupted = false;
         if city_stick {
             eprintln!("SkyArc j-live scripted city stick run={label}");
         }
         Some(Self {
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            slot,
             label: label.to_owned(),
             period: period?,
             marker: 0,
             last: 0,
             size: Vec2::ZERO,
-            interrupted: false,
+            interrupted,
             power: None,
             holding: false,
             city_stick,
@@ -110,6 +126,8 @@ impl Run {
     }
 
     pub(super) fn interrupt(&mut self) {
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        { self.slot = super::slot305::Arm::Off; }
         self.interrupted = true;
     }
 
