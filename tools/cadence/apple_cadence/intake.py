@@ -404,6 +404,11 @@ def legs(merged, audit, arc07=False):
             # Count one transition for each excluded block, not every menu frame.
             skip = exclusion(r, arc07) if r.submission else ""
             cut = attempt_cut(prev, r) if current and not skip else ""
+            # Only a Tour258 link ticket just after the first submission can
+            # be an early lead rejection. It is not a general in-flight retry.
+            if (r.event == "tour_lead_early" and current and not cut
+                    and (r.input_source != 4 or link(r) != "link" or current.rows[-1].submission != 1)):
+                cut = "tour_origin"
             if not r.submission:
                 audit["non_submission"][r.event] += 1
                 entry["non_submission"][r.event] += 1
@@ -425,6 +430,8 @@ def legs(merged, audit, arc07=False):
                 elif current and not cut:
                     cut = submission_cut(current.rows[-1], r, last_shown)
             issue = r.experiment.issue if r.experiment and not skip else ""
+            if cut == "tour_origin":
+                issue = cut
             if current and not cut and (prev.experiment or r.experiment):
                 cut = experiments.transition(prev, r)
                 if cut and cut != "experiment":

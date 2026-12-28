@@ -121,3 +121,19 @@ class Clock(unittest.TestCase):
         self.assertEqual([run["input_source"] for run in r["runs"]], [0,4])
         self.assertIn("Tour258", r["runs"][1]["input_label"])
         self.assertEqual(r["audit"]["intervals"], 19)
+
+    def test_tour_lead_early_may_only_bridge_the_first_link_pair_on_source_four(self):
+        for src, k, timer, bridges, status in ((4, 1, True, 0, "ok"), (4, 1, False, 1, "ok"),
+                                               (3, 1, False, 0, "partial"), (4, 8, False, 0, "partial")):
+            rows = make([3., 13.667] + [16.667]*18)
+            for i, r in enumerate(rows):
+                r.update(route=10 if src == 4 else 0, input_source=src)
+                if i > k:
+                    r["submission"] -= 1
+            if timer:
+                rows[0].update(callback_s=0., target_s=0.)
+            rows[k].update(event="tour_lead_early", submission=0, live=0)
+            report = analyze(rows)
+            self.assertEqual(report["audit"]["non_submission"], {"tour_lead_early":1})
+            self.assertEqual((report["audit"]["bridges"], report["status"]), (bridges,status))
+            self.assertEqual(report["audit"]["experiment_issues"]["tour_origin"], int(status == "partial"))
