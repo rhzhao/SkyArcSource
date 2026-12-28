@@ -90,7 +90,7 @@ impl Options {
         }
     }
 
-    pub fn for_run(args: &[String], _test: bool) -> Self {
+    pub fn for_run(args: &[String], _test: bool, _valid_arm: bool) -> Self {
         let source = if args.iter().any(|a| a == "--duo") {
             1
         } else {
@@ -105,6 +105,12 @@ impl Options {
             } else {
                 source
             };
+            // A refused rendering experiment is still a scripted run. Losing
+            // the input source here would silently enable normal flight timing.
+            if !_valid_arm {
+                eprintln!("SkyArc cadence invalid arm, retaining script source={input_source}");
+                return Self { input_source, ..Self::default() };
+            }
             let flag = |x: &str| args.iter().any(|a| a == x);
             let mode = match args
                 .windows(2)
@@ -134,6 +140,21 @@ impl Options {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(feature = "jitter-lab")]
+    fn invalid_arms_never_fall_into_regular_timing() {
+        for arm in ["--townleaf305", "--j-still"] {
+            for (run, src) in [("--j-live run", 2), ("--j-live run --j-stick", 3), ("--duo nora", 1)] {
+                let flags = format!("{arm} {run} --j-clock conserved --j-track");
+                let args: Vec<String> = flags.split_whitespace().map(str::to_owned).collect();
+                let o=Options::for_run(&args,true,false).for_frame(true,true,true);
+                assert_eq!((o.input_source,o.mode,o.camera),(src,Mode::Target,0));
+                let legal=Options::for_run(&args,true,true).for_frame(true,true,true);
+                assert_eq!((legal.input_source,legal.mode,legal.camera),(src,Mode::Conserved,1));
+            }
+        }
+    }
+
     #[test]
     fn regular_link_unchanged() {
         for rate in [16_666_667, 20_833_333, 25_000_000, 33_333_333, 41_666_667] {

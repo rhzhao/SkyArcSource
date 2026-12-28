@@ -21,6 +21,10 @@ impl Arm {
         let mut a=args.iter().enumerate().filter(|(_,v)| v.as_str()=="--experiment218");
         let Some((i,_))=a.next() else{return Self::A};
         if !trial || a.next().is_some(){return Self::A}
+        #[cfg(feature="jitter-lab")]
+        if args.iter().any(|s| matches!(s.as_str(), "--townleaf305" | "--j-still" | "--j-slot")) {
+            return Self::A;
+        }
         match args.get(i+1).map(String::as_str) {
             Some("SEA") => Self::SEA,
             Some("C") => Self::C,

@@ -384,11 +384,14 @@ impl Client {
         let leaf_snap = j_leaf_snap::Run::new(&args, label, live305.is_some(),
             trial.as_ref().is_some_and(trial::Trial::live_timing));
         let mut c = Self {
-            options: motion_clock::Options::for_run(&args, {
+            options: motion_clock::Options::for_run(&args, label.is_some(), {
                 #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-                let label = label.filter(|_| !args.iter().any(|s| s == "--townleaf305")
-                    || pipeline::Programs::townleaf_requested());
-                label.is_some()
+                let valid = (!args.iter().any(|s| s == "--townleaf305")
+                    || pipeline::Programs::townleaf_requested())
+                    && (!args.iter().any(|s| s == "--j-still") || j_still::enabled());
+                #[cfg(not(all(skyarc_t2, feature = "jitter-lab")))]
+                let valid = true;
+                valid
             }),
             cadence: cadence::Recorder::new(&args,label),
             #[cfg(feature="jitter-lab")]
