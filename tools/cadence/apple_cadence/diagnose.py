@@ -15,7 +15,8 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from experiments import summary as experiment_summary, ticket_info
-from findings import LABEL, SHORT_COUNTS, associations, findings, short_presentations
+from findings import (FOUR_COUNTS, LABEL, SHORT_COUNTS, associations, findings,
+                      four_beats, short_presentations)
 from intake import INTERRUPTED, InputIssue, Limits, legs, load, receipt
 from metrics import (CLOCK_TOL_S, edges, frame, policy_timings, rate_counts, submitted_phase,
                      summarize, windows)
@@ -35,6 +36,8 @@ def assess(leg):
     timings = policy_timings(leg, es)
     short, observations = short_presentations(leg, es, events)
     events.extend(observations)
+    four, beats = four_beats(leg, es)
+    events.extend(beats)
     starts = {}
     for e in events:
         if e["kind"] in ("bands","repeat"):
@@ -122,6 +125,7 @@ def assess(leg):
         limitations.append("无显示链接目标，定时驱动或启动阶段")
     result["limits"] = "、".join(limitations)
     result.update(short)
+    result.update(four)
     return (result, [dict(**keys, **w) for w in windows(leg, es, starts)], events,
             [dict(**keys, **row) for row in associations(es)])
 
@@ -140,7 +144,7 @@ def analyze(paths, arc07=False, limits=Limits()):
     events.sort(key=lambda e: (int(e["session"][1:]), e["attempt"], e["kind"]))
     for key in ("submitted", "shown", "missing", "zero", "intervals", "bridges", "gpu_unavailable", "invalid_wait",
                 "bands_n", "repeat_n", "recurrent_n", "bands_ge100_n", "repeat_ge100_n",
-                "ge100_n", "ge100_direct_n", "ge100_bridge_n", "ge100_stall_n", *rate_counts([]), *SHORT_COUNTS):
+                "ge100_n", "ge100_direct_n", "ge100_bridge_n", "ge100_stall_n", *rate_counts([]), *SHORT_COUNTS, *FOUR_COUNTS):
         audit[key] = sum(r[key] for r in runs)
     audit["prefix_unknown"] = sum(s["prefix_unknown"] for s in audit["sessions"])
     audit["clock_breaks"] = sum(audit["boundaries"][key] for key in
@@ -496,10 +500,29 @@ def short_notes(report, top):
     return lines
 
 
+def four_notes(report, top):
+    a = report["audit"]
+    lines = [f"四拍 4/5/7/4 在 {a['four_windows_n']} 个连续窗口中出现 {a['four_n']} 次。"
+             "每组约 16.67、20.84、29.17、16.67 ms。滑动窗口可重叠，不等于停顿次数。"]
+    if a["four_n"]:
+        lines.append(f"第三拍仪表标记可核 {a['four_peak_hud_known_n']} 次，有标记 {a['four_peak_hud_n']} 次。"
+                     f"四拍标记齐全 {a['four_hud_known_n']} 次，全无标记 {a['four_hud_clear_n']} 次。"
+                     "标记只能说明同帧活动。")
+    if top:
+        samples = (e for e in report["events"] if e["kind"] == "four_beat")
+        for _, e in zip(range(top), samples):
+            lines.append(f"{e['session']} {e['run']} 第三拍 #{e['right']}，"
+                         f"模拟 {fmt(e['sim_s'], 3)} 秒，段内呈现 {fmt(e['display_s'], 3)} 秒。"
+                         f"P {fmt(e['p_ms'])}，G {fmt(e['g_ms'])}，ΔD {fmt(e['delta_delivery_ms'])}，"
+                         f"距同一连续段上次第三拍 {fmt(e['four_gap_ms'])} ms。")
+    return lines
+
+
 def text_report(report, top):
     lines = intro(report)
     lines.extend(display_notes(report, top))
     lines.extend(short_notes(report, top))
+    lines.extend(four_notes(report, top))
     long_runs = sorted((r for r in report["runs"] if r["intervals"]),
                        key=lambda r: -r["observed_s"])
     local = {}
@@ -656,6 +679,9 @@ def markdown(report, top):
           [[r[k] for k in ("run","adj_p_n","adj_p_rms_ms","adj_p_p95_ms","adj_p_max_ms","adj_p_max_right",
                             "recurrent_n","bands_n","bands_ge100_n","repeat_n","repeat_ge100_n",
                             "ge100_n","ge100_bridge_n")] for r in runs])
+    lines.extend(["## 历史四拍与仪表标记", "", *("- "+s for s in four_notes(report, top)), "",
+                  "G 为相邻 GPU 完成间隔，ΔD 为完成到上屏等待时间的变化。"
+                  "完整明细见 events.csv 的 four_beat，缺测与重试处截断。", ""])
     local = local_windows(report)
     if local and top:
         lines.extend(["按相邻直接间隔变化 RMS 排列五秒窗。只列首末提交相距至少 4.5 秒且至少 20 对的窗口。"
@@ -730,14 +756,14 @@ def markdown(report, top):
 def save_table(path, rows, initial):
     fields = dict.fromkeys(initial)
     # Preserve the original dynamic column order before appending new fields.
-    extra = {}
+    tails = {"short_present": {}, "four_beat": {}}
     for row in rows:
-        target = extra if row.get("kind") == "short_present" else fields
-        target.update(dict.fromkeys(row))
-    for key in SHORT_COUNTS:
-        if key in fields:
-            extra[key] = fields.pop(key)
-    fields.update(extra)
+        tails.get(row.get("kind"), fields).update(dict.fromkeys(row))
+    for name, counts in (("short_present", SHORT_COUNTS), ("four_beat", FOUR_COUNTS)):
+        for key in counts:
+            if key in fields:
+                tails[name][key] = fields.pop(key)
+        fields.update(tails[name])
     fields = list(fields)
     with private_output(path) as fp:
         writer = csv.DictWriter(fp, fieldnames=fields)

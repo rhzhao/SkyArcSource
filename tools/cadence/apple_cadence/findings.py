@@ -25,6 +25,7 @@ LABEL = {
     "eye": "相机相对位置局部阶跃",
     "repeat": "连续短周期候选",
     "bands": "重复呈现档位，仅描述",
+    "four_beat": "4/5/7/4 四拍，仅描述",
     "short_present": "直接短呈现间隔，仅描述",
     "short_alternation": "约 12.5 与 25 ms 的直接呈现交替",
     "tail": "段尾零回执，实际间隔未闭合",
@@ -815,6 +816,52 @@ def short_presentations(leg, es, events):
                 next_p_ms=after/100_000 if after is not None else None,
                 previous_delivery_ms=prev_d, delta_delivery_ms=delta, **up))
     return counts, details
+
+
+# Fixed historical signature from the 305 investigation. Count sliding
+# windows, including overlaps, independently of generic bands and stalls.
+FOUR_COUNTS = ("four_windows_n", "four_n", "four_peak_hud_known_n",
+               "four_peak_hud_n", "four_hud_known_n", "four_hud_clear_n")
+FOUR_TICKS = (1_666_800, 2_083_500, 2_916_900, 1_666_800)
+
+
+def four_beats(leg, es):
+    """Anchor on the third (long) interval of each direct 4/5/7/4 window."""
+    counts = dict.fromkeys(FOUR_COUNTS, 0)
+    matches = []
+    for block in continuous(es):
+        counts["four_windows_n"] += max(0, len(block)-3)
+        previous = None
+        for i in range(2, len(block)-1):
+            peak = block[i]
+            # Use the same 10 ns bins as short_present. Do not round to a
+            # displayed 2-decimal number before testing the strict boundary.
+            if abs(round(peak["p_ms"]*100_000)-FOUR_TICKS[2]) >= 35_000:
+                continue
+            sample = block[i-2:i+2]
+            ticks = [round(e["p_ms"]*100_000) for e in sample]
+            if any(abs(a-b) >= 35_000 for a, b in zip(ticks, FOUR_TICKS)):
+                continue
+            start = leg.rows[sample[0]["index"]-1]
+            flags = [leg.rows[e["index"]].hud for e in sample]
+            flags = [f if f is not None and 0 <= f <= 15 else None for f in flags]
+            d0, d1, g = sample[1]["delivery_ms"], peak["delivery_ms"], peak["g_ms"]
+            counts["four_n"] += 1
+            counts["four_peak_hud_known_n"] += flags[2] is not None
+            counts["four_peak_hud_n"] += bool(flags[2])
+            counts["four_hud_known_n"] += None not in flags
+            counts["four_hud_clear_n"] += flags == [0, 0, 0, 0]
+            matches.append(event(leg, "four_beat", {k:peak[k] for k in SHORT_PUBLIC},
+                four_start=start.submission, four_start_sim_s=start.sim_s,
+                four_end=sample[-1]["right"], four_end_sim_s=sample[-1]["sim_s"],
+                four_p_ms=" ".join(f"{x/100_000:.5f}" for x in ticks),
+                four_hud=" ".join(str(f) if f is not None else "?" for f in flags),
+                four_previous_right=previous["right"] if previous is not None else None,
+                four_gap_ms=(round((peak["display_s"]-previous["display_s"])*1000., 5)
+                             if previous is not None else None),
+                delta_delivery_ms=round(d1-d0, 5) if None not in (d0, d1, g) else None))
+            previous = peak
+    return counts, matches
 
 
 def periodic(leg, es):
