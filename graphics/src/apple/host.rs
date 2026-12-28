@@ -471,7 +471,7 @@ impl Host {
         self.next = next;
         if let Some(client) = &mut self.client {
             client.timeline.reset();
-            client.cadence.boundary();
+            client.cadence.split(!self.active);
         }
     }
 

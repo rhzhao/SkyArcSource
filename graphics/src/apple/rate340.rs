@@ -48,7 +48,14 @@ impl Clock {
         if self.rate_ns == 0 {
             self.rate_ns = d;
         }
+        // Inside one phase bound of the host cap, fade old rate over
+        // one physical tick. Include the old rate on the way out.
+        const FADE: i64 = BOUND - ONE_TICK;
+        let room = (CAP - d.max(self.rate_ns) - ONE_TICK).clamp(0, FADE);
         self.rate_ns += eighth(d - self.rate_ns);
+        if room < FADE {
+            self.rate_ns = d + (self.rate_ns - d) * room / FADE;
+        }
         let correction = eighth(self.debt_ns);
         let wanted = if bypass {
             d + correction.clamp(-1_000_000, 1_000_000)
@@ -59,7 +66,14 @@ impl Clock {
         // The unmodified d is always feasible. Never deprive an input of its
         // only possible physics tick, never exceed the host's simulation cap.
         let low = (due - BOUND).max(d.min(ONE_TICK));
-        let high = (due + BOUND).min(CAP);
+        // Keep half the remaining headroom near the cap. Rounding up
+        // still permits one nanosecond of progress if that is all we have.
+        let ceiling = if d >= CAP - BOUND {
+            d + (CAP - d + 1) / 2
+        } else {
+            CAP
+        };
+        let high = (due + BOUND).min(ceiling);
         let output = wanted.clamp(low, high);
         self.debt_ns = due - output;
         Duration::from_nanos(output as u64)
@@ -139,10 +153,26 @@ mod tests {
     }
 
     #[test]
+    fn cap_release_uses_a_fresh_rate_and_keeps_headroom() {
+        let mut c = Clock::default();
+        c.step(ns(16_666_667));
+        c.step(ns(50_000_000));
+        assert_eq!(c.debt_ns, BOUND);
+        assert_eq!(c.step(ns(99_000_000)), ns(99_500_000));
+        let e = c.debt_ns;
+        assert_eq!(c.step(ns(100_000_000)), ns(100_000_000));
+        assert_eq!(c.debt_ns, e);
+        assert_eq!(c.step(ns(16_666_667)), ns(16_666_667 + eighth(e) as u64));
+    }
+
+    #[test]
     fn boundaries_do_not_silently_forgive_an_unpayable_balance() {
         let mut c = Clock::default();
         c.step(ns(16_666_667));
+        c.step(ns(33_333_333));
+        let inherited = c.debt_ns;
         c.step(ns(100_000_000));
+        assert_eq!(c.debt_ns, inherited);
         for _ in 0..350 {
             c.step(ns(100_000_000));
         }

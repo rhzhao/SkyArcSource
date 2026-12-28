@@ -74,12 +74,16 @@ pub(super) struct Prepared {
     pub(super) builder: Option<TraceBuilder>,
 }
 impl Prepared {
-    pub(super) fn load(d: &DeviceRef, can_trace: bool) -> Result<Self, String> {
+    pub(super) fn load(
+        d: &DeviceRef, can_trace: bool,
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        capture: bool,
+    ) -> Result<Self, String> {
         let enabled = !sky_world::plan::studio_attached();
         #[cfg(all(test, target_os = "macos"))]
         let enabled = enabled && std::env::var_os("SKYARC_REFERENCE_CITY").is_none();
         if enabled {
-            match Self::build(d, can_trace, true) {
+            match Self::build(d, can_trace, true, #[cfg(all(skyarc_t2, feature = "jitter-lab"))] capture) {
                 Ok(data) => {
                     eprintln!("SkyArc A1 Dev294 • 22 source pages • two K14 owners • Rim + Solid");
                     return Ok(data);
@@ -89,9 +93,13 @@ impl Prepared {
         }
         // No mixed generations. A rejected candidate has dropped every GPU
         // allocation and RT builder before a new full city can be published.
-        Self::build(d, can_trace, false)
+        Self::build(d, can_trace, false, #[cfg(all(skyarc_t2, feature = "jitter-lab"))] false)
     }
-    fn build(d: &DeviceRef, can_trace: bool, encoded: bool) -> Result<Self, String> {
+    fn build(
+        d: &DeviceRef, can_trace: bool, encoded: bool,
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        capture: bool,
+    ) -> Result<Self, String> {
         let mut input = if encoded {
             let mut reader = Reader::open()?;
             let engine = compute::Engine::new(d, &mut reader)?;
@@ -116,7 +124,11 @@ impl Prepared {
                     reader.verify(id, &m)?;
                     let owner = if id <= 11 { 1 } else { 12 };
                     let indices = reader.buffer(d, &format!("i{id}"))?;
-                    Geometry::pooled(m, engine.vertices(owner).clone(), indices)
+                    Geometry::pooled(
+                        m, engine.vertices(owner).clone(), indices,
+                        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                        (capture && (1..=22).contains(&id)),
+                    )
                 } else {
                     Geometry::district(d, m)
                 }

@@ -77,6 +77,8 @@ pub(super) struct Geometry {
     pub facade: bool,
     /// Bounds of this immutable page, allocated only for a city experiment.
     pub occ: Vec<[f32; 6]>,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub ga3: Option<super::ga3::Page>,
 }
 impl Geometry {
     pub fn upload(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
@@ -88,15 +90,26 @@ impl Geometry {
     }
     // The remapped stream keeps every original triangle and its range, so
     // all offscreen passes use the original topology. No extra district VBO.
-    pub(super) fn pooled(m: Mesh,v:Buffer,i:Buffer)->Result<Self,String>{
+    pub(super) fn pooled(
+        m: Mesh, v: Buffer, i: Buffer,
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        capture: bool,
+    )->Result<Self,String>{
         if !FacadeVertex::supports(&m) || i.length()!=m.indices.len() as u64 * 4 || v.length()%FACADE_STRIDE!=0 {
             return Err("unexpected A1 district layout".into())
         }
+        // Only after city294::storage::Reader::verify and authenticated i{id}.
+        // city294::bake::corners preserves XYZ for every remapped source index.
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let ga3 = capture.then(|| super::ga3::Page::capture(&m));
         let above_water=MirrorFlags::new(&m,true);
         let occ=super::lab218::tile_boxes(&m.vertices,&m.indices,&m.scenery,true);
         Ok(Self{v,i,index_type:MTLIndexType::UInt32,tail:0,len:m.indices.len() as u32,
             cut:m.cut,glass_start:m.glass_start,casters:m.casters,tiles:m.tiles,
-            scenery:m.scenery,above_water,pure35:Default::default(),facade:true,occ})
+            scenery:m.scenery,above_water,pure35:Default::default(),facade:true,occ,
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            ga3,
+        })
     }
     /// The city base page also carries roads and vessels and cannot use the compact layout.
     pub fn city_base(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
@@ -141,6 +154,8 @@ impl Geometry {
             pure35,
             facade,
             occ,
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            ga3: None,
         })
     }
     pub fn draw(&self, enc: &RenderCommandEncoderRef, ix: Range<u32>) {

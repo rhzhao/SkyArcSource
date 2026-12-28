@@ -16,13 +16,16 @@ use std::{
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{sync_channel, SyncSender, TrySendError},
         Arc,
     },
     time::{Duration, Instant},
 };
 const PAGE: usize = 48;
+// A long attempt or a long gap between attempts should not hold older rows
+// hostage to one more drawable. Both times are already on the CA clock.
+const SLOW: f64 = 0.150;
 const QUEUE: usize = 8;
 // Spare entries for a partially filled final page, seal and suspension/exit.
 // The render thread never waits for a writer. A saturated data lane reports
@@ -32,6 +35,15 @@ const RESERVED: usize = 4;
 struct Backlog {
     pages: AtomicUsize,
     through: AtomicU64,
+    closed: AtomicBool,
+}
+// Even an early open failure can leave pages at QUEUE, in which case a
+// normal send never reaches the channel to observe disconnection.
+struct CloseWriter<'a>(&'a Backlog);
+impl Drop for CloseWriter<'_> {
+    fn drop(&mut self) {
+        self.0.closed.store(true, Ordering::Release);
+    }
 }
 const SLOT_BYTES: u64 = 8 * 1024 * 1024;
 const SLOTS: usize = 8;
@@ -238,6 +250,9 @@ pub(super) struct Recorder {
     pub(super) submission_end: Option<f64>,
     latest: Option<(StampKey, u32)>,
     page: Vec<Frame>,
+    last_end: f64,
+    page_due: f64,
+    page_phase: u32,
     count: u64,
     submits: u64,
     #[cfg(feature = "jitter-lab")]
@@ -315,7 +330,11 @@ impl Recorder {
                     }
                     Ok(())
                 };
-                if let Err(e) = run() {
+                let result = {
+                    let _close = CloseWriter(&reader);
+                    run()
+                };
+                if let Err(e) = result {
                     eprintln!("SkyArc cadence unavailable {:?}", e.kind());
                 }
             })
@@ -338,6 +357,14 @@ impl Recorder {
             self.input_serial += 1
         }
     }
+    fn connected(&mut self) -> bool {
+        if self.tx.is_some() && self.backlog.closed.load(Ordering::Acquire) {
+            self.tx = None;
+            self.dropped += self.page.len() as u64;
+            self.page.clear();
+        }
+        self.tx.is_some()
+    }
     pub fn begin(
         &mut self,
         update: Option<&pacing::Update>,
@@ -345,8 +372,19 @@ impl Recorder {
         wall: Duration,
         marker: u8,
     ) -> Option<Frame> {
-        self.tx.as_ref()?;
+        if !self.connected() {
+            return None;
+        }
         let begin = pacing::seconds();
+        // Release a due page before the next potentially blocking drawable.
+        // Leave a saturated tail for a possible terminal event in this tick.
+        if !self.page.is_empty()
+            && (begin >= self.page_due || begin - self.last_end >= SLOW)
+            && self.backlog.pages.load(Ordering::Relaxed) < QUEUE
+        {
+            self.send(false);
+            self.tx.as_ref()?;
+        }
         if begin - self.sampled >= 0.5 || self.sampled == 0. {
             unsafe {
                 let info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
@@ -415,16 +453,33 @@ impl Recorder {
             }
             self.latest = Some((key, frame.tick));
         }
+        self.enqueue(frame);
+    }
+    fn enqueue(&mut self, mut frame: Frame) {
+        let terminal = matches!(frame.event, "trial_end" | "live_end" | "live_fail");
+        let slow = (valid(frame.begin) && frame.end - frame.begin >= SLOW)
+            || (valid(self.last_end) && frame.end - self.last_end >= SLOW);
+        if slow && !terminal && !self.page.is_empty() {
+            self.send(false);
+        }
+        if self.page.is_empty() {
+            // Stagger deadlines over 350–440 ms, independent of refresh rate.
+            // One deterministic golden-ratio increment per page, no timer.
+            self.page_phase = self.page_phase.wrapping_add(0x9e37_79b9);
+            self.page_due = frame.end + 0.350 + f64::from(self.page_phase) * (0.090 / 4294967296.);
+        }
+        self.last_end = frame.end;
         frame.segment = self.segment;
         frame.dropped = self.dropped;
-        let terminal = matches!(frame.event, "trial_end" | "live_end" | "live_fail");
         self.page.push(frame);
-        if self.page.len() >= PAGE {
+        // Trial::finished waits 800 ms before seal(). The link stops first
+        // and its normal, non-terminal boundary must not consume this page.
+        if terminal || slow || self.last_end >= self.page_due || self.page.len() >= PAGE {
             self.send(terminal)
         }
     }
     fn send(&mut self, terminal: bool) {
-        if self.page.is_empty() {
+        if !self.connected() || self.page.is_empty() {
             return;
         }
         let rows = std::mem::replace(&mut self.page, Vec::with_capacity(PAGE));
@@ -458,7 +513,9 @@ impl Recorder {
     pub fn boundary(&mut self) {
         self.split(false)
     }
-    fn split(&mut self, terminal: bool) {
+    // Host stops the link before Client::active(false). Give that first
+    // transition access to the reserved tail even if the data lane is full.
+    pub(super) fn split(&mut self, terminal: bool) {
         self.send(terminal);
         self.segment += 1;
         self.latest = None;
@@ -471,11 +528,12 @@ impl Recorder {
             }
         }
     }
-    // Only on suspension or exit. Never wait for I/O while a frame can be drawn.
+    // Zero is a nonblocking split (including macOS focus loss). Only a
+    // drained suspension or exit may waive receipts through this attempt.
     pub fn finish_io(&mut self, ms: u64) {
-        // Only unfinished receipts up to this attempt may be abandoned.
-        // Later flights have higher serial numbers and always get a full wait.
-        self.backlog.through.store(self.count, Ordering::Release);
+        if ms != 0 {
+            self.backlog.through.store(self.count, Ordering::Release);
+        }
         self.split(true);
         if ms == 0 {
             return;
@@ -1018,6 +1076,87 @@ mod io_tests {
         assert_eq!(rows[4][ix("interval_ms")], "NaN");
         assert_eq!(rows[5][ix("event")], "live_end");
     }
+    #[test]
+    fn bounded_pages_split_before_a_stall_and_release_each_slow_frame() {
+        let (tx, rx) = sync_channel(QUEUE + RESERVED);
+        let mut r = Recorder::default();
+        r.tx = Some(tx);
+        let row = |begin, end| Frame { begin, end, ..Default::default() };
+        for i in 0..31 {
+            let t = 10. + i as f64 / 60.;
+            r.enqueue(row(t, t + 0.001));
+        }
+        let Msg::Page(first) = rx.try_recv().unwrap() else { panic!() };
+        let age = first.last().unwrap().end - first[0].end;
+        assert!((0.350..0.500).contains(&age));
+        r.enqueue(row(10.52, 12.));
+        let Msg::Page(prior) = rx.try_recv().unwrap() else { panic!() };
+        assert_eq!(prior.len() + first.len(), 31);
+        for i in 0..4 {
+            if i != 0 {
+                let end = 12. + i as f64 * 0.2;
+                r.enqueue(row(end - 0.01, end));
+            }
+            assert!(matches!(rx.try_recv(), Ok(Msg::Page(rows)) if rows.len() == 1));
+            assert!(r.page.is_empty());
+        }
+        assert_eq!(r.dropped, 0);
+    }
+
+    #[test]
+    fn writer_exit_stops_sampling_even_at_capacity() {
+        let (tx, _rx) = sync_channel(QUEUE + RESERVED);
+        let mut r = Recorder::default();
+        r.tx = Some(tx);
+        r.page.push(Frame::default());
+        r.backlog.pages.store(QUEUE, Ordering::Relaxed);
+        drop(CloseWriter(&r.backlog));
+        assert!(r.begin(None, 0, Duration::ZERO, 0).is_none());
+        assert!(r.tx.is_none() && r.page.is_empty());
+        assert_eq!((r.count, r.dropped), (0, 1));
+    }
+
+    #[test]
+    fn terminal_page_survives_the_display_link_stop_before_trial_seal() {
+        let (tx, rx) = sync_channel(QUEUE + RESERVED);
+        let mut r = Recorder::default();
+        r.tx = Some(tx);
+        for _ in 0..QUEUE {
+            r.page.push(Frame::default());
+            r.boundary();
+        }
+        r.enqueue(Frame { serial: 9, begin: 1., end: 1.01, ..Default::default() });
+        r.count = 10;
+        r.enqueue(Frame {
+            serial: 10, begin: 1.02, end: 1.03, event: "trial_end", ..Default::default()
+        });
+        r.boundary(); // Link stopped while Trial::finished is waiting.
+        r.seal();
+        assert_eq!(r.dropped, 0);
+        let mut messages = rx.try_iter().skip(QUEUE);
+        assert!(matches!(messages.next(), Some(Msg::Page(rows))
+            if rows.len() == 2 && rows[1].event == "trial_end"));
+        assert!(matches!(messages.next(), Some(Msg::Seal(10, 0))));
+    }
+
+    #[test]
+    fn link_stop_at_capacity_keeps_focus_tail_without_waiving_receipts() {
+        let (tx, rx) = sync_channel(QUEUE + RESERVED);
+        let mut r = Recorder::default();
+        r.tx = Some(tx);
+        for _ in 0..QUEUE {
+            r.page.push(Frame::default());
+            r.boundary();
+        }
+        r.count = 23;
+        r.page.push(Frame { serial: 23, ..Default::default() });
+        r.split(true);
+        r.finish_io(0);
+        assert_eq!(r.backlog.through.load(Ordering::Acquire), 0);
+        assert_eq!(r.dropped, 0);
+        assert!(matches!(rx.try_iter().nth(QUEUE), Some(Msg::Page(rows)) if rows[0].serial == 23));
+    }
+
     #[test]
     fn disconnect_stops_sampling_and_full_queue_drops_whole_page() {
         let (tx, rx) = sync_channel(1);

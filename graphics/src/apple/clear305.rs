@@ -9,38 +9,67 @@ use std::sync::{Arc, OnceLock};
 type Pair = OnceLock<Box<Programs>>;
 
 #[cfg(feature = "jitter-lab")]
-static DAY_HELPER: OnceLock<bool> = OnceLock::new();
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
+enum City {
+    Base,
+    Helper,
+    Town,
+    Glass,
+}
 
 #[cfg(feature = "jitter-lab")]
-fn choose_day_helper(args: &[String], timed_run: bool) -> bool {
+impl City {
+    const TRIALS: [(Self, &'static str); 3] = [
+        (Self::Helper, "helper305"),
+        (Self::Town, "town305"),
+        (Self::Glass, "glass305"),
+    ];
+}
+
+#[cfg(feature = "jitter-lab")]
+static DAY_CITY: OnceLock<City> = OnceLock::new();
+
+#[cfg(feature = "jitter-lab")]
+fn choose_day_city(args: &[String], timed_run: bool) -> City {
     let count = |flag: &str| args.iter().filter(|x| x.as_str() == flag).count();
     let value = |flag: &str| args.windows(2).find(|p| p[0] == flag).map(|p| p[1].as_str());
-    timed_run
-        && count("--helper305") == 1
+    // Exactly one arm. Two trial flags select neither.
+    let mut asked = City::TRIALS.iter().flat_map(|&(arm, name)| {
+        std::iter::repeat(arm).take(count(&format!("--{name}")))
+    });
+    let arm = match (asked.next(), asked.next()) {
+        (Some(arm), None) => arm,
+        _ => return City::Base,
+    };
+    let valid = timed_run
         && count("--only-period") == 1
         && value("--only-period") == Some("0")
         && (count("--quality") == 0 || (count("--quality") == 1 && value("--quality") == Some("1")))
         && !args.iter().any(|v| matches!(v.as_str(),
-            "--rt-off" | "--arc49" | "--drone" | "--experiment218" | "--full-mirror"))
+            "--rt-off" | "--arc49" | "--drone" | "--experiment218" | "--full-mirror"));
+    if valid { arm } else { City::Base }
 }
 
 #[cfg(all(test, feature = "jitter-lab"))]
 #[test]
-fn day_helper_requires_a_single_explicit_timed_day_run() {
+fn day_city_requires_a_single_explicit_timed_day_run() {
     let check = |line: &str, timed| {
         let args = line.split_whitespace().map(String::from).collect::<Vec<_>>();
-        choose_day_helper(&args, timed)
+        choose_day_city(&args, timed)
     };
-    let yes = "--only-period 0 --quality 1 --helper305";
-    assert!(check(yes, true));
-    assert!(!check(yes, false));
-    assert!(!check("--only-period 0 --quality 1", true));
-    assert!(!check("--only-period 1 --helper305", true));
-    assert!(!check("--only-period 0 --quality 2 --helper305", true));
-    for bad in ["--rt-off", "--arc49", "--drone", "--experiment218 A",
-                "--full-mirror", "--only-period 0", "--quality 1", "--helper305"] {
-        assert!(!check(&format!("{yes} {bad}"), true));
+    for (arm, name) in City::TRIALS {
+        let yes = format!("--only-period 0 --quality 1 --{name}");
+        assert_eq!(check(&yes, true), arm);
+        assert_eq!(check(&yes, false), City::Base);
+        assert_eq!(check(&format!("--only-period 1 --{name}"), true), City::Base);
+        assert_eq!(check(&format!("--only-period 0 --quality 2 --{name}"), true), City::Base);
+        for bad in ["--rt-off", "--arc49", "--drone", "--experiment218 A", "--full-mirror",
+                    "--only-period 0", "--quality 1", "--helper305", "--town305", "--glass305"] {
+            assert_eq!(check(&format!("{yes} {bad}"), true), City::Base);
+        }
     }
+    assert_eq!(check("--only-period 0 --quality 1", true), City::Base);
 }
 
 #[derive(Clone)]
@@ -53,9 +82,11 @@ impl Programs {
     // Set once, before Renderer::new can spawn the loader. No frame-time
     // argument parsing or switch inside an existing temporal history.
     #[cfg(feature = "jitter-lab")]
-    pub(in crate::apple) fn select_day_helper(args: &[String], timed_run: bool) {
-        let requested = *DAY_HELPER.get_or_init(|| choose_day_helper(args, timed_run));
-        eprintln!("Arc07 helper305 requested={}", u8::from(requested));
+    pub(in crate::apple) fn select_day_city(args: &[String], timed_run: bool) {
+        let requested = *DAY_CITY.get_or_init(|| choose_day_city(args, timed_run));
+        for (arm, name) in City::TRIALS {
+            eprintln!("Arc07 {name} requested={}", u8::from(requested == arm));
+        }
     }
 
     // Queue once on the scene loader, after all base programs are valid.
@@ -99,20 +130,20 @@ impl Programs {
                     #[cfg(not(feature = "jitter-lab"))]
                     let result = base.clear_pair(&device, period, permit);
                     #[cfg(feature = "jitter-lab")]
-                    let (result, helper) = {
+                    let (result, city) = {
                         let build = |arm| base.clear_pair(&device, period, &permit, arm);
-                        if period == TimeOfDay::Day && DAY_HELPER.get() == Some(&true) {
-                            match objc::rc::autoreleasepool(|| build(true)) {
-                                Ok(pair) => (Ok(pair), true),
-                                Err(err) => {
-                                    (permit().and_then(|_| {
-                                        eprintln!("Arc07 helper305 fallback: {err}");
-                                        build(false)
-                                    }), false)
-                                }
+                        let arm = DAY_CITY.get().copied().unwrap_or(City::Base);
+                        if period == TimeOfDay::Day && arm != City::Base {
+                            match objc::rc::autoreleasepool(|| build(arm)) {
+                                Ok(pair) => (Ok(pair), arm),
+                                Err(err) => (permit().and_then(|_| {
+                                    let name = City::TRIALS.iter().find(|t| t.0 == arm).unwrap().1;
+                                    eprintln!("Arc07 {name} fallback: {err}");
+                                    build(City::Base)
+                                }), City::Base),
                             }
                         } else {
-                            (build(false), false)
+                            (build(City::Base), City::Base)
                         }
                     };
                     match result {
@@ -133,7 +164,9 @@ impl Programs {
                                 );
                                 #[cfg(feature = "jitter-lab")]
                                 if period == TimeOfDay::Day {
-                                    eprintln!("Arc07 helper305 day_published={}", u8::from(helper));
+                                    for (arm, name) in City::TRIALS {
+                                        eprintln!("Arc07 {name} day_published={}", u8::from(city == arm));
+                                    }
                                 }
                             }
                         }
@@ -167,7 +200,7 @@ impl Programs {
         d: &DeviceRef,
         period: TimeOfDay,
         permit: impl Fn() -> Result<(), String>,
-        #[cfg(feature = "jitter-lab")] helper: bool,
+        #[cfg(feature = "jitter-lab")] arm: City,
     ) -> Result<Box<Self>, String> {
         let (main, reflection) = match period {
             TimeOfDay::Day => (library!(d, "day_primary")?, {
@@ -185,22 +218,29 @@ impl Programs {
             }),
         };
         // Use the original Day programs for terrain, tree, aircraft, sea,
-        // traffic, sky and the entire mirror. The helper twin is only for
+        // traffic, sky and the entire mirror. The selected twin is only for
         // the primary city pages. A failed load rejects the entire pair.
         #[cfg(feature = "jitter-lab")]
-        let city = if helper {
+        let city = if arm == City::Base {
+            None
+        } else {
             assert_eq!(period, TimeOfDay::Day);
             permit()?;
-            Some(library!(d, "day_primary_helper")?)
-        } else {
-            None
+            Some(match arm {
+                City::Helper => library!(d, "day_primary_helper")?,
+                City::Town => library!(d, "day_primary_town")?,
+                City::Glass => library!(d, "day_primary_glass")?,
+                City::Base => unreachable!(),
+            })
         };
         let mut pair = Box::new(self.clone());
         let p = pair.t2b.as_deref_mut().ok_or("no temporal primary")?;
         let opaque = |vs: &str, fs: &str| {
             permit()?;
             #[cfg(feature = "jitter-lab")]
-            if matches!(fs, "land_fs" | "k14_fs" | "mixed_facade_fs") {
+            if matches!(fs, "k14_fs" | "mixed_facade_fs")
+                || (arm == City::Helper && fs == "land_fs")
+            {
                 if let Some(lib) = &city {
                     return make_variant(d, lib, vs, fs, false, true);
                 }

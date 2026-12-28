@@ -56,6 +56,7 @@ pub(super) fn build(temporal: bool) {
         "src/apple/msl/trail294.metal",
         "key294.rs",
         "clear305.rs",
+        "town305.rs",
         "glass_shader294.rs",
     ] {
         println!("cargo:rerun-if-changed={source}");

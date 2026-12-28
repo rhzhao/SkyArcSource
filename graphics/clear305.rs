@@ -2,8 +2,11 @@
 //! the T2b reactive outputs. No separate material definitions or data caches.
 //! Only fold frame constants checked by Scene before either encoder starts.
 use std::{fs, path::Path};
+#[cfg(feature = "jitter-lab")]
+#[path = "town305.rs"]
+mod town305;
 
-pub(super) const LIBS: [&str; 6 + cfg!(feature = "jitter-lab") as usize] = [
+pub(super) const LIBS: [&str; 6 + 3 * cfg!(feature = "jitter-lab") as usize] = [
     "day_primary",
     "day_reflection",
     "dusk_primary",
@@ -12,6 +15,10 @@ pub(super) const LIBS: [&str; 6 + cfg!(feature = "jitter-lab") as usize] = [
     "sunset_reflection",
     #[cfg(feature = "jitter-lab")]
     "day_primary_helper",
+    #[cfg(feature = "jitter-lab")]
+    "day_primary_town",
+    #[cfg(feature = "jitter-lab")]
+    "day_primary_glass",
 ];
 
 fn filter(code: &str, mirror: bool, period: &str) -> String {
@@ -153,8 +160,14 @@ fn day_helper(mut code: String) -> String {
 
 pub(super) fn generate(out: &Path, name: &str) -> String {
     #[cfg(feature = "jitter-lab")]
-    if name == "day_primary_helper" {
-        return day_helper(fs::read_to_string(out.join("day_primary.metal")).unwrap());
+    if let Some(arm) = name.strip_prefix("day_primary_") {
+        let day = fs::read_to_string(out.join("day_primary.metal")).unwrap();
+        return match arm {
+            "helper" => day_helper(day),
+            "town" => town305::twin(&day, true),
+            "glass" => town305::twin(&day, false),
+            _ => unreachable!(),
+        };
     }
     let (period, pass) = name.split_once('_').unwrap();
     let (base, sun) = match period {

@@ -11,6 +11,8 @@ mod effects;
 mod frame;
 mod fx;
 mod geometry;
+#[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+mod ga3;
 mod host;
 mod inputs;
 mod instruments;
@@ -348,16 +350,26 @@ impl Client {
         #[cfg(feature="jitter-lab")]
         let label=label.or_else(||live305.as_ref().map(|r|r.label.as_str()));
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        pipeline::Programs::select_day_helper(
+        pipeline::Programs::select_day_city(
             &args,
             live305.is_some() || trial.as_ref().is_some_and(trial::Trial::live_timing),
+        );
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let ga3 = ga3::Run::new(
+            &args, live305.is_some() && trial.is_none(),
+            trial.as_ref().is_some_and(trial::Trial::live_timing),
+            args.iter().any(|s| s == "--j-ga3") && t2::configured(),
         );
         let mut c = Self {
             options: motion_clock::Options::for_run(&args,label.is_some()),
             cadence: cadence::Recorder::new(&args,label),
             #[cfg(feature="jitter-lab")]
             live305,
-            gpu: Renderer::new(layer, reflight.is_some()).expect("Apple Metal renderer"),
+            gpu: Renderer::new(
+                layer, reflight.is_some(),
+                #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                ga3,
+            ).expect("Apple Metal renderer"),
             painter: instruments::Painter::default(),
             ui: Ui {
                 loading: true,
@@ -412,6 +424,8 @@ impl Client {
         let transition=self.active != on;
         #[cfg(feature="jitter-lab")]
         if !on { if let Some(r) = self.live305.as_mut() { r.interrupt(); } }
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if !on && transition { self.gpu.finish_ga3("suspended"); }
         self.active = on;
         self.frames = 0;
         self.last_fps = Instant::now();
@@ -1233,6 +1247,8 @@ impl Client {
         if let Some(t) = self.trial.as_mut().filter(|_| self.gpu.ready()) {
             let Some(s) = self.session.as_mut() else {
                 self.cadence.finish(trace,"no_session");
+                #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                self.gpu.finish_ga3("no_session");
                 self.trial = None;
                 return false;
             };
@@ -1242,6 +1258,8 @@ impl Client {
             t.cpu = now;
             if !ready {
                 self.cadence.finish(trace,"trial_end");
+                #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                self.gpu.finish_ga3("nora_end");
                 if t.finished(now) {
                     self.cadence.seal();
                     self.trial = None;
@@ -1258,6 +1276,8 @@ impl Client {
                 Event::End => {
                     self.cadence.finish(trace,"live_end");
                     self.cadence.seal();
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    self.gpu.finish_ga3("live_end");
                     eprintln!("SkyArc j-live done {}", r.label);
                     self.action(Action::Home);
                     return false;
@@ -1265,6 +1285,8 @@ impl Client {
                 Event::Fail(why) => {
                     self.cadence.finish(trace,"live_fail");
                     self.cadence.seal();
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    self.gpu.finish_ga3("live_fail");
                     eprintln!("SkyArc j-live failed {} {why}", r.label);
                     self.action(Action::Home);
                     return false;
@@ -1447,6 +1469,11 @@ impl Client {
             self.last_hud = now;
         }
         self.dirty = false;
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let ga3_marker = if fly && self.gpu.ga3.is_some() {
+            self.live305.as_ref().map(live305::Run::marker)
+                .or_else(|| self.trial.as_ref().filter(|t| t.live_timing()).map(|_| 0))
+        } else { None };
         self.redraw = !self.gpu.draw(
             out,
             v,
@@ -1455,6 +1482,8 @@ impl Client {
             self.trial.as_mut().filter(|_| fly),
             update.and_then(|u| u.drawable.as_deref()),
             trace.as_mut(),
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            ga3_marker,
         );
         if let Some(f) = trace { self.cadence.push(f); }
         if fly && self.ui.paused { self.cadence.boundary(); }

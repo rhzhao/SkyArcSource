@@ -269,6 +269,8 @@ pub(super) struct Scene {
     proof218: Option<sea_proof::Relief>,
     pub(super) experiment218: super::lab218::Stats,
     pub(super) planar_encoded: bool,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) ga3: Option<super::ga3::Frame>,
     #[cfg(all(test, skyarc_t2))]
     pub(super) clear_pair: bool,
     // Count page-zero residential sectors at the real visibility callback.
@@ -518,12 +520,21 @@ fn reflected_runs(
     opaque: &RenderPipelineStateRef,
     clipped: &RenderPipelineStateRef,
     fixed: Option<[&RenderPipelineStateRef; 2]>,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    mut ga3: Option<&mut super::ga3::Filter>,
     visible: impl FnMut(&Tile) -> bool,
 ) {
     let mut mode = None;
     // Without a pair this is exactly `survey::mirror_runs`.
     let pure35: &[bool] = if fixed.is_some() { &m.pure35 } else { &[] };
     mixsets::mirror_runs(tiles, flags, pure35, visible, |dry, pure, ix| {
+        // Trim after grouping, never split or merge a draw or change its PSO.
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let ix = if let Some(filter) = ga3.as_deref_mut() {
+            let kept = filter.trim(m.ga3.as_ref().map_or(&[], |p| p.blocks.as_slice()), ix);
+            if kept.is_empty() { return; }
+            kept
+        } else { ix };
         if mode != Some((dry, pure)) {
             let [opaque, clipped] = fixed.filter(|_| pure).unwrap_or([opaque, clipped]);
             e.set_render_pipeline_state(if dry { opaque } else { clipped });
@@ -697,12 +708,28 @@ impl Scene {
         self.invalidate_shadows();
     }
 
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) fn ga3_pages(&self) -> impl Iterator<Item=&super::ga3::Page> {
+        self.city.iter().filter_map(|m| m.ga3.as_ref())
+    }
+    #[cfg(test)]
     pub fn build(d: &DeviceRef, q: &CommandQueueRef, gate: Gate) -> Result<Self, String> {
+        Self::build_for_renderer(d, q, gate, #[cfg(all(skyarc_t2, feature = "jitter-lab"))] false)
+    }
+    pub(super) fn build_for_renderer(
+        d: &DeviceRef, q: &CommandQueueRef, gate: Gate,
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        capture: bool,
+    ) -> Result<Self, String> {
         let start = Instant::now();
         let bake = Bake::Survey;
         let can_trace = ray::supported(d);
         let super::city294::Prepared{flight:flight294,base:mut city,mut pages,mut builder,terrain,heights} =
-            super::city294::Prepared::load(d,can_trace)?;
+            super::city294::Prepared::load(
+                d, can_trace,
+                #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                (capture && can_trace),
+            )?;
         let beacons = buffer(d, bytemuck::cast_slice(&city.lights));
         let avenues = buffer(d, bytemuck::cast_slice(&city.street_trees));
         let mut blocks = city.reflection_grid();
@@ -841,6 +868,8 @@ impl Scene {
             full_mirror: false,
             proof218: super::lab218::arm().sea().then(||sea_proof::Relief::new(heights)),
             experiment218: Default::default(),
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            ga3: None,
             planar_encoded: false,
             #[cfg(all(test, skyarc_t2))]
             clear_pair: false,
@@ -1546,6 +1575,15 @@ impl Scene {
                 proxy.draw(e, 0..end);
             }
 
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            let mut ga3 = if measured && self.ga3.is_some() {
+                let eligible = t2_active && flight07 && flight.is_some() && hardware.is_some()
+                    && v.quality == 1 && v.camera == 0 && !self.full_mirror;
+                if let Some(f) = &mut self.ga3 { f.planar = true; f.eligible = eligible; }
+                if eligible && v.vp.is_finite() && screen.inv.iter().chain(&rev.inv).all(|x| x.is_finite()) {
+                    super::ga3::Filter::new(&rev.vp, rev.origin)
+                } else { None }
+            } else { None };
             for m in &self.city {
                 let (opaque, clipped) = if m.facade && self.flight294.is_some() {
                     (&pipes.k14, &pipes.k14_clip)
@@ -1566,10 +1604,14 @@ impl Scene {
                         .as_ref()
                         .filter(|_| !m.facade)
                         .map(|p| [&*p.main, &*p.mirror]),
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    if m.facade { ga3.as_mut() } else { None },
                     |t| visible(&sides, t) && range(t, 0.18),
                 );
             }
 
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            if let (Some(f), Some(filter)) = (&mut self.ga3, ga3) { f.stats = Some(filter.stats); }
             for (tiles, flags) in [
                 (&self.land.scenery, &self.land.above_water.scenery),
                 (&self.land.tiles, &self.land.above_water.tiles),
@@ -1581,6 +1623,8 @@ impl Scene {
                     flags,
                     &pipes.ridge,
                     &pipes.mirror_ridge,
+                    None,
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
                     None,
                     |t| visible(&sides, t),
                 );

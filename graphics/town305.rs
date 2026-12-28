@@ -1,0 +1,166 @@
+//! Lab twins of the just generated `day_primary.metal` for the T2 city pages.
+//! `town` moves the material block of part 3.5 into one helper and classifies
+//! it once. `glass` skips sun visibility that no later term reads. Material
+//! expressions are moved, never rewritten. Anchors fail the build on drift.
+
+const HEAD: &str = "metal::float4 landscape(\n";
+const GATE: &str = "if (s_23.part == 3.5) {\n";
+const RINT: &str = "float material_1 = metal::rint(s_23.paint.w);\n";
+const LIVE: &str = "p_80, n_28, dist_19, footprint_1, light_5, vis_3, c_23";
+const UNLIT: [&str; 4] = [
+    "if (s_23.paint.w == 51.0) {",
+    "if (s_23.paint.w == 52.0) {",
+    "if ((s_23.paint.w == 47.0) || (s_23.paint.w == 53.0)) {",
+    "if (s_23.paint.w == 49.0) {",
+];
+// Exclusive classes, in test order: metal, wall, kovik, glazing.
+const CLASSES: [&str; 4] = [
+    "if (((s_23.paint.w == 33.0) || (s_23.paint.w == 34.0)) || (s_23.paint.w == 35.0)) {",
+    "if (((s_23.paint.w >= 38.0) && (s_23.paint.w <= 45.0)) || (material_1 == 64.0)) {",
+    "if ((material_1 >= 54.0) && (material_1 <= 60.0)) {",
+    "if (((material_1 == 32.0) || (material_1 == 37.0)) || (material_1 == 63.0)) {",
+];
+const SUN: &str = "    if (!(_e93)) {\n        float _e140 = flight_sun(";
+// Both uses of light vanish for finite back-facing normals.
+const UNREAD: &str = "    float o3_k = metal::rint(s_23.paint.w);
+    bool o3_unread = (s_23.part == 3.5) && ((s_23.paint.w == 47.0) || (s_23.paint.w == 49.0)
+        || ((s_23.paint.w >= 51.0) && (s_23.paint.w <= 53.0) && (s_23.paint.w == o3_k))
+        || (((o3_k == 32.0) || (o3_k == 37.0) || (o3_k == 59.0) || (o3_k == 63.0))
+            && (metal::dot(n_28, g.sun.xyz) <= 0.0)));
+";
+
+fn once(s: &str, x: &str) -> usize {
+    assert_eq!(s.matches(x).count(), 1, "anchor {x:?}");
+    s.find(x).unwrap()
+}
+
+fn close(s: &str, brace: usize) -> usize {
+    assert_eq!(s.as_bytes()[brace], b'{');
+    let mut depth = 0;
+    for (i, c) in s.as_bytes()[brace..].iter().enumerate() {
+        depth += (*c == b'{') as i32 - (*c == b'}') as i32;
+        if depth == 0 {
+            return brace + i;
+        }
+    }
+    panic!("unclosed Metal block")
+}
+
+fn retarget(mut out: String) -> String {
+    for name in ["t2b_k14_fs", "t2b_mixed_facade_fs"] {
+        let p = out.find(&format!(" {name}(\n")).expect("city entry");
+        let q = p + out[p..].find("\n}\n").unwrap();
+        let at = p + once(&out[p..q], "= landscape(") + 2;
+        out.insert_str(at, "o3_");
+    }
+    assert_eq!(out.matches("= o3_landscape(").count(), 2);
+    out
+}
+
+// This skip is valid only for these consumers of visibility. Stop generation
+// on a changed material gate, a new light use or a different shading normal.
+fn check_glass(src: &str, f: &str) {
+    let block = |head: &str| {
+        let a = once(src, head);
+        let brace = a + src[a..].find('{').unwrap();
+        &src[a..=close(src, brace)]
+    };
+    let g = once(f, GATE) + GATE.len();
+    let city = &f[g..close(f, g - 2)];
+    let unlit = &city[..once(city, RINT)];
+    for h in UNLIT {
+        once(unlit, h);
+    }
+    assert_eq!(unlit.matches("return ").count(), UNLIT.len());
+    for name in ["vis_3", "city_1", "jet_1", "share_2"] {
+        assert!(!unlit.contains(name), "unlit branch now reads {name}");
+    }
+    for h in [CLASSES[2], CLASSES[3], "_e2455 = n_28;", "_e2470 = n_28;",
+        "kovik_surface(material_1, _e2454, p_80, _e2455, dist_19, footprint_1, light_5 * _e2456,",
+        "facade_glass(p_80, _e2470, _e2471, light_5 * _e2472,"] {
+        once(city, h);
+    }
+    let kv = block("metal::float3 kovik_surface(\n");
+    let start = once(kv, "if (k_5 == 59.0) {");
+    let stop = close(kv, start + kv[start..].find('{').unwrap());
+    let pane = &kv[start..=stop];
+    once(pane, "sun_3");
+    once(pane, "facade_glass(p_48, n_15, albedo_2, sun_3,");
+    once(pane, "return metal::mix(glass_3,");
+    let glass = block("metal::float3 facade_glass(\n");
+    // Parameter, exposure and highlight are the only three occurrences.
+    let tokens = glass.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    assert_eq!(tokens.filter(|s| *s == "light").count(), 3);
+    for h in ["float light,", "_e21 = g.sun;", "_e257 = g.sun;",
+        "_e24 = sat(metal::dot(n_11, _e21.xyz));", "(light * _e24)",
+        "* light) * metal::smoothstep(0.0, 0.07, metal::dot(n_11, _e257.xyz))"] {
+        once(glass, h);
+    }
+    once(block("float sat(\n"), "return metal::clamp(v_12, 0.0, 1.0);");
+}
+
+pub(super) fn twin(src: &str, town: bool) -> String {
+    assert!(!src.contains("o3_"), "already transformed");
+    let a = once(src, HEAD);
+    let body = a + src[a..].find(") {\n").unwrap() + 2;
+    let end = close(src, body) + 1;
+    let f = &src[a..end];
+    if !town {
+        check_glass(src, f);
+        let i = once(f, SUN);
+        let f = format!("{}{UNREAD}{}", &f[..i],
+            f[i..].replacen("if (!(_e93)) {", "if (!(_e93) && !(o3_unread)) {", 1))
+            .replacen("landscape(", "o3_landscape(", 1);
+        return retarget(format!("{}\n\ninline {f}{}", &src[..end], &src[end..]));
+    }
+    let g = once(f, GATE) + GATE.len();
+    let z = close(f, g - 2);
+    assert!(f[z..].starts_with("} else {\n") && !f[z..].contains("finish ="));
+    let block = &f[g..z];
+    for word in ["dfdx", "dfdy", "fwidth", "discard_fragment", "cityUp", "share_2", "city_1", "jet_1"] {
+        assert!(!block.contains(word), "{word} in the material block");
+    }
+    assert_eq!(block.matches("return ").count(), 9);
+    let i = once(block, RINT);
+    let (lead, rest) = (&block[..i], &block[i + RINT.len()..]);
+    UNLIT.iter().for_each(|h| { once(lead, h); });
+    let cuts = CLASSES.map(|h| {
+        let p = once(rest, h);
+        (p, close(rest, p + h.len() - 1) + 1)
+    });
+    let lo = cuts.iter().map(|c| c.0).min().unwrap();
+    let hi = cuts.iter().map(|c| c.1).max().unwrap();
+    let mut left = rest[..hi].to_owned();
+    cuts.iter().for_each(|c| left = left.replacen(&rest[c.0..c.1], "", 1));
+    assert!(left.trim().is_empty() && rest[..lo].trim().is_empty(), "text between classes");
+    let classes = cuts.map(|c| &rest[c.0..c.1]).join("\n");
+    let block = format!(
+        "if ((s_23.paint.w >= 47.0) && (s_23.paint.w <= 53.0)) {{\n{}\n}}\n{RINT}if (material_1 >= 32.0) {{\n{classes}\n}}\n{}",
+        lead.trim_end(), rest[hi..].trim_start_matches('\n'));
+    // Only complete colors return from the original block.
+    let mut code = String::new();
+    for line in block.split_inclusive('\n') {
+        match line.trim().strip_prefix("return ").and_then(|x| x.strip_suffix(';')) {
+            Some(v) => {
+                let pad = &line[..line.len() - line.trim_start().len()];
+                code += &format!("{pad}return O3Town {{ {v}, true }};\n");
+            }
+            None => code += line,
+        }
+    }
+    let used = |name: &str| code.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == name);
+    let params: Vec<&str> = src[a + HEAD.len()..body - 1]
+        .trim().trim_end_matches(')').split(",\n").map(str::trim)
+        .map(|p| p.trim_end_matches("thread float* cityUp = nullptr\n").split(", thread").next().unwrap())
+        .filter(|p| !p.starts_with("Surface") && !p.starts_with("float geometry_part"))
+        .filter(|p| used(p.split(|c: char| c == ' ' || c == '&').last().unwrap()))
+        .collect();
+    let names = params.iter()
+        .map(|p| p.split(|c: char| c == ' ' || c == '&').last().unwrap())
+        .collect::<Vec<_>>().join(", ");
+    let helper = format!("struct O3Town {{\n    metal::float4 color;\n    bool complete;\n}};\n\ninline O3Town o3_forward(\n    Surface s_23, metal::float3 p_80, metal::float3 n_28,\n    float dist_19, float footprint_1, float light_5, float vis_3, metal::float3 c_23,\n    {}\n) {{\nmetal::float3 finish = {{}};\n{}\nreturn O3Town {{ metal::float4(c_23, 0.0), false }};\n}}\n\n",
+        params.join(",\n    "), code.trim_end());
+    let call = format!("const O3Town o3 = o3_forward(s_23, {LIVE}, {names});\nif (o3.complete) {{ return o3.color; }}\nc_23 = o3.color.xyz;\n");
+    let landscape = f[..g].replacen("landscape(", "o3_landscape(", 1);
+    retarget(format!("{}\n\n{helper}inline {landscape}{call}{}{}", &src[..end], &f[z..], &src[end..]))
+}

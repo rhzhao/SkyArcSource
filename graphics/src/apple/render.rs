@@ -394,6 +394,8 @@ struct Surface {
     fx: Option<Scaler>,
 }
 pub(super) struct Renderer {
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) ga3: Option<super::ga3::Run>,
     layer: MetalLayer,
     d: Device,
     q: CommandQueue,
@@ -420,7 +422,17 @@ pub(super) struct Renderer {
     no_fx: bool,
 }
 impl Renderer {
-    pub fn new(layer: MetalLayer, observe_present: bool) -> Result<Self, String> {
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) fn finish_ga3(&mut self, reason: &str) {
+        if let Some(run) = self.ga3.take() {
+            run.finish(reason, self.scene.iter().flat_map(Scene::ga3_pages));
+        }
+    }
+    pub fn new(
+        layer: MetalLayer, observe_present: bool,
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        ga3: Option<super::ga3::Run>,
+    ) -> Result<Self, String> {
         let d = Device::system_default().ok_or("Metal unavailable")?;
         let q = d.new_command_queue();
         eprintln!("SkyArc Apple • native Metal • {}", d.name());
@@ -437,13 +449,19 @@ impl Renderer {
             [0u8; 4].as_ptr().cast(),
             4,
         );
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let capture = ga3.is_some() && super::t2::supported(&d);
         let init_gate = gate.clone();
         let worker = d.clone();
         std::thread::Builder::new()
             .name("SkyArc Metal scene".into())
             .spawn(move || {
                 objc::rc::autoreleasepool(|| {
-                    match Scene::build(&worker, &worker.new_command_queue(), init_gate) {
+                    match Scene::build_for_renderer(
+                        &worker, &worker.new_command_queue(), init_gate,
+                        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                        capture,
+                    ) {
                         Ok(scene) => {
                             let _ = tx.send(scene);
                         }
@@ -468,6 +486,8 @@ impl Renderer {
                 pending: None,
             },
             scene: None,
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            ga3,
             pending,
             gate,
             failed: false,
@@ -657,6 +677,8 @@ impl Renderer {
         mut trial: Option<&mut super::trial::Trial>,
         linked: Option<&MetalDrawableRef>,
         mut trace: Option<&mut super::cadence::Frame>,
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        ga3_marker: Option<u8>,
     ) -> bool {
         if !self.has_frame_slot() {
             if let Some(f) = &mut trace { f.event = "slot_after_step"; }
@@ -751,6 +773,8 @@ impl Renderer {
         if let Some(scene) = &mut self.scene {
             v.rays &= !self.disable_rt;
             let before = std::time::Instant::now();
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            { scene.ga3 = ga3_marker.map(|_| super::ga3::Frame::default()); }
             scene.mist_test = trial.as_ref().map(|t| t.mist_test).unwrap_or_default();
             scene.full_mirror = trial.as_ref().is_some_and(|t| t.full_mirror);
             scene.encode(
@@ -807,6 +831,8 @@ impl Renderer {
             self.restart_t2();
             if let Some(f) = &mut trace { f.acquired = super::pacing::seconds(); }
             if let Some(scene) = &mut self.scene {
+                #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                { scene.ga3 = None; }
                 scene.cancel_uploads(cmd);
                 scene.invalidate_shadows();
             }
@@ -907,6 +933,12 @@ impl Renderer {
         // Track only committed work; a frame dropped for lack of a drawable
         // never reaches the GPU and must not pin the HUD texture.
         self.ui.used_by(cmd);
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if let (Some(run), Some(marker)) = (&mut self.ga3, ga3_marker) {
+            if let Some(frame) = self.scene.as_mut().and_then(|s| s.ga3.take()) {
+                run.submit(frame, temporal, marker);
+            }
+        }
         #[cfg(skyarc_t2)]
         if temporal && self.presented.is_some() {
             self.reflight_temporal.0 += 1;
