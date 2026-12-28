@@ -684,7 +684,7 @@ impl Driver {
             #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
             {
                 #[cfg(not(skyarc_autolink))]
-                let new = super::slot_auto::Control::new;
+                let new = || super::slot_auto::Control::lab(self.slot_arm);
                 #[cfg(skyarc_autolink)]
                 let new = || super::slot_auto::Control::resume(self.flight_debt);
                 self.adaptive = self.slot_arm.adaptive().then(|| Box::new(new()));

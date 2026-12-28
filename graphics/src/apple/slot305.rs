@@ -9,6 +9,8 @@ pub(super) enum Arm {
     Both = 3,
     Auto = 4,
     AutoLink = 5,
+    #[cfg(feature = "jitter-lab")]
+    AutoLoad = 6,
 }
 
 // Target timestamps can arrive early. Do not use the display hold threshold
@@ -22,6 +24,8 @@ pub(super) const HOLD: f64 = 1. / 60. - 0.0005;
 
 impl Arm {
     pub(super) fn adaptive(self) -> bool {
+        #[cfg(feature = "jitter-lab")]
+        if self == Self::AutoLoad { return true; }
         matches!(self, Self::Auto | Self::AutoLink)
     }
 
@@ -99,6 +103,8 @@ impl Arm {
                         "min" => Self::Min,
                         "auto" => Self::Auto,
                         "auto-link" => Self::AutoLink,
+                        #[cfg(feature = "jitter-lab")]
+                        "auto-load" => Self::AutoLoad,
                         _ => return None,
                     })
                 }
@@ -253,6 +259,26 @@ mod tests {
         for tick_ms in [8.334, 12.501, 16.668] {
             for pref_hz in [60, 120] {
                 let s = Sample { arm: Arm::AutoLink, tick_ms, pref_hz, ..Default::default() };
+                assert!(s.arm.adaptive());
+                assert!(!s.hold());
+                assert_eq!(s.skip(Some(1.), 1.008334), tick_ms == 8.334);
+            }
+        }
+    }
+
+    #[cfg(feature = "jitter-lab")]
+    #[test]
+    fn auto_load_is_a_separate_no_hold_lab_arm() {
+        let args = format!("{BASE} --j-stick --j-slot auto-load");
+        assert_eq!(p(&args), Some(Arm::AutoLoad));
+        assert_eq!(p(&format!("{args} --townleaf305")), Some(Arm::AutoLoad));
+        assert_eq!(p(&format!("{args} --j-slot auto-link")), None);
+        assert_eq!(p(&args.replace("--j-stick", "")), None);
+        assert_eq!(p(&args.replace("--scene-display-link", "")), None);
+        assert_eq!(Arm::AutoLoad as u8, 6);
+        for tick_ms in [8.334, 12.501, 16.668] {
+            for pref_hz in [60, 120] {
+                let s = Sample { arm: Arm::AutoLoad, tick_ms, pref_hz, ..Default::default() };
                 assert!(s.arm.adaptive());
                 assert!(!s.hold());
                 assert_eq!(s.skip(Some(1.), 1.008334), tick_ms == 8.334);

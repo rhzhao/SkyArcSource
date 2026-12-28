@@ -36,6 +36,15 @@ impl Default for Mode {
     }
 }
 
+#[cfg(feature = "jitter-lab")]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum LoadBand {
+    #[default]
+    Original,
+    Tracking,
+    Recovering,
+}
+
 #[derive(Default)]
 struct Window {
     last: Option<(f64, f64)>,
@@ -65,7 +74,7 @@ impl Window {
         Ok(())
     }
 
-    fn action(&self, fine: bool, guarded: bool) -> u8 {
+    fn action(&self, fine: bool, guarded: bool, exit_ms: f64, probe_ms: f64) -> u8 {
         // Recurrence three intervals apart catches 2/6/4 and 3/5/4.
         // Also stop dense bursts. An isolated 3/6/3 pair can be transient.
         if fine && ((self.short & 0b1001) == 0b1001 || self.short.count_ones() >= 3) {
@@ -94,7 +103,7 @@ impl Window {
             }
             // Beyond this band, the GPU and frame queue dominate. Do not
             // keep requesting a finer callback just to render a slow stream.
-            if p >= 29. && g >= 29. {
+            if p >= exit_ms && g >= exit_ms {
                 return 4;
             }
         } else {
@@ -102,7 +111,7 @@ impl Window {
             // After seeing the short-period failure, require more pressure
             // before another trial. A single stall cannot create four edges.
             let threshold = if guarded { 19.5 } else { 18.35 };
-            if p >= threshold && g >= threshold - 0.25 && p < 26. && g < 26. && jumps >= 4 {
+            if p >= threshold && g >= threshold - 0.25 && p < probe_ms && g < probe_ms && jumps >= 4 {
                 return 1;
             }
         }
@@ -123,6 +132,8 @@ pub(super) struct Control<T> {
     missed: u16,
     middle: u8,
     settling: u8,
+    #[cfg(feature = "jitter-lab")]
+    band: LoadBand,
     #[cfg(skyarc_autolink)]
     budget: Budget,
 }
@@ -140,9 +151,20 @@ impl<T: Receipt> Control<T> {
             missed: 0,
             middle: 0,
             settling: 0,
+            #[cfg(feature = "jitter-lab")]
+            band: LoadBand::Original,
             #[cfg(skyarc_autolink)]
             budget: Budget::default(),
         }
+    }
+
+    #[cfg(feature = "jitter-lab")]
+    pub(super) fn lab(arm: super::slot305::Arm) -> Self {
+        let mut ctl = Self::new();
+        if arm == super::slot305::Arm::AutoLoad {
+            ctl.band = LoadBand::Tracking;
+        }
+        ctl
     }
 
     fn clear_samples(&mut self) {
@@ -160,6 +182,16 @@ impl<T: Receipt> Control<T> {
         self.missed = 0;
         if switched {
             self.settling = if preferred == BASE { 6 } else { 0 };
+        }
+        // A denied rate, a history cut or a transient power override cannot
+        // turn off the stricter re-entry criterion on this same link.
+        #[cfg(feature = "jitter-lab")]
+        if self.band != LoadBand::Original {
+            match reason {
+                4 => self.band = LoadBand::Recovering,
+                1 => self.band = LoadBand::Tracking,
+                _ => {}
+            }
         }
         if reason == 3 {
             self.guarded = 240;
@@ -257,7 +289,17 @@ impl<T: Receipt> Control<T> {
                     continue;
                 }
             }
-            let action = self.window.action(fine, self.guarded != 0);
+            // Only AutoLoad narrows the previous heavy-load margin. Both
+            // clocks must independently qualify, using the same 24 pairs.
+            #[cfg(feature = "jitter-lab")]
+            let (exit_ms, probe_ms) = match self.band {
+                LoadBand::Original => (29., 26.),
+                LoadBand::Tracking => (26., 26.),
+                LoadBand::Recovering => (26., 24.),
+            };
+            #[cfg(not(feature = "jitter-lab"))]
+            let (exit_ms, probe_ms) = (29., 26.);
+            let action = self.window.action(fine, self.guarded != 0, exit_ms, probe_ms);
             if action != 0 {
                 return self.change(action);
             }
@@ -388,6 +430,67 @@ mod auto_tests {
             panic!("never raised");
         }
     }
+    #[cfg(feature = "jitter-lab")]
+    #[test]
+    fn only_load_exits_after_a_full_window_of_moderately_heavy_pairs() {
+        use super::super::slot305::Arm;
+        for arm in [Arm::Auto, Arm::AutoLink, Arm::AutoLoad] {
+            let mut r = Rig::new();
+            r.ctl = Control::lab(arm);
+            r.load();
+            for _ in 0..25 {
+                r.push(27., 27.);
+                assert_eq!(r.ctl.mode.preferred, 120);
+            }
+            r.push(27., 27.);
+            if arm == Arm::AutoLoad {
+                assert_eq!(r.ctl.mode, Mode { preferred: 60, changes: 2, reason: 4 });
+            } else {
+                assert_eq!(r.ctl.mode, Mode { preferred: 120, changes: 1, reason: 1 });
+            }
+        }
+    }
+
+    #[cfg(feature = "jitter-lab")]
+    #[test]
+    fn load_needs_both_clocks_and_keeps_reentry_margin_after_a_tail() {
+        use super::super::slot305::Arm;
+        for (p, g) in [(25., 27.), (27., 25.)] {
+            let mut r = Rig::new();
+            r.ctl = Control::lab(Arm::AutoLoad);
+            r.load();
+            for _ in 0..60 {
+                r.push(p, g);
+                assert_eq!(r.ctl.mode.preferred, 120);
+            }
+            for _ in 0..30 {
+                r.push(27., 27.);
+                if r.ctl.mode.preferred == 60 { break; }
+            }
+            for delay in [8.334, 12.501] {
+                r.tick(21., 21., delay, true, false);
+                assert_eq!(r.ctl.mode, Mode { preferred: 60, reason: 4, changes: 2 });
+            }
+            // Repeated edges meet the original probe criterion. Either
+            // clock above the recovery ceiling keeps this arm at 60 Hz.
+            for i in 0..360 {
+                let mid = if p < g { 25. } else { 23. };
+                let gpu = if p < g { 23. } else { 25. };
+                r.push(mid + if i % 2 == 0 { 4. } else { -4. }, gpu);
+                assert_eq!(r.ctl.mode.preferred, 60);
+            }
+            r.load();
+            assert_eq!(r.ctl.mode.changes, 3);
+            // An error does not turn a prior successful re-entry into a new heavy exit.
+            r.tick(20., 20., 8.334, true, true);
+            for i in 0..80 {
+                r.push(if i % 2 == 0 { 21. } else { 29. }, 25.);
+                if r.ctl.mode.preferred == 120 { break; }
+            }
+            assert_eq!(r.ctl.mode, Mode { preferred: 120, reason: 1, changes: 5 });
+        }
+    }
+
     #[test]
     fn steady_stream_and_isolated_miss_stay_coarse() {
         for fps in [60., 55., 48., 30., 24.] {
