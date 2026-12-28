@@ -35,6 +35,8 @@ mod motion_clock;
 mod rate340;
 #[cfg(feature="jitter-lab")]
 mod live305;
+#[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+mod launch305;
 mod reflight;
 mod lab218;
 mod pipeline;
@@ -342,7 +344,17 @@ struct Client {
     toast: Option<Instant>,
 }
 impl Client {
+    #[cfg(test)]
     fn new(layer: metal::MetalLayer, scale: f32) -> Self {
+        Self::open(layer, scale,
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            launch305::Checked::prepare(&std::env::args().collect::<Vec<_>>()).expect("test launch"),
+        )
+    }
+
+    fn open(layer: metal::MetalLayer, scale: f32,
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))] checked: launch305::Checked,
+    ) -> Self {
         let now = Instant::now();
         let args: Vec<_> = std::env::args().collect();
         let arg = |name: &str| {
@@ -350,62 +362,26 @@ impl Client {
                 .find(|a| a[0] == name)
                 .and_then(|a| a[1].parse::<u8>().ok())
         };
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let launch305::Checked { trial, live305, ga3, leaf_snap } = checked;
+        #[cfg(not(all(skyarc_t2, feature = "jitter-lab")))]
         let trial = trial::Trial::new(&args);
+        #[cfg(not(all(skyarc_t2, feature = "jitter-lab")))]
         lab218::init(&args, trial.is_some());
         let drone = trial.is_none() && args.iter().any(|s| s == "--drone");
         let arc49 = cfg!(any()) && !drone && trial.as_ref().map_or_else(
             || args.iter().any(|s| s == "--arc49"), |t| t.inspecting_arc49());
         let reflight = reflight::Check::new(&args);
         let period = arg("--period").unwrap_or(0).min(3);
-        #[cfg(feature="jitter-lab")]
+        #[cfg(all(feature = "jitter-lab", not(skyarc_t2)))]
         let live305 = live305::Run::new(&args);
         #[cfg(feature="jitter-lab")]
         let period = live305.as_ref().map_or(period, |r| r.period);
         let label=trial.as_ref().and_then(trial::Trial::sample_label);
         #[cfg(feature="jitter-lab")]
         let label=label.or_else(||live305.as_ref().map(|r|r.label.as_str()));
-        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        j_still::init(&args, live305.is_some() && trial.is_none(),
-            trial.as_ref().is_some_and(trial::Trial::live_timing),
-            args.iter().any(|a| a == "--j-still") && label.is_some()
-                && t2::configured() && t2::mode() == t2::Mode::T2);
-        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        j_leaf::init(&args, live305.is_some() && trial.is_none(),
-            trial.as_ref().is_some_and(trial::Trial::live_timing),
-            args.iter().any(|a| a == "--j-leaf") && label.is_some()
-                && t2::configured() && t2::mode() == t2::Mode::T2);
-        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        pipeline::Programs::select_day_city(
-            &args,
-            live305.is_some() || trial.as_ref().is_some_and(trial::Trial::live_timing),
-        );
-        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        j_al7::init(&args, live305.is_some() && trial.is_none(),
-            trial.as_ref().is_some_and(trial::Trial::live_timing),
-            label.is_some() && t2::configured() && t2::mode() == t2::Mode::T2,
-            pipeline::Programs::townleaf_requested(), j_still::enabled());
-        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        let ga3 = ga3::Run::new(
-            &args, live305.is_some() && trial.is_none(),
-            trial.as_ref().is_some_and(trial::Trial::live_timing),
-            args.iter().any(|s| s == "--j-ga3") && t2::configured(),
-        );
-        #[cfg(all(feature = "jitter-lab", skyarc_t2))]
-        let leaf_snap = j_leaf_snap::Run::new(&args, label, live305.is_some() && trial.is_none(),
-            trial.as_ref().is_some_and(trial::Trial::live_timing));
         let mut c = Self {
-            options: motion_clock::Options::for_run(&args, label.is_some(), {
-                #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-                let valid = (!args.iter().any(|s| s == "--townleaf305")
-                    || pipeline::Programs::townleaf_requested())
-                    && (!args.iter().any(|s| s == "--j-still") || j_still::enabled());
-                #[cfg(not(all(skyarc_t2, feature = "jitter-lab")))]
-                let valid = true;
-                #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
-                let valid = valid && (!args.iter().any(|s| s == "--j-slot")
-                    || live305.as_ref().is_some_and(|r| r.slot != slot305::Arm::Off));
-                valid
-            }),
+            options: motion_clock::Options::for_run(&args, label.is_some(), true),
             cadence: cadence::Recorder::new(&args,label),
             #[cfg(feature="jitter-lab")]
             live305,

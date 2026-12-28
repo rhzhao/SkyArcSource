@@ -144,6 +144,14 @@ pub(super) fn run() {
     if !slot_preflight(&std::env::args().collect::<Vec<_>>()) {
         return;
     }
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    let checked = match super::launch305::Checked::prepare(&std::env::args().collect::<Vec<_>>()) {
+        Ok(v) => v,
+        Err(why) => {
+            eprintln!("SkyArc diagnostic SKIP invalid launch: {why}");
+            return;
+        }
+    };
     #[cfg(target_os = "ios")]
     {
         use objc::{declare::ClassDecl, runtime::Protocol};
@@ -153,6 +161,8 @@ pub(super) fn run() {
     }
     let events = EventLoop::new().expect("event loop");
     let mut host = Host::default();
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    { host.checked = Some(checked); }
     if cfg!(any(feature = "a1-flight", feature = "moire-dev"))
         || std::env::args_os().any(|arg| arg == "--metal-display-link")
     {
@@ -498,6 +508,8 @@ struct Host {
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     aq: Option<Acquirer>,
     // Fields drop in order: the client lets go of the layer before the window.
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    checked: Option<super::launch305::Checked>,
     client: Option<Client>,
     stage: Option<Stage>,
     awake: Awake,
@@ -521,6 +533,8 @@ impl Default for Host {
             aq_wake: None,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             aq: None,
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            checked: None,
             client: None,
             stage: None,
             awake: Default::default(),
@@ -887,7 +901,10 @@ impl ApplicationHandler for Host {
             if self.stage.is_none() {
                 let mut stage = Stage::open(el);
                 let (_, _, scale) = stage.fit();
-                self.client = Some(Client::new(stage.layer.clone(), scale));
+                self.client = Some(Client::open(stage.layer.clone(), scale,
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    self.checked.take().expect("first stage owns the checked launch"),
+                ));
                 #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
                 if let (Some(wake), Some(run)) = (
                     self.aq_wake.take(),

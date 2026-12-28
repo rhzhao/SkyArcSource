@@ -310,6 +310,15 @@ impl Programs {
         }
     }
 
+    // None is not a city arm. Some(false) is a refused city request.
+    #[cfg(feature = "jitter-lab")]
+    pub(in crate::apple) fn city_selected(flag: &str) -> Option<bool> {
+        let key = flag.strip_prefix("--")?;
+        let &(arm, _) = City::TRIALS.iter().find(|(_, name)| *name == key)?;
+        Some(DAY_CITY.get() == Some(&arm)
+            || (arm == City::Town && matches!(PERIOD_TOWN.get(), Some(Some((_, true))))))
+    }
+
     #[cfg(feature = "jitter-lab")]
     pub(in crate::apple) fn townleaf_requested() -> bool {
         DAY_CITY.get() == Some(&City::TownLeaf)

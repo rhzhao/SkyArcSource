@@ -282,7 +282,9 @@ impl Run {
             return None;
         }
         let ok = count("--j-ga3") == 1
-            && count("--townleaf305") == 0
+            && count("--only-period") == 1 && value("--only-period") == Some("0")
+            && !args.iter().any(|s| super::launch305::jitter(s)
+                && !matches!(s.as_str(), "--j-ga3" | "--j-live" | "--j-stick"))
             && configured
             && count("--quality") <= 1
             && (count("--quality") == 0 || value("--quality") == Some("1"))
@@ -299,14 +301,9 @@ impl Run {
                         | "--full-mirror"
                         | "--cold"
                         | "--period"
-                        | "--j-leaf" | "--j-still"
-                        | "--j-leaf-snap"
-                        | "--helper305"
-                        | "--town305"
-                        | "--glass305"
-                        | "--leaf305"
-                        | "--leafpre305"
-                        | "--j-aq"
+                        | "--experiment218"
+                        | "--no-frame-log"
+                        | "--no-cadence"
                 )
             });
         let mode = match (ok, live, nora) {

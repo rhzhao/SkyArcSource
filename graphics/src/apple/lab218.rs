@@ -22,7 +22,7 @@ impl Arm {
         let Some((i,_))=a.next() else{return Self::A};
         if !trial || a.next().is_some(){return Self::A}
         #[cfg(feature="jitter-lab")]
-        if args.iter().any(|s| matches!(s.as_str(), "--townleaf305" | "--j-still" | "--j-slot")) {
+        if args.iter().any(|s| s.starts_with("--j-") || (s.starts_with("--") && s.ends_with("305"))) {
             return Self::A;
         }
         match args.get(i+1).map(String::as_str) {
