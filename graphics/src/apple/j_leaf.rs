@@ -18,14 +18,19 @@ static MODE: OnceLock<Option<Mode>> = OnceLock::new();
 fn choose(args: &[String], live: bool, nora: bool, configured: bool) -> Option<Mode> {
     let count = |s: &str| args.iter().filter(|a| a.as_str() == s).count();
     let val = |s: &str| args.windows(2).find(|p| p[0] == s).map(|p| p[1].as_str());
+    if count("--townleaf305") != 0 {
+        return (configured && nora && !live && super::pipeline::Programs::townleaf_cone_request(args))
+            .then_some(Mode::Cone);
+    }
     if !configured
         || count("--j-leaf") != 1
-        || count("--townleaf305") != 0
         || count("--only-period") != 1
         || val("--only-period") != Some("0")
         || count("--quality") > 1
         || (count("--quality") == 1 && val("--quality") != Some("1"))
         || live == nora
+        || count("--j-stages-sim") > 1
+        || (count("--j-stages-sim") == 1 && (!live || count("--j-stages") != 1))
         || !(if live {
             count("--fly") == 1
                 && count("--j-live") == 1
@@ -71,19 +76,22 @@ fn choose(args: &[String], live: bool, nora: bool, configured: bool) -> Option<M
                     | "--j-no-trace"
                     | "--no-frame-log"
                     | "--no-cadence"
-                    | "--j-aq"
+                    | "--j-aq" | "--j-aq-wall"
             )
         })
     {
         return None;
     }
-    match val("--j-leaf")? {
-        "audit" => Some(Mode::Audit),
-        "pages" => Some(Mode::Pages),
-        "cone" => Some(Mode::Cone),
-        "combined" => Some(Mode::Combined),
-        _ => None,
-    }
+    // Page pruning can turn an ordinary cone boundary into a strong
+    // temporal invalidation. Keep both pruning arms out of real draws.
+    let mode = match val("--j-leaf")? {
+        "audit" => Mode::Audit,
+        "pages" => Mode::Pages,
+        "cone" => Mode::Cone,
+        "combined" => Mode::Combined,
+        _ => return None,
+    };
+    matches!(mode, Mode::Audit | Mode::Cone).then_some(mode)
 }
 
 pub(super) fn init(args: &[String], live: bool, nora: bool, configured: bool) {

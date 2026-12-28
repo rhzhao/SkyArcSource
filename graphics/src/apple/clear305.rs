@@ -51,6 +51,9 @@ fn townleaf_route(args: &[String]) -> bool {
         if count(k) != 1 { return false; }
         let ok = match k {
             "--townleaf305" | "--scene-display-link" => true,
+            // Only the exact, labelled day Nora timing route may add Cone.
+            "--j-leaf" => !live && it.next() == Some("cone") && count("--run") == 1
+                && count("--quality") == 1 && count("--scene-display-link") == 1,
             "--quality" => it.next() == Some("1"),
             "--only-period" => it.next() == Some("0"),
             "--duo" => !live && it.next() == Some("nora"),
@@ -214,6 +217,16 @@ fn townleaf_is_a_single_timed_day_arm() {
     let nora = format!("{base} --duo nora --run n-day");
     let live = format!("{base} --fly --j-live day_a --j-stick");
     let tracked = format!("{live} --j-clock conserved --j-track");
+    let joint = format!("{nora} --j-leaf cone");
+    assert_eq!(check(&joint, true), City::TownLeaf);
+    assert_eq!(check(&joint, false), City::Base);
+    for route in [&live, &tracked] {
+        assert_eq!(check(&format!("{route} --j-leaf cone"), true), City::Base);
+    }
+    for bad in ["--j-aq-wall", "--j-leaf cone", "--j-stages", "--j-stick", "--j-still strips",
+                "--j-leaf-snap 12", "--town305", "--leafpre305", "--j-clock conserved", "--unknown"] {
+        assert_eq!(check(&format!("{joint} {bad}"), true), City::Base);
+    }
     for route in [&nora, &live, &tracked] {
         assert_eq!(check(route, true), City::TownLeaf);
         assert_eq!(check(route, false), City::Base);
@@ -246,6 +259,11 @@ pub(in crate::apple) struct Slot {
 }
 
 impl Programs {
+    #[cfg(feature = "jitter-lab")]
+    pub(in crate::apple) fn townleaf_cone_request(args: &[String]) -> bool {
+        args.iter().any(|a| a == "--j-leaf") && townleaf_route(args)
+    }
+
     // Set once, before Renderer::new can spawn the loader. No frame-time
     // argument parsing or switch inside an existing temporal history.
     #[cfg(feature = "jitter-lab")]
@@ -253,7 +271,9 @@ impl Programs {
         let combo = args.iter().any(|s| s == "--townleaf305");
         let requested = *DAY_CITY.get_or_init(|| {
             use super::super::t2;
-            let eligible = !combo || (t2::configured() && t2::mode() == t2::Mode::T2);
+            // j_leaf::init has already checked the actual Trial and T2 mode.
+            let eligible = !combo || (t2::configured() && t2::mode() == t2::Mode::T2
+                && (!args.iter().any(|s| s == "--j-leaf") || super::super::j_leaf::enabled()));
             choose_day_city(args, timed_run && eligible)
         });
         if let Some((period, want)) = PERIOD_TOWN.get_or_init(|| {

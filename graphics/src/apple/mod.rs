@@ -381,7 +381,7 @@ impl Client {
             args.iter().any(|s| s == "--j-ga3") && t2::configured(),
         );
         #[cfg(all(feature = "jitter-lab", skyarc_t2))]
-        let leaf_snap = j_leaf_snap::Run::new(&args, label, live305.is_some(),
+        let leaf_snap = j_leaf_snap::Run::new(&args, label, live305.is_some() && trial.is_none(),
             trial.as_ref().is_some_and(trial::Trial::live_timing));
         let mut c = Self {
             options: motion_clock::Options::for_run(&args, label.is_some(), {
@@ -517,7 +517,11 @@ impl Client {
         match a {
             Home | Map => {
                 #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-                self.gpu.finish_leaf_lab();
+                {
+                    self.gpu.finish_townleaf("home_or_map");
+                    self.gpu.finish_leaf_snap("home_or_map");
+                    self.gpu.finish_leaf_lab();
+                }
                 self.release_controls();
                 self.session = None;
                 self.timeline = Default::default();
@@ -1176,7 +1180,11 @@ impl Client {
             self.frames = 0;
             if self.gpu.failed {
                 #[cfg(all(feature = "jitter-lab", skyarc_t2))]
-                { self.gpu.finish_leaf_snap("gpu_failed"); self.gpu.finish_leaf_lab(); }
+                {
+                    self.gpu.finish_townleaf("gpu_failed");
+                    self.gpu.finish_leaf_snap("gpu_failed");
+                    self.gpu.finish_leaf_lab();
+                }
                 self.message("场景初始化失败，请重新启动".into())
             }
         }

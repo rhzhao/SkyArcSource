@@ -119,7 +119,12 @@ impl Drop for Renderer {
         #[cfg(all(feature = "jitter-lab", skyarc_t2))]
         self.finish_leaf_snap("drop");
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        self.abort_still("renderer_drop");
+        {
+            // abort_still must record its reason before finish_leaf_lab stops both labs.
+            self.abort_still("renderer_drop");
+            self.finish_townleaf("drop");
+            self.finish_leaf_lab();
+        }
         self.gate.close();
     }
 }
@@ -445,7 +450,10 @@ impl Renderer {
         if let Some(run) = self.ga3.take() {
             run.finish(reason, self.scene.iter().flat_map(Scene::ga3_pages));
         }
-        // Same terminal events (including interruptions) for both timed routes.
+        self.finish_townleaf(reason);
+    }
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) fn finish_townleaf(&mut self, reason: &str) {
         if let Some(run) = self.townleaf.take() { run.finish(reason); }
     }
     pub fn new(

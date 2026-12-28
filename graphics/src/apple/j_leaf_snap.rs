@@ -23,6 +23,9 @@ fn requested(args: &[String], live: bool, nora: bool) -> Option<u8> {
     if !route
         || count("--j-leaf-snap") != 1
         || count("--townleaf305") != 0
+        || count("--j-stick") > usize::from(live)
+        || count("--j-stages") > usize::from(live)
+        || count("--j-stages-sim") > count("--j-stages")
         || count("--only-period") != 1
         || value("--only-period") != Some("0")
         || !(count("--quality") == 0
@@ -55,6 +58,10 @@ fn requested(args: &[String], live: bool, nora: bool) -> Option<u8> {
                     | "--j-clock"
                     | "--j-track"
                     | "--j-agl"
+                    | "--only-shot"
+                    | "--j-no-trace"
+                    | "--no-frame-log"
+                    | "--no-cadence"
             )
         })
     {
@@ -194,11 +201,31 @@ pub(super) struct Selection {
     guard: u32,
 }
 
-// CPU encode counts, never GPU receipts. The raw comparison is limited to
-// eligible snapshots of this one day library, reset on every discontinuity.
+// Record only committed CPU work, never GPU completion. Keep one compact
+// pending decision, not the three masks, until drawable acquisition succeeds.
+#[derive(Default)]
+struct Pending {
+    gate: Option<usize>,
+    fallback: Option<(usize, bool)>,
+    cause: Option<usize>,
+    warm: bool,
+    sample: Option<Sample>,
+}
+
+struct Sample {
+    event: u8,
+    cold: bool,
+    raw: bool,
+    control: bool,
+    empty: u32,
+    extra: u32,
+    guard: u32,
+}
+
 #[derive(Default)]
 pub(super) struct Run {
     label: String,
+    pending: Pending,
     step: u8,
     previous: Option<([f32; 4], Mask, Mask)>,
     cold: u32,
@@ -230,6 +257,10 @@ impl Run {
         if !args.iter().any(|a| a == "--j-leaf-snap") {
             return None;
         }
+        if !super::t2::configured() || super::t2::mode() != super::t2::Mode::T2 {
+            eprintln!("SkyArc j-leaf-snap SKIP expected standard T2");
+            return None;
+        }
         let (Some(step), Some(label)) = (requested(args, live, nora), label) else {
             eprintln!("SkyArc j-leaf-snap SKIP expected timed day live or nora [12|48|72|120]");
             return None;
@@ -247,7 +278,6 @@ impl Run {
     pub(super) fn plan(
         &mut self,
         eligible: bool,
-        measured: bool,
         sun: Vec3,
         eye: Vec3,
         original: [f32; 4],
@@ -257,7 +287,6 @@ impl Run {
             .flatten();
         if plan.is_none() {
             self.previous = None;
-            self.bypass += u32::from(measured);
         }
         plan
     }
@@ -274,7 +303,7 @@ impl Run {
         } else {
             4
         };
-        self.gates[gate] += 1;
+        self.pending.gate = Some(gate);
     }
     // CPU decisions only. None means no prior depth key. The pair says
     // whether the actual center and actual caster set changed this frame.
@@ -286,8 +315,7 @@ impl Run {
         delta: Option<(bool, bool)>,
     ) {
         if !eligible {
-            self.fallback[event as usize] += 1;
-            self.fallback_t2[event as usize] += u32::from(temporal);
+            self.pending.fallback = Some((event as usize, temporal));
         } else if event != 0 {
             let reason = match delta {
                 None => 0,
@@ -296,20 +324,22 @@ impl Run {
                 Some((true, true)) => 3,
                 Some((false, false)) => 4,
             };
-            self.rebuild_cause[reason] += 1;
+            self.pending.cause = Some(reason);
         }
     }
     pub(super) fn invalidate(&mut self) {
         self.previous = None;
+        self.pending = Pending::default();
         self.invalid += 1;
     }
     pub(super) fn dropped(&mut self) {
+        self.pending = Pending::default();
         self.dropped += 1;
     }
     pub(super) fn record(&mut self, s: Selection, event: u8, measured: bool) {
         let previous = self.previous.replace((s.original, s.raw, s.control));
         if !measured {
-            self.warm += 1;
+            self.pending.warm = true;
             return;
         }
         // Parallel CPU reference keys, never used to veto the true event.
@@ -318,11 +348,30 @@ impl Run {
                 center != s.original || old_raw != s.raw,
                 center != s.original || old_control != s.control,
             ),
-            None => {
-                self.cold += 1;
-                (true, true)
-            }
+            None => (true, true),
         };
+        self.pending.sample = Some(Sample {
+            event, cold: previous.is_none(), raw, control,
+            empty: s.empty, extra: s.extra, guard: s.guard,
+        });
+    }
+    pub(super) fn submit(&mut self) {
+        let p = std::mem::take(&mut self.pending);
+        self.warm += u32::from(p.warm);
+        if let Some(gate) = p.gate {
+            self.bypass += 1;
+            self.gates[gate] += 1;
+        }
+        if let Some((event, temporal)) = p.fallback {
+            self.fallback[event] += 1;
+            self.fallback_t2[event] += u32::from(temporal);
+        }
+        if let Some(reason) = p.cause {
+            self.rebuild_cause[reason] += 1;
+        }
+        let Some(s) = p.sample else { return; };
+        let (raw, control, event) = (s.raw, s.control, s.event);
+        self.cold += u32::from(s.cold);
         self.control_build += u32::from(control);
         self.empty_only += u32::from(raw && !control);
         self.events[event as usize] += 1;

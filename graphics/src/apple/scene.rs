@@ -1060,6 +1060,7 @@ impl Scene {
     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
     pub(super) fn submit_leaf_lab(&mut self, marker: Option<u8>, temporal: bool) {
         if let Some(lab) = self.leaf_lab.as_mut() { lab.submit(marker, temporal); }
+        if let Some(run) = self.leaf_snap.as_mut() { run.submit(); }
         if let Some(still) = self.still.as_mut() { still.planner.submit(marker, temporal); }
     }
     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
@@ -1476,7 +1477,7 @@ impl Scene {
                 && super::t2::mode() == super::t2::Mode::T2;
             let plan = self.leaf_snap.as_mut().and_then(|run| {
                 let eligible = scope && v.camera == 0 && clear_contract && t2_active;
-                let plan = run.plan(eligible, measured, time.sun(), absolute, u.leaf_center);
+                let plan = run.plan(eligible, time.sun(), absolute, u.leaf_center);
                 if measured && plan.is_none() {
                     run.bypass_reason(scope, v.camera == 0, clear_contract, t2_active);
                 }
@@ -1646,7 +1647,12 @@ impl Scene {
             let plan = self.leaf_lab.as_mut().map(|lab| {
                 let same = self.leaves.as_ref().is_some_and(|old| old.center == key.center
                     && old.specialized == specialized && old.clear == clear && old.time == time);
-                let view = (measured && super::j_leaf::enabled() && flight07 && v.camera == 0 && v.quality == 1 && hardware.is_some()
+                // Use the same published primary as the color pass. Never
+                // scissor a joint frame on a missing, late or fallback pair.
+                let ready = !Programs::townleaf_requested() || (self.townleaf.is_some()
+                    && pair.and_then(|p| p.t2b.as_deref()).is_some_and(|p|
+                        p.town_twin && p.pure35.is_some() && matches!(p.leaf305.as_ref(), Some((_, true)))));
+                let view = (ready && measured && super::j_leaf::enabled() && flight07 && v.camera == 0 && v.quality == 1 && hardware.is_some()
                     && t2_active && time == TimeOfDay::Day && specialized && clear_contract
                     && Vec3::from_slice(&u.sun) == Vec3::new(0.63, 0.92, 0.42).normalize()
                     && self.foliage.width() == 3072 && self.foliage.height() == 3072)
