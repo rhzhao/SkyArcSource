@@ -185,6 +185,9 @@ def check_slot(r, d, policy, joint, flight):
             return "timer", "slot_timer" if any(d) or (policy and any(policy)) else ""
     m = d.slot_mode
     allowed = (5,) if flight else (4,5) if policy else (1,2,3)
+    if joint and policy and not flight:
+        # AutoLoad belongs only to the joint AL7 A/L laboratory protocol.
+        allowed = (4,5,6)
     if (m not in allowed or (r.callback_s or 0) <= 0 or (r.target_s or 0) <= 0
             or not r.begin_s or r.callback_s > r.begin_s+2.e-8 or r.target_s <= r.callback_s):
         return "", "slot_link"
@@ -195,12 +198,12 @@ def check_slot(r, d, policy, joint, flight):
                    or (accepted == 1 and policy.reason != 0)):
         return "", "slot_policy"
     # Auto gates on the CURRENT ticket duration and requested mode. The OS
-    # may grant a different rate. AutoLink never requests a drawable hold.
+    # may grant a different rate. AutoLink and AutoLoad never request a hold.
     auto_hold = m == 4 and policy.pref_hz == 120 and 7. < d.slot_tick_ms < 10.
     hold = HOLD_MS if r.submission and (m in (2,3) or auto_hold) else 0.
     if not 7. <= d.slot_tick_ms < 100. or abs(d.slot_hold_ms - hold) > (1.e-5 if hold else 0.):
         return "", "slot_ms"
-    return ("", "link", "min", "both", "auto", "auto-link")[m], ""
+    return ("", "link", "min", "both", "auto", "auto-link", "auto-load")[m], ""
 
 
 def check_al7(r, d):

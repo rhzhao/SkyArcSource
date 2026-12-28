@@ -76,7 +76,7 @@ python3 -B -S -m unittest discover -s tests -v
 | 组 | 来源与前提 | 可查字段 |
 |---|---|---|
 | AS1 | 路线 0、来源 2 或 3、时钟 4、相机 1。`slot_mode` 的 1、2、3 分别表示 link、min、both。计时器只接收全零调度信息，单列 `AS1/timer` | `slot_tick_p50_ms`、`slot_hold_request_n`、`slot_callback_delta`、`slot_skipped_delta` |
-| AS3 | 路线 0、来源 3、时钟 4、相机 1。模式 4 为 Auto，5 为 AutoLink。AS1 五列后追加 `slot_pref_hz,slot_changes,slot_reason`，再接 `use_rate` | AS1 的票据统计、请求和变化记录、同档时序 |
+| AS3 | 路线 0、来源 3、时钟 4、相机 1。模式 4 为 Auto，5 为 AutoLink。模式 6 为 AutoLoad，仅限 AL7 的 A 或 L 联用。AS1 五列后追加 `slot_pref_hz,slot_changes,slot_reason`，再接 `use_rate` | AS1 的票据统计、请求和变化记录、同档时序 |
 | AL7 联用 | 只允许 A 或 L，完整树木和阴影字段后接 AS1 或 AS3，路线 0、来源 3、时钟 4、相机 1。例为 `AL7/L+AS3/auto-link` | 同时核对两套回执。未提交行核对入场票据，树木和阴影列均须为 0 |
 | AL7 | 来源 1、路线 10、时钟与相机均为 0，或来源 3、路线 0、时钟与相机分别为 0 和 0 或 4 和 1。`ls_arm` 的 1 至 4 分别表示 A、L、S、LS | `ls_hit_n`、`ls_original_n`、`ls_full_n`、`ls_partial_n`、`ls_resolve_n`、`ls_reload_frames`、`ls_invalidation_delta`、`ls_drop_delta` |
 
@@ -86,7 +86,7 @@ python3 -B -S -m unittest discover -s tests -v
 
 ### 自适应票据与实测时序
 
-- AS3 用 `slot_pref_hz` 表示请求，`slot_tick_ms` 表示当前准入票据跨度。细拍严格取 7 到 10 ms 开区间。`slot_middle_tick_n` 统计 10 ms 至不足 14.667 ms 的提交。Auto 仅在已提交、偏好 120 Hz 且收到细拍时请求约 16.166667 ms 的最短时长。AutoLink 从不发该请求。降档后仍可能有细拍。仅凭偏好、跨度或最短时长无法推断系统实际刷新率、准入次数或实际呈现间隔。
+- AS3 用 `slot_pref_hz` 表示请求，`slot_tick_ms` 表示当前准入票据跨度。细拍严格取 7 到 10 ms 开区间。`slot_middle_tick_n` 统计 10 ms 至不足 14.667 ms 的提交。Auto 仅在已提交、偏好 120 Hz 且收到细拍时请求约 16.166667 ms 的最短时长。AutoLink 和实验 AutoLoad 从不发该请求。降档后仍可能有细拍。仅凭偏好、跨度或最短时长无法推断系统实际刷新率、准入次数或实际呈现间隔。
 - AS3 每条新显示链接初始为 `60,0,0`。实际换档累计为奇数时偏好 120 Hz，原因为 1。偶数时偏好 60 Hz，低档保护或恢复可在同档更新原因。旧控制器可能一直保留前次换档原因。两者共用表头，不能仅据构建号或重复码判定保护是否结束。CSV 不能还原当时可见的反馈队列。
 - AS3 在提交后更新，下一张准入票据首次显示新状态。普通模式还可能在未提交后因保护码 8 退档。`slot_switch` 的 `previous_attempt` 与 `attempt` 只定位这个变化，后者即使未提交也有意义，此时 `right` 留空。控制器的原因码不能锁定实际致因或具体触发帧。连续段内按观察到的切换计 `slot_switch_n` 和 `slot_reason_*_n`，不把重复原因、缺前缀的初值或跨边界的差额算成新事件。低档同档原因变化另记 `slot_state`、`slot_state_n` 和 `slot_state_reason_*_n`。直接可测时事件带 P、S、G 等间隔，遇到重试、零回执或缺计时不补值。其他事件附带的票据信息只对应精确匹配的定位尝试，多帧异常可能跨档。
 - `slot_pref_60_n` 与 `slot_pref_120_n` 按提交计，包括零回执和缺回执。总体时序沿用实际呈现间隔。分档时序只计两端同档的直接间隔，桥接不计，跨档直接间隔另记 `slot_cross_direct_n`。各档列 `slot_60_*`、`slot_120_*` 列出直接间隔数、P50、P95、S50、G 样本数、G50 和 S−P 均方根。G 仅为相邻 GPU 完成时刻之差。`matched_tick_n` 与 `matched_tick_p50_ms` 另列两端票据跨度都匹配偏好范围的直接间隔数和 P 中位数，120 Hz 取细拍，60 Hz 取 14.667 至 18.667 ms。按偏好分组会受控制器择时影响，不能当作随机对照或证明收益。

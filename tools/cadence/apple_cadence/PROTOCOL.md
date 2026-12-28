@@ -8,7 +8,7 @@
 |---|---|---|
 | 既有常规记录 | 无下列扩展 | `SkyFramePacing/rate-v2/`，保留原有独立环。更早记录可无 `use_rate` |
 | 实验 AS1 | `slot_mode,slot_tick_ms,slot_callbacks,slot_skipped,slot_hold_ms` | 模式 1、2、3，单次采集 |
-| 实验 AS3 | AS1 五列再接 `slot_pref_hz,slot_changes,slot_reason` | 模式 4、5，单次采集。AS1 和 AS3 的前方只可联用 AL7 的完整 A 或 L 组 |
+| 实验 AS3 | AS1 五列再接 `slot_pref_hz,slot_changes,slot_reason` | 模式 4、5 可单独采集。模式 6 必须联用 AL7。联用时 AS1 和 AS3 前方只允许 AL7 的完整 A 或 L 组 |
 | 普通自动选档 | `flight_mode,flight_tick_ms,flight_callbacks,flight_skipped,flight_hold_ms,flight_pref_hz,flight_changes,flight_reason` | 独立 `SkyFramePacing/flight-v2/`，模式 0 或 5。显式重飞另写命名文件。不能与实验字段混用 |
 | 仅三列的预留方案 | `flight_pref_hz,flight_changes,flight_reason` | 尚无正式采集约定。若采用，独立使用 `SkyFramePacing/flight-pref-v2/` 及明确的来源标记，不能写入前两种滚动目录 |
 
@@ -45,6 +45,8 @@ AS3 与普通八列都可以有 128 列。普通回执即使八列全零也只�
 实验 AS3 原版和可恢复修订版共用表头。早期版本可能一直保留上次换档原因。可恢复版本及普通版在 60 Hz 可以仅变更为原因 0、5、6 或 7。同一批反馈还可能从低档保护直接升档。码 8 只允许普通模式从 120 降至 60 Hz 时引入，此后低档可保持该码。码 8 也可能在上一尝试未提交时出现。它不区分两个保护条件。控制器原因仅表示当时的选择，无法由后写入的 CSV 还原入场时可见的反馈队列或判定触发帧。
 
 AS7 在降档后可以保留短暂的较短票据而不改退出码。重启时还可带入剩余预算或冷却。记录没有完整的回调序列、逐次反馈取样点、累计预算或冷却状态。不能据请求值或票据跨度推断每一次准入、拒绝或恢复，也不能从码 7 推断发生 GPU 故障。请同时检查失败提交、累计错误、掉页和同进程原生日志。
+
+实验 AutoLoad 使用联合表头的 `slot_mode=6`。仅接受来源 3、AL7 的 A 或 L、与实验 AutoLink 相同的时钟和相机配置。无最短时长请求，原因范围为 0 到 7。输出组名为 `AL7/A+AS3/auto-load` 或 `AL7/L+AS3/auto-load`。计时器全零行不推断所属活动模式。缺少 AL7 的独立调度表以及普通 `flight_mode` 均不接受 6。表内无法确认重载门限、恢复滞回或实时回执队列，也不能据此认定切换原因对应某一帧。
 
 ## 显式重飞
 
