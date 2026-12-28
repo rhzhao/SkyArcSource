@@ -562,6 +562,13 @@ impl Recorder {
         f.safe = 0;
         Some(f)
     }
+    // A rejected drawable never enters Client::frame. Preserve its actual
+    // input source without polling inputs or claiming a submitted frame.
+    pub(super) fn reject_layout(&mut self, mut frame: Frame, source: u8, errors: u64) {
+        frame.source = source;
+        frame.errors = errors;
+        self.finish(Some(frame), "layout_drawable");
+    }
     pub fn finish(&mut self, trace: Option<Frame>, event: &'static str) {
         if let Some(mut f) = trace {
             f.event = event;
@@ -1633,6 +1640,28 @@ mod io_tests {
             r.boundary();
         }
         (r, rx)
+    }
+
+    #[test]
+    fn rejected_layout_keeps_provenance_but_is_never_a_submission() {
+        for source in 0..=5 {
+            let (mut recorder, rx) = congested(0);
+            recorder.sampled = pacing::seconds();
+            if source == 5 {
+                recorder.named = true;
+                recorder.reflight = Some(("retry".into(), 7));
+            }
+            let frame = recorder.begin(None, 0, Duration::ZERO, 0).unwrap();
+            recorder.reject_layout(frame, if source == 5 { 0 } else { source }, 3);
+            recorder.boundary();
+            let Msg::Page(batch) = rx.try_recv().unwrap() else { panic!("no layout page") };
+            assert_eq!(batch.len(), 1);
+            let f = &batch[0];
+            assert_eq!((f.source, f.errors, f.submit), (source, 3, 0));
+            assert_eq!(f.marker, if source == 5 { 7 } else { 0 });
+            assert_eq!(f.event, "layout_drawable");
+            assert!(f.stamp.is_none() && recorder.submission_end.is_none());
+        }
     }
 
     #[test]

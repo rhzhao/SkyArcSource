@@ -907,7 +907,9 @@ impl Host {
             if !drawable_fits([w, h], expected, [texture.width(), texture.height()]) {
                 if c.session.is_some() && c.active && !c.ui.paused && c.gpu.ready(){
                     let f=c.cadence.begin(update,c.gpu.pending_frames(),c.last.elapsed(),0);
-                    c.cadence.finish(f,"layout_drawable");
+                    if let Some(frame) = f {
+                        c.cadence.reject_layout(frame, c.options.input_source, c.gpu.submission_errors());
+                    }
                     c.cadence.boundary();
                 }
                 return Frame::WrongSize;
