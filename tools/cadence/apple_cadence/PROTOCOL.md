@@ -72,6 +72,17 @@ AS7 在降档后可以保留短暂的较短票据而不改退出码。重启时�
 
 实验 AutoLoad 使用联合表头的 `slot_mode=6`。仅接受来源 3、AL7 的 A 或 L、与实验 AutoLink 相同的时钟和相机配置。无最短时长请求，原因范围为 0 到 7。输出组名为 `AL7/A+AS3/auto-load` 或 `AL7/L+AS3/auto-load`。计时器全零行不推断所属活动模式。缺少 AL7 的独立调度表以及普通 `flight_mode` 均不接受 6。表内无法确认重载门限、恢复滞回或实时回执队列，也不能据此认定切换原因对应某一帧。
 
+## 换档回调与在途呈现
+
+普通 `flight_` 和实验 `slot_` 仍分别验证。以下换档字段仅用于同段、相邻尝试、相邻提交、两端都有正呈现的 `slot_switch`。重试、零回执、缺回执或其他分段边界均截断回看和前查。缺少直接间隔时保留原来的换档记录，不补这些量。
+
+- `left`、`right` 为前后两张票的提交号，`previous_pref_hz`、`slot_pref_hz` 是准入时记录的偏好。`switch_callback_s` 取首次带新偏好的票的显示链接 `callback_s`，与新票提交开始 `t_s`、实际呈现 `display_s` 同以本段首条提交开始为零，单位秒。回调可能早于准入时附上偏好，不能定位偏好设置操作。这里也没有使用呈现通知的到达时刻 `present_cb_s` 估算实显。
+- `previous_display_minus_callback_ms` 是前一张票的实际呈现减新票的显示链接回调，正数表示较晚。`old_after_callback_n` 从前一张向前查同一旧偏好的连续提交，计实显晚于回调超过 20 ns 的张数，首张见 `first_old_after_callback`。`previous_p_ms` 是以前一张为右端的直接 P，缺左端则留空。
+- 若一直查到直接呈现的连续块起点，且该处提交号大于 1，`old_after_callback_truncated` 为真。此时旧票数只给出下界。即使前票的 P 已知，也无法跨重试、零回执、缺失前缀或分段边界追认更多旧票。若观察到时间截止点、偏好变化或已到第 1 次提交，该标记为假。
+- 原生日志时标写到秒后八位，按双精度读取。若媒体时钟量级达到一亿秒或更大，浮点间距可能超过 10 ns，临界分组和极短先后差会受舍入影响。记录中已丢失的精度无法恢复。
+- 从新票本身起，到偏好再变或连续记录中断为止，首次跨度满足该偏好范围的提交、尝试及跨度见 `first_matched_tick_right`、`first_matched_tick_attempt`、`first_matched_tick_ms`。120 Hz 用 7 至 10 ms 开区间，60 Hz 用 14.667 至 18.667 ms 闭区间。没有匹配时留空。票据跨度取显示链接目标与时间戳之差，只描述本票。
+- 对 `short_alternation`，常规的 `attempt`、`display_s`、`sim_s`、`slot_pref_hz`、`slot_tick_ms` 对应第一个 P 的右端。首个左端与最终右端另有 `left_attempt`、`end_attempt`，以及带 `left_`、`end_` 前缀的呈现和仿真时刻。自适应信息有效时，`left_pref_hz`、`left_tick_ms` 属于左端票，`alternation_pref_hz`、`alternation_tick_ms` 依次对应 `alternation_example_ms` 的右端票，均以空格分隔。换档数覆盖整串，含第一对两端的变化，同档原因变更不计。
+
 ## 显式重飞
 
 命名记录为 `SkyReflight/<run>/cadence.csv`。写入时的 `input_source=5` 与 Tour258 的 4 分开。按会话、构建、`segment` 和 `marker` 切分，阶段 10 和 12 属于暂停前后。不能要求观察到的所有阶段连续编号。

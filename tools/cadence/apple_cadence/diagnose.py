@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """离线核查 Apple 原生飞行时间记录。仅使用 Python 3.9+ 标准库。"""
 import argparse
+from bisect import bisect_left
 from collections import Counter
 import csv
 import json
@@ -356,8 +357,83 @@ def local_windows(report):
     return sorted(data, key=lambda w:-w["adj_p_rms_ms"])
 
 
+def switch_context(e, selected):
+    """Rank direct switches against displayed groups only, within one run."""
+    spans = selected.get((e["session"], e["run"]), ())
+    right = e["right"]
+    i = bisect_left(spans, (right,))
+    if i:
+        left, end, order = spans[i-1]
+        if right <= end:
+            return 0, order, f"#{left+1}–#{end} 串内换档"
+        # A suffix of old tickets can still present after a later callback.
+        first = e["first_old_after_callback"]
+        if first is not None and first <= end:
+            return 1, order, f"回调后仍有 #{left+1}–#{end} 串中旧票呈现"
+    if i < len(spans) and spans[i][0] == right:
+        left, end, order = spans[i]
+        return 2, order, f"#{left+1}–#{end} 左锚已用新偏好"
+    return 3, 0, ""
+
+
+def display_notes(report, top):
+    """Keep these short observations separate from the original ranked findings."""
+    groups = [e for e in report["events"] if e["kind"] == "short_alternation"]
+    changes = [e for e in report["events"] if "switch_callback_s" in e]
+    nested = sum(e.get("nested_alternations", 0) for e in report["events"])
+    if not groups and not changes and not nested:
+        return []
+    crossed = sum(bool(e.get("alternation_switch_n")) for e in groups)
+    unknown = sum("alternation_switch_n" not in e for e in groups)
+    nested_unknown = sum(e.get("nested_alternations", 0) for e in report["events"] if "slot_pref_hz" not in e)
+    overview = f"约 12.5 与 25 ms 交替至少三个直接间隔，单列 {len(groups)} 组。"
+    if groups:
+        overview += f"单列组从左锚算起，跨票据偏好 {crossed} 组，偏好不可核 {unknown} 组。"
+    if nested:
+        overview += f"已有稳定节奏另含 {nested} 组，其中偏好不可核 {nested_unknown} 组。"
+    lines = [overview + "仅描述实际呈现，无法据此推断系统刷新率或用户手感。"]
+    if changes:
+        lines.append("换档对照以首张带新偏好的票据回调为零点。晚于回调超过 20 ns 才计入旧票数。"
+                     "回调不能确定设置偏好或实际改频的时刻。")
+    labels = {(r["session"], r["run"]): r["input_label"] for r in report["runs"]}
+
+    def display_origin(e):
+        source = labels[e["session"], e["run"]]
+        return f"{e['session']} {e['run']} {source}" + (f" {e['experiment']}" if e.get("experiment") else "")
+
+    groups.sort(key=lambda e: (not e.get("alternation_switch_n"), -e["alternation_n"]))
+    selected = {}
+    for order, e in enumerate(groups[:top]):
+        selected.setdefault((e["session"], e["run"]), []).append((e["left"], e["end_right"], order))
+        ticket = ""
+        prefix = "前 9 拍" if e["alternation_n"] > 9 else ""
+        if "alternation_switch_n" in e:
+            ticket = f"，左锚偏好 {e['left_pref_hz']} Hz，右端{prefix}偏好 {e['alternation_pref_hz']} Hz"
+        if "first_switch_attempt" in e:
+            ticket += f"，全串换档 {e['alternation_switch_n']} 次，首个换档尝试 {e['first_switch_attempt']}"
+        lines.append(f"{display_origin(e)} 左锚 #{e['left']}，右端 #{e['right']}–#{e['end_right']}，"
+                     f"{e['alternation_n']} 个间隔共 {fmt(e['alternation_ms'], 3)} ms，"
+                     f"P {prefix}示例 {e['alternation_example_ms']} ms{ticket}。")
+    for spans in selected.values():
+        spans.sort()
+    changes.sort(key=lambda e: switch_context(e, selected)[:2])
+    for e in changes[:top]:
+        context = switch_context(e, selected)[2]
+        relation = f"（{context}）" if context else ""
+        count = ("至少 " if e["old_after_callback_truncated"] else "共 ") + str(e["old_after_callback_n"])
+        match = (f"首个匹配跨度 #{e['first_matched_tick_right']} 为 {fmt(e['first_matched_tick_ms'], 3)} ms"
+                 if "first_matched_tick_right" in e else "连续记录中未见匹配跨度")
+        previous = f"P 为 {fmt(e['previous_p_ms'], 3)} ms" if e["previous_p_ms"] is not None else "P 无法核实"
+        lines.append(f"{display_origin(e)}{relation} 尝试 {e['attempt']}，#{e['right']} 票据偏好 "
+                     f"{e['previous_pref_hz']}→{e['slot_pref_hz']} Hz，跨度 {fmt(e['slot_tick_ms'], 3)} ms。"
+                     f"回调后呈现的旧票{count} 张，前票 #{e['left']} 的 {previous}，呈现相对该回调 "
+                     f"{fmt(e['previous_display_minus_callback_ms'], 5)} ms。{match}。")
+    return lines
+
+
 def text_report(report, top):
     lines = intro(report)
+    lines.extend(display_notes(report, top))
     long_runs = sorted((r for r in report["runs"] if r["intervals"]),
                        key=lambda r: -r["observed_s"])
     local = {}
@@ -475,6 +551,9 @@ def markdown(report, top):
                   [[e.get(k) for k in ("run","t_s","attempt","right","previous_pref_hz","slot_pref_hz",
                                         "slot_changes","previous_reason","slot_reason","slot_reason_label",
                                         "p_ms","s_ms","g_ms")] for e in changes[:top]])
+    notes = display_notes(report, top)
+    if notes:
+        lines.extend(["## 短时交替与换档对照", "", *("- "+line for line in notes), ""])
     lines.extend(["## 呈现与推进", "",
                   "长停顿需相对同段局部参考显著延长，常态低帧率和规律档位另计。"
                   "短段没有足够基线时，零个候选不能证明运行平稳。额外慢帧不含已归入长停顿的样本。"

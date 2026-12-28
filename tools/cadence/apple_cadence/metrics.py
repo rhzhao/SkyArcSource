@@ -518,12 +518,60 @@ def summarize(rows, starts=None):
     return result
 
 
+def matched_tick(hz, ms):
+    return (7. < ms < 10.) if hz == 120 else (14.667 <= ms <= 18.667)
+
+
+def switch_displays(leg, es):
+    """Compare actual presentation with the callback on the first new ticket.
+
+    The callback is observed, not the time of the setter or a display grant.
+    Only look within adjacent preference runs in a single direct block.
+    """
+    rows = leg.rows
+    for block in continuous(es):
+        lo, hi = block[0]["index"]-1, block[-1]["index"]
+        for n, edge in enumerate(block):
+            change = leg.changes.get(edge["attempt"])
+            if not change or change["kind"] != "slot_switch":
+                continue
+            i = edge["index"]
+            previous, ticket = rows[i-1], rows[i]
+            cb = ticket.callback_s
+            start = i
+            while start > lo:
+                old = rows[start-1]
+                if (old.experiment.policy.pref_hz != change["previous_pref_hz"]
+                        or round(old.present_s-cb, 8) <= CLOCK_TOL_S):
+                    break
+                start -= 1
+            change.update(input_source=ticket.input_source, reflight_stage=leg.condition.get("reflight_stage"),
+                          left=previous.submission, display_s=edge["display_s"],
+                          switch_callback_s=round(cb-rows[0].begin_s, 8),
+                          previous_display_minus_callback_ms=round((previous.present_s-cb)*1000., 5),
+                          previous_p_ms=block[n-1]["p_ms"] if n else None,
+                          old_after_callback_n=i-start,
+                          old_after_callback_truncated=start == lo and rows[lo].submission > 1,
+                          first_old_after_callback=rows[start].submission if start < i else None)
+            for j in range(i, hi+1):
+                sample = rows[j].experiment
+                if sample.policy.pref_hz != change["slot_pref_hz"]:
+                    break
+                if matched_tick(sample.policy.pref_hz, sample.slot.slot_tick_ms):
+                    change.update(first_matched_tick_right=rows[j].submission,
+                                  first_matched_tick_attempt=rows[j].attempt,
+                                  first_matched_tick_ms=sample.slot.slot_tick_ms)
+                    break
+
+
 def policy_timings(leg, es):
     """Attach directly measured change edges. Keep cross-request intervals out of each condition."""
     rows = leg.rows
     first = rows[0].experiment
     if not first or not first.policy or not first.policy.pref_hz:
         return {}
+    if leg.changes:
+        switch_displays(leg, es)
     buckets = {60: [], 120: []}
     cross = 0
     for e in es:
@@ -543,7 +591,7 @@ def policy_timings(leg, es):
         matched = []
         for e in group:
             ticks = [rows[i].experiment.slot.slot_tick_ms for i in (e["index"]-1, e["index"])]
-            if all((7. < t < 10.) if hz == 120 else (14.667 <= t <= 18.667) for t in ticks):
+            if all(matched_tick(hz, t) for t in ticks):
                 matched.append(e)
         # Three consecutive submissions are required for a same-request ΔP.
         # Filtering cannot bridge intervening preferences or unconfirmed ticks.

@@ -1,4 +1,5 @@
 """Classify measured events conservatively. Every timing link is descriptive."""
+from bisect import bisect_left
 from collections import Counter
 from statistics import median
 
@@ -24,6 +25,7 @@ LABEL = {
     "eye": "相机相对位置局部阶跃",
     "repeat": "连续短周期候选",
     "bands": "重复呈现档位，仅描述",
+    "short_alternation": "约 12.5 与 25 ms 的直接呈现交替",
     "tail": "段尾零回执，实际间隔未闭合",
     "rate": "整段推进速率偏离",
 }
@@ -109,6 +111,9 @@ def local_band(block, i):
     return episodes >= 2 and not rare_large
 
 
+DISPLAY_NEIGHBORS = 10
+
+
 def display_side(block, i, direction):
     """Select only measured direct neighbors, never cross a recording discontinuity."""
     center = block[i]
@@ -119,7 +124,7 @@ def display_side(block, i, direction):
             break
         if neighbor["direct"]:
             result.append(neighbor)
-        if len(result) >= 10:
+        if len(result) >= DISPLAY_NEIGHBORS:
             break
     return result
 
@@ -552,6 +557,113 @@ def presentation_bands(leg, block):
         yield event(leg, "bands", series[0], series=SERIES["bands"], band_basis="rise_return", **detail)
 
 
+def short_level(ms):
+    # Native stamps have eight decimal places in seconds. Compare integer
+    # 10 ns units so a value exactly 0.350 ms away stays outside the bin.
+    ticks = round(ms*100_000)
+    if abs(ticks-1_250_100) < 35_000:
+        return 1
+    return 2 if abs(ticks-2_500_200) < 35_000 else 0
+
+
+def short_spans(levels):
+    """Maximal 12.501/25.002 ms alternations, either phase, on direct P only."""
+    start = previous = 0
+    for i in range(len(levels)+1):
+        level = levels[i] if i < len(levels) else 0
+        if not level or level == previous:
+            if i-start >= 3:
+                yield start, i
+            start = i if level else i+1
+        previous = level
+
+
+def steady_levels(block, levels, bands, spans):
+    """Only fold whole measured spans matching the phase of an existing train."""
+    covered = {}
+    origin = block[0]["right"]
+    for band in bands:
+        width = band.get("band_steps")
+        if not width:
+            continue
+        lo, hi = band["right"]-origin, band["end_right"]-origin
+        # Same samples as band_profile. Its rounded display string can lose
+        # the distinction between 0.34999 and 0.35000 ms from a bin center.
+        phases = [median(e["p_ms"] for e in block[lo+k:hi:width]) for k in range(width)]
+        pattern = [short_level(p) for p in phases]
+        if 1 not in pattern or 2 not in pattern:
+            continue
+
+        def matches(i):
+            k = (i-lo) % width
+            p = phases[k]
+            return levels[i] == pattern[k] and abs(block[i]["p_ms"]-p) <= max(.4, .025*p)
+
+        # Complete a partial cycle. At the two ends of a direct block the
+        # display reference can lack a full neighborhood and miss earlier
+        # peaks. Only include that margin if every measured phase matches.
+        last = len(block)-1
+        lower, upper = lo-width+1, hi+width-1
+        if lower <= DISPLAY_NEIGHBORS:
+            lower = 0
+        if last-upper <= DISPLAY_NEIGHBORS:
+            upper = last
+        start, end = lo, hi
+        while start > lower and matches(start) and matches(start-1):
+            start -= 1
+        while end < upper and matches(end) and matches(end+1):
+            end += 1
+        for n in range(bisect_left(spans, (start,)), len(spans)):
+            a, b = spans[n]
+            if b > end+1:
+                break
+            if all(matches(i) for i in range(a, b)):
+                covered.setdefault(a, band)
+    return covered
+
+
+def short_alternations(leg, block, bands):
+    """An observation, independent of the longer periodicity and stall tests."""
+    levels = [short_level(e["p_ms"]) for e in block]
+    spans = list(short_spans(levels))
+    if not spans:
+        return
+    covered = steady_levels(block, levels, bands, spans)
+    for lo, hi in spans:
+        first, last = block[lo], block[hi-1]
+        rows = leg.rows
+        left, right = rows[first["index"]-1], rows[last["index"]]
+        policy = left.experiment.policy if left.experiment else None
+        count = right.experiment.policy.changes-policy.changes if policy and policy.pref_hz else None
+        band = covered.get(lo)
+        if not count and band:
+            band.setdefault("nested_first_right", first["right"])
+            band.update(nested_alternations=band.get("nested_alternations", 0)+1,
+                        nested_end_right=last["right"])
+            continue
+        example = block[lo:min(hi, lo+9)]
+        info = dict(input_source=left.input_source, reflight_stage=leg.condition.get("reflight_stage"),
+                    experiment=left.experiment.name if left.experiment else None,
+                    left_attempt=left.attempt, end_attempt=right.attempt, end_right=right.submission,
+                    left_display_s=left.present_s-rows[0].begin_s, end_display_s=last["display_s"],
+                    left_sim_s=left.sim_s, end_sim_s=right.sim_s, alternation_n=hi-lo,
+                    alternation_ms=round((right.present_s-left.present_s)*1000., 5),
+                    alternation_example_ms=" ".join(f"{e['p_ms']:.5f}" for e in example))
+        if count is not None:
+            # Include the left anchor when testing for a switch. Examples use
+            # the right end of each P, just like the single-event ticket fields.
+            tickets = [rows[e["index"]].experiment for e in example]
+            info.update(left_pref_hz=policy.pref_hz, left_tick_ms=left.experiment.slot.slot_tick_ms,
+                        alternation_switch_n=count,
+                        alternation_pref_hz=" ".join(str(x.policy.pref_hz) for x in tickets),
+                        alternation_tick_ms=" ".join(f"{x.slot.slot_tick_ms:.5f}" for x in tickets))
+            if count:
+                info["first_switch_attempt"] = next(rows[i].attempt
+                    for i in range(first["index"], last["index"]+1)
+                    if rows[i].experiment.policy.changes != policy.changes)
+        yield event(leg, "short_alternation", first, **info)
+
+
 def periodic(leg, es):
     # Presentations are observable through known non-presents. Motion derivatives
     # require consecutive positive steps and direct edges without any such gap.
@@ -562,7 +674,9 @@ def periodic(leg, es):
             label = "长停顿" if severe == j-i+1 else ("局部延长" if not severe else "混合呈现延长")
             yield event(leg, "repeat", delays[i], series=label, **detail)
     for block in continuous(es):
-        yield from presentation_bands(leg, block)
+        bands = list(presentation_bands(leg, block))
+        yield from short_alternations(leg, block, bands)
+        yield from bands
     for block in continuous(es, moving=True):
         yield from motion_periods(leg, block)
         for name, axis in CAMERA_AXES.items():
