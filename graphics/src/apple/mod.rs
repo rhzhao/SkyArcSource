@@ -1548,9 +1548,29 @@ impl Client {
             self.live305.as_ref().map(live305::Run::marker)
                 .or_else(|| self.trial.as_ref().filter(|t| t.live_timing()).map(|_| 0))
         } else { None };
-        #[cfg(skyarc_day_townleaf)]
-        let day_initial = fly && self.ui.view == 0 && self.orbit == Vec2::ZERO
-            && (ordinary || self.trial.as_ref().is_some_and(trial::Trial::live_timing));
+        #[cfg(skyarc_day_proof)]
+        let day_view = {
+            use lab218::DayView;
+            // Decide from this tick's input and selected camera. A replay can
+            // display camera zero, and a cold start can itself be live.
+            if !fly || self.verify || self.tour.is_some() {
+                DayView::Off
+            } else if self.ui.view != 0 || self.orbit != Vec2::ZERO {
+                DayView::Outside
+            } else if ordinary && timing.input_source == 0 && timing.camera == 1
+                && timing.mode == motion_clock::Mode::Conserved
+                && self.session.as_ref().is_some_and(|s| s.live && s.demo == 0)
+            {
+                DayView::Hand
+            } else if timing.input_source == 1 && timing.mode == motion_clock::Mode::Target
+                && timing.camera == 0 && self.session.as_ref().is_some_and(|s| s.live && s.demo == 10)
+                && self.trial.as_ref().is_some_and(trial::Trial::live_timing)
+            {
+                DayView::Nora
+            } else {
+                DayView::Outside
+            }
+        };
         self.redraw = !self.gpu.draw(
             out,
             v,
@@ -1561,8 +1581,8 @@ impl Client {
             trace.as_mut(),
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
             lab_marker,
-            #[cfg(skyarc_day_townleaf)]
-            day_initial,
+            #[cfg(skyarc_day_proof)]
+            day_view,
         );
         if let Some(f) = trace { self.cadence.push(f); }
         if fly && self.ui.paused { self.cadence.boundary(); }

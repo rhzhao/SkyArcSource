@@ -55,16 +55,36 @@ pub(super) struct Town {
 }
 
 #[cfg(skyarc_day_proof)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum DayView {
+    #[default]
+    Off,
+    Hand,
+    Nora,
+    Outside,
+}
+
+#[cfg(skyarc_day_proof)]
+impl DayView {
+    pub(super) fn enabled(self) -> bool { matches!(self, Self::Hand | Self::Nora) }
+}
+
+// One immutable encoder receipt. Owners are command bits, not indirect counts.
+// The sample of both indirect argument blocks belongs to this same submission.
+#[cfg(skyarc_day_proof)]
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct DayReceipt {
     pub job: u64,
+    pub view: DayView,
     pub owners: u8,
     pub main: bool,
     pub mirror: bool,
-    #[cfg(skyarc_day_townleaf)]
     pub pair: bool,
-    #[cfg(skyarc_day_townleaf)]
     pub resolved: bool,
+    pub planar: bool,
+    pub mixed: bool,
+    pub reflected: bool,
     #[cfg(skyarc_day_townleaf)]
     pub crowns: CrownDraws,
 }
@@ -72,111 +92,110 @@ pub(super) struct DayReceipt {
 #[cfg(skyarc_day_townleaf)]
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct CrownDraws {
-    pub mixed: bool,
     pub pre: u64,
     pub shaded: u64,
     pub mask_tiles: usize,
     pub shade_tiles: usize,
+    pub mask_instances: u64,
+    pub shade_instances: u64,
 }
 
-#[cfg(skyarc_day_townleaf)]
-#[derive(Default)]
+#[cfg(skyarc_day_proof)]
+#[derive(Debug, Default)]
 pub(super) struct DayProgress {
     job: u64,
+    seen: u64,
+    samples: u8,
+    next: u64,
     first: bool,
-    mixed: bool,
+    waiting: bool,
+    outside: bool,
+    source: DayView,
     fallback: bool,
     partial: bool,
     failed: bool,
+    invalid: bool,
 }
 
-#[cfg(skyarc_day_townleaf)]
+#[cfg(skyarc_day_proof)]
 impl DayReceipt {
-    fn event(self, success: bool, last: &mut DayProgress) -> Option<&'static str> {
-        if self.job == 0 || self.job < last.job { return None; }
+    fn encoded(self) -> bool {
+        #[cfg(skyarc_day_townleaf)]
+        {
+            let c = self.crowns;
+            if c.pre == 0 || c.pre != c.shaded || c.mask_tiles != c.shade_tiles
+                || c.mask_instances != c.shade_instances || c.mask_instances < c.mask_tiles as u64
+                || ((c.mask_instances == 0) != (c.mask_tiles == 0)) { return false; }
+        }
+        self.resolved && self.pair && self.owners == 3 && self.main
+            && (!self.planar || self.mirror)
+    }
+
+    // At most one readback is in flight. Retry a legal empty district on
+    // later samples, exponentially spaced and bounded even on a long flight.
+    pub(super) fn wants_sample(self, last: &DayProgress) -> bool {
+        self.job != 0 && self.view.enabled() && self.encoded()
+            && self.mixed && self.planar && self.reflected
+            && (self.job > last.job || (self.job == last.job && !last.first && !last.invalid
+                && last.samples < 8 && last.seen >= last.next))
+    }
+
+    fn event(self, success: bool, counts: Option<Option<[u32; 2]>>,
+             last: &mut DayProgress) -> Option<&'static str> {
+        if self.job == 0 || self.job < last.job || self.view == DayView::Off { return None; }
         if self.job > last.job {
             *last = DayProgress { job: self.job, ..Default::default() };
         }
-        let c = self.crowns;
-        // Record early base frames even when this job publishes and succeeds
-        // later. A late publication never upgrades the earlier command.
+        last.seen += 1;
         if !success {
             return (!std::mem::replace(&mut last.failed, true)).then_some("gpu_failed");
+        }
+        if last.source == DayView::Off && self.view.enabled() { last.source = self.view; }
+        if !self.view.enabled() || last.source != self.view {
+            return (!std::mem::replace(&mut last.outside, true)).then_some("left_scope");
         }
         if !self.pair {
             return (!std::mem::replace(&mut last.fallback, true)).then_some("fallback_complete");
         }
-        if !self.resolved || self.owners != 3 || !self.main || !self.mirror
-            || c.pre == 0 || c.pre != c.shaded || c.mask_tiles != c.shade_tiles
-        {
+        if !self.encoded() {
             return (!std::mem::replace(&mut last.partial, true)).then_some("partial_complete");
         }
-        if !last.first {
-            last.first = true;
-            last.mixed = c.mixed;
-            return Some("first_complete");
+        if last.first { return None; }
+        if let Some(sample) = counts {
+            let Some([a, b]) = sample else {
+                return (!std::mem::replace(&mut last.invalid, true)).then_some("invalid_arguments");
+            };
+            if self.mixed && self.planar && self.reflected && a != 0 && b != 0 {
+                last.first = true;
+                return Some("first_complete");
+            }
+            last.samples += 1;
+            last.next = last.seen.saturating_add(1 << last.samples);
         }
-        if c.mixed && !last.mixed {
-            last.mixed = true;
-            return Some("mixed_complete");
+        // A legitimate empty view cannot prove a draw. Let a later complete
+        // submission establish coverage without hiding the initial limitation.
+        (!std::mem::replace(&mut last.waiting, true)).then_some("coverage_pending")
+    }
+
+    pub(super) fn retire(self, success: bool, counts: Option<Option<[u32; 2]>>, last: &mut DayProgress) {
+        let Some(event) = self.event(success, counts, last) else { return };
+        let [a,b] = counts.flatten().unwrap_or_default();
+        let view = self.view as u8;
+        let seq = last.seen;
+        #[cfg(skyarc_day_townleaf)]
+        {
+            let c = self.crowns;
+            eprintln!("SkyArc A1 Day build={} job={} variant={} event={event} mixed_main={} mixed_mirror={} owners={} mixed_draw={} pre={} shade={} fine_pre={} fine_shade={} stems_pre={} stems_shade={} planar={} reflected={} k14_1={a} k14_12={b} view={view} seq={seq}",
+                env!("SKYARC_APPLE_BUILD"), self.job, env!("SKYARC_DAY_PROGRAM"),
+                u8::from(self.main), u8::from(self.mirror), self.owners, u8::from(self.mixed),
+                c.pre, c.shaded, c.mask_tiles, c.shade_tiles, c.mask_instances, c.shade_instances,
+                u8::from(self.planar), u8::from(self.reflected));
         }
-        None
-    }
-
-    pub(super) fn retire(self, success: bool, last: &mut DayProgress) {
-        let Some(event) = self.event(success, last) else { return };
-        let c = self.crowns;
-        eprintln!("SkyArc A1 Day build={} job={} variant={} event={event} mixed_main={} mixed_mirror={} owners={} mixed_draw={} pre={} shade={} fine_pre={} fine_shade={}",
+        #[cfg(not(skyarc_day_townleaf))]
+        eprintln!("SkyArc A1 Day build={} job={} variant={} event={event} mixed_main={} mixed_mirror={} owners={} primary={} planar={} reflected={} k14_1={a} k14_12={b} view={view} seq={seq}",
             env!("SKYARC_APPLE_BUILD"), self.job, env!("SKYARC_DAY_PROGRAM"),
-            u8::from(self.main), u8::from(self.mirror), self.owners, u8::from(c.mixed),
-            c.pre, c.shaded, c.mask_tiles, c.shade_tiles);
-    }
-}
-
-#[cfg(all(test, skyarc_day_townleaf))]
-#[test]
-fn day_crown_receipts_keep_early_fallback_and_require_a_single_command() {
-    let mut last = DayProgress::default();
-    let ok = DayReceipt {
-        job: 4, owners: 3, main: true, mirror: true, pair: true, resolved: true,
-        crowns: CrownDraws { mixed: true, pre: 9, shaded: 9, mask_tiles: 2, shade_tiles: 2 },
-    };
-    let pending = DayReceipt { pair: false, ..ok };
-    assert_eq!(pending.event(true, &mut last), Some("fallback_complete"));
-    assert_eq!(pending.event(true, &mut last), None);
-    let missing = DayReceipt { crowns: CrownDraws { mixed: false, ..ok.crowns }, ..ok };
-    assert_eq!(missing.event(true, &mut last), Some("first_complete"));
-    assert_eq!(ok.event(true, &mut last), Some("mixed_complete"));
-    assert_eq!(ok.event(true, &mut last), None);
-    assert_eq!(ok.event(false, &mut last), Some("gpu_failed"));
-    assert!(last.fallback && last.failed);
-    for partial in [
-        DayReceipt { main: false, ..ok }, DayReceipt { mirror: false, ..ok },
-        DayReceipt { owners: 1, ..ok }, DayReceipt { resolved: false, ..ok },
-        DayReceipt { crowns: CrownDraws { shaded: 8, ..ok.crowns }, ..ok },
-        DayReceipt { crowns: CrownDraws { shade_tiles: 1, ..ok.crowns }, ..ok },
-        DayReceipt { crowns: CrownDraws { pre: 0, shaded: 0, ..ok.crowns }, ..ok },
-    ] {
-        assert_eq!(partial.event(true, &mut DayProgress::default()), Some("partial_complete"));
-    }
-    assert_eq!(DayReceipt { job: 5, ..ok }.event(true, &mut last), Some("first_complete"));
-    assert_eq!(ok.event(false, &mut last), None);
-    assert!(!last.fallback && !last.partial && !last.failed);
-}
-
-#[cfg(all(skyarc_day_proof, not(skyarc_day_townleaf)))]
-impl DayReceipt {
-    pub(super) fn retire(self, success: bool, last: &mut u64) {
-        if self.job == 0 || (success && self.job <= *last) { return; }
-        let event = if !success {
-            "gpu_failed"
-        } else if self.owners != 3 || !self.main || !self.mirror {
-            "partial_complete"
-        } else { "first_complete" };
-        if success { *last = self.job; }
-        eprintln!("SkyArc A1 Day build={} job={} variant={} event={event} mixed_main={} mixed_mirror={} owners={}",
-            env!("SKYARC_APPLE_BUILD"), self.job, env!("SKYARC_DAY_PROGRAM"),
-            u8::from(self.main), u8::from(self.mirror), self.owners);
+            u8::from(self.main), u8::from(self.mirror), self.owners, u8::from(self.mixed),
+            u8::from(self.planar), u8::from(self.reflected));
     }
 }
 

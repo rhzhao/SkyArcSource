@@ -367,6 +367,8 @@ struct Submitted {
     cmd: CommandBuffer,
     #[cfg(skyarc_day_proof)]
     day: super::lab218::DayReceipt,
+    #[cfg(skyarc_day_proof)]
+    day_readback: Option<super::city294::DayReadback>,
     #[cfg(skyarc_t2)]
     temporal: bool,
     // Queued before the first failed Temporal command was retired. It
@@ -423,10 +425,12 @@ pub(super) struct Renderer {
     pub failed: bool,
     pub disable_rt: bool,
     submitted: VecDeque<Submitted>,
-    #[cfg(all(skyarc_day_proof, not(skyarc_day_townleaf)))]
-    last_day_job: u64,
-    #[cfg(skyarc_day_townleaf)]
+    #[cfg(skyarc_day_proof)]
     last_day_job: super::lab218::DayProgress,
+    #[cfg(skyarc_day_proof)]
+    day_readback: Option<super::city294::DayReadback>,
+    #[cfg(skyarc_day_proof)]
+    changed_on_drain: bool,
     #[cfg(skyarc_t2)]
     t2_rejected: bool,
     // Submitted Temporal frames and history resets within the current
@@ -504,6 +508,10 @@ impl Renderer {
                 })
             })
             .map_err(|e| e.to_string())?;
+        #[cfg(skyarc_day_proof)]
+        let day_readback = super::city294::DayReadback::new(&d);
+        #[cfg(skyarc_day_proof)]
+        if day_readback.is_none() { eprintln!("SkyArc A1 Day proof unavailable"); }
         Ok(Self {
             layer,
             d,
@@ -533,6 +541,10 @@ impl Renderer {
             submitted: VecDeque::new(),
             #[cfg(skyarc_day_proof)]
             last_day_job: Default::default(),
+            #[cfg(skyarc_day_proof)]
+            day_readback,
+            #[cfg(skyarc_day_proof)]
+            changed_on_drain: false,
             #[cfg(skyarc_t2)]
             t2_rejected: false,
             #[cfg(skyarc_t2)]
@@ -598,8 +610,15 @@ impl Renderer {
         for frame in &self.submitted {
             frame.cmd.wait_until_completed();
         }
+        // Reap completed commands after the existing foreground/exit wait.
+        // Do not retry UI work or start a new scene while suspended.
+        #[cfg(skyarc_day_proof)]
+        {
+            let changed = self.retire_submitted();
+            self.changed_on_drain |= changed;
+        }
     }
-    pub fn poll(&mut self) -> bool {
+    fn retire_submitted(&mut self) -> bool {
         let mut changed = false;
         while let Some(frame) = self.submitted.front() {
             let c = &frame.cmd;
@@ -615,7 +634,7 @@ impl Renderer {
                     };
                     self.errors += 1;
                     #[cfg(skyarc_day_proof)]
-                    frame.day.retire(false, &mut self.last_day_job);
+                    frame.day.retire(false, None, &mut self.last_day_job);
                     eprintln!("Metal submission error {code}");
                     #[cfg(skyarc_t2)]
                     let recovery = recover(code, frame.temporal, frame.predates_fallback);
@@ -641,6 +660,12 @@ impl Renderer {
                             self.disable_rt = true;
                         }
                     }
+                    // No queued successor can prove a valid result after an
+                    // earlier failure, even if its own status is Completed.
+                    #[cfg(skyarc_day_proof)]
+                    for next in self.submitted.iter_mut().skip(1) {
+                        next.day = Default::default();
+                    }
                     // Up to two successors may already have consumed the failed store.
                     // Invalidate the entire run, including those submissions.
                     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
@@ -653,16 +678,29 @@ impl Renderer {
                 }
                 MTLCommandBufferStatus::Completed => {
                     #[cfg(skyarc_day_proof)]
-                    if !frame.predates_fallback { frame.day.retire(true, &mut self.last_day_job); }
+                    if !frame.predates_fallback && frame.day.job != 0 {
+                        let counts = frame.day_readback.as_ref().map(|b| b.counts());
+                        frame.day.retire(true, counts, &mut self.last_day_job);
+                    }
                     self.completed += 1;
                 }
                 _ => break,
             }
-            self.submitted.pop_front();
+            let _retired = self.submitted.pop_front();
+            #[cfg(skyarc_day_proof)]
+            if let Some(slot) = _retired.and_then(|s| s.day_readback) {
+                self.day_readback = Some(slot);
+            }
             for slot in &mut self.ui.slots {
                 slot.idle();
             }
         }
+        changed
+    }
+    pub fn poll(&mut self) -> bool {
+        let mut changed = self.retire_submitted();
+        #[cfg(skyarc_day_proof)]
+        { changed |= std::mem::take(&mut self.changed_on_drain); }
         if self.revoked { return changed; }
         changed |= self.ui.retry(&self.d);
         if self.scene.is_none() && !self.failed {
@@ -762,8 +800,8 @@ impl Renderer {
         mut trace: Option<&mut super::cadence::Frame>,
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         lab_marker: Option<u8>,
-        #[cfg(skyarc_day_townleaf)]
-        day_initial: bool,
+        #[cfg(skyarc_day_proof)]
+        day_view: super::lab218::DayView,
     ) -> bool {
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         let ga3_marker = lab_marker.filter(|_| self.ga3.is_some());
@@ -867,8 +905,8 @@ impl Renderer {
             { scene.ga3 = ga3_marker.map(|_| super::ga3::Frame::default()); }
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
             { scene.townleaf = townleaf_sample.then(Default::default); }
-            #[cfg(skyarc_day_townleaf)]
-            { scene.day_initial = day_initial; }
+            #[cfg(skyarc_day_proof)]
+            { scene.day_view = day_view; }
             scene.mist_test = trial.as_ref().map(|t| t.mist_test).unwrap_or_default();
             scene.full_mirror = trial.as_ref().is_some_and(|t| t.full_mirror);
             scene.encode(
@@ -988,6 +1026,20 @@ impl Renderer {
                 self.scene.as_ref().is_some_and(Scene::streaming),
             );
         }
+        // Only after acquiring a drawable and resolving this command. A
+        // dropped frame or a warm encoder never consumes the readback slot.
+        #[cfg(skyarc_day_proof)]
+        let day = self.scene.as_ref().map(|s| super::lab218::DayReceipt {
+            resolved: temporal, ..s.experiment218.day
+        }).unwrap_or_default();
+        #[cfg(skyarc_day_proof)]
+        let day_readback = if day.wants_sample(&self.last_day_job) {
+            self.scene.as_ref().and_then(|s| s.flight294.as_ref()).and_then(|city| {
+                let mut slot = self.day_readback.take()?;
+                slot.encode(city, cmd);
+                Some(slot)
+            })
+        } else { None };
         if let Some(presented) = &self.presented {
             let count = presented.clone();
             let shown = block2::RcBlock::new(move |raw: *mut std::ffi::c_void| {
@@ -1092,13 +1144,10 @@ impl Renderer {
         }
         self.submitted.push_back(Submitted {
             cmd: cmd.to_owned(),
-            #[cfg(all(skyarc_day_proof, not(skyarc_day_townleaf)))]
-            day: self.scene.as_ref().filter(|_| temporal)
-                .map(|s| s.experiment218.day).unwrap_or_default(),
-            #[cfg(skyarc_day_townleaf)]
-            day: self.scene.as_ref().map(|s| super::lab218::DayReceipt {
-                resolved: temporal, ..s.experiment218.day
-            }).unwrap_or_default(),
+            #[cfg(skyarc_day_proof)]
+            day,
+            #[cfg(skyarc_day_proof)]
+            day_readback,
             #[cfg(skyarc_t2)]
             temporal,
             #[cfg(skyarc_t2)]

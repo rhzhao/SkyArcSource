@@ -30,7 +30,7 @@ struct Batch {
     dispatch: [u64; 4],
 }
 
-// Only used for unpublished immutable input or in a drained test submission.
+// Only unpublished inputs, drained tests or a completed private snapshot.
 fn read_words<const N: usize>(b: &Buffer, first: u64) -> Result<[u32; N], String> {
     if b.storage_mode() != MTLStorageMode::Shared || first + N as u64 > b.length() / 4 {
         return Err("city294: invalid shared buffer range".into());
@@ -235,5 +235,45 @@ impl Engine {
             counts[i] = total;
         }
         Ok(counts)
+    }
+}
+
+// Ordinary A1 only. Never inspect Batch.args from the CPU during live rendering.
+// A later cut on the queue can overwrite those arguments before poll runs.
+// This 80-byte allocation is moved into one Submitted entry until retirement.
+#[cfg(skyarc_day_proof)]
+pub(in crate::apple) struct DayReadback {
+    data: Buffer,
+    byte_limits: [u64; 2],
+}
+
+#[cfg(skyarc_day_proof)]
+impl DayReadback {
+    pub(in crate::apple) fn new(d: &DeviceRef) -> Option<Self> {
+        Some(Self { data: render::shared(d, 80).ok()?, byte_limits: [0; 2] })
+    }
+
+    pub(in crate::apple) fn encode(&mut self, city: &super::City, cmd: &CommandBufferRef) {
+        let blit = cmd.new_blit_command_encoder();
+        for (i, batch) in city.engine.batches.iter().enumerate() {
+            self.byte_limits[i] = batch.indices.length();
+            blit.copy_from_buffer(&batch.args, 0, &self.data, 40 * i as u64, 40);
+        }
+        blit.end_encoding();
+    }
+
+    // Called exclusively from the completed, non-stale retirement branch.
+    pub(in crate::apple) fn counts(&self) -> Option<[u32; 2]> {
+        let mut counts = [0; 2];
+        for (i, total) in counts.iter_mut().enumerate() {
+            let args = read_words::<10>(&self.data, 10 * i as u64).ok()?;
+            if args[1..] != [1, 0, 0, 0, 0, 0, 0, 0, 0]
+                || args[0] % 3 != 0 || 4 * u64::from(args[0]) > self.byte_limits[i]
+            {
+                return None;
+            }
+            *total = args[0];
+        }
+        Some(counts)
     }
 }

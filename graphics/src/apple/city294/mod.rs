@@ -6,6 +6,8 @@ use crate::world::Mesh;
 use glam::{Mat4, Vec3, Vec4};
 use metal::DeviceRef;
 mod compute;
+#[cfg(skyarc_day_proof)]
+pub(super) use compute::DayReadback;
 mod storage;
 use storage::Reader;
 #[cfg(all(feature = "a1-bake", target_os = "macos"))]
