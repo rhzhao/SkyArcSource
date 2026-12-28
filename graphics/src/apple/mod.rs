@@ -480,6 +480,18 @@ impl Client {
         }
         c
     }
+    // Trial launch deliberately skips saved control layout. Recover the
+    // player's choices only after leaving the explicit timed replay. Keep
+    // the renderer's Day job intact so separate flights cannot share proof.
+    fn retire_trial(&mut self) -> bool {
+        let retired = self.trial.take();
+        #[cfg(all(target_os = "ios", feature = "a1-flight", skyarc_t2, not(feature = "jitter-lab")))]
+        if !self.verify && retired.as_ref().is_some_and(trial::Trial::tour258_timing) {
+            self.ui.left = host::control_default(true, None);
+            self.ui.large = host::control_default(false, None);
+        }
+        retired.is_some()
+    }
     fn active(&mut self, on: bool) {
         let transition=self.active != on;
         #[cfg(feature="jitter-lab")]
@@ -548,7 +560,7 @@ impl Client {
         if let Some(r) = self.live305.take() {
             eprintln!("SkyArc j-live failed {} {event}", r.label);
         }
-        if self.trial.take().is_some() {
+        if self.retire_trial() {
             stages::reset();
             eprintln!("Duo aborted interrupted=true reason={event}");
         }
@@ -1441,7 +1453,7 @@ impl Client {
                         Err(e) => { eprintln!("Duo save error {e}"); None }
                     });
                     self.options = Default::default();
-                    self.trial = None;
+                    self.retire_trial();
                     self.action(Action::Home);
                 }
                 return false;
