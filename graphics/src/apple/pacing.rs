@@ -504,6 +504,8 @@ pub(super) struct Driver {
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     slot_skipped: u64,
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    adaptive: Option<Box<super::slot_auto::Control<super::cadence::SlotReceipt>>>,
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     observed: u64,
     taken: u64,
     submitted: u64,
@@ -534,6 +536,8 @@ impl Driver {
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             slot_skipped: 0,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            adaptive: None,
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             observed: 0,
             taken: 0,
             submitted: 0,
@@ -555,7 +559,8 @@ impl Driver {
     fn report(&self, reason: &str) {
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
         if self.slot_arm != super::slot305::Arm::Off {
-            let request = if self.slot_arm.link() { 120 } else { 60 };
+            let request = self.adaptive.as_ref().map_or(
+                if self.slot_arm.link() { 120 } else { 60 }, |a| a.mode.preferred);
             eprintln!("SkyArc j-slot {reason} arm={:?} preferred={request} skipped={}",
                       self.slot_arm, self.slot_skipped);
         }
@@ -571,12 +576,34 @@ impl Driver {
             self.taken, self.submitted, self.stale, self.late, self.fallbacks);
     }
 
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    pub(super) fn adapt(
+        &mut self,
+        ticket: &Update,
+        feedback: Option<super::slot_auto::Feedback<super::cadence::SlotReceipt>>,
+    ) {
+        let (Some(state), Some(link)) = (self.adaptive.as_mut(), self.link.as_ref()) else { return };
+        let previous = state.mode;
+        state.update(ticket.slot.tick_ms, feedback);
+        if state.mode != previous {
+            let m = state.mode;
+            let rate = if m.preferred == 120 { RATE_FINE } else { RATE };
+            // SAFETY: main run loop, live CADisplayLink retained by this Driver.
+            // No invalidation, timeline reset, callback work or synchronous wait.
+            unsafe { let _: () = msg_send![*link.raw, setPreferredFrameRateRange: rate]; }
+            eprintln!("SkyArc j-slot switch preferred={} changes={} reason={} arm={:?}",
+                      m.preferred, m.changes, m.reason, self.slot_arm);
+        }
+    }
+
     pub fn stop(&mut self) {
         if self.active() {
             self.report("stopped");
             self.link = None;
         }
         self.availability.resume();
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        { self.adaptive = None; }
     }
 
     pub fn resized(&mut self, now: Instant) {
@@ -615,6 +642,11 @@ impl Driver {
                 self.report("unsupported");
                 return None;
             }
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            {
+                self.adaptive = self.slot_arm.adaptive()
+                    .then(|| Box::new(super::slot_auto::Control::new()));
+            }
             self.expires = Instant::now() + WATCHDOG;
             if self.link.as_ref()?.clock_only {
                 eprintln!("SkyArc CADisplayLink clock-only, queue presentation");
@@ -629,7 +661,7 @@ impl Driver {
             let valid = ticket.presentation > self.last_target
                 && ticket.deadline > unsafe { CACurrentMediaTime() };
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
-            let skip = valid && self.slot_arm.skip(timeline.target, ticket.presentation);
+            let skip = valid && ticket.slot.skip(timeline.target, ticket.presentation);
             #[cfg(not(all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
             let skip = false;
             if !valid {
@@ -644,6 +676,11 @@ impl Driver {
                 {
                     ticket.slot.callbacks = slot.callbacks.get();
                     ticket.slot.skipped = self.slot_skipped;
+                    if let Some(a) = &self.adaptive {
+                        ticket.slot.pref_hz = a.mode.preferred;
+                        ticket.slot.changes = a.mode.changes;
+                        ticket.slot.reason = a.mode.reason;
+                    }
                 }
                 ticket.replaced = slot.replaced.get();
                 ticket.stale = self.stale;
@@ -660,6 +697,8 @@ impl Driver {
         if now >= self.expires {
             self.fallbacks += 1;
             self.report("timeout");
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            { self.adaptive = None; }
             self.link = None;
             self.availability = Availability::UntilResume;
             return None;

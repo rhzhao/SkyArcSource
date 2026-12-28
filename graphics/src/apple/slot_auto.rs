@@ -1,0 +1,489 @@
+//! Display-link experiment. All inputs are causal and from this link.
+//! A callback interval or an in-flight GPU command's duration alone cannot
+//! tell us how regularly completed frames were actually displayed.
+use std::collections::VecDeque;
+
+pub(super) trait Receipt {
+    // None means not ready. Invalid or cancelled displays return zeroes.
+    fn times(&self) -> Option<(f64, f64)>;
+}
+
+pub(super) struct Feedback<T> {
+    pub epoch: u64,
+    pub reset: bool,
+    pub power_ok: bool,
+    pub receipt: T,
+}
+
+const WINDOW: usize = 24;
+const PENDING: usize = 8;
+const BASE: u8 = 60;
+const FINE: u8 = 120;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Mode {
+    pub preferred: u8,
+    pub changes: u32,
+    pub reason: u8,
+}
+impl Default for Mode {
+    fn default() -> Self {
+        Self {
+            preferred: BASE,
+            changes: 0,
+            reason: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Window {
+    last: Option<(f64, f64)>,
+    intervals: [(f64, f64); WINDOW],
+    next: usize,
+    count: usize,
+    short: u8,
+}
+
+impl Window {
+    // Returns (displayed, gpu completed) intervals, both in milliseconds.
+    fn add(&mut self, present: f64, gpu: f64) -> Result<(), ()> {
+        if !(present.is_finite() && gpu.is_finite() && present > 0. && gpu > 0.) {
+            return Err(());
+        }
+        let Some((p, g)) = self.last.replace((present, gpu)) else {
+            return Ok(());
+        };
+        let dt = ((present - p) * 1e3, (gpu - g) * 1e3);
+        if !(dt.0 > 0. && dt.0 < 100. && dt.1 > 0. && dt.1 < 100.) {
+            return Err(());
+        }
+        self.short = ((self.short << 1) | u8::from(dt.0 < 14.5)) & 0x3f;
+        self.intervals[self.next] = dt;
+        self.next = (self.next + 1) % WINDOW;
+        self.count = (self.count + 1).min(WINDOW);
+        Ok(())
+    }
+
+    fn action(&self, fine: bool, guarded: bool) -> u8 {
+        // Recurrence three intervals apart catches 2/6/4 and 3/5/4.
+        // Also stop dense bursts. An isolated 3/6/3 pair can be transient.
+        if fine && ((self.short & 0b1001) == 0b1001 || self.short.count_ones() >= 3) {
+            return 3;
+        }
+        if self.count < WINDOW {
+            return 0;
+        }
+        let mut p = 0.;
+        let mut g = 0.;
+        let mut jumps = 0;
+        let mut prior: Option<f64> = None;
+        for i in 0..WINDOW {
+            let (a, b) = self.intervals[(self.next + i) % WINDOW];
+            p += a.min(42.);
+            g += b.min(42.);
+            if prior.is_some_and(|x| (a - x).abs() >= 7.5) {
+                jumps += 1;
+            }
+            prior = Some(a);
+        }
+        let (p, g) = (p / WINDOW as f64, g / WINDOW as f64);
+        if fine {
+            if p <= 17.25 && g <= 17.45 {
+                return 2;
+            }
+            // Beyond this band, the GPU and frame queue dominate. Do not
+            // keep requesting a finer callback just to render a slow stream.
+            if p >= 29. && g >= 29. {
+                return 4;
+            }
+        } else {
+            // Confirm both repeated display jumps and sustained pressure.
+            // After seeing the short-period failure, require more pressure
+            // before another trial. A single stall cannot create four edges.
+            let threshold = if guarded { 19.5 } else { 18.35 };
+            if p >= threshold && g >= threshold - 0.25 && p < 26. && g < 26. && jumps >= 4 {
+                return 1;
+            }
+        }
+        0
+    }
+}
+
+// Owned by exactly one Driver link. Holds only the existing per-submission
+// atomic records. Do not retain drawable, command buffer or app state.
+pub(super) struct Control<T> {
+    pub mode: Mode,
+    epoch: Option<u64>,
+    pending: VecDeque<T>,
+    window: Window,
+    cooldown: u8,
+    not_fine: u8,
+    guarded: bool,
+    blocked: bool,
+}
+
+impl<T: Receipt> Control<T> {
+    pub fn new() -> Self {
+        Self {
+            mode: Mode::default(),
+            epoch: None,
+            pending: VecDeque::with_capacity(PENDING),
+            window: Window::default(),
+            cooldown: 0,
+            not_fine: 0,
+            guarded: false,
+            blocked: false,
+        }
+    }
+
+    fn change(&mut self, reason: u8) {
+        let preferred = if reason == 1 { FINE } else { BASE };
+        self.window = Window::default();
+        self.pending.clear();
+        self.not_fine = 0;
+        if matches!(reason, 5 | 6) {
+            self.blocked = true;
+        }
+        if self.mode.preferred == preferred {
+            return;
+        }
+        self.guarded |= reason == 3;
+        self.cooldown = match reason {
+            1 => 0,
+            3 => 72,
+            _ => 36,
+        };
+        self.mode = Mode {
+            preferred,
+            changes: self.mode.changes + 1,
+            reason,
+        };
+    }
+
+    // Invoked after submission, never from a display or GPU callback.
+    // A change affects the next ticket, never the one being recorded.
+    pub fn update(&mut self, tick_ms: f64, frame: Option<Feedback<T>>) {
+        if self.blocked {
+            return;
+        }
+        let fine = self.mode.preferred == FINE;
+        let Some(frame) = frame else {
+            return self.change(7);
+        };
+        if !frame.power_ok {
+            return self.change(6);
+        }
+        // Intermediate requests can alias to 40 Hz. Stop on the first
+        // such grant, even if the OS or mailbox coalesced callbacks.
+        if !tick_ms.is_finite() || tick_ms <= 0. || (10.0..14.667).contains(&tick_ms) {
+            return self.change(5);
+        }
+        if fine {
+            if super::slot305::fine_tick(tick_ms) {
+                self.not_fine = 0;
+            } else {
+                self.not_fine += 1;
+                if self.not_fine >= 6 {
+                    return self.change(5);
+                }
+            }
+        }
+        let changed = self
+            .epoch
+            .replace(frame.epoch)
+            .is_some_and(|v| v != frame.epoch);
+        if changed || frame.reset {
+            return self.change(7);
+        }
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+        }
+        while let Some(stamp) = self.pending.front() {
+            let Some((p, g)) = stamp.times() else { break };
+            self.pending.pop_front();
+            if self.window.add(p, g).is_err() {
+                return self.change(7);
+            }
+            let action = self.window.action(fine, self.guarded);
+            if action != 0 && self.cooldown == 0 && (fine || (14.667..=18.667).contains(&tick_ms)) {
+                return self.change(action);
+            }
+        }
+        if self.pending.len() >= PENDING {
+            return self.change(7);
+        }
+        self.pending.push_back(frame.receipt);
+    }
+}
+
+#[cfg(test)]
+mod auto_tests {
+    use super::*;
+    use std::{cell::Cell, rc::Rc};
+    struct Sample(Option<(f64, f64)>);
+    impl Receipt for Sample {
+        fn times(&self) -> Option<(f64, f64)> {
+            self.0
+        }
+    }
+    struct Rig {
+        ctl: Control<Sample>,
+        p: f64,
+        g: f64,
+        epoch: u64,
+    }
+    impl Rig {
+        fn new() -> Self {
+            Self {
+                ctl: Control::new(),
+                p: 1.,
+                g: 1.,
+                epoch: 1,
+            }
+        }
+        fn tick(&mut self, p: f64, g: f64, tick: f64, ok: bool, reset: bool) {
+            self.p += p / 1000.;
+            self.g += g / 1000.;
+            self.ctl.update(
+                tick,
+                Some(Feedback {
+                    power_ok: ok,
+                    epoch: self.epoch,
+                    reset,
+                    receipt: Sample(Some((self.p, self.g))),
+                }),
+            );
+        }
+        fn push(&mut self, p: f64, g: f64) {
+            self.tick(p, g, 1000. / self.ctl.mode.preferred as f64, true, false);
+        }
+        fn load(&mut self) {
+            for i in 0..40 {
+                self.push([16.668, 20.835, 29.169][i % 3], 22.224);
+                if self.ctl.mode.preferred == 120 {
+                    return;
+                }
+            }
+            panic!("never raised");
+        }
+    }
+    #[test]
+    fn steady_stream_and_isolated_miss_stay_coarse() {
+        for fps in [60., 55., 48., 30., 24.] {
+            let mut r = Rig::new();
+            for i in 0..1200 {
+                r.push(if i % 53 == 0 { 46. } else { 1000. / fps }, 1000. / fps);
+            }
+            assert_eq!(r.ctl.mode, Mode::default());
+        }
+    }
+    #[test]
+    fn rise_then_recovery_and_heavy_exit() {
+        for (d, reason) in [(16.668, 2), (36.8, 4)] {
+            let mut r = Rig::new();
+            r.load();
+            assert_eq!(
+                r.ctl.mode,
+                Mode {
+                    preferred: 120,
+                    reason: 1,
+                    changes: 1
+                }
+            );
+            for _ in 0..100 {
+                r.push(20.835, 20.835);
+            }
+            assert_eq!(r.ctl.mode.preferred, 120);
+            for _ in 0..78 {
+                r.push(d, d);
+            }
+            assert_eq!(
+                r.ctl.mode,
+                Mode {
+                    preferred: 60,
+                    reason,
+                    changes: 2
+                }
+            );
+            r.load();
+            assert_eq!(r.ctl.mode.changes, 3);
+        }
+    }
+    #[test]
+    fn both_short_motifs_exit_and_raise_the_reentry_floor() {
+        for pattern in [[2., 6., 4.], [3., 5., 4.]] {
+            let mut r = Rig::new();
+            r.load();
+            for i in 0..8 {
+                r.push(pattern[i % 3] * 4.167, 16.668);
+            }
+            assert_eq!(
+                r.ctl.mode,
+                Mode {
+                    preferred: 60,
+                    reason: 3,
+                    changes: 2
+                }
+            );
+            for _ in 0..72 {
+                r.push(16.668, 16.668);
+            }
+            for i in 0..160 {
+                r.push([4., 5., 7., 4., 4., 4., 4., 4.][i % 8] * 4.167, 18.75);
+            }
+            assert_eq!(r.ctl.mode.preferred, 60);
+            r.load();
+            assert_eq!(r.ctl.mode.preferred, 120);
+        }
+    }
+    #[test]
+    fn isolated_pair_can_clear_but_dense_short_cluster_cannot() {
+        let mut r = Rig::new();
+        r.load();
+        for d in [4., 3., 6., 3., 6., 4., 4., 5., 4., 5.] {
+            r.push(d * 4.167, 18.8);
+        }
+        assert_eq!(r.ctl.mode.preferred, 120);
+        for d in [3., 6., 3., 6., 3., 6.] {
+            r.push(d * 4.167, 18.8);
+        }
+        assert_eq!((r.ctl.mode.preferred, r.ctl.mode.reason), (60, 3));
+    }
+    #[test]
+    fn monitor_intermediate_grants_thermal_and_low_power() {
+        for (tick, ok, reason, n) in [
+            (12.501, true, 5, 1),
+            (f64::NAN, true, 5, 1),
+            (16.668, true, 5, 6),
+            (8.334, false, 6, 1),
+        ] {
+            let mut r = Rig::new();
+            r.load();
+            for _ in 0..n {
+                r.tick(24., 24., tick, ok, false);
+            }
+            assert_eq!(
+                r.ctl.mode,
+                Mode {
+                    preferred: 60,
+                    reason,
+                    changes: 2
+                }
+            );
+            for i in 0..200 {
+                r.push([16.668, 20.835, 29.169][i % 3], 22.224);
+            }
+            assert_eq!(r.ctl.mode.changes, 2);
+        }
+    }
+    #[test]
+    fn no_artificial_halving_of_80_and_no_extra_hold_during_transition() {
+        use super::super::slot305::{Arm, Sample};
+        for pref_hz in [60, 120] {
+            for (hz, admitted) in [(120, 60), (80, 80), (60, 60), (48, 48), (40, 40), (30, 30)] {
+                let mut last = None;
+                let mut n = 0;
+                let s = Sample {
+                    arm: Arm::Auto,
+                    pref_hz,
+                    tick_ms: 1000. / hz as f64,
+                    ..Default::default()
+                };
+                for i in 0..100 * hz {
+                    let now = 960234.
+                        + i as f64 / hz as f64
+                        + if i % 2 == 0 { 0.00001 } else { -0.00001 };
+                    if !s.skip(last, now) {
+                        n += 1;
+                        last = Some(now);
+                    }
+                }
+                assert_eq!(n, admitted * 100);
+                assert_eq!(s.hold(), pref_hz == 120 && hz == 120);
+            }
+        }
+    }
+    #[test]
+    fn missing_or_old_receipt_releases_state() {
+        for why in 0..5 {
+            let mut r = Rig::new();
+            r.load();
+            match why {
+                0 => r.ctl.update(8.334, None),
+                1 => {
+                    r.epoch = 2;
+                    r.push(20., 20.);
+                }
+                2 => r.tick(20., 20., 8.334, true, true),
+                3 => {
+                    r.push(0., 25.);
+                    r.push(0., 25.);
+                    r.push(25., 25.);
+                }
+                _ => {
+                    for _ in 0..=PENDING {
+                        r.ctl.update(
+                            8.334,
+                            Some(Feedback {
+                                epoch: 1,
+                                power_ok: true,
+                                reset: false,
+                                receipt: Sample(None),
+                            }),
+                        )
+                    }
+                }
+            }
+            assert_eq!(
+                r.ctl.mode,
+                Mode {
+                    preferred: 60,
+                    reason: 7,
+                    changes: 2
+                }
+            );
+            assert!(r.ctl.pending.is_empty());
+        }
+    }
+    #[test]
+    fn no_out_of_order_or_future_receipts() {
+        struct Stamp(Rc<Cell<Option<(f64, f64)>>>);
+        impl Receipt for Stamp {
+            fn times(&self) -> Option<(f64, f64)> {
+                self.0.get()
+            }
+        }
+        let mut ctl = Control::<Stamp>::new();
+        let first = Rc::new(Cell::new(None));
+        for receipt in [
+            Stamp(first.clone()),
+            Stamp(Rc::new(Cell::new(Some((1.1, 1.1))))),
+            Stamp(Rc::new(Cell::new(Some((1.2, 1.2))))),
+        ] {
+            ctl.update(
+                16.668,
+                Some(Feedback {
+                    epoch: 7,
+                    reset: false,
+                    power_ok: true,
+                    receipt,
+                }),
+            );
+        }
+        assert!(ctl.window.last.is_none());
+        assert_eq!(ctl.pending.len(), 3);
+        ctl.update(
+            16.668,
+            Some(Feedback {
+                epoch: 8,
+                reset: false,
+                power_ok: true,
+                receipt: Stamp(first.clone()),
+            }),
+        );
+        first.set(Some((1., 1.)));
+        assert!(ctl.pending.is_empty());
+        assert!(ctl.window.last.is_none());
+    }
+}

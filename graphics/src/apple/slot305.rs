@@ -7,6 +7,8 @@ pub(super) enum Arm {
     Link = 1,
     Min = 2,
     Both = 3,
+    Auto = 4,
+    AutoLink = 5,
 }
 
 // Target timestamps can arrive early. Do not use the display hold threshold
@@ -19,6 +21,10 @@ const ADMIT: f64 = 1. / 60. - 0.002;
 pub(super) const HOLD: f64 = 1. / 60. - 0.0005;
 
 impl Arm {
+    pub(super) fn adaptive(self) -> bool {
+        matches!(self, Self::Auto | Self::AutoLink)
+    }
+
     pub(super) fn link(self) -> bool {
         matches!(self, Self::Link | Self::Both)
     }
@@ -70,6 +76,7 @@ impl Arm {
             }
             match k {
                 "--fly" | "--scene-display-link" | "--j-stick" | "--j-track" => {}
+                "--townleaf305" => {}
                 "--j-live" => {
                     let name = it.next()?;
                     if name.is_empty()
@@ -90,11 +97,20 @@ impl Arm {
                         "both" => Self::Both,
                         "link" => Self::Link,
                         "min" => Self::Min,
+                        "auto" => Self::Auto,
+                        "auto-link" => Self::AutoLink,
                         _ => return None,
                     })
                 }
                 _ => return None,
             }
+        }
+        // All adaptive and joint trials require the same labelled stick
+        // route whose A/L render receipts can be audited on every submit.
+        if (result.is_some_and(Self::adaptive) || count("--townleaf305") == 1)
+            && (count("--j-stick") != 1 || count("--scene-display-link") != 1)
+        {
+            return None;
         }
         result
     }
@@ -109,6 +125,29 @@ pub(super) struct Sample {
     pub skipped: u64,
     // Set only when the minimum-duration selector was actually issued.
     pub hold_ms: f64,
+    pub pref_hz: u8,
+    pub changes: u32,
+    pub reason: u8,
+}
+
+pub(super) fn fine_tick(ms: f64) -> bool {
+    ms > 7. && ms < 10.
+}
+
+impl Sample {
+    pub(super) fn hold(self) -> bool {
+        self.arm.hold() || (self.arm == Arm::Auto && self.pref_hz == 120 && fine_tick(self.tick_ms))
+    }
+
+    // A request can take effect several updates later. Never halve an
+    // intermediate grant. Still gate fine ticks in flight during a downshift.
+    pub(super) fn skip(self, previous: Option<f64>, target: f64) -> bool {
+        if self.arm.adaptive() {
+            fine_tick(self.tick_ms) && Arm::Both.skip(previous, target)
+        } else {
+            self.arm.skip(previous, target)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -124,7 +163,8 @@ mod tests {
         let run = |line: &str| Arm::dedicated(&line.split_whitespace().map(String::from).collect::<Vec<_>>());
         assert_eq!(run(BASE), Some(Arm::Off));
         assert_eq!(run(&format!("{BASE} --j-stick")), Some(Arm::Off));
-        for bad in ["--j-slot", "--j-slot off", "--townleaf305", "--j-still strips",
+        assert_eq!(run(&format!("{BASE} --j-stick --townleaf305")), Some(Arm::Off));
+        for bad in ["--j-slot", "--j-slot off", "--townleaf305 --townleaf305", "--j-still strips",
                     "--j-stages", "--j-aq", "--j-slot both --j-slot link"] {
             assert_eq!(run(&format!("{BASE} --j-stick {bad}")), None);
         }
@@ -184,6 +224,39 @@ mod tests {
             ("--j-live r1", ""),
         ] {
             assert_eq!(p(&a.replace(old, new)), None);
+        }
+    }
+
+    #[test]
+    fn adaptive_and_joint_require_the_audited_stick_route() {
+        let run = format!("{BASE} --j-stick --j-slot auto");
+        assert_eq!(p(&run), Some(Arm::Auto));
+        assert_eq!(p(&format!("{run} --townleaf305")), Some(Arm::Auto));
+        for extra in ["--j-still strips", "--duo nora", "--j-slot both", "--town305"] {
+            assert_eq!(p(&format!("{run} --townleaf305 {extra}")), None);
+        }
+        for required in ["--j-stick", "--scene-display-link", "--j-track", "--j-clock conserved"] {
+            assert_eq!(p(&run.replace(required, "")), None);
+        }
+        for (name, arm) in [("link", Arm::Link), ("min", Arm::Min), ("both", Arm::Both)] {
+            assert_eq!(p(&format!("{BASE} --j-stick --townleaf305 --j-slot {name}")), Some(arm));
+        }
+    }
+
+    #[test]
+    fn auto_link_never_issues_a_hold() {
+        let route = format!("{BASE} --j-stick --j-slot auto-link");
+        assert_eq!(p(&route), Some(Arm::AutoLink));
+        assert_eq!(p(&format!("{route} --townleaf305")), Some(Arm::AutoLink));
+        assert_eq!(p(&format!("{route} --j-slot auto")), None);
+        assert_eq!(p(&route.replace("--j-stick", "")), None);
+        for tick_ms in [8.334, 12.501, 16.668] {
+            for pref_hz in [60, 120] {
+                let s = Sample { arm: Arm::AutoLink, tick_ms, pref_hz, ..Default::default() };
+                assert!(s.arm.adaptive());
+                assert!(!s.hold());
+                assert_eq!(s.skip(Some(1.), 1.008334), tick_ms == 8.334);
+            }
         }
     }
 

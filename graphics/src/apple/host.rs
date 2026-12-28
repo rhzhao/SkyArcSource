@@ -713,6 +713,11 @@ impl Host {
             self.display
                 .as_mut()?
                 .finished(&frame, outcome == Frame::Submitted, cpu_end);
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            if frame.slot.arm.adaptive() && outcome == Frame::Submitted {
+                let feedback = self.client.as_mut()?.cadence.slot_feedback.take();
+                self.display.as_mut()?.adapt(&frame, feedback);
+            }
             // Pause, trial completion or a crash can end flight inside tick.
             if !self.client.as_ref().is_some_and(Client::can_link) {
                 drop(frame);
@@ -778,6 +783,8 @@ impl Host {
             return Frame::Skipped;
         };
         c.cadence.submission_end=None;
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        { c.cadence.slot_feedback = None; }
         c.cadence.host = pacing::seconds();
         c.cadence.safe = 0;
         let (w, h, scale) = stage.fit();

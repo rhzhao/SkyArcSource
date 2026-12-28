@@ -41,6 +41,11 @@ static DAY_CITY: OnceLock<City> = OnceLock::new();
 // cannot silently turn this into a different comparison.
 #[cfg(feature = "jitter-lab")]
 fn townleaf_route(args: &[String]) -> bool {
+    #[cfg(all(target_os = "ios", skyarc_t2))]
+    if args.iter().any(|s| s == "--j-slot") {
+        return args.iter().any(|s| s == "--townleaf305")
+            && super::super::slot305::Arm::dedicated(args).is_some();
+    }
     #[cfg(skyarc_t2)]
     if args.iter().any(|k| k == "--j-still") {
         use super::super::j_al7;

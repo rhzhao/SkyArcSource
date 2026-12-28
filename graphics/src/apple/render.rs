@@ -1087,7 +1087,7 @@ impl Renderer {
         } else {
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             if let Some(f) = trace.as_deref_mut().filter(|f| {
-                f.slot.arm.hold() && f.live && f.jet == 7 && f.view == 0 && f.quality == 1
+                f.slot.hold() && f.live && f.jet == 7 && f.view == 0 && f.quality == 1
                     && f.weather == 0 && f.rt && f.temporal && matches!(f.source, 2 | 3)
             }) {
                 let next: &metal::DrawableRef = drawable;

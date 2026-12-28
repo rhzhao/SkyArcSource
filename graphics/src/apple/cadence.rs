@@ -54,13 +54,17 @@ const SLOT_BYTES: u64 = 8 * 1024 * 1024;
 const SLOTS: usize = 8;
 // Append diagnostics after all existing columns, including optional lab fields.
 macro_rules! cadence_header {
-    ($tail:literal) => { concat!(
+    ($tail:expr) => { concat!(
     "skyarc_v2,build,segment,attempt,submission,event,dropped,marker,live,aircraft,route,view,period,weather,quality,rt,t2,reset,phase,w,h,out_w,out_h,thermal,low_power,",
     "target_s,callback_s,frame_s,begin_s,poll_end_s,sim_end_s,prepare_s,acquire_s,acquired_s,commit_s,cpu_end_s,gpu_start_s,gpu_end_s,complete_cb_s,present_s,present_cb_s,status,",
     "elapsed_ms,interval_ms,jitter_ms,step_error_ms,wait_ms,work_ms,gpu_ms,delivery_ms,queued,wall_ms,step_ms,tick,blend,sim_s,x,y,z,vx,vy,vz,eye_x,eye_y,eye_z,look_x,look_y,look_z,up_x,up_y,up_z,",
     "qx,qy,qz,qw,agl,input_serial,input_s,pitch,roll,yaw,lever,hud,hud_ms,safe_area,dirty,stream,uploads,bytes,planar,clear_pair,batches,triangles,replaced,stale,late,allocated_bytes,session_ns,host_ms,queue_pre,poll_ms,prior_tick,gpu_errors,late_current,clock,phase_ms,camera_fix,keys0,keys1,keys2,brake,airbrake,throttle_rate,raw_ms,history,received,completed,hud_pending,input_source",
     $tail, "\n"
     ) };
+}
+#[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+macro_rules! al7_header {
+    ($tail:literal) => { cadence_header!(concat!(",town_eligible,town_library,town_twin,town_mixed,town_owners,town_masked,town_pure,ls_arm,ls_valid,ls_primary,ls_mirror,ls_crowns,ls_pre,ls_shaded,ls_mask_tiles,ls_shade_tiles,ls_same,ls_mixed_draw,ls_epoch,ls_publication,ls_cx,ls_cy,ls_cz,ls_pages,ls_added,ls_removed,ls_reloaded,ls_raw,ls_light,ls_event,ls_path,ls_ready,ls_private,ls_restore,ls_clear_only,ls_invalidated,ls_dropped", $tail)) };
 }
 #[cfg(target_os = "ios")]
 const HEADER: &str = cadence_header!(",use_rate");
@@ -75,6 +79,25 @@ struct Stamp {
     present: AtomicU64,
     shown: AtomicU64,
 }
+#[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+pub(super) struct SlotReceipt(Arc<Stamp>);
+
+#[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+impl super::slot_auto::Receipt for SlotReceipt {
+    fn times(&self) -> Option<(f64, f64)> {
+        let s = &self.0;
+        // Acquire the publication words before reading either payload.
+        if s.shown.load(Ordering::Acquire) == 0 || s.complete.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        if s.status.load(Ordering::Relaxed) != 4 {
+            return Some((0., 0.));
+        }
+        Some((f64::from_bits(s.present.load(Ordering::Relaxed)),
+              f64::from_bits(s.gpu_end.load(Ordering::Relaxed))))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Frame {
     serial: u64,
@@ -282,6 +305,8 @@ pub(super) struct Recorder {
     #[cfg(feature = "jitter-lab")]
     stage_bucket: u64,
     pub(super) segment: u64,
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    pub(super) slot_feedback: Option<super::slot_auto::Feedback<SlotReceipt>>,
     dropped: u64,
     therm: (isize, i8),
     sampled: f64,
@@ -509,6 +534,16 @@ impl Recorder {
                 self.boundary();
             }
             self.latest = Some((key, frame.tick));
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            if frame.slot.arm.adaptive() {
+                self.slot_feedback = frame.stamp.as_ref().map(|s| super::slot_auto::Feedback {
+                    epoch: self.segment,
+                    reset: frame.history || frame.reset || frame.errors != 0
+                        || !frame.temporal || !frame.rt || self.dropped != 0,
+                    power_ok: matches!(frame.thermal, 0 | 1) && frame.low == 0,
+                    receipt: SlotReceipt(s.clone()),
+                });
+            }
         }
         self.enqueue(frame);
     }
@@ -814,6 +849,8 @@ struct Log {
     al7_columns: bool,
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     slot_columns: bool,
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    auto_columns: bool,
     session: u64,
     root: Option<PathBuf>,
     out: BufWriter<File>,
@@ -875,15 +912,22 @@ impl Log {
         let header = town.unwrap_or(header);
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
         let al7 = (root.is_none() && extra.is_none() && town.is_none() && super::j_al7::arm().is_some())
-            .then_some(cadence_header!(",town_eligible,town_library,town_twin,town_mixed,town_owners,town_masked,town_pure,ls_arm,ls_valid,ls_primary,ls_mirror,ls_crowns,ls_pre,ls_shaded,ls_mask_tiles,ls_shade_tiles,ls_same,ls_mixed_draw,ls_epoch,ls_publication,ls_cx,ls_cy,ls_cz,ls_pages,ls_added,ls_removed,ls_reloaded,ls_raw,ls_light,ls_event,ls_path,ls_ready,ls_private,ls_restore,ls_clear_only,ls_invalidated,ls_dropped,use_rate"));
+            .then_some(al7_header!(",use_rate"));
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
-        let header = al7.unwrap_or(header);
+        let slot = if root.is_none() && extra.is_none() && town.is_none() {
+            super::slot305::Arm::parse(&std::env::args().collect::<Vec<_>>())
+                .filter(|arm| *arm != super::slot305::Arm::Off)
+        } else { None };
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
-        let slot = (root.is_none() && extra.is_none() && town.is_none() && al7.is_none()
-            && std::env::args_os().any(|arg| arg == "--j-slot"))
-            .then_some(cadence_header!(",slot_mode,slot_tick_ms,slot_callbacks,slot_skipped,slot_hold_ms,use_rate"));
+        let auto_columns = slot.is_some_and(super::slot305::Arm::adaptive);
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
-        let header = slot.unwrap_or(header);
+        let header = match (al7.is_some(), slot.is_some(), auto_columns) {
+            (true, true, true) => al7_header!(",slot_mode,slot_tick_ms,slot_callbacks,slot_skipped,slot_hold_ms,slot_pref_hz,slot_changes,slot_reason,use_rate"),
+            (true, true, false) => al7_header!(",slot_mode,slot_tick_ms,slot_callbacks,slot_skipped,slot_hold_ms,use_rate"),
+            (false, true, true) => cadence_header!(",slot_mode,slot_tick_ms,slot_callbacks,slot_skipped,slot_hold_ms,slot_pref_hz,slot_changes,slot_reason,use_rate"),
+            (false, true, false) => cadence_header!(",slot_mode,slot_tick_ms,slot_callbacks,slot_skipped,slot_hold_ms,use_rate"),
+            _ => al7.unwrap_or(header),
+        };
         if root.is_none() {
             out.write_all(header.as_bytes())?;
             out.flush()?
@@ -901,6 +945,8 @@ impl Log {
             al7_columns: al7.is_some(),
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             slot_columns: slot.is_some(),
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            auto_columns,
             prev: Prior {
                 gap: f64::NAN,
                 ..Prior::default()
@@ -1092,12 +1138,15 @@ impl Log {
                         r.path, r.ready as u8, r.private as u8, r.restore as u8, r.clear_only as u8,
                         r.invalidated, r.dropped);
                 }
-            } else if self.slot_columns {
+            }
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            if self.slot_columns {
                 let s = f.slot;
                 emit!(s.arm as u8);
                 time!(s.tick_ms);
                 emit!(s.callbacks, s.skipped);
                 time!(s.hold_ms);
+                if self.auto_columns { emit!(s.pref_hz, s.changes, s.reason); }
             } else if self.aq_columns {
                 let t = f.aq;
                 emit!(t.policy);
@@ -1222,6 +1271,8 @@ mod io_tests {
             al7_columns: false,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             slot_columns: false,
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            auto_columns: false,
             out: BufWriter::new(File::create(&path).unwrap()),
             bytes: 0,
             prev: Prior {
@@ -1546,6 +1597,8 @@ mod io_tests {
             al7_columns: false,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             slot_columns: false,
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            auto_columns: false,
             out: BufWriter::new(File::create(path).unwrap()),
             bytes: 0,
             prev: Prior {

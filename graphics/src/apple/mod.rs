@@ -29,6 +29,8 @@ mod aq;
 #[cfg(any(test, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 mod slot305;
+#[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+mod slot_auto;
 mod pacing;
 mod cadence;
 mod motion_clock;

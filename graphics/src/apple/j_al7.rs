@@ -22,6 +22,14 @@ impl Arm {
 pub(super) fn route(args: &[String]) -> Option<Arm> {
     let has = |k: &str| args.iter().any(|a| a == k);
     let live = has("--j-live");
+    #[cfg(target_os = "ios")]
+    if has("--j-slot") {
+        // Keep the ordinary A/L receipt path identical to the off control.
+        // dedicated rejects strips, AQ, other city arms and mixed scripts.
+        super::slot305::Arm::dedicated(args)?;
+        return (has("--j-stick") && has("--scene-display-link"))
+            .then_some(if has("--townleaf305") { Arm::L } else { Arm::A });
+    }
     let label = |s: &str| {
         !s.is_empty()
             && s.len() <= 48
