@@ -1,0 +1,165 @@
+//! Causal, phase-bounded resampling for a back-pressured display link.
+//! Do not derive motion from a deadline or retroactively edit a simulated tick.
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Mode {
+    #[default]
+    Target = 0,
+    Locked = 1,
+    Window = 2,
+    Host = 3,
+}
+#[derive(Default)]
+pub(super) struct Filter {
+    last: Mode,
+    // exact nanosecond debt; sum(input - output) == debt on a continuous leg
+    debt: i64,
+    rate: f64,
+    samples: [i64; 4],
+    count: usize,
+}
+impl Filter {
+    pub fn offset(&self) -> f64 {
+        self.debt as f64 / 1e6
+    }
+    pub fn apply(&mut self, raw: Duration, wall: Duration, mode: Mode) -> Duration {
+        let v = raw.as_nanos() as i64;
+        if mode == Mode::Target
+            || !(8_000_000..=60_000_000).contains(&v)
+            || wall > Duration::from_millis(75)
+        {
+            *self = Self::default();
+            return raw;
+        }
+        if self.last != mode {
+            *self = Self {
+                last: mode,
+                rate: v as f64,
+                ..Default::default()
+            };
+        }
+        let observed =
+            if mode == Mode::Host && (8_000_000..=60_000_000).contains(&(wall.as_nanos() as i64)) {
+                wall.as_nanos() as f64
+            } else {
+                v as f64
+            };
+        self.rate += (observed - self.rate) * 0.20;
+        self.samples[self.count % 4] = v;
+        self.count += 1;
+        let estimate = if mode == Mode::Window {
+            self.samples.iter().sum::<i64>() as f64 / self.count.min(4) as f64
+        } else {
+            self.rate
+        };
+        // At a stable cadence the fractional correction settles at zero.
+        // Changing load can never move the clock more than a physics tick.
+        let due = v + self.debt;
+        let wanted = (estimate + self.debt as f64 * 0.125).round() as i64;
+        let bound = 8_333_333;
+        self.debt = (due - wanted).clamp(-bound, bound);
+        Duration::from_nanos((due - self.debt) as u64)
+    }
+}
+#[derive(Default, Clone, Copy)]
+pub(super) struct Options {
+    pub mode: Mode,
+    pub camera: u8,
+    pub input_source: u8,
+}
+impl Options {
+    pub fn for_run(args: &[String], _test: bool) -> Self {
+        let source = if args.iter().any(|a| a == "--duo") {
+            1
+        } else {
+            0
+        };
+        #[cfg(feature = "jitter-lab")]
+        if _test {
+            let input_source = if args.iter().any(|a| a == "--j-stick") {
+                3
+            } else if args.iter().any(|a| a == "--j-live") {
+                2
+            } else {
+                source
+            };
+            let flag = |x: &str| args.iter().any(|a| a == x);
+            let mode = match args
+                .windows(2)
+                .find(|a| a[0] == "--j-clock")
+                .map(|a| a[1].as_str())
+            {
+                Some("locked") => Mode::Locked,
+                Some("window") => Mode::Window,
+                Some("host") => Mode::Host,
+                _ => Mode::Target,
+            };
+            let camera = flag("--j-track") as u8 + 2 * flag("--j-agl") as u8;
+            eprintln!("SkyArc cadence mode={mode:?} camera={camera} source={input_source}");
+            return Self {
+                mode,
+                camera,
+                input_source,
+            };
+        }
+        Self {
+            input_source: source,
+            ..Default::default()
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn regular_link_unchanged() {
+        for rate in [16_666_667, 20_833_333, 25_000_000, 33_333_333, 41_666_667] {
+            let mut f = Filter::default();
+            let raw = Duration::from_nanos(rate);
+            for _ in 0..640 {
+                assert_eq!(raw, f.apply(raw, raw, Mode::Locked));
+            }
+        }
+    }
+    #[test]
+    fn bounded_over_long_inputs_and_drop() {
+        for mode in [Mode::Locked, Mode::Window, Mode::Host] {
+            let mut f = Filter::default();
+            let mut acc = 0i64;
+            let mut x = 0x9631u32;
+            for i in 0..150000 {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                let v = 8_000_000 + x as u64 % 52_000_001;
+                let s = f
+                    .apply(
+                        Duration::from_nanos(v),
+                        Duration::from_nanos(68_000_000 - v),
+                        mode,
+                    )
+                    .as_nanos() as i64;
+                assert!(s > 0 && s < 80_000_000, "{i} {s}");
+                acc += v as i64 - s;
+                assert_eq!(acc, f.debt);
+                assert!(acc.abs() <= 8_333_333);
+            }
+            let gap = Duration::from_millis(100);
+            assert_eq!(f.apply(gap, gap, mode), gap);
+            assert_eq!(f.offset(), 0.);
+        }
+    }
+    #[test]
+    fn held_stick_alternation() {
+        let mut f = Filter::default();
+        let mut dev = 0.;
+        for t in 0..1200 {
+            let d = Duration::from_micros(if t % 2 == 0 { 55_140 } else { 28_200 });
+            let y = f.apply(d, d, Mode::Locked);
+            if t > 40 {
+                dev += (y.as_secs_f64() * 1000. - 41.67).abs();
+            }
+        }
+        assert!(dev / 1159. < 3.);
+    }
+}

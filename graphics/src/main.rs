@@ -38,8 +38,19 @@ struct Host {
     surface: std::sync::Weak<wgpu::Surface<'static>>,
     failed: bool,
     visible: bool,
+    #[cfg(not(feature = "apple-native"))]
+    cadence_monitor: Option<dev_cadence::Monitor>,
 }
 impl Host {
+    // Query only a visible window, on the event thread. This supplies a
+    // nominal reference, not a per-present display timestamp or VRR sample.
+    #[cfg(not(feature = "apple-native"))]
+    fn refresh_cadence_reference(&self) {
+        if let (Some(reference), Some(window)) = (&self.cadence_monitor, &self.window) {
+            reference.update(window.current_monitor().and_then(|m| m.refresh_rate_millihertz()));
+        }
+    }
+
     fn stop_input(&mut self) {
         if let Some(flight) = &self.flight {
             flight.request();
@@ -435,6 +446,10 @@ impl Game {
         }
         if stop.requested() { return false; }
         if d.period != self.opt.time_of_day {
+            #[cfg(not(feature = "apple-native"))]
+            if let Some(log) = &mut self.cadence {
+                log.events.period_changed = true;
+            }
             self.b261_ready = false;
             drop(d.renderer.take());
             d.period = self.opt.time_of_day;
@@ -445,6 +460,10 @@ impl Game {
         }
         if stop.requested() { return false; }
         if d.dim != d.wanted {
+            #[cfg(not(feature = "apple-native"))]
+            if let Some(log) = &mut self.cadence {
+                log.events.resized = true;
+            }
             d.dim = d.wanted;
             d.gpu.resize(d.dim);
             d.renderer.as_mut().unwrap().resize(&d.gpu, d.dim);
@@ -508,6 +527,11 @@ impl Game {
         let destination = (self.s.demo, if self.opt.camera >= 8 { self.opt.camera } else { 0 });
         let loading = d.destination != Some(destination);
         if loading {
+            #[cfg(not(feature = "apple-native"))]
+            if let Some(log) = &mut self.cadence {
+                // Keep this event if the acquired surface turns out invalid.
+                log.events.primed = true;
+            }
             d.renderer.as_ref().unwrap().prime_view(&d.gpu, &self.s, self.opt.camera);
         }
         let frame = match frame {
@@ -890,15 +914,10 @@ impl ApplicationHandler<Notice> for Host {
         let (tx, rx) = channel();
         self.input = Some(tx);
         let args = std::mem::take(&mut self.args);
-        // AppKit queries stay on the event thread, never in the flight loop.
         #[cfg(not(feature = "apple-native"))]
-        let monitor_millihz = {
-            let automated = args.iter().any(|arg| arg == "--smoke" || arg == "--soak");
-            if dev_cadence::Recorder::enabled(automated) {
-                window.current_monitor().and_then(|m| m.refresh_rate_millihertz())
-            } else {
-                None
-            }
+        let monitor = {
+            self.cadence_monitor = dev_cadence::Monitor::for_args(&args);
+            self.cadence_monitor.clone()
         };
         let output = self.output.clone();
         self.surface = Arc::downgrade(gpu.surface.as_ref().expect("window surface"));
@@ -914,11 +933,11 @@ impl ApplicationHandler<Notice> for Host {
                         frame_scope(|| game.open(window, gpu, dim, start, &stop));
                         if !stop.requested() && !game.gpu_stalled && output.send_event(Notice::Show).is_ok() {
                             #[cfg(not(feature = "apple-native"))]
-                            {
+                            if let Some(monitor) = monitor {
                                 game.cadence = dev_cadence::Recorder::start(
                                     env!("CARGO_PKG_VERSION"),
                                     env!("SKYARC_DEV_BUILD"),
-                                    monitor_millihz,
+                                    monitor,
                                     game.smoke || game.soak.is_some(),
                                 );
                             }
@@ -994,6 +1013,8 @@ impl ApplicationHandler<Notice> for Host {
             Notice::Show => {
                 self.visible = true;
                 window.set_visible(true);
+                #[cfg(not(feature = "apple-native"))]
+                self.refresh_cadence_reference();
                 if let Some(tx) = &self.input {
                     let _ = tx.send(WindowEvent::Resized(window.inner_size()));
                 }
@@ -1031,6 +1052,12 @@ impl ApplicationHandler<Notice> for Host {
         }
         if !self.visible {
             return;
+        }
+        #[cfg(not(feature = "apple-native"))]
+        if matches!(&e, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::Focused(true) | WindowEvent::Occluded(false) | WindowEvent::Resized(_))
+        {
+            self.refresh_cadence_reference();
         }
         if let Some(tx) = &self.input {
             // The worker sends Finished after teardown, including on panic.
@@ -1119,6 +1146,8 @@ fn main() -> std::process::ExitCode {
         surface: std::sync::Weak::new(),
         failed: false,
         visible: false,
+        #[cfg(not(feature = "apple-native"))]
+        cadence_monitor: None,
         output: events.create_proxy(),
         args,
     };

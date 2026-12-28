@@ -24,6 +24,7 @@ use scene::runs;
 mod notes;
 mod pacing;
 mod cadence;
+mod motion_clock;
 #[cfg(feature="jitter-lab")]
 mod live305;
 mod reflight;
@@ -311,6 +312,7 @@ struct Client {
     last: Instant,
     timeline: pacing::Timeline,
     cadence: cadence::Recorder,
+    options: motion_clock::Options,
     #[cfg(feature="jitter-lab")]
     live305: Option<live305::Run>,
     last_hud: Instant,
@@ -339,8 +341,12 @@ impl Client {
         let live305 = live305::Run::new(&args);
         #[cfg(feature="jitter-lab")]
         let period = live305.as_ref().map_or(period, |r| r.period);
+        let label=trial.as_ref().and_then(trial::Trial::sample_label);
+        #[cfg(feature="jitter-lab")]
+        let label=label.or_else(||live305.as_ref().map(|r|r.label.as_str()));
         let mut c = Self {
-            cadence: cadence::Recorder::new(&args),
+            options: motion_clock::Options::for_run(&args,label.is_some()),
+            cadence: cadence::Recorder::new(&args,label),
             #[cfg(feature="jitter-lab")]
             live305,
             gpu: Renderer::new(layer, reflight.is_some()).expect("Apple Metal renderer"),
@@ -395,7 +401,9 @@ impl Client {
         c
     }
     fn active(&mut self, on: bool) {
-        if self.active != on { self.cadence.boundary(); }
+        if self.active != on {
+            if on {self.cadence.boundary()}else{self.cadence.finish_io(80)}
+        }
         #[cfg(feature="jitter-lab")]
         if !on { if let Some(r) = self.live305.as_mut() { r.interrupt(); } }
         self.active = on;
@@ -1088,9 +1096,9 @@ impl Client {
             return false;
         }
         let now = Instant::now();
-        let mut trace = if self.session.is_some() && self.active && !self.ui.paused && self.gpu.ready() {
-            self.cadence.begin(update, self.gpu.pending_frames(), now-self.last, 0)
-        } else { None };
+        let before_poll = pacing::seconds();
+        let errors = self.gpu.submission_errors();
+        let pending = self.gpu.pending_frames();
         if self.gpu.poll() {
             self.dirty = true;
             self.ui.loading = !self.gpu.ready();
@@ -1100,7 +1108,19 @@ impl Client {
                 self.message("场景初始化失败，请重新启动".into())
             }
         }
-        if let Some(f) = &mut trace { f.polled = pacing::seconds(); }
+        let polled = pacing::seconds();
+        if self.gpu.submission_errors()!=errors || self.size!=Vec2::new(w,h) || scale!=self.scale {
+            self.cadence.boundary();
+        }
+        let mut trace = if self.session.is_some() && self.active && !self.ui.paused && self.gpu.ready() &&
+            self.trial.as_ref().is_none_or(trial::Trial::recording) {
+            self.cadence.begin(update, self.gpu.pending_frames(), now-self.last, 0)
+        } else { None };
+        if let Some(f) = &mut trace {
+            f.begin=before_poll; f.polled=polled; f.before=pending;
+            f.source=self.options.input_source;
+            f.errors=self.gpu.submission_errors();
+        }
         if self.gpu.access_revoked() {
             if let Some(mut f) = trace { f.event = "revoked"; self.cadence.push(f); }
             self.cadence.boundary();
@@ -1116,8 +1136,11 @@ impl Client {
             }
             return false;
         }
-        let (dt, motion) = self.timeline.step(now, now - self.last, update.map(|u| u.presentation));
-        if let Some(f) = &mut trace { f.step = dt.as_secs_f64() * 1e3; }
+        let (dt, motion) = self.timeline.follow(now, now - self.last, update.map(|u| u.presentation),self.options.mode);
+        if let Some(f) = &mut trace {
+            f.step = dt.as_secs_f64() * 1e3;
+            f.raw=self.timeline.raw_ms; f.phase_ms=self.timeline.offset(); f.clock=self.options.mode as u8;
+        }
         self.last = now;
         if self.toast.is_some_and(|t| t.elapsed().as_secs() > 3) {
             self.ui.message.clear();
@@ -1191,10 +1214,12 @@ impl Client {
             && (self.active || self.tour.is_some())
             && self.gpu.ready();
         if !self.dirty && !self.redraw && !fly && !self.gpu.pump() {
+            self.cadence.finish(trace,"idle");
             return false;
         }
         if let Some(t) = self.trial.as_mut().filter(|_| self.gpu.ready()) {
             let Some(s) = self.session.as_mut() else {
+                self.cadence.finish(trace,"no_session");
                 self.trial = None;
                 return false;
             };
@@ -1203,6 +1228,7 @@ impl Client {
             // accounting, UI refresh, FPS and timeouts stay on wall time.
             t.cpu = now;
             if !ready {
+                self.cadence.finish(trace,"trial_end");
                 if t.finished(now) {
                     self.cadence.seal();
                     self.trial = None;
@@ -1217,12 +1243,14 @@ impl Client {
             use live305::Event;
             match r.step(self, fly) {
                 Event::End => {
+                    self.cadence.finish(trace,"live_end");
                     self.cadence.seal();
                     eprintln!("SkyArc j-live done {}", r.label);
                     self.action(Action::Home);
                     return false;
                 }
                 Event::Fail(why) => {
+                    self.cadence.finish(trace,"live_fail");
                     self.cadence.seal();
                     eprintln!("SkyArc j-live failed {} {why}", r.label);
                     self.action(Action::Home);
@@ -1295,8 +1323,21 @@ impl Client {
             let (eye, local, view) = if let Some(t) = self.trial.as_ref().filter(|_| fly) {
                 t.camera(&f, w / h)
             } else {
-                let (eye, vp) = camera::flight(&f, self.ui.view, self.orbit, w / h);
-                (eye, vp, self.ui.view)
+                #[cfg(feature="jitter-lab")]
+                if fly && self.options.camera!=0 && self.live305.is_some() && s.live && !s.is_arc49() && !s.is_quad()
+                      && self.ui.view==0 && self.ui.quality==1 && v.rays {
+                    if let Some(t)=&mut trace{t.camera=self.options.camera;}
+                    let (eye,vp)=s.arc07_initial_camera(&f,self.orbit,w/h,self.options.camera&1!=0,self.options.camera&2!=0);
+                    (eye,vp,0)
+                } else {
+                    let (eye,vp)=camera::flight(&f, self.ui.view, self.orbit, w/h);
+                    (eye,vp,self.ui.view)
+                }
+                #[cfg(not(feature="jitter-lab"))]
+                {
+                    let (eye,vp)=camera::flight(&f,self.ui.view,self.orbit,w/h);
+                    (eye,vp,self.ui.view)
+                }
             };
             v.eye = eye;
             v.vp = local;

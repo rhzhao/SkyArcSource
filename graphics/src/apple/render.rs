@@ -693,6 +693,7 @@ impl Renderer {
             // Allocate mandatory targets first. A transient failure must not
             // permanently stop scene delivery or display-link admission.
             let Some(targets) = Targets::new(&self.d, input) else {
+                if let Some(f) = &mut trace { f.event="target_alloc"; }
                 if !self.no_fx {
                     eprintln!("Retrying Metal target allocation without upscalers {input:?}");
                     self.no_fx = true;
@@ -732,6 +733,7 @@ impl Renderer {
             let t = d.texture();
             t.width() != out[0] as u64 || t.height() != out[1] as u64
         }) {
+            if let Some(f) = &mut trace { f.event="linked_size"; }
             return false;
         }
         let s = self.surface.as_mut().unwrap();
@@ -875,7 +877,9 @@ impl Renderer {
                 let _: () = msg_send![drawable, addPresentedHandler: block];
             }
         }
-        if let Some(f) = trace {
+        if let Some(f) = &mut trace {
+            f.history = rebuild;
+            f.pending=self.ui.pending.is_some();
             #[cfg(skyarc_t2)]
             if temporal {
                 f.temporal = true;
@@ -888,10 +892,12 @@ impl Renderer {
         }
         if linked.is_some() {
             // CAMetalDisplayLink requires work committed before present.
+            if let Some(f) = trace { f.commit=super::pacing::seconds(); }
             cmd.commit();
             drawable.present();
         } else {
             cmd.present_drawable(drawable);
+            if let Some(f) = trace { f.commit=super::pacing::seconds(); }
             cmd.commit();
         }
         // Track only committed work; a frame dropped for lack of a drawable

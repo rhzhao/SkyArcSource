@@ -471,6 +471,7 @@ impl Host {
         self.next = next;
         if let Some(client) = &mut self.client {
             client.timeline.reset();
+            client.cadence.boundary();
         }
     }
 
@@ -580,6 +581,11 @@ impl Host {
             let texture = drawable.texture();
             let expected = c.output_size(w, h, scale);
             if !drawable_fits([w, h], expected, [texture.width(), texture.height()]) {
+                if c.session.is_some() && c.active && !c.ui.paused && c.gpu.ready(){
+                    let f=c.cadence.begin(update,c.gpu.pending_frames(),c.last.elapsed(),0);
+                    c.cadence.finish(f,"layout_drawable");
+                    c.cadence.boundary();
+                }
                 return Frame::WrongSize;
             }
         }
@@ -855,6 +861,7 @@ impl ApplicationHandler for Host {
             self.lifecycle();
             if let Some(c) = &mut self.client {
                 c.gpu.drain();
+                c.cadence.finish_io(480);
             }
             self.client = None;
         })

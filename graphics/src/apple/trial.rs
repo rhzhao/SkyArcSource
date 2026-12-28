@@ -122,6 +122,10 @@ impl Trial {
         self.temporal.0 += 1;
         self.temporal.1 += usize::from(reset);
     }
+    pub(super) fn sample_label(&self)->Option<&str>{
+        (!self.photos&&!self.diagnostic).then(||self.path.file_name()?.to_str()).flatten()
+    }
+    pub(super) fn recording(&self)->bool{self.end.is_none()}
     pub(super) fn can_link(&self) -> bool {
         !self.photos && !self.diagnostic && self.end.is_none()
             && ready_for_link(self.nora, self.frames.len())
