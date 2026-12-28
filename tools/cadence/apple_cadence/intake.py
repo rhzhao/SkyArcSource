@@ -21,6 +21,7 @@ FLOATS = """target_s callback_s begin_s sim_end_s acquire_s acquired_s commit_s 
 gpu_start_s gpu_end_s complete_cb_s present_s present_cb_s elapsed_ms wait_ms work_ms
 wall_ms step_ms blend sim_s x y z vx vy vz eye_x eye_y eye_z look_x look_y look_z
 up_x up_y up_z qx qy qz qw pitch roll yaw hud_ms poll_ms raw_ms phase_ms""".split()
+Recording = namedtuple("Recording", "session build version origin protocol source")
 Row = namedtuple("Row", ["version", "event", *INTS, *FLOATS, "use_rate", "experiment"])
 BASE = set("""build segment attempt submission event dropped live aircraft route view period
 weather quality rt t2 reset thermal low_power w h out_w out_h target_s callback_s begin_s
@@ -28,9 +29,9 @@ present_s present_cb_s elapsed_ms sim_s""".split())
 V2 = set("session_ns history received completed clock camera_fix input_source".split())
 RETRY = {"slot_before_step", "tour_lead_early", "slot_after_step", "pre_acquire", "no_drawable"}
 INTERRUPTED = {"nora_interrupted", "aq_changed_before_step", "trial_interrupted",
-               "changed_flight", "app_exit", "gpu_failed"}
+               "changed_flight", "app_exit", "gpu_failed", "live_fail", "revoked"}
 EVENTS = RETRY | INTERRUPTED | {"submitted", "idle", "no_session", "live_end", "trial_end",
-                                "trial_drain", "live_fail", "before_draw", "revoked", "layout_drawable"}
+                                "trial_drain", "before_draw", "layout_drawable"}
 CONFIG = "aircraft route view period weather quality rt t2 clock camera_fix input_source clear_pair planar".split()
 MAX_ROW = 65536
 
@@ -108,8 +109,14 @@ def read_stream(fp, single, local, remaining, ring=""):
     flight_tail = columns and columns.family == "flight-v2"
     if ring == "flight-v2" and not (flight_tail and columns.slot and columns.policy):
         raise InputIssue("flight-v2 滚动槽需要完整的八列 flight 调度字段和 use_rate。")
-    if ring == "rate-v2" and flight_tail:
-        raise InputIssue("rate-v2 滚动槽不能混用 flight 调度格式。")
+    lab = any(k.startswith(("aq_", "town_", "ls_", "slot_")) for k in fields)
+    if ring == "rate-v2" and (flight_tail or lab or version != "skyarc_v2" or "use_rate" not in index):
+        raise InputIssue("rate-v2 滚动槽需要带 use_rate 的原生 v2 常规格式。")
+    if (ring == "trial" and flight_tail) or (ring == "reflight" and (lab or version != "skyarc_v2")):
+        raise InputIssue("命名试验或重飞目录与记录格式不符。")
+    # Distinct header families can have exactly the same number of fields.
+    local["protocol"] = (columns.family if columns else "AQ" if "aq_request_s" in index
+                         else "town" if "town_eligible" in index else "core")
     # One extra cell holds the default for absent optional columns.
     positions = [(index.get(k, len(fields)), k in INTS) for k in INTS + FLOATS]
     rate_index = index.get("use_rate", len(fields)) if version == "skyarc_v2" else len(fields)
@@ -133,11 +140,13 @@ def read_stream(fp, single, local, remaining, ring=""):
             break
         try:
             values = cells(line)
-            if len(values) != len(fields):
-                raise ValueError
             if values == fields:
                 local["repeated_header"] += 1
                 continue
+            if "event" in values and "attempt" in values and ("skyarc_v2" in values or "skyarc_v1" in values):
+                raise InputIssue("同一文件中表头发生变化，请将不同表头的快照分别传入。")
+            if len(values) != len(fields):
+                raise ValueError
             values.append("")
             label = values[index[version]]
             if len(label) > 128 or not re.fullmatch(
@@ -150,10 +159,15 @@ def read_stream(fp, single, local, remaining, ring=""):
                     *(number(values[i], integer) for i, integer in positions),
                     use_rate=int(flag) if flag in ("0", "1") and event=="submitted" else None,
                     experiment=None)
+            if ((ring in ("flight-v2","rate-v2") and r.input_source != 0)
+                    or (ring == "reflight" and r.input_source != 5)
+                    or (ring == "trial" and r.input_source == 5)):
+                raise InputIssue("原生目录与记录的输入来源不符，请按来源分别核对快照。")
             if columns or r.input_source == 5:
-                evidence = experiments.decode(columns, r, values, flag, values[index["input_source"]])
+                evidence = experiments.decode(columns, r, values, flag, values[index["input_source"]], lab)
                 r = r._replace(experiment=evidence)
             if (any(v is None or v < 0 for v in (r.segment, r.submission, r.dropped))
+                    or (r.gpu_errors is not None and r.gpu_errors < 0)
                     or r.build is None or not 0 < r.build <= 2147483647
                     or not r.attempt or r.attempt < 1
                     or (version == "skyarc_v2" and (not r.session_ns or r.session_ns < 0))
@@ -268,6 +282,10 @@ def load(paths, limits=Limits()):
                 rings["rate_v2_files"] += 1
             else:
                 rings["flight_v2_files"] = rings.get("flight_v2_files", 0)+1
+        elif path.parent.parent.name == "SkyReflight" and path.name == "cadence.csv":
+            ring = "reflight"
+        elif path.parent.parent.name == "SkyTrials" and re.fullmatch(r"cadence(?:-\d+-\d+)?\.csv", path.name):
+            ring = "trial"
         try:
             with open_input(Path(path)) as fp:
                 before = signature(fp)
@@ -275,11 +293,21 @@ def load(paths, limits=Limits()):
                     total_bytes += before[0]
                 if total_bytes > limits.mib * (1 << 20):
                     raise InputIssue("输入体积过大，请分批处理或调整 --max-mib。")
-                for r in read_stream(fp, len(paths) == 1, local, limits.rows-audit["input_rows"], ring):
-                    # The detached single-run CSV may have lost its directory.
-                    # Isolate the flight format even if legacy attempt numbers collide.
-                    flight = bool(r.experiment and r.experiment.family == "flight-v2")
-                    key = (r.session_ns or 0, r.build, r.version, ring, flight)
+                records = list(read_stream(fp, len(paths) == 1, local, limits.rows-audit["input_rows"], ring))
+                # A source is a file-level discriminator only for homogeneous recordings.
+                # Preserve in-file changes and bad labels in chronological order for audit.
+                sources = {}
+                for r in records:
+                    identity = (r.session_ns or 0, r.build, r.version)
+                    src = r.input_source if r.input_source in range(6) else -1
+                    sources.setdefault(identity, set()).add(src)
+                for identity, seen in sources.items():
+                    if 0 in seen and 5 in seen:
+                        raise InputIssue("同一文件的同会话混用了常规和重飞来源，请核对原始记录。")
+                    sources[identity] = next(iter(seen)) if len(seen) == 1 else -1
+                for r in records:
+                    identity = (r.session_ns or 0, r.build, r.version)
+                    key = Recording(*identity, ring, local["protocol"], sources[identity])
                     ordered = merged.setdefault(key, {})
                     if r.attempt < previous.get(key, 0):
                         audit["reversed_input"] += 1
@@ -291,6 +319,7 @@ def load(paths, limits=Limits()):
                     elif ordered[r.attempt] is not None:
                         audit["conflicts"] += 1
                         ordered[r.attempt] = None
+                del records, sources
                 if before != signature(fp):
                     raise InputIssue(f"第 {i} 份输入在读取时发生变化。请提供一组稳定快照。")
         except OSError:
@@ -301,6 +330,7 @@ def load(paths, limits=Limits()):
         audit["input_rows"] += local["input_rows"]
         audit["invalid_rows"] += local["malformed"]
         audit["unterminated_tails"] += local["unterminated_tail"]
+        local.pop("protocol", None)
         audit["files"].append(dict(file=i, **local))
     # A numeric submission can belong to only one attempt per recording.
     for group in merged.values():
@@ -411,18 +441,31 @@ def legs(merged, audit, arc07=False):
             continue
         start = rows[0].attempt
         missing = sum(b.attempt - a.attempt - 1 for a, b in zip(rows, rows[1:]))
-        entry = dict(session=tag, build=key[1], legacy=not key[0], rate_ring=key[3]=="rate-v2", retained=len(rows),
+        flight = key.protocol == "flight-v2"
+        entry = dict(session=tag, build=key.build, legacy=not key.session, rate_ring=key.origin=="rate-v2",
+                     retained=len(rows),
                      first_attempt=start, last_attempt=rows[-1].attempt,
                      prefix_unknown=start > 1, missing_attempts=missing,
                      dropped_max=max(r.dropped for r in rows), last_event=rows[-1].event,
                      non_submission=Counter(), excluded=Counter(), boundaries=Counter(),
                      eligible=0, submitted=0)
-        if key[4]:
-            entry["flight_ring"] = key[3] == "flight-v2"
+        if flight:
+            entry["flight_ring"] = key.origin == "flight-v2"
+            entry["flight"] = experiments.flight_audit(rows, attempt_cut)
+        if all(r.input_source == 5 for r in rows):
+            entry["reflight"] = experiments.reflight_audit(rows, flight)
+        # Cumulative errors can predate the retained prefix. Never sum repeated totals.
+        gpu_max = max((r.gpu_errors for r in rows if r.gpu_errors is not None), default=None)
+        statuses = [r.status for r in rows if r.submission and r.status is not None]
+        failures = statuses.count(5) if statuses else None
+        entry.update(gpu_errors_max=gpu_max, gpu_failed_submissions=failures)
+        if gpu_max or failures:
+            audit["gpu_fault_sessions"] = audit.get("gpu_fault_sessions", 0)+1
         audit["sessions"].append(entry)
         audit["missing_attempts"] += missing
         reason = "retained_prefix" if start > 1 else "first"
         current = prev = last_shown = None
+        prev_issue = ""
         for r in rows:
             # Outside samples do not participate in the selected timing domain.
             # Count one transition for each excluded block, not every menu frame.
@@ -433,6 +476,17 @@ def legs(merged, audit, arc07=False):
             if (r.event == "tour_lead_early" and current and not cut
                     and (r.input_source != 4 or link(r) != "link" or current.rows[-1].submission != 1)):
                 cut = "tour_origin"
+            adjacent = prev and r.attempt == prev.attempt+1
+            gpu_changed = (adjacent and None not in (prev.gpu_errors, r.gpu_errors)
+                           and r.gpu_errors != prev.gpu_errors)
+            if (r.submission and r.status == 5) or gpu_changed or (adjacent and r.dropped != prev.dropped):
+                entry.setdefault("attempts", []).append(dict(
+                    session=tag, run=None, build=r.build, segment=r.segment, kind="recorder_fault",
+                    label="GPU 状态失败或错误、掉页计数变化", attempt=r.attempt,
+                    right=r.submission or None, session_s=r.elapsed_ms / 1000.,
+                    gpu_failed=bool(r.submission and r.status == 5),
+                    gpu_errors=r.gpu_errors, previous_gpu_errors=prev.gpu_errors if adjacent else None,
+                    dropped=r.dropped, previous_dropped=prev.dropped if adjacent else None))
             if not r.submission:
                 audit["non_submission"][r.event] += 1
                 entry["non_submission"][r.event] += 1
@@ -454,14 +508,23 @@ def legs(merged, audit, arc07=False):
                     cut = "outside" if current or reason != "outside" else ""
                 elif current and not cut:
                     cut = submission_cut(current.rows[-1], r, last_shown)
-            issue = r.experiment.issue if r.experiment and not skip else ""
+            # An impossible ordinary/reflight ticket must remain visible even when
+            # its mismatched profile also excludes the submission from timing.
+            check = not skip or flight or r.input_source == 5
+            issue = r.experiment.issue if r.experiment and check else ""
             if cut == "tour_origin":
                 issue = cut
-            if current and not cut and (prev.experiment or r.experiment):
-                cut = experiments.transition(prev, r)
-                if cut and cut != "experiment":
-                    issue = cut
-                elif not cut:
+            # A leading retry can expose a broken ticket even before a timing
+            # leg exists. Validate the pair without inventing a leg or switch.
+            leading = (not current and prev and not prev_issue and prev.event in RETRY and not skip
+                       and not r.history and not r.reset and not attempt_cut(prev, r))
+            if (current or leading) and not cut and (prev.experiment or r.experiment):
+                transition = experiments.transition(prev, r)
+                if current:
+                    cut = transition
+                if transition and transition != "experiment":
+                    issue = transition
+                elif current and not cut:
                     change = experiments.policy_event(prev, r, current)
                     if change:
                         current.changes[r.attempt] = change
@@ -471,7 +534,7 @@ def legs(merged, audit, arc07=False):
                     session=tag, run=None, build=r.build, segment=r.segment, kind="experiment_issue",
                     label="实验回执待核", issue=issue, attempt=r.attempt, right=r.submission or None,
                     session_s=r.elapsed_ms/1000.))
-            prev = r
+            prev, prev_issue = r, issue
             if cut:
                 if current:
                     yield current

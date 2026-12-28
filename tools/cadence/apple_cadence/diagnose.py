@@ -41,6 +41,8 @@ def assess(leg):
     if first.input_source == 5:
         stage = leg.condition.get("reflight_stage")
         source += f"阶段 {stage}" if stage else "阶段待核"
+    if first.experiment and first.experiment.issue:
+        source += "（回执待核）"
     if first.experiment and first.experiment.policy:
         # Only identify the exact anchor ticket. Multi-frame events may span a switch.
         for e in events:
@@ -141,12 +143,23 @@ def analyze(paths, arc07=False, limits=Limits()):
     audit["dropped_sessions"] = sum(s["dropped_max"] > 0 for s in audit["sessions"])
     audit["event_counts"] = Counter(e["kind"] for e in events)
     if any("slot_switch_n" in r for r in runs):
-        for key in ("slot_pref_60_n", "slot_pref_120_n", "slot_switch_n", "slot_state_n", "slot_cross_direct_n"):
-            audit[key] = sum(r.get(key, 0) for r in runs)
+        totals = ("slot_pref_60_n", "slot_pref_120_n", "slot_switch_n", "slot_state_n", "slot_cross_direct_n")
+        controllers = {}
+        for r in runs:
+            if "slot_switch_n" not in r:
+                continue
+            key = (r["experiment"], r["input_source"])
+            c = controllers.setdefault(key, dict(experiment=key[0], input_source=key[1],
+                                                  **dict.fromkeys(totals, 0)))
+            for k in totals:
+                c[k] += r[k]
+        audit["controllers"] = list(controllers.values())
+        for k in totals:
+            audit[k] = sum(c[k] for c in controllers.values())
     partial = any(audit[k] for k in ("empty_files", "invalid_rows", "unterminated_tails", "missing_attempts",
                                      "conflicts", "reused_submissions", "missing", "prefix_unknown", "dropped_sessions",
                                      "gpu_unavailable", "invalid_wait", "clock_breaks", "experiment_issues"))
-    if any(audit["non_submission"].get(k) for k in INTERRUPTED):
+    if audit.get("gpu_fault_sessions") or any(audit["non_submission"].get(k) for k in INTERRUPTED):
         partial = True
     if any(audit["excluded"][k] for k in ("unknown_config", "invalid_clock")):
         partial = True
@@ -188,10 +201,28 @@ def intro(report):
     interruptions = [f"{k} {a['non_submission'][k]}" for k in sorted(INTERRUPTED) if a["non_submission"].get(k)]
     if interruptions:
         result.append("中断记录包括" + "、".join(interruptions) + "。已分段，不能据此确认完成。")
-    if "slot_switch_n" in a:
-        result.append(f"偏好 60 Hz 的提交 {a['slot_pref_60_n']}，120 Hz 的提交 {a['slot_pref_120_n']}，"
-                      f"连续票据内观察到换档 {a['slot_switch_n']} 次，同档状态变化 {a['slot_state_n']} 次，"
-                      f"跨档直接呈现间隔 {a['slot_cross_direct_n']} 个。"
+    flights = [s["flight"] for s in a["sessions"] if "flight" in s]
+    if flights:
+        result.append(f"flight-v2 全部保留尝试中，定时票 {sum(x['timer_n'] for x in flights)}，"
+                      f"未启用链接票 {sum(x['inactive_link_n'] for x in flights)}，"
+                      f"活动票 {sum(x['active_n'] for x in flights)}，其中提交 {sum(x['active_submitted_n'] for x in flights)}，"
+                      f"待核 {sum(x['unknown_n'] for x in flights)}。"
+                      f"首条保留记录为模式 0 的会话 {sum(x['first_mode']==0 for x in flights)} 个。"
+                      "模式 0 无法区分冷启、未获许可或条件不适用。")
+    reflights = [s["reflight"] for s in a["sessions"] if "reflight" in s]
+    if reflights:
+        result.append(f"重飞会话 {len(reflights)} 个，其中 {sum(bool(x['missing_stages']) for x in reflights)} 个"
+                      "缺合规阶段提交。完整性仍需核对同次原生日志。")
+        unconfirmed = sum(len(x["day_without_active"] or []) for x in reflights)
+        if unconfirmed:
+            result.append(f"有 {unconfirmed} 个带普通票据的重飞日间阶段未见活动提交。")
+    if a.get("gpu_fault_sessions"):
+        result.append(f"有 GPU 失败或累计错误的会话 {a['gpu_fault_sessions']} 个。"
+                      "累计值可能包含记录起点之前的错误。")
+    for c in a.get("controllers", []):
+        result.append(f"{SOURCES[c['input_source']]} {c['experiment']} 偏好 60 Hz 的提交 {c['slot_pref_60_n']}，"
+                      f"120 Hz 的提交 {c['slot_pref_120_n']}，连续票据内观察到换档 {c['slot_switch_n']} 次，"
+                      f"同档状态变化 {c['slot_state_n']} 次，跨档直接呈现间隔 {c['slot_cross_direct_n']} 个。"
                       "请求值无法证明系统实际刷新率。")
     if report["status"] == "insufficient":
         result.append("没有可判定的连续呈现间隔。请核对采集范围和回执。")
@@ -348,6 +379,28 @@ def markdown(report, top):
                                    "slot_hold_request_n","slot_skipped_delta","ls_hit_n","ls_original_n",
                                    "ls_full_n","ls_partial_n","ls_resolve_n","ls_invalidation_delta",
                                    "ls_drop_delta")] for r in trials])
+    flights = [s for s in a["sessions"] if "flight" in s]
+    if flights:
+        lines.extend(["## 普通包票据", "",
+                      "按全部保留尝试计，含未提交和筛选外记录。起点是最早保留记录。"
+                      "首次活动尝试与首次活动提交可能来自不同票据。前置零票从起点数到中断。"
+                      "冷启可以沿用链接计数，首张活动票的回调数可以大于一。", ""])
+        table(lines, ["会话","来源","首模式","前置零票","定时","链接未启用","活动","待核","活动提交数",
+                      "首活动尝试","该票事件","该票请求 Hz","该票原因","该票回调累计","首活动提交的尝试号","提交号"],
+              [[s["session"], *(s["flight"][k] for k in ("input_source","first_mode","zero_prefix_n","timer_n",
+                  "inactive_link_n","active_n","unknown_n","active_submitted_n","first_active_attempt",
+                  "first_active_event","first_active_pref_hz","first_active_reason","first_active_callbacks",
+                  "first_active_submission_attempt","first_active_submission"))]
+               for s in flights])
+    reflights = [s for s in a["sessions"] if "reflight" in s]
+    if reflights:
+        lines.extend(["## 重飞覆盖", "",
+                      "按来源、阶段、提交配置和票据核查，独立于飞行筛选与计时可用性。"
+                      "活动列为空表示未记录普通票据组。"
+                      "零表示本阶段没有观察到合规活动提交。此表不能证明命名采集正常结束。", ""])
+        table(lines, ["会话","阶段","阶段记录提交","其中活动"],
+              [[s["session"], k, n, (s["reflight"]["active_by_stage"] or {}).get(k)]
+               for s in reflights for k,n in s["reflight"]["submitted_by_stage"].items()])
     adaptive = [r for r in runs if "slot_pref_first_hz" in r]
     if adaptive:
         lines.extend(["## 自动选档", "",
@@ -359,6 +412,14 @@ def markdown(report, top):
                 r["slot_fine_at_120_n"] if hz == 120 else r["slot_fine_tick_n"]-r["slot_fine_at_120_n"],
                 *(r[f"slot_{hz}_{k}"] for k in ("direct_n","p50_ms","p95_ms","s50_ms","g_n","g50_ms","err_rms_ms",
                                                     "matched_tick_n","matched_tick_p50_ms"))]
+               for r in adaptive for hz in (60,120) if r[f"slot_pref_{hz}_n"]])
+        lines.extend(["同请求的相邻变化要求三条连续提交均为该档。"
+                      "匹配子集也要求三张票据跨度均达标。未跨档、跨拒收或缺回执配对。", ""])
+        table(lines, ["段","偏好 Hz","相邻对","ΔP RMS","绝对 ΔP P95","P ≥ 100 ms","位移样本",
+                      "位移−P RMS","位移−S RMS","匹配相邻对","匹配 ΔP RMS","匹配 S−P RMS"],
+              [[r["run"], hz, *(r[f"slot_{hz}_{k}"] for k in
+                ("adj_p_n","adj_p_rms_ms","adj_p_p95_ms","ge100_n","movement_n","travel_err_rms_ms",
+                 "travel_minus_sim_rms_ms","matched_tick_adj_p_n","matched_tick_adj_p_rms_ms","matched_tick_err_rms_ms"))]
                for r in adaptive for hz in (60,120) if r[f"slot_pref_{hz}_n"]])
         changes = [e for e in report["events"] if e["kind"] in ("slot_switch","slot_state")]
         if changes and top:
@@ -451,9 +512,11 @@ def markdown(report, top):
     lines.extend(["## 记录边界", "",
                   "无法从这些列确认设备刷新率、实际触控到屏幕的全程延迟、用户感知或逐对象场景一致性。"
                   "常规输入标记只代表应用记录的来源。完整的分窗分母、条件同现与未提交事件计数见导出文件。", ""])
-    table(lines, ["会话", "最早尝试", "末次尝试", "缺尝试号", "累积丢记录最大值", "未提交", "排除提交"],
+    table(lines, ["会话", "最早尝试", "末次尝试", "缺尝试号", "累积丢记录最大值", "未提交", "排除提交",
+                  "累计 GPU 错误最大值", "失败提交"],
           [(s["session"], s["first_attempt"], s["last_attempt"], s["missing_attempts"],
-            s["dropped_max"], sum(s["non_submission"].values()), sum(s["excluded"].values()))
+            s["dropped_max"], sum(s["non_submission"].values()), sum(s["excluded"].values()),
+            s.get("gpu_errors_max"), s.get("gpu_failed_submissions"))
            for s in a["sessions"]])
     return "\n".join(lines)
 

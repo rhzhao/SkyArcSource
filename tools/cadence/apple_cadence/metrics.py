@@ -529,11 +529,18 @@ def policy_timings(leg, es):
         for e in group:
             ticks = [rows[i].experiment.slot.slot_tick_ms for i in (e["index"]-1, e["index"])]
             if all((7. < t < 10.) if hz == 120 else (14.667 <= t <= 18.667) for t in ticks):
-                matched.append(e["p_ms"])
+                matched.append(e)
+        # Three consecutive submissions are required for a same-request ΔP.
+        # Filtering cannot bridge intervening preferences or unconfirmed ticks.
         stats = dict(direct_n=len(group), p50_ms=percentile(p, 50), p95_ms=percentile(p, 95),
                      s50_ms=percentile(values(group, "s_ms"), 50), g_n=len(g), g50_ms=percentile(g, 50),
-                     err_rms_ms=rms(values(group, "err_ms")), matched_tick_n=len(matched),
-                     matched_tick_p50_ms=percentile(matched, 50))
+                     err_rms_ms=rms(values(group, "err_ms")), movement_n=len(values(group, "travel_ms")),
+                     travel_err_rms_ms=rms(values(group, "travel_err_ms")),
+                     travel_minus_sim_rms_ms=rms(values(group, "travel_minus_sim_ms")),
+                     ge100_n=sum(t+2.e-5 >= 100. for t in p), **adjacent_stats(group),
+                     matched_tick_n=len(matched), matched_tick_p50_ms=percentile(values(matched, "p_ms"), 50),
+                     matched_tick_err_rms_ms=rms(values(matched, "err_ms")))
+        stats.update({"matched_tick_"+k:v for k,v in adjacent_stats(matched).items()})
         out.update({f"slot_{hz}_{key}": value for key, value in stats.items()})
     return out
 

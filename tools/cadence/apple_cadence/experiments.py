@@ -90,7 +90,7 @@ def parse(field, text):
     return n
 
 
-def decode(columns, row, cells, flag, source):
+def decode(columns, row, cells, flag, source, lab=False):
     family = columns.family if columns else "CA11"
 
     def bad(reason):
@@ -101,6 +101,8 @@ def decode(columns, row, cells, flag, source):
             return record(*(parse(k, cells[i]) for k, i in zip(record._fields, positions)))
 
     if row.input_source == 5:
+        if lab:
+            return bad("reflight_columns")
         issue = check_reflight(row)
         if source != "5" or issue:
             return bad(issue or "source")
@@ -160,12 +162,20 @@ def valid_policy(p, flight):
 def check_slot(r, d, policy, joint, flight):
     timer = r.target_s == r.callback_s == 0
     if flight:
+        # The ordinary recorder never emits this schema for a named Tour or lab run.
+        if r.input_source not in (0,5) or (r.input_source == 0 and r.marker != 0):
+            return "", "flight_source"
         if not d.slot_mode:
+            if (timer and (d.replaced or d.stale)) or (not timer and (
+                    (r.callback_s or 0) <= 0 or (r.target_s or 0) <= r.callback_s
+                    or not r.begin_s or r.callback_s > r.begin_s + 2.e-8)):
+                return "", "flight_link"
             # Unrelated link counters (replaced, stale) need not be zero on an inactive link.
             return "timer" if timer else "inactive", "flight_inactive" if any(d[:5]) or any(policy) else ""
-        if r.input_source not in (0,5) or (r.input_source == 5 and REFLIGHT[r.marker] != 0):
+        if r.input_source == 5 and REFLIGHT[r.marker] != 0:
             return "", "flight_source"
-        if r.submission and (r.live,r.aircraft,r.view,r.quality,r.period,r.weather,r.rt,r.t2) != (1,7,0,1,0,0,1,1):
+        if r.submission and (r.live, r.aircraft, r.route, r.view, r.quality, r.period, r.weather,
+                             r.rt, r.t2, r.clock, r.camera_fix) != (1,7,0,0,1,0,0,1,1,4,1):
             return "", "flight_profile"
     else:
         sources = (3,) if policy or joint else (2, 3)
@@ -223,6 +233,68 @@ def check_al7(r, d):
             or (d.ls_reloaded and d.ls_event != 4)):
         return "", "ls_path"
     return ("", "A", "L", "S", "LS")[arm], ""
+
+
+def reflight_audit(rows, flight):
+    """Report observed stage coverage, never infer native PASS or package identity."""
+    submitted = dict.fromkeys(REFLIGHT, 0)
+    active = dict.fromkeys(REFLIGHT, 0)
+    for r in rows:
+        if not r.submission or (r.experiment and r.experiment.issue):
+            continue
+        submitted[r.marker] += 1
+        if flight and r.experiment.slot.slot_mode == 5:
+            active[r.marker] += 1
+    return dict(submitted_by_stage=submitted, active_by_stage=active if flight else None,
+                missing_stages=[k for k in REFLIGHT if not submitted[k]],
+                day_without_active=[k for k,v in REFLIGHT.items()
+                                    if v == 0 and submitted[k] and not active[k]] if flight else None)
+
+
+def flight_audit(rows, cut):
+    """All retained attempts, before the live/vehicle filter. Never reconstruct the reason for mode 0."""
+    source = rows[0].input_source
+    consistent = source in (0,5) and all(r.input_source == source for r in rows)
+    counts = dict(input_source=source if consistent else None,
+                  timer_n=0, inactive_link_n=0, active_n=0, unknown_n=0,
+                  active_submitted_n=0, first_active_attempt=None, first_active_event=None,
+                  first_active_submission=None, first_active_submission_attempt=None,
+                  first_active_pref_hz=None, first_active_reason=None, first_active_callbacks=None,
+                  first_mode=None, zero_prefix_n=0, reason_attempts={})
+    for i, r in enumerate(rows):
+        x = r.experiment
+        if not x.issue and x.slot.slot_mode and i:
+            # Attaching to an already occupied link preserves its counters. Only
+            # an uninterrupted inactive -> active pair proves a fresh controller.
+            prev = rows[i-1]
+            y = prev.experiment
+            if (not y.issue and not y.slot.slot_mode and not cut(prev, r)
+                    and x.policy != Policy(60, 0, 0)):
+                x = Sample(x.family, x.family+"/unknown", None, None, None, "flight_attach")
+                rows[i] = r._replace(experiment=x)
+        if x.issue:
+            counts["unknown_n"] += 1
+            continue
+        mode = x.slot.slot_mode
+        if not i:
+            counts["first_mode"] = mode
+        if not mode:
+            counts["timer_n" if x.name.endswith("/timer") else "inactive_link_n"] += 1
+            if counts["zero_prefix_n"] == i and r.attempt == rows[0].attempt+i:
+                counts["zero_prefix_n"] += 1
+            continue
+        if not counts["active_n"]:
+            counts.update(first_active_attempt=r.attempt, first_active_event=r.event,
+                          first_active_pref_hz=x.policy.pref_hz,
+                          first_active_reason=x.policy.reason, first_active_callbacks=x.slot.slot_callbacks)
+        counts["active_n"] += 1
+        reasons = counts["reason_attempts"]
+        reasons[x.policy.reason] = reasons.get(x.policy.reason, 0) + 1
+        if r.submission:
+            counts["active_submitted_n"] += 1
+            if counts["first_active_submission"] is None:
+                counts.update(first_active_submission=r.submission, first_active_submission_attempt=r.attempt)
+    return counts
 
 
 def transition(a, b):

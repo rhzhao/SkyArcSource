@@ -78,7 +78,7 @@ class Ordinary(unittest.TestCase):
             self.assertFalse("slot_pref_60_n" in report["runs"][1])
 
     def test_inactive_link_allows_native_mailbox_counts_without_policy(self):
-        rows=flight(10,source_id=4,active=False)
+        rows=flight(10,source_id=0,active=False)
         rows[5].update(replaced=2,stale=1)
         rows[0].update(callback_s=0,target_s=0)
         report=assess(rows)
@@ -210,7 +210,7 @@ class FlightDirectory(unittest.TestCase):
         self.flight=self.root+"/flight-v2"
         self.slot=self.flight+"/frames-v2-2.csv"
         self.older=self.rate+"/frames-v2-2.csv"
-        self.data={self.old:csv_bytes(profile()),self.older:encoded(profile(),[]),self.slot:encoded(flight(12))}
+        self.data={self.old:csv_bytes(profile()),self.older:encoded(flight(12),[]),self.slot:encoded(flight(12))}
         self.mode={self.root:stat.S_IFDIR,self.rate:stat.S_IFDIR,self.flight:stat.S_IFDIR}
 
     def cmd(self,*args):
