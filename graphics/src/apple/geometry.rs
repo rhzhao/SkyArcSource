@@ -86,11 +86,11 @@ pub(super) struct Geometry {
 }
 impl Geometry {
     pub fn upload(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
-        Self::page(d, m, false, false)
+        Self::page(d, m, false, false, #[cfg(all(skyarc_t2, feature = "jitter-lab"))] false)
     }
     pub fn district(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
         let compact = FacadeVertex::supports(&m);
-        Self::page(d, m, compact, true)
+        Self::page(d, m, compact, true, #[cfg(all(skyarc_t2, feature = "jitter-lab"))] false)
     }
     // The remapped stream keeps every original triangle and its range, so
     // all offscreen passes use the original topology. No extra district VBO.
@@ -121,9 +121,11 @@ impl Geometry {
     }
     /// The city base page also carries roads and vessels and cannot use the compact layout.
     pub fn city_base(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
-        Self::page(d, m, false, true)
+        Self::page(d, m, false, true, #[cfg(all(skyarc_t2, feature = "jitter-lab"))] false)
     }
-    fn page(d: &DeviceRef, m: Mesh, facade: bool, city: bool) -> Result<Self, String> {
+    fn page(d: &DeviceRef, m: Mesh, facade: bool, city: bool,
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))] streamed: bool,
+    ) -> Result<Self, String> {
         let count = m.vertices.len();
         let small = small_indices(&m);
         let above_water = MirrorFlags::new(&m, facade);
@@ -151,7 +153,7 @@ impl Geometry {
         } else { super::j_leaf::Bounds::unsupported() };
         // Publish the page stamp with the same immutable records as the VBO.
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        let still = if !super::j_still::enabled() || city || facade {
+        let still = if !streamed || !super::j_still::enabled() || city || facade {
             Default::default()
         } else if m.tiles.is_empty() && m.scenery.is_empty() {
             m.vertices.get(m.glass_start as usize..).map(|stems| super::j_still::Tall::scan(
@@ -276,14 +278,14 @@ impl Geometry {
 pub(super) fn stream(d: &DeviceRef, bake: world::lighting::Bake) -> Stream {
     let d = d.to_owned();
     Stream::cold(bake, ATLAS, move |m| {
-        objc::rc::autoreleasepool(|| Geometry::upload(&d, m))
+        objc::rc::autoreleasepool(|| <Geometry as Page>::load(&d, m))
     })
 }
 
 impl Page for Geometry {
     type Device = DeviceRef;
     fn load(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
-        Self::upload(d, m)
+        Self::page(d, m, false, false, #[cfg(all(skyarc_t2, feature = "jitter-lab"))] true)
     }
     fn bytes(&self) -> u64 {
         self.v.length() + self.i.length()

@@ -36,6 +36,7 @@ pub(super) fn policy(args: &[String]) -> Result<Option<Policy>, &'static str> {
     }
     if count("--j-live") != 1
         || count("--j-aq") != 1
+        || count("--townleaf305") != 0
         || count("--j-aq-wall") > 1
         || [
             "--duo",

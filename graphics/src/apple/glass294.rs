@@ -121,10 +121,14 @@ impl Overlay {
 
     // Call after selecting the regular K14 pipeline for this batch. Batches
     // with no target pane keep their unmodified K14 pipeline.
-    pub(super) fn district(&self, e: &Encoder, pipes: &Pipes, owner: usize) {
+    pub(super) fn district(&self, e: &Encoder, pipes: &Pipes, owner: usize,
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))] masked: &mut bool,
+    ) {
         if let Some((_, mask)) = self.masks.iter().find(|(id, _)| *id == owner) {
             e.set_render_pipeline_state(&pipes.owner);
             e.set_vertex_buffer(9, Some(mask), 0);
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            { *masked = true; }
         }
     }
 

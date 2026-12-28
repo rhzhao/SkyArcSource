@@ -118,6 +118,8 @@ impl Drop for Renderer {
     fn drop(&mut self) {
         #[cfg(all(feature = "jitter-lab", skyarc_t2))]
         self.finish_leaf_snap("drop");
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        self.abort_still("renderer_drop");
         self.gate.close();
     }
 }
@@ -398,6 +400,8 @@ struct Surface {
 pub(super) struct Renderer {
     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
     pub(super) ga3: Option<super::ga3::Run>,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    townleaf: Option<super::scene::TownLeafRun>,
     layer: MetalLayer,
     d: Device,
     q: CommandQueue,
@@ -441,6 +445,8 @@ impl Renderer {
         if let Some(run) = self.ga3.take() {
             run.finish(reason, self.scene.iter().flat_map(Scene::ga3_pages));
         }
+        // Same terminal events (including interruptions) for both timed routes.
+        if let Some(run) = self.townleaf.take() { run.finish(reason); }
     }
     pub fn new(
         layer: MetalLayer, observe_present: bool,
@@ -505,6 +511,8 @@ impl Renderer {
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
             ga3,
             pending,
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            townleaf: pipeline::Programs::townleaf_requested().then(Default::default),
             gate,
             failed: false,
             disable_rt: false,
@@ -615,6 +623,10 @@ impl Renderer {
                             self.disable_rt = true;
                         }
                     }
+                    // Up to two successors may already have consumed the failed store.
+                    // Invalidate the entire run, including those submissions.
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    self.abort_still("gpu_error");
                     if let Some(scene) = &mut self.scene {
                         scene.invalidate_shadows();
                     }
@@ -662,6 +674,14 @@ impl Renderer {
     }
     pub fn ready(&self) -> bool {
         self.scene.is_some()
+    }
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) fn abort_still(&mut self, reason: &str) {
+        if super::j_still::enabled() {
+            eprintln!("SkyArc j-still invalid run reason={reason}");
+            super::j_still::stop();
+            if let Some(scene) = self.scene.as_mut() { scene.finish_still(); }
+        }
     }
     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
     pub(super) fn finish_leaf_lab(&mut self) {
@@ -723,6 +743,8 @@ impl Renderer {
     ) -> bool {
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         let ga3_marker = lab_marker.filter(|_| self.ga3.is_some());
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let townleaf_sample = self.townleaf.is_some() && trace.is_some();
         if !self.has_frame_slot() {
             if let Some(f) = &mut trace { f.event = "slot_after_step"; }
             return false;
@@ -818,6 +840,8 @@ impl Renderer {
             let before = std::time::Instant::now();
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
             { scene.ga3 = ga3_marker.map(|_| super::ga3::Frame::default()); }
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            { scene.townleaf = townleaf_sample.then(Default::default); }
             scene.mist_test = trial.as_ref().map(|t| t.mist_test).unwrap_or_default();
             scene.full_mirror = trial.as_ref().is_some_and(|t| t.full_mirror);
             scene.encode(
@@ -963,6 +987,10 @@ impl Renderer {
                 f.phase = t.resolved_phase();
             }
             f.allocated = self.d.current_allocated_size();
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            if let Some(scene) = &self.scene {
+                f.town = scene.experiment218.town;
+            }
             f.observe(cmd, drawable);
         }
         // A pre-acquired iOS drawable still uses presentDrawable on the command buffer.
@@ -981,6 +1009,10 @@ impl Renderer {
         self.ui.used_by(cmd);
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         if let Some(scene) = self.scene.as_mut() { scene.submit_leaf_lab(lab_marker, temporal); }
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if let Some(run) = self.townleaf.as_mut().filter(|_| townleaf_sample) {
+            run.submit(self.scene.as_mut().and_then(|s| s.townleaf.take()), temporal);
+        }
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         if let (Some(run), Some(marker)) = (&mut self.ga3, ga3_marker) {
             if let Some(frame) = self.scene.as_mut().and_then(|s| s.ga3.take()) {

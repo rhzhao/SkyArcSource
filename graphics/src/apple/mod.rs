@@ -384,7 +384,12 @@ impl Client {
         let leaf_snap = j_leaf_snap::Run::new(&args, label, live305.is_some(),
             trial.as_ref().is_some_and(trial::Trial::live_timing));
         let mut c = Self {
-            options: motion_clock::Options::for_run(&args,label.is_some()),
+            options: motion_clock::Options::for_run(&args, {
+                #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                let label = label.filter(|_| !args.iter().any(|s| s == "--townleaf305")
+                    || pipeline::Programs::townleaf_requested());
+                label.is_some()
+            }),
             cadence: cadence::Recorder::new(&args,label),
             #[cfg(feature="jitter-lab")]
             live305,
@@ -490,6 +495,10 @@ impl Client {
     }
     fn action(&mut self, a: Action) {
         use Action::*;
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if self.session.is_some() && matches!(a, Reset | Replay | Route(_) | Fly | Start) {
+            self.gpu.abort_still("changed_flight");
+        }
         if matches!(a, Home | Map | Aircraft(_) | Station(_) | Instruments | Track | Recenter |
             View | Pause | ZoomIn | ZoomOut | RT | Period(_) | Weather(_) | Visibility(_) |
             Quality | SetQuality(_) | Takeover) { self.cadence.boundary(); }

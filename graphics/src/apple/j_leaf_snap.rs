@@ -22,6 +22,7 @@ fn requested(args: &[String], live: bool, nora: bool) -> Option<u8> {
     };
     if !route
         || count("--j-leaf-snap") != 1
+        || count("--townleaf305") != 0
         || count("--only-period") != 1
         || value("--only-period") != Some("0")
         || !(count("--quality") == 0

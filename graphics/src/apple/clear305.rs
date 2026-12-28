@@ -18,21 +18,55 @@ enum City {
     Glass,
     Leaf,
     LeafFirst,
+    TownLeaf,
 }
 
 #[cfg(feature = "jitter-lab")]
 impl City {
-    const TRIALS: [(Self, &'static str); 5] = [
+    const TRIALS: [(Self, &'static str); 6] = [
         (Self::Helper, "helper305"),
         (Self::Town, "town305"),
         (Self::Glass, "glass305"),
         (Self::Leaf, "leaf305"),
         (Self::LeafFirst, "leafpre305"),
+        (Self::TownLeaf, "townleaf305"),
     ];
 }
 
 #[cfg(feature = "jitter-lab")]
 static DAY_CITY: OnceLock<City> = OnceLock::new();
+
+// GA4 accepts just the two known timed routes. Parse the entire argument
+// list so a second arm, a malformed option value or a future experiment
+// cannot silently turn this into a different comparison.
+#[cfg(feature = "jitter-lab")]
+fn townleaf_route(args: &[String]) -> bool {
+    let count = |k: &str| args.iter().filter(|v| v.as_str() == k).count();
+    let live = count("--j-live") == 1;
+    let label = |s: &str| !s.is_empty() && s.len() <= 48 && !s.starts_with('-')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || (live && b == b'_'));
+    let mut it = args.iter().map(String::as_str).peekable();
+    if it.peek().is_some_and(|arg| !arg.starts_with('-')) { it.next(); }
+    while let Some(k) = it.next() {
+        if count(k) != 1 { return false; }
+        let ok = match k {
+            "--townleaf305" | "--scene-display-link" => true,
+            "--quality" => it.next() == Some("1"),
+            "--only-period" => it.next() == Some("0"),
+            "--duo" => !live && it.next() == Some("nora"),
+            "--run" => !live && it.next().is_some_and(label),
+            "--fly" | "--j-stick" | "--j-track" => live,
+            "--j-live" => live && it.next().is_some_and(label),
+            "--j-clock" => live && it.next() == Some("conserved"),
+            _ => false,
+        };
+        if !ok { return false; }
+    }
+    count("--only-period") == 1 && count("--townleaf305") == 1
+        && count("--j-clock") == count("--j-track")
+        && if live { count("--fly") == 1 && count("--j-stick") == 1 }
+           else { count("--duo") == 1 }
+}
 
 #[cfg(feature = "jitter-lab")]
 fn choose_day_city(args: &[String], timed_run: bool) -> City {
@@ -46,6 +80,9 @@ fn choose_day_city(args: &[String], timed_run: bool) -> City {
         (Some(arm), None) => arm,
         _ => return City::Base,
     };
+    if arm == City::TownLeaf {
+        return if timed_run && townleaf_route(args) { arm } else { City::Base };
+    }
     let nora = count("--duo") == 1 && value("--duo") == Some("nora")
         && count("--j-live") == 0 && count("--fly") == 0 && count("--j-stick") == 0
         && count("--j-stages") == 0;
@@ -70,8 +107,13 @@ fn choose_day_city(args: &[String], timed_run: bool) -> City {
     if valid { arm } else { City::Base }
 }
 
-// AG5. A and T use the same exact timed launch. The five Day arms, scripts
-// and their publication vector are unchanged. On iOS Nora only reaches Dusk.
+// The 344 Night source returns before the transformed block. Preserve its
+// lab dependency for package continuity. Never instantiate a PSO from it.
+#[cfg(feature = "jitter-lab")]
+#[used]
+static PARKED_NIGHT_TOWN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nocturnal_town.metallib"));
+
+// A and T share a timing contract. Nora only covers Dusk on iOS.
 #[cfg(feature = "jitter-lab")]
 static PERIOD_TOWN: OnceLock<Option<(TimeOfDay, bool)>> = OnceLock::new();
 
@@ -82,13 +124,15 @@ fn town_trial(period: TimeOfDay) -> Option<bool> {
 
 #[cfg(feature = "jitter-lab")]
 fn choose_period_town(args: &[String], timing: bool) -> Option<(TimeOfDay, bool)> {
-    if !timing { return None; }
+    if !timing || !cfg!(any(target_os = "ios", test)) { return None; }
+    // std::env::args() includes the executable. Consume every other token.
+    let (exe, args) = args.split_first()?;
+    if exe.is_empty() || exe.starts_with('-') { return None; }
     let count = |flag: &str| args.iter().filter(|s| s.as_str() == flag).count();
     let value = |flag: &str| args.windows(2).find(|p| p[0] == flag).map(|p| p[1].as_str());
     let time = match value("--only-period")? {
         "1" => TimeOfDay::Dusk,
         "2" => TimeOfDay::Sunset,
-        "3" => TimeOfDay::Night,
         _ => return None,
     };
     let nora = time == TimeOfDay::Dusk && count("--duo") == 1 && value("--duo") == Some("nora");
@@ -107,10 +151,18 @@ fn choose_period_town(args: &[String], timing: bool) -> Option<(TimeOfDay, bool)
     if value("--quality") != Some("1") || label.is_empty() || label.starts_with('-')
         || label.len() > 48 || !label.bytes().all(|b| b.is_ascii_alphanumeric()
             || b == b'-' || (!nora && b == b'_'))
-        || !expected.iter().all(|f| count(f) == 1)
-        || args.iter().any(|s| s.starts_with("--") && !expected.contains(&s.as_str()))
     { return None; }
-    Some((time, twin))
+    let mut tokens = args.iter();
+    while let Some(key) = tokens.next() {
+        let i = expected.iter().position(|&flag| flag == key.as_str())?;
+        match expected.swap_remove(i) {
+            "--only-period" | "--quality" | "--duo" | "--run" | "--j-live" => {
+                if tokens.next()?.starts_with('-') { return None; }
+            }
+            _ => {}
+        }
+    }
+    expected.is_empty().then_some((time, twin))
 }
 
 #[cfg(all(test, feature = "jitter-lab"))]
@@ -121,6 +173,7 @@ fn day_city_requires_a_single_explicit_timed_day_run() {
         choose_day_city(&args, timed)
     };
     for (arm, name) in City::TRIALS {
+        if arm == City::TownLeaf { continue; } // separate stricter grammar below
         let yes = format!("--duo nora --only-period 0 --quality 1 --{name}");
         let live = format!("--fly --j-live test --only-period 0 --{name}");
         assert_eq!(check(&live, true), arm);
@@ -150,6 +203,42 @@ fn day_city_requires_a_single_explicit_timed_day_run() {
     assert_eq!(check("--duo nora --only-period 0 --quality 1", true), City::Base);
 }
 
+#[cfg(all(test, feature = "jitter-lab"))]
+#[test]
+fn townleaf_is_a_single_timed_day_arm() {
+    let check = |line: &str, timed| {
+        let args = line.split_whitespace().map(String::from).collect::<Vec<_>>();
+        choose_day_city(&args, timed)
+    };
+    let base = "SkyArc --townleaf305 --only-period 0 --quality 1 --scene-display-link";
+    let nora = format!("{base} --duo nora --run n-day");
+    let live = format!("{base} --fly --j-live day_a --j-stick");
+    let tracked = format!("{live} --j-clock conserved --j-track");
+    for route in [&nora, &live, &tracked] {
+        assert_eq!(check(route, true), City::TownLeaf);
+        assert_eq!(check(route, false), City::Base);
+        for bad in ["--j-leaf audit", "--j-leaf-snap 48", "--j-still strips", "--j-ga3",
+                    "--j-aq", "--j-aq-wall", "--j-stages", "--j-stages-sim", "--only-period 0",
+                    "--j-clock conserved", "--j-clock locked", "--j-agl", "--j-track", "--rt-off",
+                    "--quality 1", "--j-no-trace", "--no-cadence", "--no-frame-log", "--arc49",
+                    "--full-mirror", "--experiment218 A", "--j-stick", "--j-live x", "--run x",
+                    "--duo nora", "--fly", "--unknown", "extra"] {
+            assert_eq!(check(&format!("{route} {bad}"), true), City::Base, "{bad}");
+        }
+        for (_, name) in City::TRIALS {
+            assert_eq!(check(&format!("{route} --{name}"), true), City::Base, "{name}");
+        }
+        for (from, to) in [("--quality 1", "--quality 0"), ("period 0", "period 1")] {
+            assert_eq!(check(&route.replace(from, to), true), City::Base);
+        }
+    }
+    for bad in [tracked.replace("--j-stick", ""), live.replace("--j-stick", ""),
+                tracked.replace("conserved", "locked"), live.replace("day_a", "--j-stick"),
+                nora.replace("n-day", "n/day"), nora.replace("nora", "dusk")] {
+        assert_eq!(check(&bad, true), City::Base);
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::apple) struct Slot {
     time: TimeOfDay,
@@ -161,59 +250,34 @@ impl Programs {
     // argument parsing or switch inside an existing temporal history.
     #[cfg(feature = "jitter-lab")]
     pub(in crate::apple) fn select_day_city(args: &[String], timed_run: bool) {
-        let requested = *DAY_CITY.get_or_init(|| choose_day_city(args, timed_run));
+        let combo = args.iter().any(|s| s == "--townleaf305");
+        let requested = *DAY_CITY.get_or_init(|| {
+            use super::super::t2;
+            let eligible = !combo || (t2::configured() && t2::mode() == t2::Mode::T2);
+            choose_day_city(args, timed_run && eligible)
+        });
         if let Some((period, want)) = PERIOD_TOWN.get_or_init(|| {
-            choose_period_town(args, timed_run && super::super::t2::configured())
+            use super::super::t2;
+            choose_period_town(args, timed_run && t2::configured() && t2::mode() == t2::Mode::T2)
         }) {
             eprintln!("Arc07 town305 {period:?} requested={}", u8::from(*want));
+        } else if args.iter().any(|s| s == "--town305") && requested == City::Base {
+            eprintln!("Arc07 town305 SKIP reason=unsupported_period_or_launch");
         }
         for (arm, name) in City::TRIALS {
+            if arm == City::TownLeaf && !combo { continue; }
             eprintln!("Arc07 {name} requested={}", u8::from(requested == arm));
         }
     }
 
-    // Night has no clear slot. The optional K14 replacement is synchronous
-    // on the scene loader and committed only after the whole PSO succeeds.
-    #[cfg(all(feature = "jitter-lab", any(target_os = "ios", test)))]
-    pub(in crate::apple) fn night_town_trial(mut self, d: &DeviceRef) -> Self {
-        if let Some(want) = town_trial(TimeOfDay::Night) {
-            if let Some(p) = self.t2b.as_deref_mut() {
-                if want {
-                    let make_town = || {
-                        let lib = library!(d, "nocturnal_town")?;
-                        make_variant(d, &lib, "k14_vs", "k14_fs", false, true)
-                    };
-                    match make_town() {
-                        Ok(k14) => { p.k14 = k14; p.town_twin = true; }
-                        Err(err) => eprintln!("Arc07 town305 fallback: {err}"),
-                    }
-                }
-                eprintln!("Arc07 town305 Night prepared={}", u8::from(p.town_twin));
-            }
-        }
-        self
+    #[cfg(feature = "jitter-lab")]
+    pub(in crate::apple) fn townleaf_requested() -> bool {
+        DAY_CITY.get() == Some(&City::TownLeaf)
     }
 
-    // Observe the bound primary after the owner draws. An ineligible frame
-    // or a late clear pair permanently disqualifies the whole trial.
     #[cfg(feature = "jitter-lab")]
-    pub(in crate::apple) fn audit_town(&self, time: TimeOfDay, library: u8, pair: bool, active: bool) {
-        let Some(&(target, want)) = PERIOD_TOWN.get().and_then(Option::as_ref) else { return };
-        let expected = match target {
-            TimeOfDay::Dusk => 3,
-            TimeOfDay::Sunset => 1,
-            TimeOfDay::Night => 4,
-            _ => unreachable!(),
-        };
-        let ok = active && time == target && library == expected && self.town_twin == want
-            && pair == (target != TimeOfDay::Night) && self.pure35.is_some() == (target == TimeOfDay::Dusk);
-        static ENCODED: OnceLock<()> = OnceLock::new();
-        static INVALID: OnceLock<()> = OnceLock::new();
-        if ok {
-            ENCODED.get_or_init(|| eprintln!("Arc07 town305 {time:?} encoded={} library={library}", u8::from(self.town_twin)));
-        } else {
-            INVALID.get_or_init(|| eprintln!("Arc07 town305 {target:?} invalid=1"));
-        }
+    pub(in crate::apple) fn town_columns() -> bool {
+        PERIOD_TOWN.get().is_some_and(Option::is_some)
     }
 
     // Queue once on the scene loader, after all base programs are valid.
@@ -240,6 +304,12 @@ impl Programs {
         }
         if jobs.is_empty() {
             return;
+        }
+        // Give both sides of this trial the same priority. Never wait on a
+        // frame. A submission without its pair still invalidates the run.
+        #[cfg(feature = "jitter-lab")]
+        if let Some(i) = jobs.iter().position(|j| town_trial(j.0).is_some()) {
+            jobs[..=i].rotate_right(1);
         }
         let device = d.to_owned();
         let work = move || {
@@ -300,6 +370,7 @@ impl Programs {
                                 #[cfg(feature = "jitter-lab")]
                                 if period == TimeOfDay::Day {
                                     for (arm, name) in City::TRIALS {
+                                        if arm == City::TownLeaf && !Self::townleaf_requested() { continue; }
                                         eprintln!("Arc07 {name} day_published={}", u8::from(city == arm));
                                     }
                                 }
@@ -363,7 +434,7 @@ impl Programs {
             permit()?;
             Some(match arm {
                 City::Helper => library!(d, "day_primary_helper")?,
-                City::Town => match period {
+                City::Town | City::TownLeaf => match period {
                     TimeOfDay::Day => library!(d, "day_primary_town")?,
                     TimeOfDay::Dusk => library!(d, "dusk_primary_town")?,
                     TimeOfDay::Sunset => library!(d, "sunset_primary_town")?,
@@ -374,10 +445,21 @@ impl Programs {
                 City::Base => unreachable!(),
             })
         };
+        // GA4 reuses the two tested Day libraries. Everything else,
+        // including the complete reflection, still comes from the base pair.
+        #[cfg(feature = "jitter-lab")]
+        let leaf = if arm == City::TownLeaf {
+            permit()?;
+            Some(library!(d, "day_primary_leaf")?)
+        } else { None };
         let mut pair = Box::new(self.clone());
         let p = pair.t2b.as_deref_mut().ok_or("no temporal primary")?;
         let opaque = |vs: &str, fs: &str| {
             permit()?;
+            #[cfg(feature = "jitter-lab")]
+            if let Some(lib) = leaf.as_ref().filter(|_| matches!(fs, "tree_fs" | "leaf_mask_fs")) {
+                return make_variant(d, lib, vs, fs, false, true);
+            }
             #[cfg(feature = "jitter-lab")]
             if let Some(lib) = &city {
                 let selected = match arm {
@@ -395,8 +477,15 @@ impl Programs {
         p.k14 = opaque("k14_vs", "k14_fs")?;
         p.grove = opaque("grove_vs", "tree_fs")?;
         #[cfg(feature = "jitter-lab")]
-        if matches!(arm, City::Leaf | City::LeafFirst) {
-            p.leaf305 = Some((opaque("grove_vs", "leaf_mask_fs")?, arm == City::LeafFirst));
+        if matches!(arm, City::Leaf | City::LeafFirst | City::TownLeaf) {
+            p.leaf305 = Some((opaque("grove_vs", "leaf_mask_fs")?, arm != City::Leaf));
+        }
+        #[cfg(feature = "jitter-lab")]
+        if arm == City::TownLeaf {
+            if p.pure35.is_none() {
+                return Err("townleaf305: missing primary mixed facade".into());
+            }
+            p.town_twin = true;
         }
         p.land = opaque("land_vs", "terrain_fs")?;
         p.ridge = opaque("ridge_vs", "ridge_fs")?;

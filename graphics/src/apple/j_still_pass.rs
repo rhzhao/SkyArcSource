@@ -60,16 +60,20 @@ impl Still {
         let always = d.new_depth_stencil_state(&z);
         z.set_depth_compare_function(MTLCompareFunction::LessEqual);
         let nearest = d.new_depth_stencil_state(&z);
-        let mut groups = BTreeMap::<[i32; 2], Vec<Vertex>>::new();
+        let mut groups = BTreeMap::<([i32; 2], bool), Vec<Vertex>>::new();
         for v in trees {
             groups
-                .entry([v.p[0], v.p[2]].map(|a| (a / 1024.).floor() as i32))
+                .entry(([v.p[0], v.p[2]].map(|a| (a / 1024.).floor() as i32),
+                    v.n[0] < j_still::TALL))
                 .or_default()
                 .push(*v);
         }
         let (mut sorted, mut cells) = (Vec::with_capacity(trees.len()), Vec::new());
-        for g in groups.into_values() {
-            let bounds = Tall::scan(sun, g.len(), g.iter().map(|v| (v.p, v.n)));
+        for ((_, low), g) in groups {
+            // Street groups have no separate low tail. Draw all shrubs directly.
+            let bounds = if low { Tall::unsupported() } else {
+                Tall::scan(sun, g.len(), g.iter().map(|v| (v.p, v.n)))
+            };
             cells.push((bounds, sorted.len() as u64, g.len() as u64));
             sorted.extend(g);
         }
@@ -82,9 +86,9 @@ impl Still {
             }
         }
         eprintln!(
-            "SkyArc j-still ready bytes={} street_cells={}",
+            "SkyArc j-still ready bytes={} street_groups={} street_trees={}",
             torus.allocated_size(),
-            cells.len()
+            cells.len(), trees.len()
         );
         Some(Self {
             torus,
@@ -134,6 +138,60 @@ impl Still {
             e.draw_primitives_instanced(MTLPrimitiveType::Triangle, 0, 12, count);
         }
     }
+    // Warm all three PSOs and the load/store transition without a scissor.
+    // Only scratch is written. The primary map and planner state are untouched.
+    pub(super) fn prime(&self, cmd: &CommandBufferRef, inputs: &Inputs, primary: &TextureRef) {
+        for clear in [true, false] {
+            let pass = RenderPassDescriptor::new();
+            let z = pass.depth_attachment().unwrap();
+            z.set_texture(Some(&self.torus));
+            z.set_clear_depth(1.);
+            z.set_load_action(if clear { MTLLoadAction::Clear } else { MTLLoadAction::Load });
+            z.set_store_action(MTLStoreAction::Store);
+            let e = cmd.new_render_command_encoder(pass);
+            e.set_label("Initialize still");
+            e.set_depth_stencil_state(&self.always);
+            e.set_render_pipeline_state(&self.cover);
+            e.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
+            if clear {
+                if let Some((i, rect)) = self.cells.iter().enumerate().find_map(|(i,c)| {
+                    if let Tall::Cards { rect, .. } = c.0 { Some((i, rect)) } else { None }
+                }) {
+                    inputs.bind(e);
+                    let s = self.sun;
+                    let mid = |k: usize| (rect.lo[k] + rect.hi[k]) as f32 * 0.5;
+                    let data = [s[0], s[1], s[2], 0., mid(0), mid(1), 0., 0.];
+                    e.set_vertex_bytes(1, 32, data.as_ptr().cast());
+                    e.set_render_pipeline_state(&self.tall);
+                    e.set_depth_stencil_state(&self.nearest);
+                    self.street(e, TILE_COUNT + i);
+                }
+            } else {
+                self.copy(e, primary, [0; 4]);
+            }
+            e.end_encoding();
+        }
+    }
+    // The first draw covers the whole attachment at Always, with no discard.
+    pub(super) fn resolve_pass<'a>(
+        &self, cmd: &'a CommandBufferRef, primary: &TextureRef, measured: bool,
+    ) -> &'a RenderCommandEncoderRef {
+        const NAME: &str = "Foliage sunlight";
+        let pass = RenderPassDescriptor::new();
+        let z = pass.depth_attachment().unwrap();
+        z.set_texture(Some(primary));
+        z.set_load_action(MTLLoadAction::DontCare);
+        z.set_store_action(MTLStoreAction::Store);
+        if measured {
+            #[cfg(all(test, target_os = "macos"))]
+            super::review::observe(pass, NAME);
+            super::stages::attach(pass, NAME);
+            super::j_stages::attach(cmd, pass, NAME);
+        }
+        let e = cmd.new_render_command_encoder(pass);
+        e.set_label(NAME);
+        e
+    }
     /// Bring the torus up to date. Loads the rest, so a skipped or cancelled
     /// command buffer must be followed by `invalidate`.
     pub(super) fn strips<'a>(
@@ -147,6 +205,7 @@ impl Still {
         if work.rects.is_empty() {
             return;
         }
+        let started = std::time::Instant::now();
         const NAME: &str = "Still foliage sunlight";
         let pass = RenderPassDescriptor::new();
         let z = pass.depth_attachment().unwrap();
@@ -162,7 +221,12 @@ impl Still {
             #[cfg(all(test, target_os = "macos"))]
             super::review::observe(pass, NAME);
             super::stages::attach(pass, NAME);
-            super::j_stages::attach(cmd, pass, NAME);
+            // No fragment shader on a cover-only pass. Report its count in
+            // clear_only, never invent an interval in the stage recorder.
+            if work.rects.iter().any(|r| self.planner.members().iter()
+                .any(|m| m.rect.meet(*r).is_some())) {
+                super::j_stages::attach(cmd, pass, NAME);
+            }
         }
         let e = cmd.new_render_command_encoder(pass);
         e.set_label(NAME);
@@ -188,7 +252,7 @@ impl Still {
         }
         e.end_encoding();
         if measured {
-            self.planner.encoded(pieces, drawn);
+            self.planner.encoded(pieces, drawn, started.elapsed().as_nanos() as u64);
         }
     }
     fn piece(&self, e: &RenderCommandEncoderRef, p: Piece, cleared: bool) {
@@ -213,11 +277,13 @@ impl Still {
     /// First draw of the original pass: every texel, in the original layout.
     pub(super) fn resolve(&self, e: &RenderCommandEncoderRef, work: &Work, center: [f32; 4]) {
         let [x, y] = work.window.torus();
-        let data = [x, y, center[2].to_bits(), 0];
+        self.copy(e, &self.torus, [x, y, center[2].to_bits(), 0]);
+    }
+    fn copy(&self, e: &RenderCommandEncoderRef, source: &TextureRef, data: [u32; 4]) {
         e.set_depth_stencil_state(&self.always);
         e.set_render_pipeline_state(&self.resolve);
         e.set_fragment_bytes(0, 16, data.as_ptr().cast());
-        e.set_fragment_texture(0, Some(&self.torus));
+        e.set_fragment_texture(0, Some(source));
         e.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
     }
     /// Street cells near the original clip plane, with the original PSO bound.

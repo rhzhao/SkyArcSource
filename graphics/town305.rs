@@ -165,7 +165,7 @@ pub(super) fn check_period(src: &str, reference: &str, base: &str, entries: &[&s
     fn function<'a>(s: &'a str, name: &str) -> &'a str {
         let pos = once(s, &format!(" {name}(\n"));
         let a = s[..pos].rfind('\n').unwrap() + 1;
-        let body = pos + s[pos..].find(") {\n").unwrap() + 2;
+        let body = pos + s[pos..].find(") {").unwrap() + 2;
         &s[a..=close(s, body)]
     }
     let sun = match base {
@@ -184,6 +184,75 @@ pub(super) fn check_period(src: &str, reference: &str, base: &str, entries: &[&s
             .replace("geometry_part == 3.5", "s_23.part == 3.5");
     }
     assert!(function(src, "landscape") == expected, "{base}: unexpected landscape drift");
+    // Verify the entire moved call tree against the unfolded generator.
+    // Restrict the syntax to the reviewed emission. Unknown operations,
+    // overloads and new effects below a divergent predicate fail closed.
+    let sunset = base == "sunset_primary";
+    let parked = base == "nocturnal";
+    let mut folded = reference.to_owned();
+    if !parked {
+        for (field, value) in [
+            ("origin.w", "0.0f"), ("optics.x", "1.0f"), ("canopy_origin.z", "0.0f"),
+            ("canopy_origin.w", if sunset { "23.0f" } else { "0.0f" }),
+            ("climate.x", "0.0f"), ("atmosphere.x", "0.0f"),
+            ("atmosphere.y", if sunset { "1.0f" } else { "0.0f" }), ("sun.w", sun),
+        ] {
+            folded = folded.replace(&format!(" = g.{field};"), &format!(" = {value};"));
+        }
+        if sunset {
+            folded = folded.replace(" = g.atmosphere.z;", " = 0.0f;");
+        }
+    }
+    // Night returns before part 3.5 and is retained as an unused lab asset.
+    // For Sunset the purple bit in 23 is set. For Dusk at_night is false.
+    once(src, "constant uint PERIOD_PURPLE_SKY = 1u;");
+    let body = |name| function(src, name).split_once(") {").unwrap().1.trim();
+    assert_eq!(body("at_night"), if sunset {
+        "float _e3 = 0.0f;\n    bool _e6 = sunset(g);\n    return (_e3 == 0.0) && !(_e6);\n}"
+    } else if parked { "return true;\n}" } else { "return false;\n}" });
+    if sunset {
+        assert_eq!(body("sunset"), "bool _e1 = period_has(PERIOD_PURPLE_SKY, g);\n    return _e1;\n}");
+        assert_eq!(body("period_has"), "float _e4 = 23.0f;\n    return (static_cast<uint>(_e4) & bit) != 0u;\n}");
+    }
+    if sunset || parked {
+        assert_eq!(body("no_direct_sun"), format!("float _e3 = {sun};\n    return _e3 <= 0.0;\n}}"));
+    }
+    let landscape = function(src, "landscape");
+    let start = once(landscape, GATE) + GATE.len();
+    let mut pending = vec![&landscape[start..close(landscape, start - 2)]];
+    let mut seen = std::collections::BTreeSet::new();
+    let mut samples = 0;
+    while let Some(code) = pending.pop() {
+        assert!(!code.contains("/*") && !code.contains('\\'));
+        for raw in code.lines() {
+            let line = raw.split("//").next().unwrap().trim();
+            assert!(!line.contains('#'));
+            for prefix in line.match_indices('(').map(|(i, _)| &line[..i]) {
+                let name = prefix.trim_end().rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap();
+                if name == "sample" {
+                    assert!(line.matches(".sample(").count() == 1 && line.ends_with(", metal::level(0.0));"),
+                        "unverified texture LOD");
+                    samples += 1;
+                    continue;
+                }
+                if matches!(name, "" | "__attribute__" | "abs" | "accept_any_intersection" | "all" | "any"
+                    | "assume_geometry_type" | "ceil" | "clamp" | "cos" | "dot" | "exp" | "exp2" | "float"
+                    | "float2" | "float3" | "float3x3" | "float4" | "floor" | "fmod" | "force_opacity" | "fract"
+                    | "get_candidate_primitive_id" | "get_candidate_triangle_distance" | "get_height" | "get_width"
+                    | "if" | "int2" | "intersect" | "length" | "level" | "max" | "min" | "mix" | "next"
+                    | "normalize" | "pow" | "read" | "reflect" | "reset" | "return" | "rint" | "select"
+                    | "sin" | "smoothstep" | "sqrt" | "step" | "transpose" | "uint2" | "while" | "for")
+                    || !seen.insert(name) { continue; }
+                let f = function(src, name);
+                if !((sunset && name == "period_has") || name == "at_night"
+                    || ((sunset || parked) && name == "no_direct_sun")) {
+                    assert!(f == function(&folded, name), "{base}: unexpected change in {name}");
+                }
+                pending.push(f);
+            }
+        }
+    }
+    assert_eq!((seen.len(), samples), (76, 4), "city call graph drift");
     for &name in entries {
         let mut entry = function(reference, name).to_owned();
         if name.starts_with("t2b_") {

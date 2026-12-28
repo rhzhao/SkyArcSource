@@ -35,8 +35,24 @@ pub(super) fn init(args:&[String], trial:bool) {
 }
 pub(super) fn arm()->Arm { ACTIVE.get().copied().unwrap_or_default() }
 
+// One primary encoder. Bits 0/1 identify the indirect draws for owners
+// 1/12. A masked owner used A3T. Indirect index counts remain GPU-private.
+#[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct Town {
+    pub eligible: bool,
+    pub library: u8,
+    pub twin: bool,
+    pub mixed: bool,
+    pub owners: u8,
+    pub masked: u8,
+    pub pure: u32,
+}
+
 #[derive(Debug,Default,Clone,Copy)]
 pub(super) struct Stats {
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub town: Town,
     pub library: u8,
     pub clear_pair: bool,
     pub hidden_sea: bool,

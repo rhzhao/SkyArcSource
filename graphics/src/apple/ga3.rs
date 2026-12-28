@@ -282,6 +282,7 @@ impl Run {
             return None;
         }
         let ok = count("--j-ga3") == 1
+            && count("--townleaf305") == 0
             && configured
             && count("--quality") <= 1
             && (count("--quality") == 0 || value("--quality") == Some("1"))

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Texels, and metres, along one side of both maps.
 pub(super) const SIDE: i32 = 3072;
 const HALF: i32 = SIDE / 2;
-const TALL: f32 = 4.;
+pub(super) const TALL: f32 = 4.;
 /// Original projection: anything farther sunward than this is clipped there.
 const NEAR: f32 = 2048.;
 /// A tile returns to the torus only this far inside the clip plane, so the
@@ -285,6 +285,9 @@ pub(super) struct Work {
 #[derive(Default)]
 pub(super) struct Cache {
     state: Option<(Rect, Vec<Member>)>,
+    spare: Vec<Member>,
+    dirty: Vec<Rect>,
+    near: Vec<usize>,
 }
 impl Cache {
     pub(super) fn invalidate(&mut self) {
@@ -296,7 +299,8 @@ impl Cache {
     pub(super) fn plan(&mut self, center: [f32; 4], mut members: Vec<Member>) -> Option<Work> {
         let window = window(center).filter(|_| center[2].is_finite())?;
         members.sort_unstable_by_key(|m| m.id);
-        let mut direct = Vec::new();
+        let mut direct = std::mem::take(&mut self.near);
+        direct.clear();
         members.retain(|m| {
             let was = self
                 .members()
@@ -308,7 +312,8 @@ impl Cache {
             }
             keep
         });
-        let mut dirty = Vec::new();
+        let mut dirty = std::mem::take(&mut self.dirty);
+        dirty.clear();
         let full = match &self.state {
             None => true,
             Some((old, was)) => match old.meet(window) {
@@ -333,20 +338,20 @@ impl Cache {
                     }
                     changed(was, &members, |r| dirty.extend(r.meet(kept)));
                     // Bound pairwise CPU merging on cuts that changed many pages.
-                    if dirty.len() > 24 {
-                        dirty = vec![window];
-                    } else {
+                    dirty.len() > 24 || {
                         merge(&mut dirty);
+                        !disjoint(&mut dirty)
+                            || dirty.iter().map(|r| r.area()).sum::<i64>() as f32
+                                > FULL_SHARE * window.area() as f32
                     }
-                    dirty.iter().map(|r| r.area()).sum::<i64>() as f32
-                        > FULL_SHARE * window.area() as f32
                 }
             },
         };
         if full {
-            dirty = vec![window];
+            dirty.clear();
+            dirty.push(window);
         }
-        self.state = Some((window, members));
+        self.spare = self.state.replace((window, members)).map_or_else(Vec::new, |(_, v)| v);
         Some(Work {
             window,
             full,
@@ -401,6 +406,35 @@ fn merge(rects: &mut Vec<Rect>) {
     }
 }
 
+// Remove overlap without extending coverage. For every earlier rectangle
+// i, replace a later rectangle B by the four disjoint sides of B minus i.
+// Already-processed sides stay disjoint from every replacement. On a complex
+// cut, bound this work and let the caller replace the result by a full draw.
+fn disjoint(rects: &mut Vec<Rect>) -> bool {
+    let mut i = 0;
+    while i < rects.len() {
+        let mut j = i + 1;
+        while j < rects.len() {
+            let b = rects[j];
+            let Some(c) = rects[i].meet(b) else { j += 1; continue; };
+            rects.swap_remove(j);
+            for (lo, hi) in [
+                (b.lo, [c.lo[0], b.hi[1]]),
+                ([c.hi[0], b.lo[1]], b.hi),
+                ([c.lo[0], b.lo[1]], [c.hi[0], c.lo[1]]),
+                ([c.lo[0], c.hi[1]], [c.hi[0], b.hi[1]]),
+            ] {
+                if lo[0] < hi[0] && lo[1] < hi[1] {
+                    rects.push(Rect { lo, hi });
+                }
+            }
+            if rects.len() > 24 { return false; }
+        }
+        i += 1;
+    }
+    true
+}
+
 // Even low-only and uncertified pages are tracked: neither is in the
 // torus, but both contribute to the resolved LeafKey.
 impl Tall {
@@ -439,6 +473,9 @@ counters!(
     near,
     unknown,
     pieces,
+    clear_only,
+    plan_ns,
+    strips_ns,
     draws
 );
 pub(super) struct Decision {
@@ -448,6 +485,7 @@ pub(super) struct Decision {
 }
 pub(super) struct Planner {
     cache: Cache,
+    bypass: Vec<usize>,
     last_light: Option<[f32; 4]>,
     serial: Vec<(u64, u64)>,
     epoch: u64,
@@ -463,6 +501,7 @@ impl Planner {
     pub(super) fn new(tiles: usize) -> Self {
         Self {
             cache: Cache::default(),
+            bypass: Vec::new(),
             last_light: None,
             serial: vec![(0, 0); tiles],
             epoch: 0,
@@ -514,9 +553,15 @@ impl Planner {
     pub(super) fn members(&self) -> &[Member] {
         self.cache.members()
     }
-    pub(super) fn encoded(&mut self, pieces: u64, draws: u64) {
+    pub(super) fn recycle(&mut self, work: Work) {
+        self.cache.dirty = work.rects;
+        self.cache.near = work.direct;
+    }
+    pub(super) fn encoded(&mut self, pieces: u64, draws: u64, strips_ns: u64) {
         if let Some(c) = self.pending.as_mut() {
             c.pieces += pieces;
+            c.clear_only += u64::from(draws == 0);
+            c.strips_ns += strips_ns;
             c.draws += draws;
         }
     }
@@ -532,6 +577,7 @@ impl Planner {
         pages: impl Iterator<Item = (usize, Tall)>,
         streets: impl Iterator<Item = (usize, Tall)>,
     ) -> Decision {
+        let started = std::time::Instant::now();
         if self.pending.is_some() || self.epoch == u64::MAX {
             self.invalidate();
         }
@@ -548,8 +594,10 @@ impl Planner {
             ..Default::default()
         };
         let mut reload = false;
-        let mut members = Vec::new();
-        let mut direct = Vec::new();
+        let mut members = std::mem::take(&mut self.cache.spare);
+        let mut direct = std::mem::take(&mut self.bypass);
+        members.clear();
+        direct.clear();
         let mut collect = |id, tall| match tall {
             Tall::Cards {
                 rect,
@@ -585,7 +633,7 @@ impl Planner {
             self.cache.plan(center, members).map(|mut w| {
                 c.near = w.direct.len() as u64;
                 c.unknown = direct.len() as u64;
-                w.direct.extend(direct);
+                w.direct.append(&mut direct);
                 w.direct.sort_unstable();
                 if w.full {
                     c.full = 1;
@@ -597,8 +645,10 @@ impl Planner {
                 w
             })
         } else {
+            self.cache.spare = members;
             None
         };
+        self.bypass = direct;
         if redraw {
             self.resolved = work.is_some();
             if !self.resolved {
@@ -609,6 +659,7 @@ impl Planner {
             c.hit = 1;
         }
         if measured {
+            c.plan_ns = started.elapsed().as_nanos() as u64;
             self.pending = Some(c);
         } else {
             self.warm += 1;

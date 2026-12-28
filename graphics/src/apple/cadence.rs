@@ -131,6 +131,8 @@ pub(super) struct Frame {
     pub bytes: u64,
     pub planar: bool,
     pub clear: bool,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub town: super::lab218::Town,
     pub batches: u32,
     pub triangles: u64,
     pub allocated: u64,
@@ -749,6 +751,8 @@ fn next_id() -> u64 {
 struct Log {
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     aq_columns: bool,
+    #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+    town_columns: bool,
     session: u64,
     root: Option<PathBuf>,
     out: BufWriter<File>,
@@ -792,6 +796,11 @@ impl Log {
             .then(|| format!("{},aq_mode,aq_admit_s,aq_request_s,aq_get_s,aq_ready_s,aq_delivered_s,aq_trigger_deadline_s,aq_last_callback_s,aq_last_target_s,aq_last_deadline_s,aq_observed,aq_trigger_wall_ms,aq_trigger_expired,aq_last_expired\n", HEADER.trim_end()));
         #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
         let header = extra.as_deref().unwrap_or(header);
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        let town = (root.is_none() && extra.is_none() && super::pipeline::Programs::town_columns())
+            .then(|| format!("{},town_eligible,town_library,town_twin,town_mixed,town_owners,town_masked,town_pure\n", HEADER.trim_end()));
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        let header = town.as_deref().unwrap_or(header);
         if root.is_none() {
             out.write_all(header.as_bytes())?;
             out.flush()?
@@ -803,6 +812,8 @@ impl Log {
             bytes: header.len() as u64,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             aq_columns: extra.is_some(),
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            town_columns: town.is_some(),
             prev: Prior {
                 gap: f64::NAN,
                 ..Prior::default()
@@ -978,7 +989,13 @@ impl Log {
                 f.pending as u8
             );
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
-            if self.aq_columns {
+            if self.town_columns {
+                // The writer belongs to the sealed run. Ignore pre-acquire
+                // attempts, non-submit events and any later Home redraws.
+                let t = if f.submit != 0 && f.event == "submitted" { f.town } else { Default::default() };
+                emit!(f.source, t.eligible as u8, t.library, t.twin as u8, t.mixed as u8, t.owners, t.masked);
+                writeln!(x, "{}", t.pure)?;
+            } else if self.aq_columns {
                 let t = f.aq;
                 emit!(f.source, t.policy);
                 time!(t.admitted, t.request, t.get, t.ready, t.delivered, t.first_deadline,
@@ -1096,6 +1113,8 @@ mod io_tests {
             root: None,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             aq_columns: false,
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            town_columns: false,
             out: BufWriter::new(File::create(&path).unwrap()),
             bytes: 0,
             prev: Prior {
@@ -1381,6 +1400,8 @@ mod io_tests {
             root: None,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             aq_columns: false,
+            #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+            town_columns: false,
             out: BufWriter::new(File::create(path).unwrap()),
             bytes: 0,
             prev: Prior {

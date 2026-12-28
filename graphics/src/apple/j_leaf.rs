@@ -20,6 +20,7 @@ fn choose(args: &[String], live: bool, nora: bool, configured: bool) -> Option<M
     let val = |s: &str| args.windows(2).find(|p| p[0] == s).map(|p| p[1].as_str());
     if !configured
         || count("--j-leaf") != 1
+        || count("--townleaf305") != 0
         || count("--only-period") != 1
         || val("--only-period") != Some("0")
         || count("--quality") > 1

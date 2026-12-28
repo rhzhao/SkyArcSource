@@ -38,6 +38,7 @@ impl Run {
     pub(super) fn new(args: &[String], label: Option<&str>) -> Option<Arc<Self>> {
         let count = |key: &str| args.iter().filter(|a| a.as_str() == key).count();
         if count("--j-stages") == 0 { return None; }
+        if count("--townleaf305") != 0 { return None; }
         // Recorder already requires a validated live label and enabled tracing.
         if count("--j-stages") != 1 || count("--j-live") != 1 || count("--j-stages-sim") > 1
             || count("--duo") != 0 || !cfg!(skyarc_t2) || label.is_none() {

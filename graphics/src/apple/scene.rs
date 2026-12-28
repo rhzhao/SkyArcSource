@@ -261,6 +261,52 @@ impl LeafKey {
         self.tiles[id / 64] & (1 << (id % 64)) != 0
     }
 }
+// GA4 receipts are local to one attempted flight frame. No readback,
+// extra geometry traversal, or assumption that each indirect draw is nonempty.
+#[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+#[derive(Default)]
+pub(super) struct TownLeafFrame {
+    eligible: bool,
+    owners: u8,
+    mixed: bool,
+    pre: u64,
+    shaded: u64,
+    mask_tiles: usize,
+    shade_tiles: usize,
+}
+
+#[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+#[derive(Default)]
+pub(super) struct TownLeafRun {
+    submitted: u64,
+    complete: u64,
+    owners: u64,
+    mixed: u64,
+    mask: u64,
+    shade: u64,
+    tiles: u64,
+}
+#[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+impl TownLeafRun {
+    pub(super) fn submit(&mut self, frame: Option<TownLeafFrame>, temporal: bool) {
+        self.submitted += 1;
+        let Some(f) = frame else { return };
+        self.owners += u64::from(f.owners == 3);
+        self.mixed += u64::from(f.mixed);
+        self.mask += u64::from(f.pre > 0);
+        self.shade += u64::from(f.shaded > 0);
+        self.tiles += f.shade_tiles as u64;
+        // A view without a mixed run is legal. The route must still
+        // independently prove at least one real mixed dispatch.
+        self.complete += u64::from(temporal && f.eligible && f.owners == 3
+            && f.pre > 0 && f.pre == f.shaded && f.mask_tiles == f.shade_tiles);
+    }
+    pub(super) fn finish(self, reason: &str) {
+        eprintln!("Arc07 townleaf305 encoded end={reason} submitted={} complete={} owners={} mixed={} pre={} shade={} fine_tiles={}",
+                  self.submitted, self.complete, self.owners, self.mixed, self.mask, self.shade, self.tiles);
+    }
+}
+
 pub(super) struct Scene {
     #[cfg(skyarc_t2)]
     t2_epoch: u64,
@@ -271,6 +317,8 @@ pub(super) struct Scene {
     pub(super) planar_encoded: bool,
     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
     pub(super) ga3: Option<super::ga3::Frame>,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) townleaf: Option<TownLeafFrame>,
     #[cfg(all(test, skyarc_t2))]
     pub(super) clear_pair: bool,
     // Count page-zero residential sectors at the real visibility callback.
@@ -503,16 +551,23 @@ fn mixed_subset<'a>(
     town: &RenderPipelineStateRef,
     fixed: &RenderPipelineStateRef,
     visible: impl FnMut(&'a Tile) -> bool,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    mut mixed: Option<&mut bool>,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))] pure_draws: &mut u32,
 ) {
     e.set_render_pipeline_state(town);
     let mut bound = false;
     mixsets::runs(&m.scenery, &m.pure35, visible, |pure, ix| {
         if pure != bound {
             e.set_render_pipeline_state(if pure { fixed } else { town });
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            if pure { if let Some(m) = mixed.as_deref_mut() { *m = true; } }
             bound = pure;
         }
         #[cfg(all(test, target_os = "macos"))]
         FIXED_RUNS[0].fetch_add(u32::from(pure), std::sync::atomic::Ordering::Relaxed);
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        { *pure_draws += u32::from(bound && !ix.is_empty()); }
         m.draw(e, ix);
     });
 }
@@ -749,6 +804,11 @@ impl Scene {
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         let still = super::j_still_pass::Still::create(
             d, TimeOfDay::Day.sun().into(), &city.street_trees);
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if still.is_none() && super::j_still::enabled() {
+            eprintln!("SkyArc j-still invalid run reason=allocation_or_pipeline");
+            super::j_still::stop();
+        }
         let mut blocks = city.reflection_grid();
         let block_count = blocks.len();
         let vessels = std::mem::take(&mut city.vessels);
@@ -821,8 +881,6 @@ impl Scene {
             let before = d.current_allocated_size();
             objc::rc::autoreleasepool(|| match Programs::nocturnal(d) {
                 Ok(n) => {
-                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-                    let n = n.night_town_trial(d);
                     eprintln!("SkyArc night N ready in {:?} (+{} bytes)", start.elapsed(),
                         d.current_allocated_size().saturating_sub(before));
                     (Some(n), None)
@@ -889,6 +947,8 @@ impl Scene {
             experiment218: Default::default(),
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
             ga3: None,
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            townleaf: None,
             planar_encoded: false,
             #[cfg(all(test, skyarc_t2))]
             clear_pair: false,
@@ -1272,6 +1332,12 @@ impl Scene {
             eprintln!("Scene initialization {status:?} {:?}", started.elapsed());
             if status != MTLCommandBufferStatus::Completed {
                 self.invalidate_shadows();
+                #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                if self.still.is_some() {
+                    eprintln!("SkyArc j-still invalid run reason=warmup_error");
+                    super::j_still::stop();
+                    self.finish_still();
+                }
                 eprintln!("Scene initialization failed, rebuilding shadows");
             }
         }
@@ -1644,19 +1710,21 @@ impl Scene {
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
             let still = still_decision.and_then(|d| d.work);
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-            if let (Some(work), Some(still)) = (&still, &mut self.still) {
+            let original = still.is_none();
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            if let (Some(work), Some(still)) = (still, &mut self.still) {
                 let stream = &self.stream.active;
-                still.strips(cmd, measured, work, &self.inputs, |id| &stream[&id]);
+                still.strips(cmd, measured, &work, &self.inputs, |id| &stream[&id]);
                 #[cfg(test)]
                 { self.rebuilt_foliage = true; }
-                let e = pass("Foliage sunlight", None, Some(&self.foliage));
-                still.resolve(e, work, key.center);
+                let e = still.resolve_pass(cmd, &self.foliage, measured);
+                still.resolve(e, &work, key.center);
                 // Shrubs still thin from the moving hub, exactly as before.
                 e.set_depth_stencil_state(&self.shade);
                 send(e, &u);
                 self.inputs.bind(e);
                 e.set_render_pipeline_state(&pipes.foliage);
-                still.direct_streets(e, work);
+                still.direct_streets(e, &work);
                 for tile in self.land.tiles.iter().filter(|t| key.contains(t.id)) {
                     let page = &self.stream.active[&tile.id];
                     if work.direct.binary_search(&tile.id).is_ok() {
@@ -1666,9 +1734,8 @@ impl Scene {
                     }
                 }
                 e.end_encoding();
+                still.planner.recycle(work);
             }
-            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-            let original = still.is_none();
             #[cfg(not(all(skyarc_t2, feature = "jitter-lab")))]
             let original = true;
             // draw_foliage itself also decides whether the key is recorded.
@@ -1696,6 +1763,12 @@ impl Scene {
                     }
                 }
                 e.end_encoding();
+                #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                if !measured && self.foliage.width() == 3072 && self.foliage.height() == 3072 {
+                    if let Some(still) = self.still.as_ref() {
+                        still.prime(cmd, &self.inputs, &self.foliage);
+                    }
+                }
             }
             // Either path has filled the map for exactly this key.
             if draw_foliage {
@@ -1877,6 +1950,8 @@ impl Scene {
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         let leaf = pipes.leaf305.as_ref(); // only ever set on the T2 primary
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let mut receipt = self.townleaf.as_mut().filter(|_| measured);
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         let street_mask = |mask: &RenderPipelineStateRef| {
             e.set_render_pipeline_state(mask);
             if let Some(a) = &self.avenues {
@@ -1890,10 +1965,14 @@ impl Scene {
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
         if let Some((mask, true)) = leaf {
             street_mask(mask);
+            if let Some(f) = receipt.as_deref_mut() {
+                f.pre = self.avenues.as_ref().map_or(0, |a| a.length() / 44);
+            }
             for t in &self.land.tiles {
                 if visible(&clip, t) && t.center.distance_squared(focus) < geometry::DETAIL.powi(2) {
                     if let Some(m) = self.stream.active.get(&t.id) {
                         m.grove(e, t, absolute, trees294);
+                        if let Some(f) = receipt.as_deref_mut() { f.mask_tiles += 1; }
                     }
                 }
             }
@@ -1990,6 +2069,8 @@ impl Scene {
                 }
             }
         }
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let mut audit = super::lab218::Town::default();
         for (id,m) in self.city.iter().enumerate() {
             if id==0 {
                 #[cfg(all(test, skyarc_t2))]
@@ -2004,18 +2085,41 @@ impl Scene {
                 if use_rim && flight.is_some_and(|c| c.rim.draw(
                     e,m,town,pipes.pure35.as_ref().map(|p| &*p.main),rim_view,rim_size,s.p,eye,continuous_rim,
                     |t| visible(&clip,t),|t| primary(id, t, continuous_rim),
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    receipt.as_deref_mut().map(|f| &mut f.mixed),
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))] &mut audit.pure,
                 )) {continue}
             } else if let Some(selected)=selected {
                 if matches!(id,1|12) {
                     e.set_render_pipeline_state(&pipes.k14);
-                    if let Some(window)=window {window.district(e,&pipes.a3t,id)}
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    let mut masked = false;
+                    if let Some(window) = window {
+                        window.district(e, &pipes.a3t, id,
+                            #[cfg(all(skyarc_t2, feature = "jitter-lab"))] &mut masked,
+                        );
+                    }
                     selected.draw(e,id);
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    {
+                        let bit = if id == 1 { 1 } else { 2 };
+                        audit.owners |= bit;
+                        if masked { audit.masked |= bit; }
+                    }
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    if let Some(f) = receipt.as_deref_mut() {
+                        f.owners |= if id == 1 { 1 } else { 2 };
+                    }
                 }
                 continue
             }
             let shown = |t: &Tile| visible(&clip, t) && primary(id, t, false);
             if let Some(p) = pipes.pure35.as_ref().filter(|_| !m.facade) {
-                mixed_subset(m, e, town, &p.main, shown);
+                mixed_subset(m, e, town, &p.main, shown,
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    receipt.as_deref_mut().map(|f| &mut f.mixed),
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))] &mut audit.pure,
+                );
                 continue;
             }
             e.set_render_pipeline_state(if m.facade && self.flight294.is_some() { &pipes.k14 }
@@ -2023,10 +2127,13 @@ impl Scene {
             subset(m, e, &m.scenery, shown);
         }
         #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
-        if measured {
-            pipes.audit_town(time, library, pair.is_some(), t2_active && flight07 && selected.is_some()
-                && v.camera == 0 && v.quality == 1 && hardware.is_some() && !self.full_mirror
-                && u.climate[0] == 0. && u.atmosphere[0] == 0.);
+        if measured && session.is_some() && Programs::town_columns() {
+            audit.eligible = t2_active && flight07 && selected.is_some() && clear_contract
+                && v.camera == 0 && v.quality == 1 && hardware.is_some() && !self.full_mirror;
+            audit.library = library;
+            audit.twin = pipes.town_twin;
+            audit.mixed = pipes.pure35.is_some();
+            self.experiment218.town = audit;
         }
         #[cfg(all(test, skyarc_t2))]
         { self.housing = counts.get(); }
@@ -2105,7 +2212,8 @@ impl Scene {
                 // Exclude warm-up. This proves encoder selection, not RT hit count.
                 static FIRST_MASK: std::sync::Once = std::sync::Once::new();
                 FIRST_MASK.call_once(|| {
-                    let name = if *first { "leafpre305" } else { "leaf305" };
+                    let name = if *first && pipes.town_twin { "townleaf305" }
+                        else if *first { "leafpre305" } else { "leaf305" };
                     let avenues = self.avenues.as_ref().map_or(0, |a| a.length() / 44);
                     eprintln!("Arc07 {name} mask_encoded avenues={avenues} fine_tiles={}", fine.len());
                 });
@@ -2117,8 +2225,21 @@ impl Scene {
             if let Some(trees)=trees294 {trees.draw(e,0..24,a.length()/44)}
             else {e.draw_primitives_instanced(TRI, 0, 24, a.length() / 44)}
         }
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if let Some(f) = receipt.as_deref_mut() {
+            f.shaded = self.avenues.as_ref().map_or(0, |a| a.length() / 44);
+            f.shade_tiles = fine.len();
+        }
         for (tile, m) in fine {
             m.grove(e, tile, absolute,trees294);
+        }
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if let Some(f) = receipt {
+            f.eligible = time == TimeOfDay::Day && library == 2 && clear_contract
+                && pair.is_some() && t2_active && hardware.is_some() && flight07
+                && selected.is_some() && window.is_none() && v.camera == 0 && v.quality == 1
+                && pipes.town_twin && pipes.pure35.is_some() && matches!(leaf, Some((_, true)))
+                && u.climate[0] == 0. && u.atmosphere[0] == 0.;
         }
         e.set_depth_stencil_state(&self.alpha);
         triangle(e, &pipes.sky, 3);

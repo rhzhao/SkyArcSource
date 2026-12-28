@@ -396,6 +396,9 @@ impl Rim {
         continuous: bool,
         visible: impl Fn(&Tile) -> bool,
         near: impl Fn(&Tile) -> bool,
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        mut mixed: Option<&mut bool>,
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))] pure_draws: &mut u32,
     ) -> bool {
         // A refusal must leave the encoder untouched for the ordinary pass.
         if page.facade
@@ -436,9 +439,13 @@ impl Rim {
                     if let Some(fixed) = pure {
                         if is_pure != fast {
                             e.set_render_pipeline_state(if is_pure { fixed } else { town });
+                            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                            if is_pure { if let Some(m) = mixed.as_deref_mut() { *m = true; } }
                             fast = is_pure;
                         }
                     }
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    { *pure_draws += u32::from(fast && !ix.is_empty()); }
                     if extra {
                         #[cfg(all(test, skyarc_t2))]
                         {
