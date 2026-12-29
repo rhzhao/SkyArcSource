@@ -347,6 +347,10 @@ pub(super) struct VisualPages {
     pub avenue: u64,
     // [page, resident, available shadow instances, selected by the retained leaf key].
     pub shadow: Vec<[u64; 4]>,
+    pub plan: Vec<usize>,
+    pub active: Vec<usize>,
+    pub settled: u8,
+    pub limit: u64,
 }
 
 pub(super) struct Scene {
@@ -1939,6 +1943,7 @@ impl Scene {
         let mut visual = if measured { self.visual.take() } else { None };
         #[cfg(skyarc_dusk_study)]
         if let Some(p) = &mut visual {
+            (p.plan, p.active, p.settled, p.limit) = self.stream.capture_residency();
             p.avenue = self.avenues.as_ref().map_or(0, |a| a.length() / 44);
             // Off-camera trees can cast into the view. Account for the whole light footprint.
             if direct && quality >= 0 {

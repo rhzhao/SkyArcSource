@@ -8,17 +8,6 @@ const WIDTH: usize = 23;
 const DATA: &[u8] = include_bytes!("dusk364.bin");
 include!("dusk364_index.rs");
 
-// A05/370: the separate diagnostic table appends verified slot 3 submissions
-// 358..=3374. Its final 422 records are the unmodified 369 HOMES samples.
-#[cfg(skyarc_dusk_study)]
-const DAYHOMES: Track = Track {
-    name: "dayhomes",
-    offset: 514648,
-    rows: 3017,
-    lead: 1796,
-    ..HOMES
-};
-
 #[derive(Clone, Copy)]
 pub(super) struct Track {
     pub name: &'static str,
@@ -69,14 +58,6 @@ pub(super) fn parse(args: &[String]) -> Option<Replay> {
             }
             "--dusk-route" => {
                 let name = it.next()?;
-                #[cfg(skyarc_dusk_study)]
-                if name == DAYHOMES.name
-                    && option_env!("SKYARC_APPLE_BUILD") == Some("370")
-                    && DATA.len() == DAYHOMES.offset + DAYHOMES.rows * WIDTH * 4
-                {
-                    track = Some(DAYHOMES);
-                    continue;
-                }
                 track = Some(
                     [RIDGE, HOMES, BRIDGE, WEST]
                         .into_iter()
@@ -114,12 +95,6 @@ pub(super) fn parse(args: &[String]) -> Option<Replay> {
         clip,
         short,
     };
-    #[cfg(skyarc_dusk_study)]
-    if replay.track.from_day()
-        && (photos || short || !args.windows(2).any(|a| a[0] == "--only-period" && a[1] == "1"))
-    {
-        return None;
-    }
     if short {
         let line = format!(
             "Dusk364 short start={:.5} measured={:.5} end={:.5}\n",
@@ -175,18 +150,6 @@ struct Point {
 }
 
 impl Track {
-    #[cfg(skyarc_dusk_study)]
-    pub fn from_day(self) -> bool {
-        self.offset == DAYHOMES.offset && self.name == DAYHOMES.name
-    }
-
-    #[cfg(skyarc_dusk_study)]
-    pub fn day_period(self, t: f32) -> Option<u8> {
-        // First recorded Dusk sample, relative to 65.9 s. Do not split motion,
-        // rewind, stall a drawable or quantize this real-time run to 30 Hz.
-        self.from_day().then_some(u8::from(t >= -0.35077223))
-    }
-
     pub fn seconds(self, submitted: usize, elapsed: f32, photos: bool) -> f32 {
         if submitted == 0 || photos {
             (submitted as f32 - self.lead as f32) / 30.
