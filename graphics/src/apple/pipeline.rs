@@ -90,6 +90,11 @@ fn make_variant(d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool
     // opacity for RGB. Source zero controls only temporal confidence.
     let dual = t2b && alpha && matches!(fs,
         "canopy_fs" | "headlights_fs" | "mist_fs" | "eddy_fs" | "obstruction_fs");
+    // Metal disallows dual-source blending on an MRT. Only the dedicated
+    // no-output counting run uses the stock single-source transparent entry.
+    // Transparent draws do not write depth or event flags.
+    #[cfg(all(test,target_os="macos",feature="a1-flight"))]
+    let dual = dual && super::review299::FLAGS374.get().is_none();
     let entry=if t2b && (!alpha || fs=="plume_fs" || dual) {
         name=format!("t2b_{fs}");
         name.as_str()
@@ -141,6 +146,14 @@ fn make_variant(d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool
             // factors. Alpha confidence contracts towards 128 in either half.
             a.set_source_alpha_blend_factor(if t2b { BlendAlpha } else { One });
             a.set_destination_alpha_blend_factor(OneMinusSourceAlpha);
+        }
+    }
+    #[cfg(all(test,target_os="macos",feature="a1-flight"))]
+    if t2b && super::review299::FLAGS374.get().is_some() {
+        let a=p.color_attachments().object_at(1).unwrap();
+        a.set_pixel_format(MTLPixelFormat::R32Uint);
+        if alpha || matches!(fs,"sky_fs"|"leaf_mask_fs") {
+            a.set_write_mask(MTLColorWriteMask::empty());
         }
     }
     d.new_render_pipeline_state(&p)

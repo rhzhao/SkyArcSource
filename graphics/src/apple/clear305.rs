@@ -556,7 +556,13 @@ impl Programs {
                 permit()?;
                 library!(d, "day_reflection")?
             }),
-            TimeOfDay::Dusk => (library!(d, "dusk_primary")?, {
+            TimeOfDay::Dusk => ({
+                #[cfg(all(test,target_os="macos",feature="a1-flight"))]
+                let alt = crate::apple::review299::dusk374(d)?;
+                #[cfg(not(all(test,target_os="macos",feature="a1-flight")))]
+                let alt = None;
+                match alt {None => library!(d, "dusk_primary")?, Some(x)=>x}
+            }, {
                 permit()?;
                 library!(d, "dusk_reflection")?
             }),

@@ -27,6 +27,8 @@ pub(super) struct Inputs {
     letters: Texture,
     grove: Texture,
     ridge_mask: Texture,
+    #[cfg(all(test,target_os="macos",feature="a1-flight"))]
+    proof374: Option<Texture>,
     twilight: Texture,
     repeat: SamplerState,
     shadow: SamplerState,
@@ -204,6 +206,14 @@ impl Inputs {
             letters,
             grove,
             ridge_mask,
+            #[cfg(all(test,target_os="macos",feature="a1-flight"))]
+            proof374: if std::env::var_os("U374_ARM").is_some() {
+                let t=std::time::Instant::now();
+                let floor = super::review299::conservative374(ridge,s as usize);
+                let tex=upload(d,"Dusk guaranteed horizon", [s,s],MTLPixelFormat::R16Unorm,2,bytemuck::cast_slice(&floor))?;
+                eprintln!("U374 bound {} bytes build+upload {:.3}ms",floor.len()*2,t.elapsed().as_secs_f64()*1e3);
+                Some(tex)
+            } else {None},
             twilight,
             repeat: sampler(d, true),
             shadow: sampler(d, false),
@@ -230,5 +240,9 @@ impl Inputs {
         }
         enc.set_vertex_buffer(slot::BLOCKS, Some(&self.blocks), 0);
         enc.set_fragment_buffer(slot::BLOCKS, Some(&self.blocks), 0);
+        #[cfg(all(test,target_os="macos",feature="a1-flight"))]
+        if let Some(tex)=&self.proof374 {
+            enc.set_fragment_texture(14,Some(tex));
+        }
     }
 }

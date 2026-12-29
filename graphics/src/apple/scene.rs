@@ -508,6 +508,18 @@ fn begin_with_depth<'a>(
         let alpha = if name == "Condensation" { 0. } else { 1. };
         c.set_clear_color(MTLClearColor::new(0., 0., 0., alpha));
     }
+    #[cfg(all(test,target_os="macos",feature="a1-flight"))]
+    if name == "U374 T2 events" {
+        if let Some(table)=super::review299::FLAGS374.get() {
+            let c=pass.color_attachments().object_at(1).unwrap();
+            assert_eq!(table.width(),color.unwrap().width());
+            assert_eq!(table.height(),color.unwrap().height());
+            c.set_texture(Some(table));
+            c.set_load_action(MTLLoadAction::Clear);
+            c.set_clear_color(MTLClearColor::new(0.,0.,0.,0.));
+            c.set_store_action(MTLStoreAction::Store);
+        }
+    }
     if let Some(t) = depth {
         let z = pass.depth_attachment().unwrap();
         z.set_texture(Some(t));
@@ -2065,7 +2077,10 @@ impl Scene {
         let keep_depth = keep_depth || t2_active;
         #[cfg(skyarc_t2)]
         let pipes = if t2_active { pair.unwrap_or(pipes).t2b.as_deref().expect("validated T2b primary") } else { pipes };
-        let e = begin_with_depth(cmd, "Survey and flight", Some(&t.image), Some(&t.depth),
+        let pass_label="Survey and flight";
+        #[cfg(all(test,target_os="macos",feature="a1-flight"))]
+        let pass_label=if t2_active && super::review299::FLAGS374.get().is_some() { "U374 T2 events" } else {pass_label};
+        let e = begin_with_depth(cmd, pass_label, Some(&t.image), Some(&t.depth),
                                  measured, keep_depth);
         self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));
@@ -3368,4 +3383,16 @@ fn stationary_map_requests_one_final_draw_after_the_last_cut() {
             assert!(!scene.pump(&d) && !scene.streaming());
         }
     });
+}
+
+// Only the unshipped Mac test gets these non-image scene receipts.
+#[cfg(all(test, target_os = "macos", feature = "a1-flight"))]
+impl Scene {
+    pub(super) fn a07_inputs(&self, v: &View) -> ([f32; 3], Vec<usize>) {
+        let (charge, bytes, limit, stopped) = self.stream.accounting();
+        assert!(!stopped && charge == bytes && bytes <= limit);
+        let mut ids = self.stream.active.keys().copied().collect::<Vec<_>>();
+        ids.sort_unstable();
+        (view_time(v).sun().to_array(), ids)
+    }
 }

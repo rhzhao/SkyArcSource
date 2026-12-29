@@ -58,6 +58,9 @@ mod review294;
 #[cfg(all(test, target_os="macos", not(feature = "a1-bake")))]
 #[cfg_attr(feature = "moire-dev", path = "review303.rs")]
 mod review299;
+#[cfg(all(test,target_os="macos",feature="a1-flight"))]
+#[path="route/dusk364.rs"]
+mod track374;
 #[cfg(skyarc_t2)]
 mod t2;
 mod route;

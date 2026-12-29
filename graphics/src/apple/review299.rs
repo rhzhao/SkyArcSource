@@ -41,6 +41,8 @@ fn flight(s: &mut Session, t: f32, period: u8, nora_leg: bool) -> View {
 }
 
 include!("duorepro.rs");
+#[cfg(all(test,target_os="macos",feature="a1-flight"))]
+include!("trial374.rs");
 
 fn road(s: &Session, id: u32, t: f32) -> View {
     // View from the side. The roadway and the old elevated route must be
