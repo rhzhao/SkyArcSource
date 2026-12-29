@@ -17,6 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "route/dusk364.rs"]
+mod dusk364;
+
 // A01–A08 are a separate photo series. Label, period, live demo, physics tick,
 // and an airframe-local camera position (None uses the actual cockpit camera).
 const AIRFRAME_SHOTS: [(&str, u8, usize, u32, Option<[f32; 3]>); 8] = [
@@ -46,6 +49,8 @@ pub(super) struct Trial {
     pub photos: bool,
     continuous: Option<u8>,
     tour258: bool,
+    dusk: Option<dusk364::Replay>,
+    saved: usize,
     coast: bool,
     nora_throttle: f64,
     pub nora_stats: (u32, u64, bool),
@@ -153,28 +158,31 @@ impl Trial {
         self.tour258.then_some(self.id as u8)
     }
     fn timing_name(&self) -> &'static str {
-        if self.tour258 { "Tour258" } else { "Nora" }
+        if self.dusk.is_some() { "Dusk364" } else if self.tour258 { "Tour258" } else { "Nora" }
     }
     fn scene_name(&self, i: usize) -> &'static str {
         #[cfg(all(target_os = "ios", feature = "a1-flight", skyarc_t2, not(feature = "jitter-lab")))]
         if self.tour258 { return route::tour258::LABELS[self.id - 1]; }
-        if self.coast { "Coast305" } else if self.continuous.is_some() { nora::LABELS[i] }
+        if let Some(d) = self.dusk { d.track.name } else if self.coast { "Coast305" } else if self.continuous.is_some() { nora::LABELS[i] }
         else if self.airframe { AIRFRAME_SHOTS[i].0 } else { LEGS[i].name }
     }
-    // Only non-photographic, real-time continuous flights allow the FP16 target.
-    // The older photo path copies BGRA without conversion.
+    // Dusk photographs get a separate FP16 -> BGRA pass, never used in timing.
+    #[cfg(skyarc_t2)]
+    pub(super) fn wants_temporal(&self) -> bool {
+        self.dusk.is_some() || self.live_timing()
+    }
     #[cfg(skyarc_t2)]
     pub(super) fn live_timing(&self) -> bool {
         self.continuous.is_some() && !self.photos && !self.diagnostic
     }
     #[cfg(skyarc_t2)]
     pub(super) fn record_temporal(&mut self, reset: bool) {
-        debug_assert!(self.live_timing());
+        debug_assert!(self.wants_temporal());
         self.temporal.0 += 1;
         self.temporal.1 += usize::from(reset);
     }
     pub(super) fn sample_label(&self)->Option<&str>{
-        (!self.photos&&!self.diagnostic).then(||self.path.file_name()?.to_str()).flatten()
+        (self.dusk.is_some() || (!self.photos&&!self.diagnostic)).then(||self.path.file_name()?.to_str()).flatten()
     }
     pub(super) fn recording(&self)->bool{self.end.is_none()}
     pub(super) fn can_link(&self) -> bool {
@@ -189,6 +197,12 @@ impl Trial {
                 .map(|p| p[1].as_str())
         };
         let mode = arg("--duo")?;
+        let dusk = if args.iter().any(|s| s.starts_with("--dusk-")) {
+            if !cfg!(all(target_os="ios", feature="a1-flight", skyarc_t2, not(feature="jitter-lab"))) {
+                return None;
+            }
+            Some(dusk364::parse(args)?)
+        } else { None };
         let tour258 = args.windows(2).any(|a| a[0] == "--duo" && a[1] == "tour258");
         if tour258 && (!cfg!(all(target_os = "ios", feature = "a1-flight", skyarc_t2, not(feature = "jitter-lab"))) || !tour258_args(args)) {
             eprintln!("Tour258 rejected launch");
@@ -196,7 +210,7 @@ impl Trial {
         }
         let airframe = mode == "airframe" && cfg!(any());
         let coast = mode == "coast" && cfg!(all(feature = "moire-dev", target_os = "macos"));
-        let continuous = if tour258 {
+        let continuous = if tour258 || dusk.is_some() {
             Some(arg("--only-period")?.parse::<u8>().ok()?)
         } else if coast || matches!(mode, "nora" | "nora-photos" | "nora-stages") {
             if args.iter().any(|a| matches!(a.as_str(), "--only-shot" | "--photo-weather" | "--mist-test" | "--full-mirror")) {
@@ -260,7 +274,7 @@ impl Trial {
             .join("Documents/SkyTrials")
             .join(label);
         // A reused tag must never replace an older flight or its picture series.
-        let directory = if tour258 {
+        let directory = if tour258 || dusk.is_some() {
             fs::create_dir_all(path.parent()?).and_then(|_| fs::create_dir(&path))
         } else {
             fs::create_dir_all(&path)
@@ -270,6 +284,9 @@ impl Trial {
             return None;
         }
         eprintln!("Duo start mode={mode} run={label} legs={}", order.len());
+        if let Some(d) = dusk {
+            eprintln!("Dusk364 route={} period={} photos={photos} clip={}", d.track.name, continuous?, d.clip);
+        }
         Some(Self {
             #[cfg(skyarc_t2)]
             temporal: (0, 0),
@@ -278,6 +295,8 @@ impl Trial {
             photo_weather,
             continuous,
             tour258,
+            dusk,
+            saved: 0,
             coast,
             nora_throttle: 0.,
             nora_stats: (0, 0, false),
@@ -316,6 +335,7 @@ impl Trial {
     }
     pub fn camera(&self, sample: &crate::session::Sample, aspect: f32) -> (glam::Vec3, glam::Mat4, u8) {
         use glam::{Mat4, Vec2, Vec3};
+        if let Some(d) = self.dusk { return d.track.camera(self.local, aspect); }
         #[cfg(all(target_os = "ios", feature = "a1-flight", skyarc_t2, not(feature = "jitter-lab")))]
         if self.tour258 {
             let (eye, vp) = route::tour258::camera(sample, aspect);
@@ -351,7 +371,7 @@ impl Trial {
         // A paused diagnostic cannot restart after its arms were retired,
         // even if the first scene had not yet established an epoch.
         #[cfg(skyarc_t2)]
-        if self.live_timing() { self.interrupted = true; }
+        if self.wants_temporal() { self.interrupted = true; }
         if self.epoch.is_some() {
             self.interrupted = true;
         }
@@ -364,6 +384,9 @@ impl Trial {
         self.continuous.is_none() && (self.photos || self.diagnostic)
     }
     fn capture(&self) -> bool {
+        if let Some(d) = self.dusk {
+            return self.photos && d.photo(self.frames.len()).is_some();
+        }
         self.photos && (self.continuous.is_none() ||
             nora::PHOTOS.contains(&self.frames.len().wrapping_sub((nora::LEAD * 30.) as usize)))
     }
@@ -376,6 +399,17 @@ impl Trial {
             self.epoch = Some(now);
         }
         self.period = period;
+        #[cfg(all(target_os="ios", feature="a1-flight", skyarc_t2, not(feature="jitter-lab")))]
+        if let Some(d) = self.dusk {
+            if self.end.is_some() { return false; }
+            let elapsed = now.duration_since(self.epoch.unwrap()).as_secs_f32();
+            self.local = d.track.seconds(self.frames.len(), elapsed, self.photos);
+            if self.local >= d.track.end() { return false; }
+            self.pose = d.track.fly(s, self.local);
+            self.nora_throttle = s.cur().extra[0];
+            self.id = d.track.marker(self.local);
+            return true;
+        }
         #[cfg(all(target_os = "ios", feature = "a1-flight", skyarc_t2, not(feature = "jitter-lab")))]
         if self.tour258 {
             use super::route::tour258 as tour;
@@ -503,6 +537,32 @@ impl Trial {
         }
         false
     }
+    // Reuse the active T2 compositor, sRGB destination and full output extent.
+    // A transparent HUD avoids burning run-local telemetry into the blind set.
+    fn dusk_photo(cmd: &CommandBufferRef, d: &DeviceRef, base: &TextureRef,
+                  overlay: &RenderPipelineStateRef) -> Option<Texture> {
+        let desc = TextureDescriptor::new();
+        desc.set_pixel_format(COLOR);
+        desc.set_width(base.width());
+        desc.set_height(base.height());
+        desc.set_storage_mode(MTLStorageMode::Shared);
+        desc.set_usage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        let dst = super::render::allocate_texture(d, &desc)?;
+        let clear = texture(d, [1,1], MTLPixelFormat::BGRA8Unorm, true)?;
+        clear.replace_region(MTLRegion::new_2d(0,0,1,1), 0, [0u8;4].as_ptr().cast(), 4);
+        let pass = RenderPassDescriptor::new();
+        let color = pass.color_attachments().object_at(0)?;
+        color.set_texture(Some(&dst));
+        color.set_load_action(MTLLoadAction::DontCare);
+        color.set_store_action(MTLStoreAction::Store);
+        let enc = cmd.new_render_command_encoder(pass);
+        enc.set_render_pipeline_state(overlay);
+        enc.set_fragment_texture(0, Some(base));
+        enc.set_fragment_texture(1, Some(&clear));
+        enc.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
+        enc.end_encoding();
+        Some(dst)
+    }
     pub fn observe(
         &mut self,
         cmd: &CommandBufferRef,
@@ -510,6 +570,7 @@ impl Trial {
         d: &DeviceRef,
         v: &View,
         base: &TextureRef,
+        overlay: &RenderPipelineStateRef,
         fx: bool,
         input: [u32; 2],
         out: [u32; 2],
@@ -527,7 +588,23 @@ impl Trial {
         if v.pose.arc49 != self.airframe {
             self.interrupted = true;
         }
-        if self.capture() {
+        if self.dusk.is_some() {
+            #[cfg(skyarc_t2)]
+            if !v.rays || !fx || v.quality != 1 || v.camera != 0 || Some(v.period) != self.continuous
+                || self.temporal.0 != self.frames.len() + 1
+                || base.pixel_format() != MTLPixelFormat::RGBA16Float
+                || [base.width() as u32, base.height() as u32] != out {
+                self.interrupted = true;
+                eprintln!("Dusk364 invalid Arc07 RT/T2 submission={}", self.frames.len()+1);
+            }
+            if !self.interrupted && self.capture() {
+                self.picture = Self::dusk_photo(cmd, d, base, overlay);
+                if self.picture.is_none() {
+                    self.interrupted = true;
+                    eprintln!("Dusk364 photo allocation failed");
+                }
+            }
+        } else if self.capture() {
             let size = [base.width() as u32, base.height() as u32];
             let Some(read) = texture(d, size, COLOR, true) else {
                 eprintln!("Duo capture allocation failed");
@@ -666,7 +743,14 @@ impl Trial {
         } else {
             self.path.clone()
         };
-        let dest = dir.join(format!("{:02}.png", self.id));
+        let dest = if let Some(d) = self.dusk {
+            // observe() appended the row for this exact committed frame.
+            let id = d.photo(self.frames.len()-1).filter(|&id| id == self.saved+1)
+                .ok_or_else(|| io::Error::other("Dusk364 out-of-order capture"))?;
+            dir.join(if d.clip { format!("{id:03}.png") } else { format!("{id:02}.png") })
+        } else {
+            dir.join(format!("{:02}.png", self.id))
+        };
         let mut png = png::Encoder::new(
             io::BufWriter::new(fs::File::create(&dest)?),
             w as u32,
@@ -678,6 +762,7 @@ impl Trial {
         let mut writer = png.write_header()?;
         writer.write_image_data(&bytes)?;
         writer.finish()?;
+        if self.dusk.is_some() { self.saved += 1; }
         if cold {
             self.cold_photo = Some(
                 self.frames
@@ -695,7 +780,12 @@ impl Trial {
         }
         super::stages::reset();
         #[cfg(skyarc_t2)]
-        if self.live_timing() {
+        if self.wants_temporal() {
+            if let Some(d) = self.dusk {
+                let expected = if !self.photos { 0 } else if d.clip { 90 } else { 4 };
+                self.interrupted |= self.saved != expected || self.frames.is_empty();
+                eprintln!("Dusk364 route={} saved={} expected={expected}", d.track.name, self.saved);
+            }
             eprintln!("{} temporal={} resets={} submitted={}", self.timing_name(),
                 self.temporal.0, self.temporal.1, self.frames.len());
         }

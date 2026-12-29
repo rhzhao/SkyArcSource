@@ -36,11 +36,33 @@ fn run(command: &mut Command) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+fn dusk_leaf_policy(target: &str, temporal: bool) -> (bool, bool) {
+    let selected = |key| {
+        println!("cargo:rerun-if-env-changed={key}");
+        match env::var(key).as_deref() {
+            Ok("1") => true,
+            Ok("0") | Err(env::VarError::NotPresent) => false,
+            _ => panic!("{key} must be 0 or 1"),
+        }
+    };
+    let leaf = selected("SKYARC_A1_DUSK_LEAF");
+    let ab = selected("SKYARC_A1_DUSK_LEAF_AB");
+    assert!(!ab || leaf, "Dusk Leaf A/B requires SKYARC_A1_DUSK_LEAF=1");
+    assert!(!leaf || (temporal && cfg!(all(feature = "a1-flight",
+        not(any(feature = "jitter-lab", feature = "a1-bake", feature = "moire-dev", feature = "dev"))))
+        && matches!(target, "aarch64-apple-ios" | "aarch64-apple-darwin" | "x86_64-apple-darwin")),
+        "Dusk Leaf requires ordinary macOS or device iOS A1");
+    (leaf, ab)
+}
+
 pub(super) fn build(temporal: bool) {
     println!("cargo:rustc-check-cfg=cfg(skyarc_day_proof)");
     println!("cargo:rustc-check-cfg=cfg(skyarc_day_townleaf)");
     println!("cargo:rerun-if-env-changed=SKYARC_A1_DAY_TOWNLEAF");
     let target = env::var("TARGET").unwrap();
+    println!("cargo:rustc-check-cfg=cfg(skyarc_dusk_leaf)");
+    println!("cargo:rustc-check-cfg=cfg(skyarc_dusk_leaf_ab)");
+    let (_dusk_leaf, _dusk_leaf_ab) = dusk_leaf_policy(&target, temporal);
     let (sdk, air) = match target.as_str() {
         "aarch64-apple-darwin" | "x86_64-apple-darwin" => ("macosx", "air64-apple-macos13.0"),
         "aarch64-apple-ios" => ("iphoneos", "air64-apple-ios17.0"),
@@ -179,6 +201,13 @@ pub(super) fn build(temporal: bool) {
             println!("cargo:rustc-cfg=skyarc_day_proof");
             println!("cargo:rustc-env=SKYARC_DAY_PROGRAM={variant}");
         }
+        #[cfg(all(feature = "a1-flight", not(any(feature = "jitter-lab", feature = "a1-bake"))))]
+        let code = if name == "dusk_primary" && _dusk_leaf {
+            let candidate = clear305::append_dusk(&code);
+            println!("cargo:rustc-cfg=skyarc_dusk_leaf");
+            if _dusk_leaf_ab { println!("cargo:rustc-cfg=skyarc_dusk_leaf_ab"); }
+            candidate
+        } else { code };
         fs::write(&compiled, code).unwrap();
         let mut metal=xcrun("metal");
         run(metal.args([

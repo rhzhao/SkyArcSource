@@ -90,7 +90,7 @@ pub(super) struct DayReceipt {
     pub crowns: CrownDraws,
 }
 
-#[cfg(skyarc_day_townleaf)]
+#[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct CrownDraws {
     pub pre: u64,
@@ -237,6 +237,8 @@ impl DayReceipt {
 
 #[derive(Debug,Default,Clone,Copy)]
 pub(super) struct Stats {
+    #[cfg(skyarc_dusk_leaf)]
+    pub dusk_crowns: Option<CrownDraws>,
     #[cfg(skyarc_day_proof)]
     pub day: DayReceipt,
     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]

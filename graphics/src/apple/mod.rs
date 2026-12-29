@@ -327,6 +327,7 @@ struct CheckedLaunch {
 impl CheckedLaunch {
     fn prepare(args: &[String]) -> Result<Self, &'static str> {
         let duo = args.iter().any(|a| a == "--duo");
+        if !duo && args.iter().any(|a| a.starts_with("--dusk-")) { return Err("dusk-route"); }
         let live = args.iter().any(|a| a == "--j-live");
         if live && (duo || !cfg!(feature = "jitter-lab")) { return Err("j-live"); }
         #[cfg(feature = "jitter-lab")]
@@ -1697,7 +1698,7 @@ impl Client {
                 DayView::Tour258
             } else if timing.input_source == 1 && timing.mode == motion_clock::Mode::Target
                 && timing.camera == 0 && self.session.as_ref().is_some_and(|s| s.live && s.demo == 10)
-                && self.trial.as_ref().is_some_and(|t| !t.tour258_timing() && t.live_timing())
+                && self.trial.as_ref().is_some_and(|t| !t.tour258_timing() && t.wants_temporal())
             {
                 DayView::Nora
             } else {

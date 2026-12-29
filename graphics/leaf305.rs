@@ -1,4 +1,4 @@
-//! Day tree depth prepass. Keep t2b_tree_fs byte-for-byte intact.
+//! Primary tree depth prepass. Keep t2b_tree_fs byte-for-byte intact.
 //! Equal depth does not identify a tree. The exact original cut-out must
 //! run again on the shading draw, including all ties with other geometry.
 
@@ -52,9 +52,16 @@ pub(super) fn twin(src: &str) -> String {
 // invariant vertex entry. Both its draws use the original instance layout.
 #[cfg(all(feature = "a1-flight", not(any(feature = "jitter-lab", feature = "a1-bake"))))]
 pub(super) fn append_day(town: &str) -> String {
-    assert!(!town.contains("grove_pre_vs"));
     assert_eq!(town.matches("= o3_landscape(").count(), 2);
-    let p = twin(town);
+    append_primary(town)
+}
+
+// Dusk reuses the cut-out and invariant vertex pair without changing
+// city classification. Always derive both from this period's own program.
+#[cfg(all(feature = "a1-flight", not(any(feature = "jitter-lab", feature = "a1-bake"))))]
+pub(super) fn append_primary(primary: &str) -> String {
+    assert!(!primary.contains("grove_pre_vs"));
+    let p = twin(primary);
     let block = |tag: &str| {
         let a = once(&p, tag);
         let z = a + p[a..].find("\n}\n").expect("end of crown entry") + 3;
@@ -69,5 +76,5 @@ pub(super) fn append_day(town: &str) -> String {
         .replacen(" grove_vs(\n", " grove_pre_vs(\n", 1);
     assert_eq!(pre.replace("grove_pre_vs", "grove_vs"), original);
     let mask = block(MASK);
-    format!("{town}\n{pre}\n{mask}")
+    format!("{primary}\n{pre}\n{mask}")
 }

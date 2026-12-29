@@ -829,11 +829,11 @@ impl Renderer {
         let wants_fx = input != out && !self.no_fx && (v.quality == 1 || (v.map && v.quality == 0));
         let rebuild = self.surface.as_ref()
             .is_none_or(|s| s.output != out || s.input != input || s.wants_fx != wants_fx);
-        // Photographs require BGRA8. A Nora timing run records only
-        // timestamps and can exercise the real Temporal drawable.
+        // The Dusk364 capture pass reuses the actual Temporal composite.
+        // Older diagnostic photographs still require a BGRA8 base.
         #[cfg(skyarc_t2)]
         let wants_t2 = super::t2::configured() && wants_fx && v.quality == 1
-            && trial.as_ref().is_none_or(|t| t.live_timing())
+            && trial.as_ref().is_none_or(|t| t.wants_temporal())
             && !self.t2_rejected && !self.disable_rt
             && self.scene.as_ref().is_some_and(Scene::t2_ready);
         #[cfg(skyarc_t2)]
@@ -1028,6 +1028,7 @@ impl Renderer {
                 &self.d,
                 &v,
                 base,
+                overlay,
                 fx.is_some(),
                 input,
                 out,

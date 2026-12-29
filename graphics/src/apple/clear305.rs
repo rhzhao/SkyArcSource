@@ -369,6 +369,23 @@ impl Programs {
             env!("SKYARC_APPLE_BUILD"), env!("SKYARC_DAY_PROGRAM"), u8::from(main), u8::from(mirror));
     }
 
+    // The optional diagnostic switch is fixed per process. Both arms build
+    // and retain the same PSOs. Shipping code has no runtime override.
+    #[cfg(skyarc_dusk_leaf)]
+    pub(in crate::apple) fn dusk_leaf_enabled() -> bool {
+        #[cfg(skyarc_dusk_leaf_ab)]
+        {
+            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ENABLED.get_or_init(|| match std::env::var("SKYARC_DUSK_LEAF_OFF").as_deref() {
+                Ok("1") => false,
+                Ok("0") | Err(std::env::VarError::NotPresent) => true,
+                _ => panic!("SKYARC_DUSK_LEAF_OFF must be 0 or 1"),
+            })
+        }
+        #[cfg(not(skyarc_dusk_leaf_ab))]
+        { true }
+    }
+
     // Queue once on the scene loader, after all base programs are valid.
     // One worker bounds transient library memory. It owns no scene and only
     // weak destinations, so a late job can never replace a newer scene's pair.
@@ -390,6 +407,9 @@ impl Programs {
         };
         #[cfg(skyarc_day_proof)]
         let mut day_queued = false;
+        #[cfg(skyarc_dusk_leaf)]
+        eprintln!("SkyArc A1 DuskLeaf build={} ab={} enabled={}", env!("SKYARC_APPLE_BUILD"),
+            u8::from(cfg!(skyarc_dusk_leaf_ab)), u8::from(Self::dusk_leaf_enabled()));
         let mut jobs = Vec::new();
         for (time, base) in sets {
             let Some(base) = base.filter(|p| p.t2b.is_some() && p.clear.is_none()) else {
@@ -595,9 +615,12 @@ impl Programs {
             permit()?;
             Some(library!(d, "day_primary_leaf")?)
         } else { None };
-        #[cfg(skyarc_day_townleaf)]
-        if period == TimeOfDay::Day && self.pure35.is_none() {
-            return Err("Day crowns require a complete mirror".into());
+        #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
+        let crowns = (cfg!(skyarc_day_townleaf) && period == TimeOfDay::Day)
+            || (cfg!(skyarc_dusk_leaf) && period == TimeOfDay::Dusk);
+        #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
+        if crowns && self.pure35.is_none() {
+            return Err("Primary crowns require a complete mirror".into());
         }
         let mut pair = Box::new(self.clone());
         let p = pair.t2b.as_deref_mut().ok_or("no temporal primary")?;
@@ -623,13 +646,13 @@ impl Programs {
         p.town = opaque("settlement_vs", "land_fs")?;
         p.k14 = opaque("k14_vs", "k14_fs")?;
         p.grove = opaque("grove_vs", "tree_fs")?;
-        #[cfg(skyarc_day_townleaf)]
-        if period == TimeOfDay::Day {
-            if p.pure35.is_none() { return Err("Day crowns require both city entries".into()); }
+        #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
+        if crowns {
+            if p.pure35.is_none() { return Err("Primary crowns require both city entries".into()); }
             let mask = opaque("grove_pre_vs", "leaf_mask_fs")?;
             let shade = opaque("grove_pre_vs", "tree_fs")?;
             permit()?;
-            p.day_crowns = Some(DayCrowns { mask, shade, settled: settled_crowns(d)? });
+            p.primary_crowns = Some(PrimaryCrowns { mask, shade, settled: settled_crowns(d)? });
         }
         #[cfg(feature = "jitter-lab")]
         if matches!(arm, City::Leaf | City::LeafFirst | City::TownLeaf) {

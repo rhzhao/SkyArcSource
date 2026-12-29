@@ -187,6 +187,18 @@ pub(super) fn day_crowns_requested() -> bool {
     }
 }
 
+#[cfg(all(feature = "a1-flight", not(any(feature = "jitter-lab", feature = "a1-bake"))))]
+pub(super) fn append_dusk(primary: &str) -> String {
+    for entry in ["a3t_owner_vs", "a3t_stable_vs", "t2b_a3t_solid_fs", "t2b_tree_fs"] {
+        assert_eq!(primary.matches(&format!(" {entry}(")).count(), 1);
+    }
+    let code = leaf305::append_primary(primary);
+    assert!(code.starts_with(primary));
+    assert_eq!(code.matches("vertex grove_pre_vsOutput grove_pre_vs(").count(), 1);
+    assert_eq!(code.matches("fragment void t2b_leaf_mask_fs(").count(), 1);
+    code
+}
+
 pub(super) fn generate(out: &Path, name: &str) -> String {
     #[cfg(feature = "jitter-lab")]
     if let Some(arm) = name.strip_prefix("day_primary_") {
