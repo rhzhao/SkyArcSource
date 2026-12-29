@@ -205,6 +205,7 @@ impl Pure35 {
 #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
 #[derive(Clone)]
 pub(super) struct PrimaryCrowns {
+    #[cfg(skyarc_dusk_study)] pub shade_id: u8,
     pub mask: Pipe,
     pub shade: Pipe,
     pub settled: DepthStencilState,

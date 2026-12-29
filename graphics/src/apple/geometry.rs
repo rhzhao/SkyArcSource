@@ -233,6 +233,8 @@ impl Geometry {
             slot,
         );
     }
+    #[cfg(skyarc_dusk_study)]
+    pub(super) fn caster_instances(&self) -> u32 { self.tail }
     pub(super) fn has_trees(&self) -> bool {
         self.tail != 0
     }

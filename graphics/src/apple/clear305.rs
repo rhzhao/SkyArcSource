@@ -580,6 +580,8 @@ impl Programs {
         permit: impl Fn() -> Result<(), String>,
         #[cfg(feature = "jitter-lab")] arm: City,
     ) -> Result<Box<Self>, String> {
+        #[cfg(skyarc_dusk_study)]
+        let mut shade_id=0u8;
         let (main, reflection) = match period {
             TimeOfDay::Day => (library!(d, "day_primary")?, {
                 permit()?;
@@ -602,6 +604,17 @@ impl Programs {
                         "tail" => library!(d, "ds_tail")?,
                         "both" => library!(d, "ds_both")?,
                         "closest" => library!(d, "ds_closest")?,
+                        "early" => { shade_id=1; library!(d, "ds_early")? },
+                        "lod" => { shade_id=2; library!(d, "ds_lod")? },
+                        "cut" => { shade_id=3; library!(d, "ds_cut")? },
+                        "live" => { shade_id=4; library!(d, "ds_live")? },
+                        "grid" => { library!(d, "ds_grid")? },
+                        "glive" => { shade_id=4; library!(d, "ds_glive")? },
+                        "gsun" => { library!(d, "ds_gsun")? },
+                        "slive" => { shade_id=4; library!(d, "ds_slive")? },
+                        "gslive" => { shade_id=4; library!(d, "ds_gslive")? },
+                        "townprobe" => { library!(d, "ds_townprobe")? },
+                        "detailprobe" => { library!(d, "ds_detailprobe")? },
                         "probe" => library!(d, "ds_probe")?,
                         _ => return Err("unknown dusk study arm".into()),
                     };
@@ -684,9 +697,18 @@ impl Programs {
         if crowns {
             if p.pure35.is_none() { return Err("Primary crowns require both city entries".into()); }
             let mask = opaque("grove_pre_vs", "leaf_mask_fs")?;
-            let shade = opaque("grove_pre_vs", "tree_fs")?;
+            #[cfg(skyarc_dusk_study)]
+            let fs = if shade_id == 0 { "tree_fs" } else { "settled_tree_fs" };
+            #[cfg(not(skyarc_dusk_study))]
+            let fs = "tree_fs";
+            let shade = opaque("grove_pre_vs", fs)?;
+            #[cfg(skyarc_dusk_study)]
+            if period == TimeOfDay::Dusk {
+                eprintln!("SkyArc DuskStudy shade_id={shade_id} entry={fs}");
+            }
             permit()?;
-            p.primary_crowns = Some(PrimaryCrowns { mask, shade, settled: settled_crowns(d)? });
+            p.primary_crowns = Some(PrimaryCrowns { mask, shade, settled: settled_crowns(d)?,
+                #[cfg(skyarc_dusk_study)] shade_id });
         }
         #[cfg(feature = "jitter-lab")]
         if matches!(arm, City::Leaf | City::LeafFirst | City::TownLeaf) {

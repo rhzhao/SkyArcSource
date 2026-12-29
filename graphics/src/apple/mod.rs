@@ -63,7 +63,7 @@ mod t2;
 mod route;
 mod scene;
 mod stages;
-#[cfg(feature = "jitter-lab")]
+#[cfg(any(feature = "jitter-lab", skyarc_dusk_stages))]
 mod j_stages;
 #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
 mod j_leaf;
@@ -465,6 +465,10 @@ impl Client {
             preview: None,
             toast: None,
         };
+        #[cfg(skyarc_dusk_stages)]
+        if let Some(label) = c.trial.as_ref().and_then(trial::Trial::dusk_stage_label) {
+            c.cadence.arm_dusk_stages(label);
+        }
         if c.trial.as_ref().is_some_and(trial::Trial::tour258_timing) {
             c.options.input_source = 4;
             eprintln!("SkyArc cadence mode={:?} camera={} source=4", c.options.mode, c.options.camera);
@@ -1584,7 +1588,7 @@ impl Client {
             v.camera = view;
             if let Some(t) = &mut trace {
                 t.pose(&v, s, input);
-                #[cfg(feature = "jitter-lab")]
+                #[cfg(any(feature = "jitter-lab", skyarc_dusk_stages))]
                 self.cadence.stage_at_pose(t);
             }
             self.ui.flight_values(s.cur());

@@ -19,6 +19,10 @@ use metal::{Buffer, DeviceRef, RenderCommandEncoderRef};
 use objc::runtime::{Object, BOOL, NO};
 use objc::{msg_send, sel, sel_impl};
 
+#[cfg(skyarc_dusk_grid)]
+#[path = "dusk_grid.rs"]
+mod dusk_grid;
+
 /// Fragment buffer index of the per-triangle `float4` surface table.
 const SURFACE_INDEX: u64 = 3;
 /// These limits apply to reflection / shadow geometry only. Rasterization
@@ -526,6 +530,34 @@ impl TraceBuilder {
         while self.open > 1 && self.buildings() + reserve > cap {
             self.open -= 1;
             self.classes[self.open].clear();
+        }
+    }
+
+    // Called once on the same builder that will be consumed by finish_fleet.
+    // No additions are allowed between these steps. The second fit is idempotent.
+    #[cfg(skyarc_dusk_grid)]
+    pub(super) fn dusk_grid(&mut self) -> Vec<u32> {
+        match std::env::var("SKYARC_DUSK_GRID").as_deref() {
+            Ok("1") => (),
+            Err(std::env::VarError::NotPresent) | Ok("0") => return Vec::new(),
+            _ => {
+                eprintln!("SkyArc DuskGrid disabled: invalid SKYARC_DUSK_GRID");
+                return Vec::new();
+            }
+        }
+        self.fit(self.cap);
+        let start = std::time::Instant::now();
+        let sun = crate::period::TimeOfDay::Dusk.sun();
+        match dusk_grid::build(sun, self.classes.iter().map(|s| s.points.as_slice())) {
+            Ok(words) => {
+                eprintln!("SkyArc DuskGrid build triangles={} bytes={} elapsed_us={}",
+                    self.buildings(), words.len() * 4, start.elapsed().as_micros());
+                words
+            }
+            Err(reason) => {
+                eprintln!("SkyArc DuskGrid disabled: {reason}");
+                Vec::new()
+            }
         }
     }
 

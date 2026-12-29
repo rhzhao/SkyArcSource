@@ -239,6 +239,8 @@ impl DayReceipt {
 pub(super) struct Stats {
     #[cfg(skyarc_dusk_leaf)]
     pub dusk_crowns: Option<CrownDraws>,
+    #[cfg(skyarc_dusk_study)] pub dusk_shade_id: u8,
+    #[cfg(skyarc_dusk_study)] pub dusk_grid_id: u8,
     #[cfg(skyarc_day_proof)]
     pub day: DayReceipt,
     #[cfg(all(skyarc_t2, feature = "jitter-lab"))]

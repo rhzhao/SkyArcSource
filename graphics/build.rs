@@ -55,8 +55,46 @@ fn check_dusk_town() {
     );
 }
 
+// A05 diagnostics only. Ordinary packages get no counter attachments or state.
+fn check_dusk_stages() {
+    use std::env::{var, VarError::NotPresent};
+    println!("cargo:rustc-check-cfg=cfg(skyarc_dusk_stages)");
+    println!("cargo:rerun-if-env-changed=SKYARC_DUSK_STAGES");
+    match var("SKYARC_DUSK_STAGES").as_deref() {
+        Err(NotPresent) | Ok("0") => return,
+        Ok("1") => (),
+        _ => panic!("SKYARC_DUSK_STAGES must be absent, 0 or 1"),
+    }
+    assert!(cfg!(all(feature = "apple-native", feature = "a1-flight",
+        not(any(feature = "dev", feature = "a1-bake", feature = "moire-dev", feature = "jitter-lab"))))
+        && var("TARGET").as_deref() == Ok("aarch64-apple-ios"),
+        "Dusk stage diagnostics require the A1 iOS device build");
+    println!("cargo:rustc-cfg=skyarc_dusk_stages");
+}
+
+fn check_dusk_grid() {
+    use std::env::{var, VarError::NotPresent};
+    println!("cargo:rustc-check-cfg=cfg(skyarc_dusk_grid)");
+    println!("cargo:rerun-if-env-changed=SKYARC_A1_DUSK_GRID");
+    println!("cargo:rerun-if-changed=dusk_grid.rs");
+    match var("SKYARC_A1_DUSK_GRID").as_deref() {
+        Err(NotPresent) | Ok("0") => return,
+        Ok("1") => (),
+        _ => panic!("SKYARC_A1_DUSK_GRID must be absent, 0 or 1"),
+    }
+    assert!(
+        cfg!(all(feature = "apple-native", feature = "a1-flight",
+            not(any(feature = "a1-bake", feature = "dev", feature = "moire-dev", feature = "jitter-lab"))))
+            && var("TARGET").as_deref() == Ok("aarch64-apple-ios"),
+        "Dusk Grid requires ordinary iOS A1"
+    );
+    println!("cargo:rustc-cfg=skyarc_dusk_grid");
+}
+
 fn main() {
+    check_dusk_stages();
     check_autolink();
+    check_dusk_grid();
     check_dusk_town();
     if cfg!(feature = "moire-dev") {
         assert!(std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")

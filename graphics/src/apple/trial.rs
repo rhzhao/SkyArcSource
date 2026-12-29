@@ -56,6 +56,8 @@ pub(super) struct Trial {
     pub nora_stats: (u32, u64, bool),
     pub sample218: super::lab218::Stats,
     telemetry: Vec<String>,
+    #[cfg(skyarc_dusk_study)]
+    pub(super) pages: Vec<super::scene::VisualPages>,
     airframe: bool,
     photo_weather: u8,
     pub diagnostic: bool,
@@ -181,6 +183,12 @@ impl Trial {
         self.temporal.0 += 1;
         self.temporal.1 += usize::from(reset);
     }
+    // Only an accepted Dusk364 timing replay has both properties. Its parser
+    // rejects mixed modes, unknown flags, bad labels and repeated arguments.
+    #[cfg(skyarc_dusk_stages)]
+    pub(super) fn dusk_stage_label(&self) -> Option<&str> {
+        if self.dusk.is_some() && self.live_timing() { self.sample_label() } else { None }
+    }
     pub(super) fn sample_label(&self)->Option<&str>{
         (self.dusk.is_some() || (!self.photos&&!self.diagnostic)).then(||self.path.file_name()?.to_str()).flatten()
     }
@@ -302,6 +310,8 @@ impl Trial {
             nora_stats: (0, 0, false),
             sample218: Default::default(),
             telemetry: vec![],
+            #[cfg(skyarc_dusk_study)]
+            pages: vec![],
             diagnostic: matches!(mode, "stages" | "nora-stages"),
             full_mirror: args.iter().any(|a| a == "--full-mirror"),
             mist_test: match arg("--mist-test") {
@@ -380,7 +390,13 @@ impl Trial {
         self.rejected += 1
     }
     pub fn inspecting_arc49(&self) -> bool { self.airframe }
+    #[cfg(skyarc_dusk_study)]
+    pub(super) fn collect_pages(&self) -> bool { self.dusk.is_some() && self.photos }
     pub fn settle(&self) -> bool {
+        // Start both fixed-rate A05 photo histories from a populated terrain set.
+        // Continuous streaming resumes immediately. Timing runs never enter here.
+        #[cfg(skyarc_dusk_study)]
+        if self.dusk.is_some() && self.photos && self.frames.is_empty() { return true; }
         self.continuous.is_none() && (self.photos || self.diagnostic)
     }
     fn capture(&self) -> bool {
@@ -804,6 +820,19 @@ impl Trial {
             for line in &self.telemetry { writeln!(out,"{line}")?; }
             out.flush()?;
         }
+        #[cfg(skyarc_dusk_study)]
+        if self.collect_pages() {
+            if self.pages.len() != self.frames.len() {
+                return Err(io::Error::other("A07 page receipt count mismatch"));
+            }
+            let mut out = io::BufWriter::new(fs::File::create(self.path.join("pages.tsv"))?);
+            writeln!(out,"serial\twant\tshade\tmask\tavenue\tshadow")?;
+            for (i, p) in self.pages.iter().enumerate() {
+                writeln!(out,"{}\t{:?}\t{:?}\t{:?}\t{}\t{:?}",
+                    i+1, p.want, p.shade, p.mask, p.avenue, p.shadow)?;
+            }
+            out.flush()?;
+        }
         if let Some(row) = &self.cold_photo {
             self.write_rows(
                 self.path.join("warmup/flight.csv"),
@@ -822,12 +851,12 @@ impl Trial {
         #[cfg(skyarc_dusk_study)]
         if self.dusk.is_some() {
             let mut log=io::BufWriter::new(fs::File::create(self.path.join("dusk.csv"))?);
-            writeln!(log,"serial,library,ready,active,pre,shaded,mask_tiles,shade_tiles,mask_instances,shade_instances")?;
+            writeln!(log,"serial,library,ready,active,pre,shaded,mask_tiles,shade_tiles,mask_instances,shade_instances,shade_id,grid_id")?;
             for (i,r) in self.frames.iter().enumerate() {
                 let (s,_) = r.sample218;
                 let a=s.dusk_crowns.unwrap_or_default();
-                writeln!(log,"{},{},{},{},{},{},{},{},{},{}",i+1,s.library,s.clear_pair as u8,
-                    s.dusk_crowns.is_some() as u8,a.pre,a.shaded,a.mask_tiles,a.shade_tiles,a.mask_instances,a.shade_instances)?;
+                writeln!(log,"{},{},{},{},{},{},{},{},{},{},{},{}",i+1,s.library,s.clear_pair as u8,
+                    s.dusk_crowns.is_some() as u8,a.pre,a.shaded,a.mask_tiles,a.shade_tiles,a.mask_instances,a.shade_instances,s.dusk_shade_id,s.dusk_grid_id)?;
             }
             log.flush()?;
         }

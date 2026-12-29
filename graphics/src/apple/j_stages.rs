@@ -27,14 +27,27 @@ pub(super) struct Run {
 
 pub(super) fn sim_bucket(sim: f64) -> u64 {
     // The same full precision interpolated time is emitted as sim_s.
-    if sim.is_finite() && sim >= 1. { (sim * 5.) as u64 } else { 0 }
+    let hz = if cfg!(skyarc_dusk_stages) { 4. } else { 5. };
+    if sim.is_finite() && sim >= 1. { (sim * hz) as u64 } else { 0 }
 }
 
 fn sim_due(submits: u64, marker: u8, sim: f64, prior: u64) -> bool {
-    submits != 0 && matches!(marker, 1..=4) && sim_bucket(sim) > prior
+    // A05 retains Nora's zero marker for the existing daytime canopy receipts.
+    let eligible = if cfg!(skyarc_dusk_stages) { marker == 0 } else { matches!(marker, 1..=4) };
+    submits != 0 && eligible && sim_bucket(sim) > prior
 }
 
 impl Run {
+    #[cfg(skyarc_dusk_stages)]
+    pub(super) fn dusk(label: &str) -> Option<Arc<Self>> {
+        if std::env::var("SKYARC_DUSK_STAGES").as_deref() != Ok("1") { return None; }
+        eprintln!("SkyArc dusk-stages diagnostic only run={label} sim_ms=250");
+        Some(Arc::new(Self {
+            label: label.to_owned(), dense: true, disabled: AtomicBool::new(false), file: OnceLock::new(),
+        }))
+    }
+
+    #[cfg(feature = "jitter-lab")]
     pub(super) fn new(args: &[String], label: Option<&str>) -> Option<Arc<Self>> {
         let count = |key: &str| args.iter().filter(|a| a.as_str() == key).count();
         if count("--j-stages") == 0 { return None; }
@@ -52,6 +65,7 @@ impl Run {
         Some(Arc::new(Self { label, dense, disabled: AtomicBool::new(false), file: OnceLock::new() }))
     }
 
+    #[cfg(feature = "jitter-lab")]
     pub(super) fn select(self: &Arc<Self>, submits: u64, marker: u8) -> Option<Arc<Probe>> {
         // Legacy mode includes the first submitted frame. The offline audit excludes it.
         (!self.dense && matches!(marker, 1..=4) && submits % 37 == 0 && !self.disabled.load(Ordering::Relaxed))

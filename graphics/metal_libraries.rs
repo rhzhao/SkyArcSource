@@ -12,6 +12,10 @@ mod glass_shader294;
 mod clear305;
 #[path = "dusk_rays.rs"]
 mod dusk_rays;
+#[path = "dusk_grid.rs"]
+mod dusk_grid;
+#[path = "dusk_settled.rs"]
+mod dusk_settled;
 #[path="dusk_back.rs"]
 mod dusk_back;
 #[path = "key294.rs"]
@@ -78,6 +82,7 @@ pub(super) fn build(temporal: bool) {
     println!("cargo:rerun-if-changed=metal_libraries.rs");
     println!("cargo:rerun-if-changed=dusk_rays.rs");
     println!("cargo:rerun-if-changed=dusk_back.rs");
+    println!("cargo:rerun-if-changed=dusk_settled.rs");
     println!("cargo:rustc-check-cfg=cfg(skyarc_dusk_study)");
     println!("cargo:rerun-if-env-changed=SKYARC_A1_DUSK_STUDY");
     let study = match env::var("SKYARC_A1_DUSK_STUDY").as_deref() {
@@ -202,6 +207,15 @@ pub(super) fn build(temporal: bool) {
                 let airfile = out.join(format!("ds_{label}.air"));
                 let source = out.join(format!("ds_{label}.metal"));
                 let full=clear305::append_dusk(&src);
+                let full=match label {
+                    "early"|"lod"|"cut"|"live" => dusk_settled::append(full,label),
+                    "slive"|"glive"|"gslive" => dusk_settled::append(full,"live"),
+                    _ => full,
+                };
+                let full=match label {
+                    "grid"|"glive"|"gsun"|"gslive" => dusk_grid::specialize(full),
+                    _ => full,
+                };
                 fs::write(&source, full).unwrap();
                 run(xcrun("metal").args(["-std=metal3.0","-fpreserve-invariance","-target",air,
                     "-Werror=array-bounds","-c"]).arg(&source).arg("-o").arg(&airfile));
@@ -214,7 +228,8 @@ pub(super) fn build(temporal: bool) {
             alt("back",dusk_back::apply(code.clone()));
             alt("town",clear305::dusk_city(&code,&out,false));
             let city=clear305::dusk_city(&code,&out,true);
-            alt("sun",city.clone());
+            for label in ["early","lod","cut","live","grid","glive"] { alt(label,code.clone()); }
+            for label in ["sun","gsun","slive","gslive"] { alt(label,city.clone()); }
             alt("joint",dusk_back::apply(city));
             alt("detail",dusk_rays::specialize(code.clone(),Mode::Detail));
             alt("tail",dusk_rays::specialize(code.clone(),Mode::Tail));
@@ -222,6 +237,15 @@ pub(super) fn build(temporal: bool) {
             alt("closest",dusk_rays::specialize(code.clone(),Mode::Closest));
             // Upper bound only. Never a candidate or a capture. Preserve tree
             // shadows, sky, terrain masks, aircraft, mirror and time of day.
+            for (label, head) in [("townprobe","float town_sun(\n"),("detailprobe","float detail_sun(\n")] {
+                let mut partial=code.clone();
+                assert_eq!(partial.matches(head).count(),1);
+                let start=partial.find(head).unwrap();
+                let body=start + partial[start..].find(") {\n").unwrap()+4;
+                let end=body+partial[body..].find("\n}\n").unwrap();
+                partial.replace_range(body..end,"    return 1.0f;");
+                alt(label,partial);
+            }
             let mut probe=code.clone();
             for head in ["float town_sun(\n", "float detail_sun(\n"] {
                 assert_eq!(probe.matches(head).count(),1);
