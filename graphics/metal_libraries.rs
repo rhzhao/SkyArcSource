@@ -10,6 +10,10 @@ mod cluster_shader294;
 mod glass_shader294;
 #[path = "clear305.rs"]
 mod clear305;
+#[path = "dusk_rays.rs"]
+mod dusk_rays;
+#[path="dusk_back.rs"]
+mod dusk_back;
 #[path = "key294.rs"]
 mod key294;
 #[path = "trail294.rs"]
@@ -72,6 +76,23 @@ pub(super) fn build(temporal: bool) {
         _ => panic!("unsupported SkyArc Apple target: {target}"),
     };
     println!("cargo:rerun-if-changed=metal_libraries.rs");
+    println!("cargo:rerun-if-changed=dusk_rays.rs");
+    println!("cargo:rerun-if-changed=dusk_back.rs");
+    println!("cargo:rustc-check-cfg=cfg(skyarc_dusk_study)");
+    println!("cargo:rerun-if-env-changed=SKYARC_A1_DUSK_STUDY");
+    let study = match env::var("SKYARC_A1_DUSK_STUDY").as_deref() {
+        Ok("1") => {
+            assert!(_dusk_leaf_ab && target == "aarch64-apple-ios");
+            for key in ["SKYARC_A1_DUSK_TOWN", "SKYARC_A1_DUSK_RAYS"] {
+                assert!(env::var_os(key).is_none(), "diagnostic dispatch expects the original base");
+            }
+            println!("cargo:rustc-cfg=skyarc_dusk_study");
+            true
+        }
+        Err(env::VarError::NotPresent) => false,
+        _ => panic!("invalid Dusk trial setting"),
+    };
+    let dusk_mode = dusk_rays::requested(&target, temporal);
     for source in [
         "facade_history.rs",
         "src/apple/msl/facade_history.metal",
@@ -170,6 +191,47 @@ pub(super) fn build(temporal: bool) {
             _ => code,
         };
         let code=code+&extra;
+        let code = if name == "dusk_primary" {
+            dusk_rays::specialize(code, dusk_mode)
+        } else { code };
+        #[cfg(all(feature = "a1-flight", not(any(feature = "jitter-lab", feature = "a1-bake"))))]
+        if study && name=="dusk_primary" {
+            use dusk_rays::Mode;
+            let alt = |label: &str, src: String| {
+                let lib = out.join(format!("ds_{label}.metallib"));
+                let airfile = out.join(format!("ds_{label}.air"));
+                let source = out.join(format!("ds_{label}.metal"));
+                let full=clear305::append_dusk(&src);
+                fs::write(&source, full).unwrap();
+                run(xcrun("metal").args(["-std=metal3.0","-fpreserve-invariance","-target",air,
+                    "-Werror=array-bounds","-c"]).arg(&source).arg("-o").arg(&airfile));
+                run(xcrun("metallib").arg(&airfile).arg("-o").arg(&lib));
+                assert!(fs::read(lib).unwrap().starts_with(b"MTLB"));
+            };
+            alt("tree",dusk_back::tree(code.clone()));
+            alt("hills",dusk_back::hills(code.clone()));
+            alt("dapple",dusk_back::dapple(code.clone()));
+            alt("back",dusk_back::apply(code.clone()));
+            alt("town",clear305::dusk_city(&code,&out,false));
+            let city=clear305::dusk_city(&code,&out,true);
+            alt("sun",city.clone());
+            alt("joint",dusk_back::apply(city));
+            alt("detail",dusk_rays::specialize(code.clone(),Mode::Detail));
+            alt("tail",dusk_rays::specialize(code.clone(),Mode::Tail));
+            alt("both",dusk_rays::specialize(code.clone(),Mode::Both));
+            alt("closest",dusk_rays::specialize(code.clone(),Mode::Closest));
+            // Upper bound only. Never a candidate or a capture. Preserve tree
+            // shadows, sky, terrain masks, aircraft, mirror and time of day.
+            let mut probe=code.clone();
+            for head in ["float town_sun(\n", "float detail_sun(\n"] {
+                assert_eq!(probe.matches(head).count(),1);
+                let start=probe.find(head).unwrap();
+                let body=start + probe[start..].find(") {\n").unwrap()+4;
+                let end=body+probe[body..].find("\n}\n").unwrap();
+                probe.replace_range(body..end,"    return 1.0f;");
+            }
+            alt("probe",probe);
+        }
         // Label the generated program that actually goes to Metal. Keep
         // rollback and non-device builds separate. Unknown mixes fail closed.
         #[cfg(all(feature = "a1-flight", not(any(feature = "a1-bake", feature = "jitter-lab"))))]

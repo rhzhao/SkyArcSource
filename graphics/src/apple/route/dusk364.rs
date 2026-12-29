@@ -24,6 +24,7 @@ pub(super) struct Track {
 pub(super) struct Replay {
     pub track: Track,
     pub clip: bool,
+    pub short: bool,
 }
 
 // Do not fall back to Nora or the survey on a mistyped or mixed request.
@@ -40,8 +41,9 @@ pub(super) fn parse(args: &[String]) -> Option<Replay> {
         "--scene-display-link",
         "--run",
         "--dusk-clip",
+        "--dusk-short",
     ];
-    let (mut track, mut photos, mut clip) = (None, false, false);
+    let (mut track, mut photos, mut clip, mut short) = (None, false, false, false);
     let mut it = args.iter().map(String::as_str);
     while let Some(key) = it.next() {
         let i = keys.iter().position(|&k| k == key)?;
@@ -76,19 +78,52 @@ pub(super) fn parse(args: &[String]) -> Option<Replay> {
                 }
             }
             "--dusk-clip" => clip = true,
+            "--dusk-short" => short = true,
             _ => return None,
         }
     }
-    if keys.iter().any(|&k| k != "--dusk-clip") || (clip && !photos) {
+    if keys
+        .iter()
+        .any(|&k| !matches!(k, "--dusk-clip" | "--dusk-short"))
+        || (clip && !photos)
+        || (short && photos)
+    {
         return None;
     }
-    Some(Replay {
+    let replay = Replay {
         track: track?,
         clip,
-    })
+        short,
+    };
+    if short {
+        eprintln!(
+            "Dusk364 short start={:.5} measured={:.5} end={:.5}",
+            replay.seconds(0, 0., false),
+            replay.track.clip as f32 / 30.,
+            replay.end()
+        );
+    }
+    Some(replay)
 }
 
 impl Replay {
+    // Keep both local and absolute timestamps identical to the long route.
+    // No change to the camera or capture numbering on the full route.
+    pub fn seconds(self, submitted: usize, elapsed: f32, photos: bool) -> f32 {
+        if self.short {
+            ((self.track.clip - 60) as f64 / 30. + if submitted == 0 { 0. } else { elapsed as f64 })
+                as f32
+        } else {
+            self.track.seconds(submitted, elapsed, photos)
+        }
+    }
+    pub fn end(self) -> f32 {
+        if self.short {
+            (self.track.clip + 90) as f32 / 30.
+        } else {
+            self.track.end()
+        }
+    }
     pub fn photo(self, submitted: usize) -> Option<usize> {
         let n = submitted.checked_sub(self.track.lead)?;
         if self.clip {
@@ -200,8 +235,10 @@ impl Track {
         )
     ))]
     pub fn fly(self, s: &mut crate::session::Session, t: f32) -> Pose {
-        let first = self.origin - self.lead as u32 * 4;
         if s.cur().tick == 1 {
+            // Both origins are exact 30 Hz samples. Prime the original 120 Hz
+            // tick directly, avoiding hidden warm-up work on the first frame.
+            let first = (self.origin as i32 + (t * 120.).round() as i32) as u32;
             s.puppet();
             // Align wave and shader animation, avoiding an O(original time) preroll.
             s.frames.back_mut().unwrap().tick = first - 1;

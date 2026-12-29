@@ -2117,7 +2117,13 @@ impl Scene {
             false
         });
         #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
-        let leaf = crowns.map(|p| (&p.mask, true));
+        let leaf = crowns.map(|p| {
+            #[cfg(skyarc_dusk_study)]
+            let first = time != TimeOfDay::Dusk || !Programs::dusk_late();
+            #[cfg(not(skyarc_dusk_study))]
+            let first = true;
+            (&p.mask, first)
+        });
         #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
         let mut crown_draws = super::lab218::CrownDraws::default();
         #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
@@ -2428,6 +2434,21 @@ impl Scene {
                     let avenues = self.avenues.as_ref().map_or(0, |a| a.length() / 44);
                     eprintln!("Arc07 {name} mask_encoded avenues={avenues} fine_tiles={}", fine.len());
                 });
+            }
+        }
+        #[cfg(skyarc_dusk_study)]
+        if let Some((mask, false)) = leaf {
+            e.set_depth_stencil_state(&self.opaque);
+            street_mask(mask);
+            if let Some(f) = receipt.as_deref_mut() {
+                f.pre = self.avenues.as_ref().map_or(0, |a| a.length() / 44);
+            }
+            for (tile,m) in &fine {
+                let n=m.grove(e,tile,absolute,trees294);
+                if let Some(f) = receipt.as_deref_mut() {
+                    f.mask_tiles += usize::from(n!=0);
+                    f.mask_instances += n;
+                }
             }
         }
         #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]

@@ -199,6 +199,12 @@ pub(super) fn append_dusk(primary: &str) -> String {
     code
 }
 
+#[cfg(all(feature = "a1-flight", not(any(feature = "jitter-lab", feature = "a1-bake"))))]
+pub(super) fn dusk_city(base: &str, out: &Path, sun: bool) -> String {
+    let check = fs::read_to_string(out.join("daylight.metal")).unwrap();
+    town305::dusk(base, &check, sun)
+}
+
 pub(super) fn generate(out: &Path, name: &str) -> String {
     #[cfg(feature = "jitter-lab")]
     if let Some(arm) = name.strip_prefix("day_primary_") {
@@ -283,6 +289,17 @@ pub(super) fn generate(out: &Path, name: &str) -> String {
             }
             _ => panic!("SKYARC_A1_DAY_TOWN must be 0 or 1"),
         }
+    }
+    // Dusk is generated from clear_dusk after K14/A3T, T2 and folding.
+    // Keep the entire primary library for subsequent independent leaf edits.
+    #[cfg(all(feature = "a1-flight", not(any(feature = "jitter-lab", feature = "a1-bake"))))]
+    if name == "dusk_primary" && std::env::var("SKYARC_A1_DUSK_TOWN").as_deref() == Ok("1") {
+        let sun = std::env::var("SKYARC_A1_DUSK_TOWN_SUN").as_deref() != Ok("0");
+        // Reference is a source-drift guard only. No Day code is emitted.
+        let guard = fs::read_to_string(out.join("daylight.metal")).unwrap();
+        code = town305::dusk(&code, &guard, sun);
+        println!("cargo:rustc-cfg=skyarc_dusk_town");
+        println!("cargo:rustc-env=SKYARC_DUSK_PROGRAM={}", if sun { "town-sun" } else { "town" });
     }
     code
 }

@@ -403,8 +403,8 @@ impl Trial {
         if let Some(d) = self.dusk {
             if self.end.is_some() { return false; }
             let elapsed = now.duration_since(self.epoch.unwrap()).as_secs_f32();
-            self.local = d.track.seconds(self.frames.len(), elapsed, self.photos);
-            if self.local >= d.track.end() { return false; }
+            self.local = d.seconds(self.frames.len(), elapsed, self.photos);
+            if self.local >= d.end() { return false; }
             self.pose = d.track.fly(s, self.local);
             self.nora_throttle = s.cur().extra[0];
             self.id = d.track.marker(self.local);
@@ -819,6 +819,18 @@ impl Trial {
                 s.hidden_sea as u8,s.batches,s.rejected,s.selected,s.triangles,s.clear_pair as u8)?;
         }
         ext.flush()?;
+        #[cfg(skyarc_dusk_study)]
+        if self.dusk.is_some() {
+            let mut log=io::BufWriter::new(fs::File::create(self.path.join("dusk.csv"))?);
+            writeln!(log,"serial,library,ready,active,pre,shaded,mask_tiles,shade_tiles,mask_instances,shade_instances")?;
+            for (i,r) in self.frames.iter().enumerate() {
+                let (s,_) = r.sample218;
+                let a=s.dusk_crowns.unwrap_or_default();
+                writeln!(log,"{},{},{},{},{},{},{},{},{},{}",i+1,s.library,s.clear_pair as u8,
+                    s.dusk_crowns.is_some() as u8,a.pre,a.shaded,a.mask_tiles,a.shade_tiles,a.mask_instances,a.shade_instances)?;
+            }
+            log.flush()?;
+        }
         self.write_rows(self.path.join("flight.csv"), &self.frames)
     }
     fn write_rows(&self, file: PathBuf, rows: &[Row]) -> io::Result<()> {

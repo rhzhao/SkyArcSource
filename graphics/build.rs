@@ -26,8 +26,38 @@ fn check_autolink() {
     );
 }
 
+// Opt in on the ordinary A1 device or a Mac A1 QA build only. Reject
+// unsupported experiments explicitly, including a stale secondary toggle.
+fn check_dusk_town() {
+    use std::env::{var, VarError::NotPresent};
+    let flag = |key| {
+        println!("cargo:rerun-if-env-changed={key}");
+        match var(key).as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            Err(NotPresent) => None,
+            _ => panic!("{key} must be 0 or 1"),
+        }
+    };
+    println!("cargo:rustc-check-cfg=cfg(skyarc_dusk_town)");
+    let town = flag("SKYARC_A1_DUSK_TOWN").unwrap_or(false);
+    let sun = flag("SKYARC_A1_DUSK_TOWN_SUN");
+    if !town {
+        assert!(sun != Some(true), "Dusk sun option requires SKYARC_A1_DUSK_TOWN=1");
+        return;
+    }
+    assert!(
+        cfg!(all(feature = "apple-native", feature = "a1-flight",
+            not(any(feature = "dev", feature = "a1-bake", feature = "moire-dev", feature = "jitter-lab"))))
+            && matches!(var("TARGET").as_deref(),
+                Ok("aarch64-apple-ios" | "aarch64-apple-darwin" | "x86_64-apple-darwin")),
+        "Dusk Town requires an ordinary iOS or Mac A1 build"
+    );
+}
+
 fn main() {
     check_autolink();
+    check_dusk_town();
     if cfg!(feature = "moire-dev") {
         assert!(std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
             && !cfg!(any(feature = "a1-bake", feature = "a1-flight")),

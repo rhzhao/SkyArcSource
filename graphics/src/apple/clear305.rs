@@ -386,6 +386,11 @@ impl Programs {
         { true }
     }
 
+    #[cfg(skyarc_dusk_study)]
+    pub(in crate::apple) fn dusk_late() -> bool {
+        static LATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *LATE.get_or_init(|| std::env::var("SKYARC_DUSK_LATE").as_deref() == Ok("1"))
+    }
     // Queue once on the scene loader, after all base programs are valid.
     // One worker bounds transient library memory. It owns no scene and only
     // weak destinations, so a late job can never replace a newer scene's pair.
@@ -507,6 +512,10 @@ impl Programs {
                                     "Arc07 clear {period:?} RT pair ready {:?}",
                                     start.elapsed()
                                 );
+                                #[cfg(skyarc_dusk_town)]
+                                if period == TimeOfDay::Dusk {
+                                    eprintln!(concat!("Arc07 Dusk T2 published program=", env!("SKYARC_DUSK_PROGRAM")));
+                                }
                                 #[cfg(feature = "jitter-lab")]
                                 if town_trial(period).is_some() {
                                     eprintln!("Arc07 town305 {period:?} published={}", u8::from(city == City::Town));
@@ -576,7 +585,32 @@ impl Programs {
                 permit()?;
                 library!(d, "day_reflection")?
             }),
-            TimeOfDay::Dusk => (library!(d, "dusk_primary")?, {
+            TimeOfDay::Dusk => ({
+                #[cfg(skyarc_dusk_study)]
+                {
+                    let key = std::env::var("SKYARC_DUSK_STUDY").unwrap_or_else(|_| "default".into());
+                    let library = match key.as_str() {
+                        "default" => library!(d, "dusk_primary")?,
+                        "tree" => library!(d, "ds_tree")?,
+                        "hills" => library!(d, "ds_hills")?,
+                        "dapple" => library!(d, "ds_dapple")?,
+                        "back" => library!(d, "ds_back")?,
+                        "town" => library!(d, "ds_town")?,
+                        "sun" => library!(d, "ds_sun")?,
+                        "joint" => library!(d, "ds_joint")?,
+                        "detail" => library!(d, "ds_detail")?,
+                        "tail" => library!(d, "ds_tail")?,
+                        "both" => library!(d, "ds_both")?,
+                        "closest" => library!(d, "ds_closest")?,
+                        "probe" => library!(d, "ds_probe")?,
+                        _ => return Err("unknown dusk study arm".into()),
+                    };
+                    eprintln!("SkyArc DuskStudy library={} late={}",key,Self::dusk_late() as u8);
+                    library
+                }
+                #[cfg(not(skyarc_dusk_study))]
+                { library!(d, "dusk_primary")? }
+            }, {
                 permit()?;
                 library!(d, "dusk_reflection")?
             }),

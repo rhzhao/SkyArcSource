@@ -145,7 +145,11 @@ fn check_glass(src: &str, f: &str) {
     once(pane, "sun_3");
     once(pane, "facade_glass(p_48, n_15, albedo_2, sun_3,");
     once(pane, "return metal::mix(glass_3,");
-    let glass = block("metal::float3 facade_glass(\n");
+    check_glass_light(block("metal::float3 facade_glass(\n"));
+    once(block("float sat(\n"), "return metal::clamp(v_12, 0.0, 1.0);");
+}
+
+fn check_glass_light(glass: &str) {
     // Parameter, exposure and highlight are the only three occurrences.
     let tokens = glass.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
     assert_eq!(tokens.filter(|s| *s == "light").count(), 3);
@@ -154,13 +158,11 @@ fn check_glass(src: &str, f: &str) {
         "* light) * metal::smoothstep(0.0, 0.07, metal::dot(n_11, _e257.xyz))"] {
         once(glass, h);
     }
-    once(block("float sat(\n"), "return metal::clamp(v_12, 0.0, 1.0);");
 }
 
 // Prove correspondence of the complete function, all resources, the city
 // callers and every selected vertex entry against the unfolded Day program.
 // The reference is only a guard. Derive from the actual period, never Day.
-#[cfg(feature = "jitter-lab")]
 pub(super) fn check_period(src: &str, reference: &str, base: &str, entries: &[&str]) {
     fn function<'a>(s: &'a str, name: &str) -> &'a str {
         let pos = once(s, &format!(" {name}(\n"));
@@ -220,15 +222,30 @@ pub(super) fn check_period(src: &str, reference: &str, base: &str, entries: &[&s
     let landscape = function(src, "landscape");
     let start = once(landscape, GATE) + GATE.len();
     let mut pending = vec![&landscape[start..close(landscape, start - 2)]];
+    let dusk = base == "dusk_primary" && !cfg!(feature = "jitter-lab");
+    if dusk {
+        // Verify the skipped visibility and cloud call tree as well.
+        pending.push(&landscape[once(landscape, SUN)..once(landscape, "    float light_5 = ")]);
+    }
+    let mut compares = 0;
     let mut seen = std::collections::BTreeSet::new();
     let mut samples = 0;
     while let Some(code) = pending.pop() {
         assert!(!code.contains("/*") && !code.contains('\\'));
         for raw in code.lines() {
             let line = raw.split("//").next().unwrap().trim();
+            if dusk && line == "#define LOOP_IS_BOUNDED { volatile bool unpredictable_break_from_loop = false; if (unpredictable_break_from_loop) break; }" {
+                continue;
+            }
             assert!(!line.contains('#'));
             for prefix in line.match_indices('(').map(|(i, _)| &line[..i]) {
                 let name = prefix.trim_end().rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap();
+                if dusk && matches!(name, "float2x2" | "cross") { continue; }
+                if dusk && name == "sample_compare" {
+                    once(line, ".sample_compare(shadow_sampler, ");
+                    compares += 1;
+                    continue;
+                }
                 if name == "sample" {
                     assert!(line.matches(".sample(").count() == 1 && line.ends_with(", metal::level(0.0));"),
                         "unverified texture LOD");
@@ -252,12 +269,23 @@ pub(super) fn check_period(src: &str, reference: &str, base: &str, entries: &[&s
             }
         }
     }
-    assert_eq!((seen.len(), samples), (76, 4), "city call graph drift");
+    let shape = if dusk { (98, 7, 5) } else { (76, 4, 0) };
+    assert_eq!((seen.len(), samples, compares), shape, "city call graph drift");
     for &name in entries {
         let mut entry = function(reference, name).to_owned();
         if name.starts_with("t2b_") {
             once(&entry, "f_2.part = 3.5;");
             once(&entry, "t2b_store(_e5, t2b_city(_e4,g))");
+            if dusk {
+                // Mixed geometry can use a distinct coordinate frame even
+                // when its material is 3.5. Check both shader inputs.
+                once(&entry, match name {
+                    "t2b_mixed_facade_fs" => "= landscape(_e4, s_16.part, g,",
+                    "t2b_a3t_solid_fs" => "= a3t_solid_lighting(_e4, _e4.part, g,",
+                    "t2b_k14_fs" | "t2b_facade_fs" => "= landscape(_e4, _e4.part, g,",
+                    _ => panic!("unreviewed Dusk entry {name}"),
+                });
+            }
             if base != "dusk_primary" {
                 once(&entry, "= landscape(_e4, _e4.part, g,");
                 entry = entry.replace("= landscape(_e4, _e4.part, g,", "= landscape(_e4, g,");
@@ -271,7 +299,6 @@ pub(super) fn twin(src: &str, town: bool) -> String {
     derive(src, town, true)
 }
 
-#[cfg(feature = "jitter-lab")]
 pub(super) fn for_period(src: &str, mixed: bool) -> String {
     let mut code = derive(src, true, mixed);
     // Only the extracted helper still owns finish. Preserve all historical twins.
@@ -279,6 +306,91 @@ pub(super) fn for_period(src: &str, mixed: bool) -> String {
     let decl = "    metal::float3 finish = {};\n";
     let i = start + once(&code[start..], decl);
     code.replace_range(i..i + decl.len(), "");
+    code
+}
+
+// The four forward exits and the two glass consumers are checked above.
+// Keep ambient occlusion and ground fill on ALL walls, even facing away
+// from the sun. Leave near-tangent cases on the ordinary lighting path.
+#[cfg(all(feature = "a1-flight", not(any(feature = "jitter-lab", feature = "a1-bake"))))]
+pub(super) fn dusk(src: &str, reference: &str, sun: bool) -> String {
+    let entries = [
+        "k14_vs", "a3t_owner_vs", "settlement_vs", "a3t_stable_vs",
+        "t2b_k14_fs", "t2b_mixed_facade_fs", "t2b_facade_fs", "t2b_a3t_solid_fs",
+    ];
+    check_period(src, reference, "dusk_primary", &entries);
+    let mut code = for_period(src, true);
+    // The stable near panes and trim use facade_fs rather than k14_fs.
+    let start = once(&code, " t2b_facade_fs(\n");
+    let end = start + code[start..].find("\n}\n").unwrap();
+    let call = start + once(&code[start..end], "= landscape(") + 2;
+    code.insert_str(call, "o3_");
+    assert_eq!(code.matches("= o3_landscape(").count(), 3);
+    if !sun {
+        return code;
+    }
+
+    let block = |head: &str| {
+        let a = once(src, head);
+        &src[a..=close(src, a + src[a..].find('{').unwrap())]
+    };
+    let landscape = block(HEAD);
+    check_glass(src, landscape);
+    let town = &landscape[once(landscape, GATE)..];
+    assert!(!town[..once(town, RINT)].contains("light_5"));
+    check_glass_light(block("metal::float3 a3t_solid_glass(\n"));
+    let solid = block("metal::float4 a3t_solid_lighting(\n");
+    once(solid, "float a3t_gain = 1.0 - metal::smoothstep(3200.0, 4000.0, dist_19);");
+    once(solid, "metal::float3 _e2470 = n_28;");
+    once(solid, "a3t_solid_glass(p_80, _e2470, _e2471, light_5 * _e2472, footprint_1, a3t_gain,");
+    once(solid, "float _e2472 = vis_3;");
+    let suffix = &solid[once(solid, "float a3t_gain = ")..];
+    for name in ["vis_3", "light_5", "n_28"] {
+        once(suffix, name);
+    }
+    for name in ["share_2", "jet_1", "city_1"] {
+        assert!(!suffix.contains(name));
+    }
+    once(landscape, "float _e2405 = 0.24f;");
+    once(landscape, "float _e2597 = 0.24f;");
+    let normal = "    metal::float3 _e22 = district_normal(";
+    let beam = "    float light_5 = _e93 ? 1.0 : ((0.9 + (0.1 * _e320)) * _e325);";
+    let prefix = &landscape[once(landscape, normal)..once(landscape, beam) + beam.len()];
+    once(solid, prefix);
+    once(prefix, "metal::float3 _e54 = metal::fwidth(s_23.local);");
+    // Derivatives and the k=59 normal flip precede this predicate. Shadow
+    // samplers are linear, single-level, and noise uses explicit LOD zero.
+    let begin = once(prefix, SUN);
+    let end = close(prefix, begin + "    if (!(_e93)) ".len());
+    let tail = &prefix[end + 1..];
+    let paint = "\n    c_23 = s_23.paint.xyz;\n";
+    let light = tail.strip_prefix(paint).unwrap().strip_suffix(beam).unwrap();
+    let body = &prefix[begin + "    if (!(_e93)) {".len()..end];
+    let body = body.trim_end();
+    assert!(!body.contains("n_28 =") && !body.contains("return "));
+    assert_eq!(light.lines().count(), 2);
+    once(light, "    float _e320 = fbm(p_80.xz * 0.00073, noise_tex, repeat_samp);");
+    once(light, "    float _e325 = sun_visibility(p_80, g, noise_tex, repeat_samp);");
+    let light = light.lines().map(|line| format!("    {line}\n")).collect::<String>();
+    let assignment = beam.trim().strip_prefix("float ").unwrap();
+    let guarded = |guard: &str| {
+        format!("{guard}    float light_5 = 1.0;\n    if (!(_e93) && !o3_unread) {{{body}\n{light}        {assignment}\n    }}{paint}")
+    };
+    let tangent = "metal::dot(n_28, g.sun.xyz) <= 0.0";
+    once(UNREAD, tangent);
+    let back = "metal::dot(n_28, g.sun.xyz) < -0.0001f";
+    let forward = UNREAD.replace(tangent, back);
+    let far = format!("    bool o3_unread = (s_23.part == 3.5) && ({back});\n");
+    for (head, guard) in [
+        ("inline metal::float4 o3_landscape(\n", &*forward),
+        ("metal::float4 a3t_solid_lighting(\n", &*far),
+    ] {
+        let start = once(&code, head);
+        let stop = start + code[start..].find("\n}\n").unwrap();
+        let i = start + once(&code[start..stop], &prefix[begin..]);
+        code.replace_range(i..i + prefix.len() - begin, guarded(guard).trim_end());
+    }
+    assert_eq!(code.matches("&& !o3_unread)").count(), 2);
     code
 }
 
