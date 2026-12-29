@@ -31,8 +31,6 @@ pub(super) struct Inputs {
     repeat: SamplerState,
     shadow: SamplerState,
     blocks: Buffer,
-    #[cfg(skyarc_dusk_grid)]
-    pub(super) dusk_bytes: u32,
 }
 
 fn upload(
@@ -150,7 +148,6 @@ impl Inputs {
         heights: &[f32],
         ridge: &[[u8; 4]],
         blocks: &[[f32; 4]],
-        #[cfg(skyarc_dusk_grid)] dusk: &[u32],
     ) -> Result<Self, String> {
         if !valid_grid_layout(blocks) {
             return Err(format!("incomplete city and vessel grid: {} rows", blocks.len()));
@@ -198,36 +195,8 @@ impl Inputs {
             d, "Map-fixed twilight clouds", [crate::world::lighting::CLOUD_SIDE;2],
             MTLPixelFormat::RG8Unorm, 2, crate::world::lighting::CLOUDS,
         )?;
-        #[cfg(not(skyarc_dusk_grid))]
         let blocks = buffer(d, bytemuck::cast_slice(blocks))
             .ok_or_else(|| "blocks: allocation failed".to_string())?;
-        // Keep the complete original prefix, including its fixed paving tail.
-        // The uniform block count always refers to this prefix alone.
-        #[cfg(skyarc_dusk_grid)]
-        let (blocks, dusk_bytes) = {
-            let grid: &[u8] = bytemuck::cast_slice(blocks);
-            let extra: &[u8] = bytemuck::cast_slice(dusk);
-            let size = grid.len() + extra.len();
-            let extended = if extra.is_empty() { None } else {
-                super::render::shared(d, size as u64).ok()
-            };
-            if let Some(buffer) = extended {
-                // SAFETY: fresh CPU-visible buffer of exactly size bytes, no
-                // encoder owns it yet. Both slices are independent of it.
-                unsafe {
-                    let ptr = buffer.contents().cast::<u8>();
-                    std::ptr::copy_nonoverlapping(grid.as_ptr(), ptr, grid.len());
-                    std::ptr::copy_nonoverlapping(extra.as_ptr(), ptr.add(grid.len()), extra.len());
-                }
-                eprintln!("SkyArc DuskGrid upload base={} extra={} total={size}", grid.len(), extra.len());
-                (buffer, size as u32)
-            } else {
-                if !extra.is_empty() {
-                    eprintln!("SkyArc DuskGrid disabled: shared allocation");
-                }
-                (buffer(d, grid).ok_or_else(|| "blocks: allocation failed".to_string())?, 0)
-            }
-        };
         blocks.set_label("City reflection grid");
         Ok(Self {
             noise,
@@ -239,8 +208,6 @@ impl Inputs {
             repeat: sampler(d, true),
             shadow: sampler(d, false),
             blocks,
-            #[cfg(skyarc_dusk_grid)]
-            dusk_bytes,
         })
     }
 

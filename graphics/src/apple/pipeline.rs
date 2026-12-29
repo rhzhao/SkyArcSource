@@ -205,7 +205,6 @@ impl Pure35 {
 #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
 #[derive(Clone)]
 pub(super) struct PrimaryCrowns {
-    #[cfg(skyarc_dusk_study)] pub shade_id: u8,
     pub mask: Pipe,
     pub shade: Pipe,
     pub settled: DepthStencilState,
@@ -229,8 +228,6 @@ fn settled_crowns(d: &DeviceRef) -> Result<DepthStencilState, String> {
 
 #[cfg_attr(skyarc_t2,derive(Clone))]
 pub(super) struct Programs {
-    // Non-T2 parent holds availability and only its own final T2 variant can opt in.
-    #[cfg(skyarc_dusk_study)] pub dusk_index: bool,
     #[cfg(skyarc_t2)]
     pub(super) t2b: Option<Box<Programs>>,
     #[cfg(skyarc_t2)]
@@ -508,7 +505,6 @@ impl Programs {
             foam305: None,
             #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
             primary_crowns: None,
-            #[cfg(skyarc_dusk_study)] dusk_index: false,
             foliage: pipe("leaf_vs", "leaf_fs")?,
             mirror_land: pipe("settlement_vs", "mirror_land_fs")?,
             mirror_ridge: pipe("ridge_vs", "mirror_ridge_fs")?,

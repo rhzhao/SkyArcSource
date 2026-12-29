@@ -76,7 +76,12 @@ pub(super) fn capture(args: &[String]) -> Result<Option<&str>, ()> {
     }
     if cfg!(all(target_os = "ios", feature = "a1-flight", skyarc_t2, not(feature = "jitter-lab"))) {
         let args = match args {
-            [base @ .., flag] if flag == DUSK_ARG => base,
+            [base @ .., flag] if flag == DUSK_ARG => {
+                if option_env!("SKYARC_APPLE_BUILD") != Some("372") || !cfg!(skyarc_autolink) {
+                    return Err(());
+                }
+                base
+            },
             _ => args,
         };
         if let [_, q, one, link, check, capture, label] = args {
@@ -155,6 +160,9 @@ impl Check {
         c.cadence.finish_reflight(false);
         false
     }
+
+    #[cfg(skyarc_autolink)]
+    pub(super) fn dusk_capture(&self) -> bool { self.dusk }
 
     pub(super) fn step(&mut self, c: &mut Client) -> bool {
         let plan = if self.dusk { DUSK_PLAN } else { PLAN };

@@ -829,11 +829,11 @@ impl Renderer {
         let wants_fx = input != out && !self.no_fx && (v.quality == 1 || (v.map && v.quality == 0));
         let rebuild = self.surface.as_ref()
             .is_none_or(|s| s.output != out || s.input != input || s.wants_fx != wants_fx);
-        // The Dusk364 capture pass reuses the actual Temporal composite.
-        // Older diagnostic photographs still require a BGRA8 base.
+        // Photographs require BGRA8. A Nora timing run records only
+        // timestamps and can exercise the real Temporal drawable.
         #[cfg(skyarc_t2)]
         let wants_t2 = super::t2::configured() && wants_fx && v.quality == 1
-            && trial.as_ref().is_none_or(|t| t.wants_temporal())
+            && trial.as_ref().is_none_or(|t| t.live_timing())
             && !self.t2_rejected && !self.disable_rt
             && self.scene.as_ref().is_some_and(Scene::t2_ready);
         #[cfg(skyarc_t2)]
@@ -903,7 +903,7 @@ impl Renderer {
             f.prepare = super::pacing::seconds();
             f.input = input; f.output = out; f.event = "pre_acquire";
         }
-        #[cfg(any(feature = "jitter-lab", skyarc_dusk_stages))]
+        #[cfg(feature = "jitter-lab")]
         let _probe = trace.as_ref().and_then(|f| f.probe.as_ref()?.begin(&self.d, cmd));
         if let Some(scene) = &mut self.scene {
             v.rays &= !self.disable_rt;
@@ -916,8 +916,6 @@ impl Renderer {
             { scene.day_view = day_view; }
             scene.mist_test = trial.as_ref().map(|t| t.mist_test).unwrap_or_default();
             scene.full_mirror = trial.as_ref().is_some_and(|t| t.full_mirror);
-            #[cfg(skyarc_dusk_study)]
-            { scene.visual = trial.as_ref().filter(|t| t.collect_pages()).map(|_| Default::default()); }
             scene.encode(
                 &self.d,
                 cmd,
@@ -1000,7 +998,7 @@ impl Renderer {
         dst.set_load_action(MTLLoadAction::DontCare);
         dst.set_store_action(MTLStoreAction::Store);
         super::stages::attach(pass, "Composite");
-        #[cfg(any(feature = "jitter-lab", skyarc_dusk_stages))]
+        #[cfg(feature = "jitter-lab")]
         super::j_stages::attach(cmd, pass, "Composite");
         let enc = cmd.new_render_command_encoder(pass);
         #[cfg(skyarc_t2)]
@@ -1024,17 +1022,12 @@ impl Renderer {
             if temporal {
                 t.record_temporal(s.targets.t2.as_ref().unwrap().resolved_with_reset());
             }
-            #[cfg(skyarc_dusk_study)]
-            if let Some(pages) = self.scene.as_mut().and_then(|scene| scene.visual.take()) {
-                t.pages.push(pages);
-            }
             t.observe(
                 cmd,
                 drawable,
                 &self.d,
                 &v,
                 base,
-                overlay,
                 fx.is_some(),
                 input,
                 out,

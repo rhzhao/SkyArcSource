@@ -10,18 +10,6 @@ mod cluster_shader294;
 mod glass_shader294;
 #[path = "clear305.rs"]
 mod clear305;
-#[path = "dusk_rays.rs"]
-mod dusk_rays;
-#[path = "dusk_grid.rs"]
-mod dusk_grid;
-#[path = "dusk_settled.rs"]
-mod dusk_settled;
-#[path = "dusk_fixed.rs"]
-mod dusk_fixed;
-#[path = "dusk_boundary.rs"]
-mod dusk_boundary;
-#[path="dusk_back.rs"]
-mod dusk_back;
 #[path = "key294.rs"]
 mod key294;
 #[path = "trail294.rs"]
@@ -48,33 +36,12 @@ fn run(command: &mut Command) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn dusk_leaf_policy(target: &str, temporal: bool) -> (bool, bool) {
-    let selected = |key| {
-        println!("cargo:rerun-if-env-changed={key}");
-        match env::var(key).as_deref() {
-            Ok("1") => true,
-            Ok("0") | Err(env::VarError::NotPresent) => false,
-            _ => panic!("{key} must be 0 or 1"),
-        }
-    };
-    let leaf = selected("SKYARC_A1_DUSK_LEAF");
-    let ab = selected("SKYARC_A1_DUSK_LEAF_AB");
-    assert!(!ab || leaf, "Dusk Leaf A/B requires SKYARC_A1_DUSK_LEAF=1");
-    assert!(!leaf || (temporal && cfg!(all(feature = "a1-flight",
-        not(any(feature = "jitter-lab", feature = "a1-bake", feature = "moire-dev", feature = "dev"))))
-        && matches!(target, "aarch64-apple-ios" | "aarch64-apple-darwin" | "x86_64-apple-darwin")),
-        "Dusk Leaf requires ordinary macOS or device iOS A1");
-    (leaf, ab)
-}
-
 pub(super) fn build(temporal: bool) {
     println!("cargo:rustc-check-cfg=cfg(skyarc_day_proof)");
     println!("cargo:rustc-check-cfg=cfg(skyarc_day_townleaf)");
     println!("cargo:rerun-if-env-changed=SKYARC_A1_DAY_TOWNLEAF");
     let target = env::var("TARGET").unwrap();
     println!("cargo:rustc-check-cfg=cfg(skyarc_dusk_leaf)");
-    println!("cargo:rustc-check-cfg=cfg(skyarc_dusk_leaf_ab)");
-    let (_dusk_leaf, _dusk_leaf_ab) = dusk_leaf_policy(&target, temporal);
     let (sdk, air) = match target.as_str() {
         "aarch64-apple-darwin" | "x86_64-apple-darwin" => ("macosx", "air64-apple-macos13.0"),
         "aarch64-apple-ios" => ("iphoneos", "air64-apple-ios17.0"),
@@ -84,29 +51,6 @@ pub(super) fn build(temporal: bool) {
         _ => panic!("unsupported SkyArc Apple target: {target}"),
     };
     println!("cargo:rerun-if-changed=metal_libraries.rs");
-    println!("cargo:rerun-if-changed=dusk_rays.rs");
-    println!("cargo:rerun-if-changed=dusk_fixed.rs");
-    println!("cargo:rerun-if-changed=dusk_boundary.rs");
-    println!("cargo:rerun-if-changed=dusk_back.rs");
-    println!("cargo:rerun-if-changed=dusk_settled.rs");
-    println!("cargo:rustc-check-cfg=cfg(skyarc_dusk_study)");
-    println!("cargo:rerun-if-env-changed=SKYARC_A1_DUSK_STUDY");
-    let study = match env::var("SKYARC_A1_DUSK_STUDY").as_deref() {
-        Ok("1") => {
-            assert!(_dusk_leaf_ab && target == "aarch64-apple-ios");
-            assert!(env::var("SKYARC_A1_DUSK_GRID").as_deref()==Ok("1"),
-                "A05 study requires the complete set of Dusk arms");
-            assert!(cfg!(any()),"A05 trial suite uses the fleet MSL");
-            for key in ["SKYARC_A1_DUSK_TOWN", "SKYARC_A1_DUSK_RAYS"] {
-                assert!(env::var_os(key).is_none(), "diagnostic dispatch expects the original base");
-            }
-            println!("cargo:rustc-cfg=skyarc_dusk_study");
-            true
-        }
-        Err(env::VarError::NotPresent) => false,
-        _ => panic!("invalid Dusk trial setting"),
-    };
-    let dusk_mode = dusk_rays::requested(&target, temporal);
     for source in [
         "facade_history.rs",
         "src/apple/msl/facade_history.metal",
@@ -205,76 +149,6 @@ pub(super) fn build(temporal: bool) {
             _ => code,
         };
         let code=code+&extra;
-        let code = if name == "dusk_primary" {
-            dusk_rays::specialize(code, dusk_mode)
-        } else { code };
-        #[cfg(all(feature = "a1-flight", not(any(feature = "jitter-lab", feature = "a1-bake"))))]
-        if study && name=="dusk_primary" {
-            use dusk_rays::Mode;
-            let alt = |label: &str, src: String| {
-                let lib = out.join(format!("ds_{label}.metallib"));
-                let airfile = out.join(format!("ds_{label}.air"));
-                let source = out.join(format!("ds_{label}.metal"));
-                let full=clear305::append_dusk(&src);
-                let full=match label {
-                    "scalar"|"tri" => dusk_boundary::transform(&full,label),
-                    "fused" => dusk_boundary::transform(&full,"scalar"),
-                    _ => full,
-                };
-                let full=match label {
-                    "early"|"lod"|"cut"|"live" => dusk_settled::append(full,label),
-                    "slive"|"glive"|"gslive" => dusk_settled::append(full,"live"),
-                    _ => full,
-                };
-                let full=match label {
-                    "grid"|"glive"|"gsun"|"gslive" => dusk_grid::specialize(full),
-                    _ => full,
-                };
-                fs::write(&source, full).unwrap();
-                run(xcrun("metal").args(["-std=metal3.0","-fpreserve-invariance","-target",air,
-                    "-Werror=array-bounds","-c"]).arg(&source).arg("-o").arg(&airfile));
-                run(xcrun("metallib").arg(&airfile).arg("-o").arg(&lib));
-                assert!(fs::read(lib).unwrap().starts_with(b"MTLB"));
-            };
-            alt("tree",dusk_back::tree(code.clone()));
-            alt("hills",dusk_back::hills(code.clone()));
-            alt("dapple",dusk_back::dapple(code.clone()));
-            alt("back",dusk_back::apply(code.clone()));
-            alt("town",clear305::dusk_city(&code,&out,false));
-            let city=clear305::dusk_city(&code,&out,true);
-            for label in ["early","lod","cut","live","grid","glive"] { alt(label,code.clone()); }
-            for label in ["sun","gsun","slive","gslive"] { alt(label,city.clone()); }
-            for label in ["scalar","tri"] { alt(label,city.clone()); }
-            alt("fixed",dusk_fixed::specialize(&city,false));
-            let combined=dusk_fixed::specialize(&city,true);
-            alt("merged",combined.clone());
-            alt("fused",combined);
-            alt("joint",dusk_back::apply(city));
-            alt("detail",dusk_rays::specialize(code.clone(),Mode::Detail));
-            alt("tail",dusk_rays::specialize(code.clone(),Mode::Tail));
-            alt("both",dusk_rays::specialize(code.clone(),Mode::Both));
-            alt("closest",dusk_rays::specialize(code.clone(),Mode::Closest));
-            // Upper bound only. Never a candidate or a capture. Preserve tree
-            // shadows, sky, terrain masks, aircraft, mirror and time of day.
-            for (label, head) in [("townprobe","float town_sun(\n"),("detailprobe","float detail_sun(\n")] {
-                let mut partial=code.clone();
-                assert_eq!(partial.matches(head).count(),1);
-                let start=partial.find(head).unwrap();
-                let body=start + partial[start..].find(") {\n").unwrap()+4;
-                let end=body+partial[body..].find("\n}\n").unwrap();
-                partial.replace_range(body..end,"    return 1.0f;");
-                alt(label,partial);
-            }
-            let mut probe=code.clone();
-            for head in ["float town_sun(\n", "float detail_sun(\n"] {
-                assert_eq!(probe.matches(head).count(),1);
-                let start=probe.find(head).unwrap();
-                let body=start + probe[start..].find(") {\n").unwrap()+4;
-                let end=body+probe[body..].find("\n}\n").unwrap();
-                probe.replace_range(body..end,"    return 1.0f;");
-            }
-            alt("probe",probe);
-        }
         // Label the generated program that actually goes to Metal. Keep
         // rollback and non-device builds separate. Unknown mixes fail closed.
         #[cfg(all(feature = "a1-flight", not(any(feature = "a1-bake", feature = "jitter-lab"))))]
@@ -307,10 +181,13 @@ pub(super) fn build(temporal: bool) {
             println!("cargo:rustc-env=SKYARC_DAY_PROGRAM={variant}");
         }
         #[cfg(all(feature = "a1-flight", not(any(feature = "jitter-lab", feature = "a1-bake"))))]
-        let code = if name == "dusk_primary" && _dusk_leaf {
-            let candidate = clear305::append_dusk(&code);
+        // Build scripts run on the host. Only the device's A1 T2 primary
+        // has a validated dusk mask and matching city entry points.
+        let code = if name == "dusk_primary" && target == "aarch64-apple-ios"
+            && temporal && cfg!(not(any(feature = "dev", feature = "moire-dev")))
+        {
+            let candidate = clear305::dusk_primary(&code, &out);
             println!("cargo:rustc-cfg=skyarc_dusk_leaf");
-            if _dusk_leaf_ab { println!("cargo:rustc-cfg=skyarc_dusk_leaf_ab"); }
             candidate
         } else { code };
         fs::write(&compiled, code).unwrap();

@@ -63,7 +63,7 @@ mod t2;
 mod route;
 mod scene;
 mod stages;
-#[cfg(any(feature = "jitter-lab", skyarc_dusk_stages))]
+#[cfg(feature = "jitter-lab")]
 mod j_stages;
 #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
 mod j_leaf;
@@ -327,7 +327,6 @@ struct CheckedLaunch {
 impl CheckedLaunch {
     fn prepare(args: &[String]) -> Result<Self, &'static str> {
         let duo = args.iter().any(|a| a == "--duo");
-        if !duo && args.iter().any(|a| a.starts_with("--dusk-")) { return Err("dusk-route"); }
         let live = args.iter().any(|a| a == "--j-live");
         if live && (duo || !cfg!(feature = "jitter-lab")) { return Err("j-live"); }
         #[cfg(feature = "jitter-lab")]
@@ -465,10 +464,6 @@ impl Client {
             preview: None,
             toast: None,
         };
-        #[cfg(skyarc_dusk_stages)]
-        if let Some(label) = c.trial.as_ref().and_then(trial::Trial::dusk_stage_label) {
-            c.cadence.arm_dusk_stages(label);
-        }
         if c.trial.as_ref().is_some_and(trial::Trial::tour258_timing) {
             c.options.input_source = 4;
             eprintln!("SkyArc cadence mode={:?} camera={} source=4", c.options.mode, c.options.camera);
@@ -668,11 +663,11 @@ impl Client {
                 }
             }
             Period(p) => {
-                // Record each crossing, including a round trip between two host polls.
-                // The original host policy ignores this counter when the probe is off.
+                // Day and dusk can both select AutoLink. Retire old tickets even
+                // on a round trip between host polls. The driver keeps its budget.
                 #[cfg(skyarc_autolink)]
                 if (self.ui.period == 1) != (p == 1) {
-                    self.cadence.dusk_epoch = self.cadence.dusk_epoch.wrapping_add(1);
+                    self.cadence.flight_id = self.cadence.flight_id.wrapping_add(1);
                 }
                 self.ui.period = p;
                 self.ui.flyout = 0
@@ -791,7 +786,7 @@ impl Client {
             self.fail_detached_run(None, "changed_flight");
         }
         self.cadence.boundary();
-        // Only entering a new flight retires the mailbox. Recenter,
+        // As on a dusk crossing, retire the mailbox. Recenter,
         // visibility, T2 invalidation and skipped steps are segment changes.
         #[cfg(skyarc_autolink)]
         { self.cadence.flight_id = self.cadence.flight_id.wrapping_add(1); }
@@ -1594,7 +1589,7 @@ impl Client {
             v.camera = view;
             if let Some(t) = &mut trace {
                 t.pose(&v, s, input);
-                #[cfg(any(feature = "jitter-lab", skyarc_dusk_stages))]
+                #[cfg(feature = "jitter-lab")]
                 self.cadence.stage_at_pose(t);
             }
             self.ui.flight_values(s.cur());
@@ -1708,7 +1703,7 @@ impl Client {
                 DayView::Tour258
             } else if timing.input_source == 1 && timing.mode == motion_clock::Mode::Target
                 && timing.camera == 0 && self.session.as_ref().is_some_and(|s| s.live && s.demo == 10)
-                && self.trial.as_ref().is_some_and(|t| !t.tour258_timing() && t.wants_temporal())
+                && self.trial.as_ref().is_some_and(|t| !t.tour258_timing() && t.live_timing())
             {
                 DayView::Nora
             } else {

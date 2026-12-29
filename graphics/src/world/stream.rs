@@ -532,16 +532,6 @@ impl<G: Page> Stream<G> {
         }
         self.candidates = wanted;
     }
-    // Diagnostic only, read after advance. No scheduling, capacity or history changes.
-    #[cfg(skyarc_dusk_study)]
-    pub(crate) fn capture_residency(&self) -> (Vec<usize>, Vec<usize>, u8, u64) {
-        let mut plan: Vec<usize> = self.candidates.iter().map(|(id, _)| *id).collect();
-        let mut active: Vec<usize> = self.active.keys().copied().collect();
-        plan.sort_unstable();
-        active.sort_unstable();
-        let settled = !self.stopped && !self.pending() && self.batch.is_empty();
-        (plan, active, u8::from(settled), self.limit)
-    }
     pub(crate) fn pending(&self) -> bool {
         !self.stopped
             && (!self.jobs.is_empty()

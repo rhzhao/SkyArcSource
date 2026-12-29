@@ -369,28 +369,6 @@ impl Programs {
             env!("SKYARC_APPLE_BUILD"), env!("SKYARC_DAY_PROGRAM"), u8::from(main), u8::from(mirror));
     }
 
-    // The optional diagnostic switch is fixed per process. Both arms build
-    // and retain the same PSOs. Shipping code has no runtime override.
-    #[cfg(skyarc_dusk_leaf)]
-    pub(in crate::apple) fn dusk_leaf_enabled() -> bool {
-        #[cfg(skyarc_dusk_leaf_ab)]
-        {
-            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *ENABLED.get_or_init(|| match std::env::var("SKYARC_DUSK_LEAF_OFF").as_deref() {
-                Ok("1") => false,
-                Ok("0") | Err(std::env::VarError::NotPresent) => true,
-                _ => panic!("SKYARC_DUSK_LEAF_OFF must be 0 or 1"),
-            })
-        }
-        #[cfg(not(skyarc_dusk_leaf_ab))]
-        { true }
-    }
-
-    #[cfg(skyarc_dusk_study)]
-    pub(in crate::apple) fn dusk_late() -> bool {
-        static LATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *LATE.get_or_init(|| std::env::var("SKYARC_DUSK_LATE").as_deref() == Ok("1"))
-    }
     // Queue once on the scene loader, after all base programs are valid.
     // One worker bounds transient library memory. It owns no scene and only
     // weak destinations, so a late job can never replace a newer scene's pair.
@@ -412,9 +390,6 @@ impl Programs {
         };
         #[cfg(skyarc_day_proof)]
         let mut day_queued = false;
-        #[cfg(skyarc_dusk_leaf)]
-        eprintln!("SkyArc A1 DuskLeaf build={} ab={} enabled={}", env!("SKYARC_APPLE_BUILD"),
-            u8::from(cfg!(skyarc_dusk_leaf_ab)), u8::from(Self::dusk_leaf_enabled()));
         let mut jobs = Vec::new();
         for (time, base) in sets {
             let Some(base) = base.filter(|p| p.t2b.is_some() && p.clear.is_none()) else {
@@ -512,10 +487,6 @@ impl Programs {
                                     "Arc07 clear {period:?} RT pair ready {:?}",
                                     start.elapsed()
                                 );
-                                #[cfg(skyarc_dusk_town)]
-                                if period == TimeOfDay::Dusk {
-                                    eprintln!(concat!("Arc07 Dusk T2 published program=", env!("SKYARC_DUSK_PROGRAM")));
-                                }
                                 #[cfg(feature = "jitter-lab")]
                                 if town_trial(period).is_some() {
                                     eprintln!("Arc07 town305 {period:?} published={}", u8::from(city == City::Town));
@@ -580,70 +551,12 @@ impl Programs {
         permit: impl Fn() -> Result<(), String>,
         #[cfg(feature = "jitter-lab")] arm: City,
     ) -> Result<Box<Self>, String> {
-        #[cfg(skyarc_dusk_study)]
-        let mut shade_id=0u8;
-        #[cfg(skyarc_dusk_study)]
-        let mut uses_index=false;
         let (main, reflection) = match period {
             TimeOfDay::Day => (library!(d, "day_primary")?, {
                 permit()?;
                 library!(d, "day_reflection")?
             }),
-            TimeOfDay::Dusk => ({
-                #[cfg(skyarc_dusk_study)]
-                {
-                    let key = std::env::var("SKYARC_DUSK_STUDY").unwrap_or_else(|_| "sun".into());
-                    let required=matches!(key.as_str(),"grid"|"glive"|"gsun"|"gslive");
-                    if required != (std::env::var("SKYARC_DUSK_GRID").as_deref()==Ok("1")) {
-                        return Err("diagnostic shadow index selection disagrees with program".into());
-                    }
-                    let key=if required && !self.dusk_index {
-                        eprintln!("SkyArc DuskGrid disabled: no accepted index for {key}");
-                        String::from(match key.as_str() {
-                            "glive"=>"live", "gsun"=>"sun", "gslive"=>"slive", _=>"default",
-                        })
-                    } else {
-                        uses_index=required;
-                        key
-                    };
-                    let library = match key.as_str() {
-                        "default" => library!(d, "dusk_primary")?,
-                        "tree" => library!(d, "ds_tree")?,
-                        "hills" => library!(d, "ds_hills")?,
-                        "dapple" => library!(d, "ds_dapple")?,
-                        "back" => library!(d, "ds_back")?,
-                        "town" => library!(d, "ds_town")?,
-                        "sun" => library!(d, "ds_sun")?,
-                        "scalar" => library!(d, "ds_scalar")?,
-                        "tri" => library!(d, "ds_tri")?,
-                        "fixed" => library!(d, "ds_fixed")?,
-                        "merged" => library!(d, "ds_merged")?,
-                        "fused" => library!(d, "ds_fused")?,
-                        "joint" => library!(d, "ds_joint")?,
-                        "detail" => library!(d, "ds_detail")?,
-                        "tail" => library!(d, "ds_tail")?,
-                        "both" => library!(d, "ds_both")?,
-                        "closest" => library!(d, "ds_closest")?,
-                        "early" => { shade_id=1; library!(d, "ds_early")? },
-                        "lod" => { shade_id=2; library!(d, "ds_lod")? },
-                        "cut" => { shade_id=3; library!(d, "ds_cut")? },
-                        "live" => { shade_id=4; library!(d, "ds_live")? },
-                        "grid" => { library!(d, "ds_grid")? },
-                        "glive" => { shade_id=4; library!(d, "ds_glive")? },
-                        "gsun" => { library!(d, "ds_gsun")? },
-                        "slive" => { shade_id=4; library!(d, "ds_slive")? },
-                        "gslive" => { shade_id=4; library!(d, "ds_gslive")? },
-                        "townprobe" => { library!(d, "ds_townprobe")? },
-                        "detailprobe" => { library!(d, "ds_detailprobe")? },
-                        "probe" => library!(d, "ds_probe")?,
-                        _ => return Err("unknown dusk study arm".into()),
-                    };
-                    eprintln!("SkyArc DuskStudy library={} late={}",key,Self::dusk_late() as u8);
-                    library
-                }
-                #[cfg(not(skyarc_dusk_study))]
-                { library!(d, "dusk_primary")? }
-            }, {
+            TimeOfDay::Dusk => (library!(d, "dusk_primary")?, {
                 permit()?;
                 library!(d, "dusk_reflection")?
             }),
@@ -691,8 +604,6 @@ impl Programs {
         }
         let mut pair = Box::new(self.clone());
         let p = pair.t2b.as_deref_mut().ok_or("no temporal primary")?;
-        #[cfg(skyarc_dusk_study)]
-        {p.dusk_index=uses_index;}
         let opaque = |vs: &str, fs: &str| {
             permit()?;
             #[cfg(feature = "jitter-lab")]
@@ -719,18 +630,9 @@ impl Programs {
         if crowns {
             if p.pure35.is_none() { return Err("Primary crowns require both city entries".into()); }
             let mask = opaque("grove_pre_vs", "leaf_mask_fs")?;
-            #[cfg(skyarc_dusk_study)]
-            let fs = if shade_id == 0 { "tree_fs" } else { "settled_tree_fs" };
-            #[cfg(not(skyarc_dusk_study))]
-            let fs = "tree_fs";
-            let shade = opaque("grove_pre_vs", fs)?;
-            #[cfg(skyarc_dusk_study)]
-            if period == TimeOfDay::Dusk {
-                eprintln!("SkyArc DuskStudy shade_id={shade_id} entry={fs}");
-            }
+            let shade = opaque("grove_pre_vs", "tree_fs")?;
             permit()?;
-            p.primary_crowns = Some(PrimaryCrowns { mask, shade, settled: settled_crowns(d)?,
-                #[cfg(skyarc_dusk_study)] shade_id });
+            p.primary_crowns = Some(PrimaryCrowns { mask, shade, settled: settled_crowns(d)? });
         }
         #[cfg(feature = "jitter-lab")]
         if matches!(arm, City::Leaf | City::LeafFirst | City::TownLeaf) {

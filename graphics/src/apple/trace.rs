@@ -19,10 +19,6 @@ use metal::{Buffer, DeviceRef, RenderCommandEncoderRef};
 use objc::runtime::{Object, BOOL, NO};
 use objc::{msg_send, sel, sel_impl};
 
-#[cfg(skyarc_dusk_grid)]
-#[path = "dusk_grid.rs"]
-mod dusk_grid;
-
 /// Fragment buffer index of the per-triangle `float4` surface table.
 const SURFACE_INDEX: u64 = 3;
 /// These limits apply to reflection / shadow geometry only. Rasterization
@@ -332,57 +328,7 @@ impl TraceBuilder {
             bounds
         };
         let day = project(TimeOfDay::Day.sun());
-        // The fixed Dusk sun points toward -X,-Z. Intersect the continuous
-        // ray interval with BOTH horizontal slabs of the pair of 64 m cells.
-        // From caster to receiver the displacement is -sun.xz * t. Cell
-        // centres differ by (dx,dz)*64, each endpoint can vary by 32 m.
-        // Reuse the existing loose projection if the preset ever changes quadrant.
-        let sun = TimeOfDay::Dusk.sun();
-        #[cfg(skyarc_dusk_study)]
-        let corridor = {
-            let use_slab = std::env::var("SKYARC_DUSK_SLAB").as_deref() == Ok("1");
-            eprintln!("SkyArc DuskStudy slab={}",use_slab as u8);
-            use_slab
-        };
-        #[cfg(not(skyarc_dusk_study))]
-        let corridor = true;
-        let dusk = if corridor && sun.x < -0.25 && sun.z < -0.25 && sun.y > 0. {
-            let mut taps = Vec::new();
-            let slab = |d: i32, v: f32| {
-                let centre = d as f32 * CELL;
-                // Pad both sides well beyond f32 coordinate rounding.
-                let half = CELL + 0.125;
-                ((centre - half) / v, (centre + half) / v)
-            };
-            // nativeAny and nativeHit use [0.58,1150]. Pad the near end,
-            // and the lower bound for height separately, towards the caster.
-            for dz in 0..=19 {
-                let (z0, z1) = slab(dz, -sun.z);
-                for dx in 0..=19 {
-                    let (x0, x1) = slab(dx, -sun.x);
-                    if x0.max(z0).max(0.5) <= x1.min(z1).min(1150.) {
-                        taps.push((dx, dz, sun.y * (x0.max(z0) - 0.5).max(0.)));
-                    }
-                }
-            }
-            let mut bounds = vec![0u16; tops.len()];
-            for (i, top) in tops.iter().copied().enumerate() {
-                if top <= -8. {
-                    continue;
-                }
-                let (x, z) = (i as i32 % N, i as i32 / N);
-                for &(dx, dz, drop) in &taps {
-                    let h = top + 8. - drop;
-                    if h > 0. && x + dx < N && z + dz < N {
-                        let b = &mut bounds[idx(x + dx, z + dz)];
-                        *b = (*b).max(h.ceil().min(4095.) as u16);
-                    }
-                }
-            }
-            bounds
-        } else {
-            project(sun)
-        };
+        let dusk = project(TimeOfDay::Dusk.sun());
         // The former third corridor is obsolete. Keep the low 12-bit
         // source field intact for the generic grid and the two live bounds in z.
         for (i, block) in blocks.iter_mut().take(tops.len()).enumerate() {
@@ -530,36 +476,6 @@ impl TraceBuilder {
         while self.open > 1 && self.buildings() + reserve > cap {
             self.open -= 1;
             self.classes[self.open].clear();
-        }
-    }
-
-    // Called once on the same builder that will be consumed by finish_fleet.
-    // No additions are allowed between these steps. The second fit is idempotent.
-    #[cfg(skyarc_dusk_grid)]
-    pub(super) fn dusk_grid(&mut self) -> Vec<u32> {
-        let key=std::env::var("SKYARC_DUSK_STUDY").unwrap_or_default();
-        if !matches!(key.as_str(),"grid"|"glive"|"gslive"|"gsun") { return Vec::new(); }
-        match std::env::var("SKYARC_DUSK_GRID").as_deref() {
-            Ok("1") => (),
-            Err(std::env::VarError::NotPresent) | Ok("0") => return Vec::new(),
-            _ => {
-                eprintln!("SkyArc DuskGrid disabled: invalid SKYARC_DUSK_GRID");
-                return Vec::new();
-            }
-        }
-        self.fit(self.cap);
-        let start = std::time::Instant::now();
-        let sun = crate::period::TimeOfDay::Dusk.sun();
-        match dusk_grid::build(sun, self.classes.iter().map(|s| s.points.as_slice())) {
-            Ok(words) => {
-                eprintln!("SkyArc DuskGrid build triangles={} bytes={} elapsed_us={}",
-                    self.buildings(), words.len() * 4, start.elapsed().as_micros());
-                words
-            }
-            Err(reason) => {
-                eprintln!("SkyArc DuskGrid disabled: {reason}");
-                Vec::new()
-            }
         }
     }
 
@@ -892,44 +808,6 @@ fn sun_corridors_cover_real_hits_even_without_reflection_shells() {
     assert_eq!(headers[0][2] as u32, 0xff_ffff);
     assert_eq!(headers[384 * 768 + 384][2], 0.);
     assert!(headers.iter().all(|h| h[3] == 0.));
-}
-
-#[test]
-fn dusk_corridor_keeps_long_hits_and_drops_impossible_cells() {
-    use crate::period::TimeOfDay;
-    let mut b = TraceBuilder {
-        classes: Default::default(),
-        terrain: vec![],
-        indices: vec![],
-        open: CLASSES,
-        cap: MOBILE_CAP,
-    };
-    let mut headers = vec![[0., 0., 0., 31.]; 768 * 768];
-    let sun = TimeOfDay::Dusk.sun();
-    let cell = |v: f32| ((v + 24576.) / 64.) as usize;
-    let index = |p: Vec3| cell(p.x) + 768 * cell(p.z);
-    let target = Vec3::new(32., 200., 32.);
-    b.classes[0].push([target, target + Vec3::X, target + Vec3::Z], [0.; 4]);
-    b.sun_bounds(&mut headers);
-    let away = index(target) - 1;
-    assert_eq!(headers[away][2] as u32 >> 12, 0);
-    assert!((headers[away][2] as u32 & 4095) > 0);
-    assert_eq!(headers[index(target) + 4 * 768][2] as u32 >> 12, 0);
-    assert_eq!(headers[0][2] as u32, 0xff_ffff);
-    for t in [0.58, 64., 965.99, 966., 966.01, 1149.99, 1150.] {
-        let p = target - t * sun - 0.12 * Vec3::Y;
-        assert!((headers[index(p)][2] as u32 >> 12) as f32 - 8. > p.y);
-    }
-    // On a scene rebuild, a replacement low-rise must not inherit the old
-    // projected height. Keep both grid layout and the generic field.
-    b.classes[0].clear();
-    let low = Vec3::new(-2048., 12., 768.);
-    b.classes[2].push([low, low + Vec3::X, low + Vec3::Z], [0.; 4]);
-    b.sun_bounds(&mut headers);
-    assert_eq!(headers[index(target)][2], 0.);
-    let p = low - 75. * sun;
-    assert!((headers[index(p)][2] as u32 >> 12) as f32 - 8. > p.y);
-    assert!(headers.iter().all(|h| h[3] == 31.));
 }
 
 #[test]

@@ -337,25 +337,7 @@ fn townleaf_counts_submissions_without_crediting_fallback_draws() {
                (5, 2, 2, 1, 2, 2, 14));
 }
 
-// A07. CPU receipts for the committed A05 photo trajectory only. No image readback.
-#[cfg(skyarc_dusk_study)]
-#[derive(Default)]
-pub(super) struct VisualPages {
-    pub want: Vec<usize>,
-    pub shade: Vec<[u64; 2]>,
-    pub mask: Vec<[u64; 2]>,
-    pub avenue: u64,
-    // [page, resident, available shadow instances, selected by the retained leaf key].
-    pub shadow: Vec<[u64; 4]>,
-    pub plan: Vec<usize>,
-    pub active: Vec<usize>,
-    pub settled: u8,
-    pub limit: u64,
-}
-
 pub(super) struct Scene {
-    #[cfg(skyarc_dusk_study)]
-    pub(super) visual: Option<VisualPages>,
     #[cfg(skyarc_t2)]
     t2_epoch: u64,
     pub(super) mist_test: MistTest,
@@ -541,7 +523,7 @@ fn begin_with_depth<'a>(
         #[cfg(all(test, target_os = "macos"))]
         super::review::observe(pass, name);
         super::stages::attach(pass, name);
-        #[cfg(any(feature = "jitter-lab", skyarc_dusk_stages))]
+        #[cfg(feature = "jitter-lab")]
         super::j_stages::attach(cmd, pass, name);
     }
     let e = cmd.new_render_command_encoder(pass);
@@ -763,7 +745,7 @@ impl Scene {
         e.set_scissor_rect(rect);
 
         e.set_depth_stencil_state(&self.opaque);
-        self.bind(e, &u, t, false);
+        self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));
         for m in &self.city {
             let which = if m.facade && self.flight294.is_some() { &pipes.k14 } else if m.facade { &pipes.facade } else { &pipes.town };
@@ -873,13 +855,9 @@ impl Scene {
         let vessels = std::mem::take(&mut city.vessels);
         let vessel_side = world::vessels::side(vessels.len());
         pages.insert(0, Geometry::city_base(d, city)?);
-        #[cfg(skyarc_dusk_grid)]
-        let mut dusk_grid = Vec::new();
         if let Some(b) = builder.as_mut() {
             b.add(&terrain, true);
             b.sun_bounds(&mut blocks);
-            #[cfg(skyarc_dusk_grid)]
-            { dusk_grid = b.dusk_grid(); }
         }
         let land = Geometry::upload(d, terrain)?;
         let outfits: Vec<_> = FLEET.iter().map(|&arc49| world::outfit_for(arc49)).collect();
@@ -903,12 +881,7 @@ impl Scene {
         .map_err(|reason| eprintln!("SkyArc A1 RT OFF • {reason}"))
         .ok();
         let ridge = world::lighting::horizon::build(heights, bake);
-        let inputs = Inputs::new(d, heights, &ridge, &blocks,
-            #[cfg(skyarc_dusk_grid)]
-            if trace.is_some() { &dusk_grid } else { &[] },
-        )?;
-        #[cfg(skyarc_dusk_grid)]
-        drop(dusk_grid);
+        let inputs = Inputs::new(d, heights, &ridge, &blocks)?;
         drop(blocks);
         drop(ridge);
         let (indices, water) = world::water::grid();
@@ -1084,8 +1057,6 @@ impl Scene {
             vessels,
             vessel_depth: texture(d, [vessel_side; 2], DEPTH, false).ok_or("vessel depth")?,
             cell: None,
-            #[cfg(skyarc_dusk_study)]
-            visual: None,
             leaves: None,
             #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
             leaf_lab,
@@ -1109,10 +1080,6 @@ impl Scene {
             if std::env::var_os("SKYARC_HOLD_CLEAR").is_some() {
                 assert!(std::env::var_os("SKYARC_ASYNC_PIPES").is_some());
                 gate.set_active(false);
-            }
-            #[cfg(skyarc_dusk_study)]
-            if let Some(prog)=scene.clear_dusk.as_mut() {
-                prog.dusk_index=scene.inputs.dusk_bytes>scene.block_count as u32*16;
             }
             Programs::prepare_clear(d, gate, [
                 (TimeOfDay::Day, scene.daylight.as_mut()),
@@ -1219,7 +1186,7 @@ impl Scene {
         }
         &self.shadow
     }
-    fn bind(&self, e: &Encoder, u: &Uniforms, targets: &Targets, allow_index: bool) -> u32 {
+    fn bind(&self, e: &Encoder, u: &Uniforms, targets: &Targets) {
         send(e, u);
         self.inputs.bind(e);
         for (slot, t) in [
@@ -1232,31 +1199,19 @@ impl Scene {
         ] {
             e.set_fragment_texture(slot, Some(t));
         }
-        self.bind_rays(e, u, allow_index)
+        self.bind_rays(e, u);
     }
-    fn bind_rays(&self, e: &Encoder, u: &Uniforms, _allow_index: bool) -> u32 {
+    fn bind_rays(&self, e: &Encoder, u: &Uniforms) {
         let mut sizes = [self.block_count as u32 * 16, 0, 0];
         if let Some((_, accel)) = self.rt.as_ref().filter(|_| u.optics[0] > 0.5) {
             let quad = u.flap[3] > 0.5;
             let arc49 = false;
             accel.bind_for(e, quad, arc49);
             sizes = accel.sizes_for(self.block_count, quad, arc49);
-            // Publish the optional suffix only for the exact, checked solar
-            // direction of this frame, including the history-enabled primary.
-            #[cfg(skyarc_dusk_grid)]
-            if _allow_index && self.inputs.dusk_bytes > sizes[0] && u.optics[0] == 1.
-                && !quad && !arc49 && u.origin[3] == 0. && u.canopy_origin[2] == 0.
-                && u.canopy_origin[0] == self.block_count as f32
-                && u.climate[0] == 0. && u.atmosphere[..2] == [0., 0.]
-                && u.sun == TimeOfDay::Dusk.sun().extend(0.24).to_array()
-            {
-                sizes[0] = self.inputs.dusk_bytes;
-            }
         }
         // Naga's buffer size table follows the original runtime array declarations.
         e.set_fragment_bytes(20, 12, sizes.as_ptr().cast());
         e.set_vertex_bytes(20, 12, sizes.as_ptr().cast());
-        sizes[0]
     }
     #[allow(clippy::too_many_arguments)]
     fn traffic(
@@ -1694,7 +1649,7 @@ impl Scene {
             e.set_depth_stencil_state(&self.shade);
             send(e, &u);
             if let Some(solar) = &pipes.solar {
-                self.bind_rays(e, &u, false);
+                self.bind_rays(e, &u);
                 triangle(e, solar, 3);
             } else {
                 e.set_render_pipeline_state(&pipes.shadow);
@@ -1939,24 +1894,6 @@ impl Scene {
                 run.record(selection, leaf_event, measured);
             }
         }
-        #[cfg(skyarc_dusk_study)]
-        let mut visual = if measured { self.visual.take() } else { None };
-        #[cfg(skyarc_dusk_study)]
-        if let Some(p) = &mut visual {
-            (p.plan, p.active, p.settled, p.limit) = self.stream.capture_residency();
-            p.avenue = self.avenues.as_ref().map_or(0, |a| a.length() / 44);
-            // Off-camera trees can cast into the view. Account for the whole light footprint.
-            if direct && quality >= 0 {
-                for tile in &self.land.tiles {
-                    if tile.center.distance_squared(absolute) <= (tile.radius + 2060.).powi(2) {
-                        let page = self.stream.active.get(&tile.id);
-                        let selected = self.leaves.as_ref().is_some_and(|k| k.contains(tile.id));
-                        p.shadow.push([tile.id as u64, page.is_some() as u64,
-                            page.map_or(0, |m| u64::from(m.caster_instances())), selected as u64]);
-                    }
-                }
-            }
-        }
         let mut sea =
             world::water::visible(&self.water, Vec3::new(eye.x, -s.p.y, eye.z), &clip, cutoff)
                 .peekable();
@@ -2005,7 +1942,7 @@ impl Scene {
                 Some(&t.mirror),
                 Some(&t.mirror_depth),
             );
-            self.bind(e, &rev, t, false);
+            self.bind(e, &rev, t);
             e.set_depth_stencil_state(&self.opaque);
             if !self.full_mirror && !map && absolute.y >= 64. {
                 self.cover.mask(
@@ -2130,17 +2067,7 @@ impl Scene {
         let pipes = if t2_active { pair.unwrap_or(pipes).t2b.as_deref().expect("validated T2b primary") } else { pipes };
         let e = begin_with_depth(cmd, "Survey and flight", Some(&t.image), Some(&t.depth),
                                  measured, keep_depth);
-        #[cfg(skyarc_dusk_study)]
-        let index_ok=t2_active && flight07 && library==3 && v.camera==0 && v.quality==1
-            && time==TimeOfDay::Dusk && clear_contract && pipes.dusk_index
-            && pair.and_then(|p| p.t2b.as_deref()).is_some_and(|p| std::ptr::eq(p, pipes));
-        #[cfg(not(skyarc_dusk_study))]
-        let index_ok=false;
-        let _bound_bytes=self.bind(e, &u, t, index_ok);
-        #[cfg(skyarc_dusk_study)]
-        if measured {
-            self.experiment218.dusk_grid_id=(index_ok && _bound_bytes>self.block_count as u32 * 16) as u8;
-        }
+        self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));
         e.set_depth_stencil_state(&self.opaque);
         #[cfg(skyarc_t2)]
@@ -2184,19 +2111,13 @@ impl Scene {
             if time == TimeOfDay::Dusk {
                 return flight07 && selected.is_some() && window.is_some() && v.camera == 0
                     && v.quality == 1 && hardware.is_some() && t2_active && clear_contract
-                    && library == 3 && pipes.pure35.is_some() && Programs::dusk_leaf_enabled()
+                    && library == 3 && pipes.pure35.is_some()
                     && pair.and_then(|p| p.t2b.as_deref()).is_some_and(|p| std::ptr::eq(p, pipes));
             }
             false
         });
         #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
-        let leaf = crowns.map(|p| {
-            #[cfg(skyarc_dusk_study)]
-            let first = time != TimeOfDay::Dusk || !Programs::dusk_late();
-            #[cfg(not(skyarc_dusk_study))]
-            let first = true;
-            (&p.mask, first)
-        });
+        let leaf = crowns.map(|p| (&p.mask, true));
         #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
         let mut crown_draws = super::lab218::CrownDraws::default();
         #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
@@ -2222,8 +2143,6 @@ impl Scene {
                 if visible(&clip, t) && t.center.distance_squared(focus) < geometry::DETAIL.powi(2) {
                     if let Some(m) = self.stream.active.get(&t.id) {
                         let _instances = m.grove(e, t, absolute, trees294);
-                        #[cfg(skyarc_dusk_study)]
-                        if let Some(p) = &mut visual { p.mask.push([t.id as u64, _instances]); }
                         #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
                         if let Some(f) = receipt.as_deref_mut() {
                             f.mask_tiles += usize::from(_instances != 0);
@@ -2435,8 +2354,6 @@ impl Scene {
                 return false;
             }
             if t.center.distance_squared(focus) < geometry::DETAIL.powi(2) {
-                #[cfg(skyarc_dusk_study)]
-                if let Some(p) = &mut visual { p.want.push(t.id); }
                 if let Some(m) = self.stream.active.get(&t.id) {
                     #[cfg(skyarc_t2)]
                     if t2_active { terrain.mark(t.id,true); }
@@ -2513,22 +2430,6 @@ impl Scene {
                 });
             }
         }
-        #[cfg(skyarc_dusk_study)]
-        if let Some((mask, false)) = leaf {
-            e.set_depth_stencil_state(&self.opaque);
-            street_mask(mask);
-            if let Some(f) = receipt.as_deref_mut() {
-                f.pre = self.avenues.as_ref().map_or(0, |a| a.length() / 44);
-            }
-            for (tile,m) in &fine {
-                let n=m.grove(e,tile,absolute,trees294);
-                if let Some(p) = &mut visual { p.mask.push([tile.id as u64, n]); }
-                if let Some(f) = receipt.as_deref_mut() {
-                    f.mask_tiles += usize::from(n!=0);
-                    f.mask_instances += n;
-                }
-            }
-        }
         #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
         if let Some(p) = crowns {
             e.set_depth_stencil_state(&p.settled);
@@ -2562,23 +2463,21 @@ impl Scene {
                 ids[tile.id / 64] &= !bit;
             }
             let _instances = m.grove(e, tile, absolute,trees294);
-            #[cfg(skyarc_dusk_study)]
-            if let Some(p) = &mut visual { p.shade.push([tile.id as u64, _instances]); }
             #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
             if let Some(f) = receipt.as_deref_mut() {
                 f.shade_tiles += usize::from(_instances != 0);
                 f.shade_instances += _instances;
             }
         }
-        #[cfg(skyarc_dusk_study)]
-        if measured { self.visual = visual; }
         #[cfg(skyarc_dusk_leaf)]
-        if measured && time == TimeOfDay::Dusk && crowns.is_some() {
-            self.experiment218.dusk_crowns = Some(crown_draws);
-            #[cfg(skyarc_dusk_study)]
-            if let Some(p)=crowns { self.experiment218.dusk_shade_id=p.shade_id; }
-            static FIRST: std::sync::Once = std::sync::Once::new();
-            FIRST.call_once(|| eprintln!("SkyArc A1 DuskLeaf encoded {crown_draws:?}"));
+        if measured && time == TimeOfDay::Dusk && crowns.is_some() && crown_draws.mask_tiles != 0 {
+            // Wait for the first streamed grove. A street-only frame at
+            // flight entry cannot certify the fine-tile pass.
+            static FIRST_GROVE: std::sync::Once = std::sync::Once::new();
+            FIRST_GROVE.call_once(|| {
+                let line = format!("Arc07 Dusk T2 crowns {crown_draws:?}\n");
+                let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), line.as_bytes());
+            });
         }
         #[cfg(skyarc_day_proof)]
         if measured && day_job != 0 && session.is_some() {

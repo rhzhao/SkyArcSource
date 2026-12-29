@@ -199,7 +199,7 @@ pub(super) struct Frame {
     #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
     pub(super) slot: super::slot305::Sample,
     stamp: Option<Arc<Stamp>>,
-    #[cfg(any(feature = "jitter-lab", skyarc_dusk_stages))]
+    #[cfg(feature = "jitter-lab")]
     pub(super) probe: Option<Arc<super::j_stages::Probe>>,
 }
 impl Frame {
@@ -313,15 +313,13 @@ pub(super) struct Recorder {
     page_phase: u32,
     count: u64,
     submits: u64,
-    #[cfg(any(feature = "jitter-lab", skyarc_dusk_stages))]
+    #[cfg(feature = "jitter-lab")]
     stage_run: Option<Arc<super::j_stages::Run>>,
-    #[cfg(any(feature = "jitter-lab", skyarc_dusk_stages))]
+    #[cfg(feature = "jitter-lab")]
     stage_bucket: u64,
     pub(super) segment: u64,
     #[cfg(skyarc_autolink)]
     pub(super) flight_id: u64,
-    #[cfg(skyarc_autolink)]
-    pub(super) dusk_epoch: u64,
     #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
     pub(super) slot_feedback: Option<super::slot_auto::Feedback<SlotReceipt>>,
     #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
@@ -456,16 +454,8 @@ impl Recorder {
             slot_feedback: None,
             #[cfg(feature = "jitter-lab")]
             stage_run,
-            #[cfg(skyarc_dusk_stages)]
-            stage_run: None,
             page: Vec::with_capacity(PAGE),
             ..Self::default()
-        }
-    }
-    #[cfg(skyarc_dusk_stages)]
-    pub(super) fn arm_dusk_stages(&mut self, label: &str) {
-        if self.named && self.reflight.is_none() && self.connected() {
-            self.stage_run = super::j_stages::Run::dusk(label);
         }
     }
     pub(super) fn capturing_reflight(&self) -> bool {
@@ -490,10 +480,11 @@ impl Recorder {
         }
     }
     #[cfg(skyarc_autolink)]
-    pub(super) fn dusk_source(&self, checking: bool) -> bool {
+    pub(super) fn dusk_source(&self, checking: bool, audit: bool) -> bool {
         match &self.reflight {
-            None => !checking && !self.named,
-            Some((_, 22 | 24)) => checking && self.named,
+            None => !checking && !self.named && !audit,
+            Some((_, 22 | 24)) => checking && self.named && !audit,
+            Some((_, 3 | 5 | 6)) => checking && self.named && audit,
             _ => false,
         }
     }
@@ -605,10 +596,8 @@ impl Recorder {
             frame.submit = self.submits;
             // A failed acquire never consumes an anchor. A long hitch never
             // triggers catch-up work for skipped simulation buckets.
-            #[cfg(any(feature = "jitter-lab", skyarc_dusk_stages))]
-            if frame.probe.is_some()
-                || (cfg!(skyarc_dusk_stages) && self.submits == 1 && self.stage_run.is_some())
-            {
+            #[cfg(feature = "jitter-lab")]
+            if frame.probe.is_some() {
                 self.stage_bucket = super::j_stages::sim_bucket(frame.sim);
             }
             let key = (
@@ -786,7 +775,7 @@ impl Recorder {
         self.input_serial = 0;
         self.input_time = 0.;
         self.backlog.through.store(0, Ordering::Release);
-        #[cfg(any(feature = "jitter-lab", skyarc_dusk_stages))]
+        #[cfg(feature = "jitter-lab")]
         {
             self.stage_run = None;
             self.stage_bucket = 0;
@@ -833,15 +822,9 @@ impl Recorder {
             eprintln!("SkyArc cadence flush incomplete");
         }
     }
-    #[cfg(any(feature = "jitter-lab", skyarc_dusk_stages))]
+    #[cfg(feature = "jitter-lab")]
     pub(super) fn stage_at_pose(&self, f: &mut Frame) {
         if let Some(run) = &self.stage_run {
-            #[cfg(skyarc_dusk_stages)]
-            if !(f.target > 0. && f.live && f.jet == 7 && f.view == 0 && f.route == 10
-                && f.period <= 2 && f.weather == 0 && f.quality == 1 && f.source == 1)
-            {
-                return;
-            }
             if f.probe.is_none() {
                 f.probe = run.select_sim(self.submits, f.marker, f.sim, self.stage_bucket);
             }
@@ -1378,7 +1361,7 @@ impl Log {
             writeln!(x, "{}", f.use_rate as u8)?;
             #[cfg(not(target_os = "ios"))]
             writeln!(x, "{}", f.source)?;
-            #[cfg(any(feature = "jitter-lab", skyarc_dusk_stages))]
+            #[cfg(feature = "jitter-lab")]
             if let Some(probe) = f.probe.as_ref().filter(|_| f.submit != 0) {
                 x.flush()?; // Never publish a row for a missing cadence submission.
                 let key = [self.session, f.segment, f.serial, f.submit];
