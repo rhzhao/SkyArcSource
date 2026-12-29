@@ -51,13 +51,34 @@ const PLAN: &[(Action, State, u64)] = &[
     (Home, Menu, 700),
 ];
 
+// Explicit capture only. Change the period in flight, preserve the paused
+// session and use the normal same-scene Reset independently in all three.
+const DUSK_ARG: &str = "--reflight-dusk";
+const DUSK_PLAN: &[(Action, State, u64)] = &[
+    (Aircraft(0), Menu, 650),
+    (Start, Flying, 3800),
+    (Period(1), Flying, 3500),
+    (Pause, Paused, 750),
+    (Pause, Flying, 3000),
+    (Reset, Flying, 3400),
+    (Period(2), Flying, 3500),
+    (Reset, Flying, 3400),
+    (Period(0), Flying, 3700),
+    (Reset, Flying, 3500),
+    (Home, Menu, 800),
+];
+
 // An explicit recorder for the ordinary iOS route. Never make this a
 // Trial or a scripted clock. Reject mixed launches before opening a window.
 pub(super) fn capture(args: &[String]) -> Result<Option<&str>, ()> {
-    if !args.iter().any(|s| s.starts_with("--capture-reflight")) {
+    if !args.iter().any(|s| s.starts_with("--capture-reflight") || s.starts_with(DUSK_ARG)) {
         return Ok(None);
     }
     if cfg!(all(target_os = "ios", feature = "a1-flight", skyarc_t2, not(feature = "jitter-lab"))) {
+        let args = match args {
+            [base @ .., flag] if flag == DUSK_ARG => base,
+            _ => args,
+        };
         if let [_, q, one, link, check, capture, label] = args {
             if q == "--quality" && one == "1" && link == "--scene-display-link"
                 && check == "--check-reflight" && capture == "--capture-reflight"
@@ -72,6 +93,7 @@ pub(super) fn capture(args: &[String]) -> Result<Option<&str>, ()> {
 }
 
 pub(super) struct Check {
+    dusk: bool,
     index: usize,
     started: Option<Instant>,
     since: Instant,
@@ -103,9 +125,12 @@ impl Check {
             eprintln!("SkyArc reflight SKIP conflicting launch mode");
             return None;
         }
+        let dusk = args.last().is_some_and(|a| a == DUSK_ARG);
+        if dusk && !matches!(capture(args), Ok(Some(_))) { return None; }
         let now = Instant::now();
         eprintln!("SkyArc reflight waiting for Arc07 menu");
         Some(Self {
+            dusk,
             index: 0,
             started: None,
             since: now,
@@ -132,6 +157,7 @@ impl Check {
     }
 
     pub(super) fn step(&mut self, c: &mut Client) -> bool {
+        let plan = if self.dusk { DUSK_PLAN } else { PLAN };
         let now = Instant::now();
         if c.gpu.failed || c.gpu.submission_errors() != 0 {
             return self.fail(c, "gpu");
@@ -148,7 +174,7 @@ impl Check {
         let shown = c.gpu.presented_frames();
         let elapsed = now - self.since;
         if let Some(start) = self.started {
-            let (action, expected, ms) = PLAN[self.index];
+            let (action, expected, ms) = plan[self.index];
             let state_ok = match expected {
                 Menu => c.ui.mode == 0 && c.session.is_none(),
                 Flying | Paused => {
@@ -159,7 +185,7 @@ impl Check {
                 return self.fail(c, "unexpected-state");
             }
             let budget = if cfg!(all(feature = "moire-dev", target_os = "macos")) {
-                PLAN.iter().map(|&(_, _, ms)| ms).sum::<u64>() + 9000
+                plan.iter().map(|&(_, _, ms)| ms).sum::<u64>() + 9000
             } else { 55_000 };
             if now - start > Duration::from_millis(budget) || elapsed > Duration::from_millis(ms + 4000) {
                 return self.fail(c, "timeout");
@@ -189,9 +215,9 @@ impl Check {
                     self.index + 1, c.ui.period);
             }
             self.index += 1;
-            if self.index == PLAN.len() {
+            if self.index == plan.len() {
                 eprintln!("SkyArc reflight PASS aircraft=Arc07 stages={} ms={} completed={completed} presented={shown} errors=0",
-                    PLAN.len(), (now - start).as_millis());
+                    plan.len(), (now - start).as_millis());
                 c.cadence.finish_reflight(true);
                 return false;
             }
@@ -205,6 +231,9 @@ impl Check {
             if c.ui.mode != 0 || c.session.is_some() {
                 return self.fail(c, "missing-menu");
             }
+            if self.dusk && (c.ui.period != 0 || !c.cadence.capturing_reflight()) {
+                return self.fail(c, "dusk-capture");
+            }
             self.original_period = c.ui.period;
             self.started = Some(now);
         }
@@ -215,11 +244,11 @@ impl Check {
         self.last_shown = shown;
         self.since = now;
         self.last_present = now;
-        let (action, state, _) = PLAN[self.index];
+        let (action, state, _) = plan[self.index];
         c.cadence.reflight_stage(if state == Flying { (self.index + 1) as u8 } else { 0 });
         eprintln!("SkyArc reflight begin stage={} action={action:?} completed={completed} presented={shown}", self.index + 1);
         c.action(action);
-        if self.index + 1 == PLAN.len() {
+        if self.index + 1 == plan.len() {
             c.action(Period(self.original_period));
         }
         true

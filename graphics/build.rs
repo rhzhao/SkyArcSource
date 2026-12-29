@@ -43,7 +43,7 @@ fn check_dusk_town() {
     let town = flag("SKYARC_A1_DUSK_TOWN").unwrap_or(false);
     let sun = flag("SKYARC_A1_DUSK_TOWN_SUN");
     if !town {
-        assert!(sun != Some(true), "Dusk sun option requires SKYARC_A1_DUSK_TOWN=1");
+        assert!(sun.is_none(), "Dusk sun option requires SKYARC_A1_DUSK_TOWN=1");
         return;
     }
     assert!(

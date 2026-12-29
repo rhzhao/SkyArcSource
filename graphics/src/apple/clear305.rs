@@ -592,7 +592,7 @@ impl Programs {
             TimeOfDay::Dusk => ({
                 #[cfg(skyarc_dusk_study)]
                 {
-                    let key = std::env::var("SKYARC_DUSK_STUDY").unwrap_or_else(|_| "default".into());
+                    let key = std::env::var("SKYARC_DUSK_STUDY").unwrap_or_else(|_| "sun".into());
                     let required=matches!(key.as_str(),"grid"|"glive"|"gsun"|"gslive");
                     if required != (std::env::var("SKYARC_DUSK_GRID").as_deref()==Ok("1")) {
                         return Err("diagnostic shadow index selection disagrees with program".into());
@@ -614,6 +614,11 @@ impl Programs {
                         "back" => library!(d, "ds_back")?,
                         "town" => library!(d, "ds_town")?,
                         "sun" => library!(d, "ds_sun")?,
+                        "scalar" => library!(d, "ds_scalar")?,
+                        "tri" => library!(d, "ds_tri")?,
+                        "fixed" => library!(d, "ds_fixed")?,
+                        "merged" => library!(d, "ds_merged")?,
+                        "fused" => library!(d, "ds_fused")?,
                         "joint" => library!(d, "ds_joint")?,
                         "detail" => library!(d, "ds_detail")?,
                         "tail" => library!(d, "ds_tail")?,

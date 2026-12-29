@@ -16,6 +16,10 @@ mod dusk_rays;
 mod dusk_grid;
 #[path = "dusk_settled.rs"]
 mod dusk_settled;
+#[path = "dusk_fixed.rs"]
+mod dusk_fixed;
+#[path = "dusk_boundary.rs"]
+mod dusk_boundary;
 #[path="dusk_back.rs"]
 mod dusk_back;
 #[path = "key294.rs"]
@@ -81,6 +85,8 @@ pub(super) fn build(temporal: bool) {
     };
     println!("cargo:rerun-if-changed=metal_libraries.rs");
     println!("cargo:rerun-if-changed=dusk_rays.rs");
+    println!("cargo:rerun-if-changed=dusk_fixed.rs");
+    println!("cargo:rerun-if-changed=dusk_boundary.rs");
     println!("cargo:rerun-if-changed=dusk_back.rs");
     println!("cargo:rerun-if-changed=dusk_settled.rs");
     println!("cargo:rustc-check-cfg=cfg(skyarc_dusk_study)");
@@ -211,6 +217,11 @@ pub(super) fn build(temporal: bool) {
                 let source = out.join(format!("ds_{label}.metal"));
                 let full=clear305::append_dusk(&src);
                 let full=match label {
+                    "scalar"|"tri" => dusk_boundary::transform(&full,label),
+                    "fused" => dusk_boundary::transform(&full,"scalar"),
+                    _ => full,
+                };
+                let full=match label {
                     "early"|"lod"|"cut"|"live" => dusk_settled::append(full,label),
                     "slive"|"glive"|"gslive" => dusk_settled::append(full,"live"),
                     _ => full,
@@ -233,6 +244,11 @@ pub(super) fn build(temporal: bool) {
             let city=clear305::dusk_city(&code,&out,true);
             for label in ["early","lod","cut","live","grid","glive"] { alt(label,code.clone()); }
             for label in ["sun","gsun","slive","gslive"] { alt(label,city.clone()); }
+            for label in ["scalar","tri"] { alt(label,city.clone()); }
+            alt("fixed",dusk_fixed::specialize(&city,false));
+            let combined=dusk_fixed::specialize(&city,true);
+            alt("merged",combined.clone());
+            alt("fused",combined);
             alt("joint",dusk_back::apply(city));
             alt("detail",dusk_rays::specialize(code.clone(),Mode::Detail));
             alt("tail",dusk_rays::specialize(code.clone(),Mode::Tail));

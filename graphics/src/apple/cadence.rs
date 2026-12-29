@@ -320,6 +320,8 @@ pub(super) struct Recorder {
     pub(super) segment: u64,
     #[cfg(skyarc_autolink)]
     pub(super) flight_id: u64,
+    #[cfg(skyarc_autolink)]
+    pub(super) dusk_epoch: u64,
     #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
     pub(super) slot_feedback: Option<super::slot_auto::Feedback<SlotReceipt>>,
     #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
@@ -485,6 +487,14 @@ impl Recorder {
         if self.tx.is_some() {
             self.input_time = pacing::seconds();
             self.input_serial += 1
+        }
+    }
+    #[cfg(skyarc_autolink)]
+    pub(super) fn dusk_source(&self, checking: bool) -> bool {
+        match &self.reflight {
+            None => !checking && !self.named,
+            Some((_, 22 | 24)) => checking && self.named,
+            _ => false,
         }
     }
     #[cfg(skyarc_autolink)]

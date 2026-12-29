@@ -151,10 +151,26 @@ fn autolink_launch(args: &[String]) -> bool {
 }
 
 #[cfg(skyarc_autolink)]
-fn flight_eligible(c: &Client) -> bool {
+fn dusk_launch(base: bool, value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(value) = value else { return false };
+    let request = match value.to_str() {
+        Some("1") => "1",
+        Some("0") => "0",
+        _ => "invalid",
+    };
+    let enabled = base && request == "1";
+    eprintln!(concat!("SkyArc DuskLink build=", env!("SKYARC_APPLE_BUILD"),
+                      " requested={} enabled={}"), request, u8::from(enabled));
+    enabled
+}
+
+#[cfg(skyarc_autolink)]
+fn flight_eligible(c: &Client, dusk: bool) -> bool {
     c.can_link() && c.trial.is_none() && (c.reflight.is_none() || c.cadence.capturing_reflight())
         && c.options.input_source == 0 && c.cadence.link_open()
-        && c.ui.quality == 1 && c.ui.period == 0 && c.ui.view == 0
+        && c.ui.quality == 1 && c.ui.view == 0
+        && (c.ui.period == 0 || (dusk && c.ui.period == 1 && !c.ui.clean && !c.ui.replay
+            && c.cadence.dusk_source(c.reflight.is_some())))
         && c.orbit == glam::Vec2::ZERO && c.ui.flyout == 0
         && !c.ui.arc49 && !c.ui.drone && !c.ui.finished
         && c.preview.is_none() && c.rt && c.gpu.autolink_ready()
@@ -234,7 +250,12 @@ pub(super) fn run() {
     {
         host.display = Some(pacing::Driver::new(events.create_proxy()));
         #[cfg(skyarc_autolink)]
-        { host.autolink = autolink_launch(&std::env::args().collect::<Vec<_>>()); }
+        {
+            host.autolink = autolink_launch(&std::env::args().collect::<Vec<_>>());
+            host.dusk_autolink = dusk_launch(
+                host.autolink, std::env::var_os("SKYARC_DUSK_AUTOLINK").as_deref(),
+            );
+        }
     }
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     if host.display.is_some() && !matches!(aq::policy(&std::env::args().collect::<Vec<_>>()), Ok(None)) {
@@ -574,7 +595,9 @@ struct Host {
     #[cfg(skyarc_autolink)]
     autolink: bool,
     #[cfg(skyarc_autolink)]
-    flight_epoch: u64,
+    dusk_autolink: bool,
+    #[cfg(skyarc_autolink)]
+    flight_epoch: (u64, u64),
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
     aq_wake: Option<winit::event_loop::EventLoopProxy<()>>,
     #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
@@ -603,7 +626,9 @@ impl Default for Host {
             #[cfg(skyarc_autolink)]
             autolink: false,
             #[cfg(skyarc_autolink)]
-            flight_epoch: 0,
+            dusk_autolink: false,
+            #[cfg(skyarc_autolink)]
+            flight_epoch: (0, 0),
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
             aq_wake: None,
             #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
@@ -677,8 +702,14 @@ impl Host {
     fn select_flight(&mut self, now: Instant) -> Option<()> {
         use super::slot305::Arm;
         let c = self.client.as_ref()?;
-        let arm = if self.autolink && flight_eligible(c) { Arm::AutoLink } else { Arm::Off };
-        let id = c.cadence.flight_id;
+        let arm = if self.autolink && flight_eligible(c, self.dusk_autolink) {
+            Arm::AutoLink
+        } else {
+            Arm::Off
+        };
+        // Both periods can select AutoLink. Retire pending tickets on a crossing
+        // just as on a new flight. Driver::flight_debt survives a link restart.
+        let id = (c.cadence.flight_id, if self.dusk_autolink { c.cadence.dusk_epoch } else { 0 });
         let next = self.flight_epoch != id;
         self.flight_epoch = id;
         let driver = self.display.as_ref()?;

@@ -96,12 +96,13 @@ pub(super) fn parse(args: &[String]) -> Option<Replay> {
         short,
     };
     if short {
-        eprintln!(
-            "Dusk364 short start={:.5} measured={:.5} end={:.5}",
+        let line = format!(
+            "Dusk364 short start={:.5} measured={:.5} end={:.5}\n",
             replay.seconds(0, 0., false),
             replay.track.clip as f32 / 30.,
             replay.end()
         );
+        let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), line.as_bytes());
     }
     Some(replay)
 }

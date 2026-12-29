@@ -668,6 +668,12 @@ impl Client {
                 }
             }
             Period(p) => {
+                // Record each crossing, including a round trip between two host polls.
+                // The original host policy ignores this counter when the probe is off.
+                #[cfg(skyarc_autolink)]
+                if (self.ui.period == 1) != (p == 1) {
+                    self.cadence.dusk_epoch = self.cadence.dusk_epoch.wrapping_add(1);
+                }
                 self.ui.period = p;
                 self.ui.flyout = 0
             }
