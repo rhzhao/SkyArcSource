@@ -50,6 +50,8 @@ pub(super) struct Trial {
     continuous: Option<u8>,
     tour258: bool,
     dusk: Option<dusk364::Replay>,
+    #[cfg(skyarc_dusk_study)]
+    day_change: Option<(usize, f32)>,
     saved: usize,
     coast: bool,
     nora_throttle: f64,
@@ -141,6 +143,21 @@ fn tour258_args(args: &[String]) -> bool {
 }
 
 impl Trial {
+    #[cfg(skyarc_dusk_study)]
+    pub(super) fn begin_dusk_change(&mut self, current: u8) -> bool {
+        if current != 0 || self.period != 1 || !self.dusk.is_some_and(|d| d.track.from_day()) {
+            return false;
+        }
+        if self.day_change.is_some() || self.frames.is_empty() {
+            self.interrupted = true;
+            return false;
+        }
+        // Publish a single receipt after timing ends. Attempts after the action
+        // can be rejected before the first successful Dusk submission.
+        self.day_change = Some((self.frames.len(), self.local));
+        true
+    }
+
     pub(super) fn tour258_timing(&self) -> bool { self.tour258 }
     // Only the timer-to-link handoff of the explicit 113 s replay. At this
     // point Timeline::follow would anchor motion to this tick's Instant.
@@ -304,6 +321,8 @@ impl Trial {
             continuous,
             tour258,
             dusk,
+            #[cfg(skyarc_dusk_study)]
+            day_change: None,
             saved: 0,
             coast,
             nora_throttle: 0.,
@@ -421,6 +440,11 @@ impl Trial {
             let elapsed = now.duration_since(self.epoch.unwrap()).as_secs_f32();
             self.local = d.seconds(self.frames.len(), elapsed, self.photos);
             if self.local >= d.end() { return false; }
+            #[cfg(skyarc_dusk_study)]
+            if let Some(p) = d.track.day_period(self.local) {
+                self.period = p;
+                self.continuous = Some(p); // preserve the per-submission period assertion
+            }
             self.pose = d.track.fly(s, self.local);
             self.nora_throttle = s.cur().extra[0];
             self.id = d.track.marker(self.local);
@@ -798,6 +822,14 @@ impl Trial {
         #[cfg(skyarc_t2)]
         if self.wants_temporal() {
             if let Some(d) = self.dusk {
+                #[cfg(skyarc_dusk_study)]
+                if d.track.from_day() {
+                    if let Some((prior, at)) = self.day_change {
+                        eprintln!("Dusk364 change route=dayhomes from=0 to=1 prior={prior} t={at:.8}");
+                    } else {
+                        self.interrupted = true;
+                    }
+                }
                 let expected = if !self.photos { 0 } else if d.clip { 90 } else { 4 };
                 self.interrupted |= self.saved != expected || self.frames.is_empty();
                 eprintln!("Dusk364 route={} saved={} expected={expected}", d.track.name, self.saved);

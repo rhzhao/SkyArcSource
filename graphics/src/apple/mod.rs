@@ -1479,7 +1479,14 @@ impl Client {
             if let (Some(f), Some(id)) = (&mut trace, t.tour258_marker()) {
                 self.cadence.mark(f, id);
             }
-            self.ui.period = t.period;
+            #[cfg(skyarc_dusk_study)]
+            if t.begin_dusk_change(self.ui.period) {
+                self.action(Action::Period(1));
+            } else {
+                self.ui.period = t.period;
+            }
+            #[cfg(not(skyarc_dusk_study))]
+            { self.ui.period = t.period; }
         }
         #[cfg(feature="jitter-lab")]
         if let Some(mut r) = self.live305.take() {
