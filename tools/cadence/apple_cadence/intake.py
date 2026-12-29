@@ -92,7 +92,7 @@ def cells(line):
     return next(csv.reader([line.decode("utf-8-sig")], strict=True))
 
 
-def read_stream(fp, single, local, remaining, ring=""):
+def read_stream(fp, single, local, remaining, ring="", policy=None):
     header = fp.readline(MAX_ROW + 1)
     if not header:
         local["empty_file"] += 1
@@ -104,6 +104,10 @@ def read_stream(fp, single, local, remaining, ring=""):
     except (UnicodeError, csv.Error, StopIteration):
         raise InputIssue("帧记录表头不可读。") from None
     version = schema(fields, single)
+    if policy and fields != policy.header:
+        raise InputIssue("普通包策略核查需要完整的原生 flight-v2 表头。")
+    # An independent archived decoder can still consume the unmodified default interface.
+    options = {"dusk": True} if policy else {}
     index = {v: i for i, v in enumerate(fields)}
     columns = experiments.layout(index, version)
     flight_tail = columns and columns.family == "flight-v2"
@@ -172,7 +176,9 @@ def read_stream(fp, single, local, remaining, ring=""):
                     or (ring == "trial" and r.input_source == 5)):
                 raise InputIssue("原生目录与记录的输入来源不符，请按来源分别核对快照。")
             if columns or r.input_source == 5:
-                evidence = experiments.decode(columns, r, values, flag, values[index["input_source"]], lab)
+                if policy:
+                    policy.check_tokens(values, index, r)
+                evidence = experiments.decode(columns, r, values, flag, values[index["input_source"]], lab, **options)
                 r = r._replace(experiment=evidence)
             if (any(v is None or v < 0 for v in (r.segment, r.submission, r.dropped))
                     or (r.gpu_errors is not None and r.gpu_errors < 0)
@@ -365,7 +371,7 @@ def timing_only(aliases, merged, blocked, audit, pending):
                     unattributed(audit, pending, audit["files"][i-1], key, r)
 
 
-def load(paths, limits=Limits()):
+def load(paths, limits=Limits(), policy=None):
     """Merge identical overlaps once. Any conflicting attempt is permanently quarantined."""
     if not paths:
         raise InputIssue("至少需要一个原生 CSV 文件。")
@@ -401,7 +407,9 @@ def load(paths, limits=Limits()):
                     total_bytes += before[0]
                 if total_bytes > limits.mib * (1 << 20):
                     raise InputIssue("输入体积过大，请分批处理或调整 --max-mib。")
-                records = list(read_stream(fp, len(paths) == 1, local, limits.rows-audit["input_rows"], ring))
+                records = list(read_stream(fp, len(paths) == 1, local, limits.rows-audit["input_rows"], ring, policy))
+                if policy:
+                    audit["flight_policy"] = policy.check_rows(records, local["input_rows"])
                 # A source is a file-level discriminator only for homogeneous recordings.
                 # Check the full label set before removing rows without provenance.
                 sources, witnessed = {}, {}

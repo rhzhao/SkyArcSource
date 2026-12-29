@@ -90,7 +90,7 @@ pub(super) struct DayReceipt {
     pub crowns: CrownDraws,
 }
 
-#[cfg(skyarc_day_townleaf)]
+#[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct CrownDraws {
     pub pre: u64,

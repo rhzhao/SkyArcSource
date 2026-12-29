@@ -663,6 +663,12 @@ impl Client {
                 }
             }
             Period(p) => {
+                // Day and dusk can both select AutoLink. Retire old tickets even
+                // on a round trip between host polls. The driver keeps its budget.
+                #[cfg(skyarc_autolink)]
+                if (self.ui.period == 1) != (p == 1) {
+                    self.cadence.flight_id = self.cadence.flight_id.wrapping_add(1);
+                }
                 self.ui.period = p;
                 self.ui.flyout = 0
             }
@@ -780,7 +786,7 @@ impl Client {
             self.fail_detached_run(None, "changed_flight");
         }
         self.cadence.boundary();
-        // Only entering a new flight retires the mailbox. Recenter,
+        // As on a dusk crossing, retire the mailbox. Recenter,
         // visibility, T2 invalidation and skipped steps are segment changes.
         #[cfg(skyarc_autolink)]
         { self.cadence.flight_id = self.cadence.flight_id.wrapping_add(1); }

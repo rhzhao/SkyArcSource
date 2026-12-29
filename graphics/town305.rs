@@ -160,7 +160,6 @@ fn check_glass(src: &str, f: &str) {
 // Prove correspondence of the complete function, all resources, the city
 // callers and every selected vertex entry against the unfolded Day program.
 // The reference is only a guard. Derive from the actual period, never Day.
-#[cfg(feature = "jitter-lab")]
 pub(super) fn check_period(src: &str, reference: &str, base: &str, entries: &[&str]) {
     fn function<'a>(s: &'a str, name: &str) -> &'a str {
         let pos = once(s, &format!(" {name}(\n"));
@@ -220,6 +219,7 @@ pub(super) fn check_period(src: &str, reference: &str, base: &str, entries: &[&s
     let landscape = function(src, "landscape");
     let start = once(landscape, GATE) + GATE.len();
     let mut pending = vec![&landscape[start..close(landscape, start - 2)]];
+    let dusk = base == "dusk_primary" && !cfg!(feature = "jitter-lab");
     let mut seen = std::collections::BTreeSet::new();
     let mut samples = 0;
     while let Some(code) = pending.pop() {
@@ -258,6 +258,16 @@ pub(super) fn check_period(src: &str, reference: &str, base: &str, entries: &[&s
         if name.starts_with("t2b_") {
             once(&entry, "f_2.part = 3.5;");
             once(&entry, "t2b_store(_e5, t2b_city(_e4,g))");
+            if dusk {
+                // Mixed geometry can use a distinct coordinate frame even
+                // when its material is 3.5. Check both shader inputs.
+                once(&entry, match name {
+                    "t2b_mixed_facade_fs" => "= landscape(_e4, s_16.part, g,",
+                    "t2b_a3t_solid_fs" => "= a3t_solid_lighting(_e4, _e4.part, g,",
+                    "t2b_k14_fs" | "t2b_facade_fs" => "= landscape(_e4, _e4.part, g,",
+                    _ => panic!("unreviewed Dusk entry {name}"),
+                });
+            }
             if base != "dusk_primary" {
                 once(&entry, "= landscape(_e4, _e4.part, g,");
                 entry = entry.replace("= landscape(_e4, _e4.part, g,", "= landscape(_e4, g,");
@@ -271,7 +281,6 @@ pub(super) fn twin(src: &str, town: bool) -> String {
     derive(src, town, true)
 }
 
-#[cfg(feature = "jitter-lab")]
 pub(super) fn for_period(src: &str, mixed: bool) -> String {
     let mut code = derive(src, true, mixed);
     // Only the extracted helper still owns finish. Preserve all historical twins.
@@ -279,6 +288,25 @@ pub(super) fn for_period(src: &str, mixed: bool) -> String {
     let decl = "    metal::float3 finish = {};\n";
     let i = start + once(&code[start..], decl);
     code.replace_range(i..i + decl.len(), "");
+    code
+}
+
+// Ordinary iOS A1. Classify the finalized Dusk materials and leave the
+// visibility and lighting of every surface, including solid panes, intact.
+#[cfg(all(feature = "a1-flight", not(any(feature = "jitter-lab", feature = "a1-bake"))))]
+pub(super) fn dusk(src: &str, reference: &str) -> String {
+    let entries = [
+        "k14_vs", "a3t_owner_vs", "settlement_vs", "a3t_stable_vs",
+        "t2b_k14_fs", "t2b_mixed_facade_fs", "t2b_facade_fs", "t2b_a3t_solid_fs",
+    ];
+    check_period(src, reference, "dusk_primary", &entries);
+    let mut code = for_period(src, true);
+    // The stable near panes and trim enter through facade_fs.
+    let start = once(&code, " t2b_facade_fs(\n");
+    let end = start + code[start..].find("\n}\n").unwrap();
+    let call = start + once(&code[start..end], "= landscape(") + 2;
+    code.insert_str(call, "o3_");
+    assert_eq!(code.matches("= o3_landscape(").count(), 3);
     code
 }
 

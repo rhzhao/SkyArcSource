@@ -531,7 +531,13 @@ fn the_table_is_built_only_when_the_grid_is_uploaded() {
     assert!(gpu.contains("let (grid, scene) = city_bounds::prepare("));
     assert_eq!(gpu.matches("pages::source(&scene)").count(), 1);
     let daylight = gpu.split_once("label: Some(\"Arc daylight\")").unwrap().1;
-    assert!(daylight.split_once("})").unwrap().0.contains("ShaderSource::Wgsl(scene)"));
+    // The daylight module now prepares its reflection filter inside the
+    // WGSL block. Both the filter and the final module use the same scene.
+    let wgsl = daylight.split_once("ShaderSource::Wgsl({").unwrap().1;
+    let body = wgsl.split_once("}),").unwrap().0;
+    assert!(body.contains("e2_mirror::Filter::new(&scene,"));
+    assert_eq!(body.trim_end().lines().last().unwrap().trim(), "scene");
+    assert!(gpu.contains("Self::upload_prepared_city(d,city,grid,stream)"));
     assert!(gpu.contains("Self::upload_city(d,city,grid)"));
     assert!(gpu.contains("city_bounds::prepare(city.reflection_grid(), scene_source())"));
     let at = gpu.find("\"City reflection grid\"").unwrap();

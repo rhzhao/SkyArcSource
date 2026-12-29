@@ -90,7 +90,7 @@ def parse(field, text):
     return n
 
 
-def decode(columns, row, cells, flag, source, lab=False):
+def decode(columns, row, cells, flag, source, lab=False, *, dusk=False):
     family = columns.family if columns else "CA11"
 
     def bad(reason):
@@ -139,7 +139,7 @@ def decode(columns, row, cells, flag, source, lab=False):
             return bad(issue)
         names.append("AL7/"+name)
     if slot:
-        name, issue = check_slot(row, slot, policy, leaf is not None, flight)
+        name, issue = check_slot(row, slot, policy, leaf is not None, flight, dusk=dusk)
         if issue:
             return bad(issue)
         group = family if flight else "AS3" if policy else "AS1"
@@ -159,7 +159,7 @@ def valid_policy(p, flight):
     return p.reason in (0,5,6,7) or (p.changes and 2 <= p.reason <= (8 if flight else 7))
 
 
-def check_slot(r, d, policy, joint, flight):
+def check_slot(r, d, policy, joint, flight, *, dusk=False):
     timer = r.target_s == r.callback_s == 0
     if flight:
         # The ordinary recorder never emits this schema for a named Tour or lab run.
@@ -172,10 +172,13 @@ def check_slot(r, d, policy, joint, flight):
                 return "", "flight_link"
             # Unrelated link counters (replaced, stale) need not be zero on an inactive link.
             return "timer" if timer else "inactive", "flight_inactive" if any(d[:5]) or any(policy) else ""
-        if r.input_source == 5 and REFLIGHT[r.marker] != 0:
+        # Only an explicitly bound ordinary recording can extend the day policy.
+        periods = (0, 1) if dusk else (0,)
+        if r.input_source == 5 and REFLIGHT[r.marker] not in periods:
             return "", "flight_source"
-        if r.submission and (r.live, r.aircraft, r.route, r.view, r.quality, r.period, r.weather,
-                             r.rt, r.t2, r.clock, r.camera_fix) != (1,7,0,0,1,0,0,1,1,4,1):
+        if r.submission and (r.period not in periods or
+                (r.live, r.aircraft, r.route, r.view, r.quality, r.weather,
+                 r.rt, r.t2, r.clock, r.camera_fix) != (1,7,0,0,1,0,1,1,4,1)):
             return "", "flight_profile"
     else:
         sources = (3,) if policy or joint else (2, 3)

@@ -41,6 +41,7 @@ pub(super) fn build(temporal: bool) {
     println!("cargo:rustc-check-cfg=cfg(skyarc_day_townleaf)");
     println!("cargo:rerun-if-env-changed=SKYARC_A1_DAY_TOWNLEAF");
     let target = env::var("TARGET").unwrap();
+    println!("cargo:rustc-check-cfg=cfg(skyarc_dusk_leaf)");
     let (sdk, air) = match target.as_str() {
         "aarch64-apple-darwin" | "x86_64-apple-darwin" => ("macosx", "air64-apple-macos13.0"),
         "aarch64-apple-ios" => ("iphoneos", "air64-apple-ios17.0"),
@@ -179,6 +180,16 @@ pub(super) fn build(temporal: bool) {
             println!("cargo:rustc-cfg=skyarc_day_proof");
             println!("cargo:rustc-env=SKYARC_DAY_PROGRAM={variant}");
         }
+        #[cfg(all(feature = "a1-flight", not(any(feature = "jitter-lab", feature = "a1-bake"))))]
+        // Build scripts run on the host. Only the device's A1 T2 primary
+        // has a validated dusk mask and matching city entry points.
+        let code = if name == "dusk_primary" && target == "aarch64-apple-ios"
+            && temporal && cfg!(not(any(feature = "dev", feature = "moire-dev")))
+        {
+            let candidate = clear305::dusk_primary(&code, &out);
+            println!("cargo:rustc-cfg=skyarc_dusk_leaf");
+            candidate
+        } else { code };
         fs::write(&compiled, code).unwrap();
         let mut metal=xcrun("metal");
         run(metal.args([

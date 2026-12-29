@@ -480,6 +480,14 @@ impl Recorder {
         }
     }
     #[cfg(skyarc_autolink)]
+    pub(super) fn dusk_source(&self, checking: bool) -> bool {
+        match &self.reflight {
+            None => !checking && !self.named,
+            Some((_, 22 | 24)) => checking && self.named,
+            _ => false,
+        }
+    }
+    #[cfg(skyarc_autolink)]
     pub(super) fn link_open(&self) -> bool {
         self.reflight.as_ref().is_none_or(|(_, stage)| self.named && *stage != 0)
             && self.tx.is_some() && !self.backlog.closed.load(Ordering::Acquire)

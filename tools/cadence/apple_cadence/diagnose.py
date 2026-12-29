@@ -29,7 +29,7 @@ NOTE = ("P 为实际呈现间隔，S 为仿真推进。P 与 S 的差按毫秒�
         "原生 GPU 时间窗可能重叠。wgpu 仅有独立的 CPU 口径，本工具不解析。")
 
 
-def assess(leg):
+def assess(leg, verified=False):
     """Create public records by explicit selection. Never serialize a source Row."""
     es = edges(leg)
     events = findings(leg, es)
@@ -115,7 +115,7 @@ def assess(leg):
         limitations.append("旧表无来源和历史标记")
     if first.experiment and first.experiment.issue:
         limitations.append("实验回执不全或不符")
-    if first.input_source == 5:
+    if first.input_source == 5 and not verified:
         limitations.append("重飞完整性需另核同次原生日志")
     if first.input_source not in SOURCES:
         limitations.append("输入来源未核实")
@@ -130,11 +130,15 @@ def assess(leg):
             [dict(**keys, **row) for row in associations(es)])
 
 
-def analyze(paths, arc07=False, limits=Limits()):
-    data, audit = load(paths, limits)
+def analyze(paths, arc07=False, limits=Limits(), *, flight_run=None):
+    policy = None
+    if flight_run is not None:
+        from flight_policy import bind
+        policy = bind(paths, arc07, Path(flight_run))
+    data, audit = load(paths, limits, policy)
     runs, spans, events, links = [], [], [], []
     for leg in legs(data, audit, arc07):
-        row, bins, findings_rows, assoc = assess(leg)
+        row, bins, findings_rows, assoc = assess(leg, policy is not None)
         runs.append(row)
         spans.extend(bins)
         events.extend(findings_rows)
@@ -179,6 +183,9 @@ def analyze(paths, arc07=False, limits=Limits()):
     if any(audit["excluded"][k] for k in ("unknown_config", "invalid_clock")):
         partial = True
     status = ("partial" if partial else "ok") if audit["intervals"] else "insufficient"
+    if policy and (status != "ok" or len(audit["sessions"]) != 1 or audit["excluded"]
+                   or audit["sessions"][0]["retained"] != audit["input_rows"]):
+        raise InputIssue("普通包策略核查发现计时缺口、无效票据或混合会话。")
     return dict(schema=SCHEMA, backend=BACKEND, status=status, note=NOTE,
                 audit=audit, runs=runs, windows=spans, events=events, associations=links)
 
@@ -224,10 +231,18 @@ def intro(report):
                       f"待核 {sum(x['unknown_n'] for x in flights)}。"
                       f"首条保留记录为模式 0 的会话 {sum(x['first_mode']==0 for x in flights)} 个。"
                       "模式 0 无法区分冷启、未获许可或条件不适用。")
+    if "flight_policy" in a:
+        p = a["flight_policy"]
+        result.append(f"已核对构建 {p['build']} 的 {p['mode']} 启动与普通包票据，黄昏活动提交 "
+                      f"{p['dusk_active']} 次，其中请求 120 Hz 并收到细拍 {p['dusk_fine_at_120']} 次。"
+                      "不代表实际呈现帧率。")
+        if p["thermal_or_power_hold"]:
+            result.append("此趟出现热档限制或低电量，整趟不参与同温收益比较。")
     reflights = [s["reflight"] for s in a["sessions"] if "reflight" in s]
     if reflights:
         result.append(f"重飞会话 {len(reflights)} 个，其中 {sum(bool(x['missing_stages']) for x in reflights)} 个"
-                      "缺合规阶段提交。完整性仍需核对同次原生日志。")
+                      "缺合规阶段提交。" + ("已核对同次 25 步通过、捕获与封口记录。"
+                                          if "flight_policy" in a else "完整性仍需核对同次原生日志。"))
         unconfirmed = sum(len(x["day_without_active"] or []) for x in reflights)
         if unconfirmed:
             result.append(f"有 {unconfirmed} 个带普通票据的重飞日间阶段未见活动提交。")
@@ -849,6 +864,8 @@ def main(argv=None):
         parser.add_argument("--max-" + key, type=int, default=default, metavar="N",
                             help=f"{label}上限，默认 {default}")
     parser.add_argument("--arc07", action="store_true", help="仅 Arc07 初始视角、均衡、RT 和 T2 开启")
+    parser.add_argument("--flight-run", type=Path, metavar="DIR",
+                        help="配合 --arc07 核对单趟普通包启动凭据，输入仅限 DIR/data/cadence.csv")
     try:
         args = parser.parse_args(argv)
         if not 0 <= args.top <= 1000:
@@ -857,7 +874,8 @@ def main(argv=None):
             if not args.out.strip():
                 raise InputIssue("--out 不能为空。")
             check_output(Path(args.out))
-        report = analyze(args.files, args.arc07, Limits(args.max_files, args.max_mib, args.max_rows))
+        report = analyze(args.files, args.arc07, Limits(args.max_files, args.max_mib, args.max_rows),
+                         flight_run=args.flight_run)
         if args.out:
             export(report, Path(args.out), args.top)
         if args.json:

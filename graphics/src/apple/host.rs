@@ -144,9 +144,14 @@ fn autolink_launch(args: &[String]) -> bool {
     });
     let allowed = hand_launch(args) || matches!(super::reflight::capture(args), Ok(Some(_)));
     let on = unlocked && allowed && env!("SKYARC_A1_PACING") == "autolink";
-    eprintln!(concat!("SkyArc A1 AutoLink build=", env!("SKYARC_APPLE_BUILD"),
-                      " key={} mode={} schema=flight-v2"),
-              u8::from(unlocked), if on { "auto" } else { "native" });
+    let policy = if on {
+        concat!("SkyArc A1 FlightPolicy build=", env!("SKYARC_APPLE_BUILD"),
+                " periods=day,dusk schema=flight-v2\n")
+    } else { "" };
+    let line = format!(concat!("SkyArc A1 AutoLink build=", env!("SKYARC_APPLE_BUILD"),
+                               " key={} mode={} schema=flight-v2\n{}"),
+                       u8::from(unlocked), if on { "auto" } else { "native" }, policy);
+    let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), line.as_bytes());
     on
 }
 
@@ -154,7 +159,9 @@ fn autolink_launch(args: &[String]) -> bool {
 fn flight_eligible(c: &Client) -> bool {
     c.can_link() && c.trial.is_none() && (c.reflight.is_none() || c.cadence.capturing_reflight())
         && c.options.input_source == 0 && c.cadence.link_open()
-        && c.ui.quality == 1 && c.ui.period == 0 && c.ui.view == 0
+        && c.ui.quality == 1 && c.ui.view == 0
+        && (c.ui.period == 0 || (c.ui.period == 1 && !c.ui.clean && !c.ui.replay
+            && c.cadence.dusk_source(c.reflight.is_some())))
         && c.orbit == glam::Vec2::ZERO && c.ui.flyout == 0
         && !c.ui.arc49 && !c.ui.drone && !c.ui.finished
         && c.preview.is_none() && c.rt && c.gpu.autolink_ready()

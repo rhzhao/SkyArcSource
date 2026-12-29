@@ -13,6 +13,7 @@ python3 -I -B -S diagnose.py ../snapshot/SkyFramePacing/
 python3 -I -B -S diagnose.py ../snapshot/SkyFramePacing/rate-v2/frames-v2-*.csv --out ../report-01 --top 20
 python3 -I -B -S diagnose.py ../snapshot/SkyFramePacing/flight-v2/ --arc07 --out ../report-flight
 python3 -I -B -S diagnose.py ../snapshot/SkyReflight/run-01/cadence.csv --arc07 --out ../report-reflight
+python3 -I -B -S diagnose.py ../run-01/data/cadence.csv --arc07 --flight-run ../run-01 --json
 python3 -I -B -S diagnose.py ../snapshot/SkyFramePacing/frames-v2-*.csv
 python3 -I -B -S diagnose.py ../trial/cadence.csv --json
 python3 -B -S diagnose.py ../trial/cadence.csv --arc07 --out ../report-02
@@ -73,11 +74,13 @@ python3 -B -S -m unittest discover -s tests -v
 
 ## 调度与实验回执的适用范围
 
-普通 `flight-v2`、实验 `slot_` 和重飞 `input_source=5` 的字段、来源和限制见[原生回执协议](PROTOCOL.md)。`flight-v2/auto-link` 表示表内证据支持普通自动选档，`flight-v2/inactive` 表示链接存在且八列均为零，`flight-v2/timer` 还要求目标与回调均为零。仅凭零值无法区分 T2 尚未就绪、无键、配置不适用或其他未启用原因。先查 `audit.sessions[].flight` 的首模式、前置零票和首活动尝试，再按 `audit.controllers` 分开复核常规、重飞与实验提交。重飞阶段是否有合规提交见 `audit.sessions[].reflight`。这些统计不验证普通包启动日志、重飞通过或完整封口。
+普通 `flight-v2`、实验 `slot_` 和重飞 `input_source=5` 的字段、来源和限制见[原生回执协议](PROTOCOL.md)。`flight-v2/auto-link` 表示表内证据支持普通自动选档，`flight-v2/inactive` 表示链接存在且八列均为零，`flight-v2/timer` 还要求目标与回调均为零。仅凭零值无法区分 T2 尚未就绪、无键、配置不适用或其他未启用原因。先查 `audit.sessions[].flight` 的首模式、前置零票和首活动尝试，再按 `audit.controllers` 分开复核常规、重飞与实验提交。重飞阶段是否有合规提交见 `audit.sessions[].reflight`。默认分析只核对表内证据，黄昏活动提交仍标为待核。
+
+要核验 372 或 373 的正式普通包策略，请同时提供 `--arc07 --flight-run DIR` 和唯一输入 `DIR/data/cadence.csv`。该目录还须有同次采集的 `run.json` 和脱敏 `console.log`。只核单时段普通飞行或标准 25 步重飞。成功时见 `audit.flight_policy`，凭据或完整性不符时返回退出码 2。去掉 `--flight-run DIR` 可单独排查原始计时。详见[普通包策略核验](PROTOCOL.md#普通包策略核验)。
 
 若有 GPU 失败提交、累计 GPU 错误、丢记录计数或明确中断，有可测间隔时为 `partial`。累计数只查最大值，出错位置见 `events.csv` 的 `recorder_fault`。控制器保护原因与实际故障分开统计。状态正常也不能保证自动选档已经启用。
 
-`experiment` 只标记表内字段能支持的实验条件。没有这些字段的旧记录、单独的 `town_` 或 AQ 表继续按原生时间记录分析。不能从构建号、来源码或缺列推断实验关闭。目录、启动参数、专用包开关、应用签名和控制台收尾均不由本工具核实。
+`experiment` 只标记表内字段能支持的实验条件。没有这些字段的旧记录、单独的 `town_` 或 AQ 表继续按原生时间记录分析。不能从构建号、来源码或缺列推断实验关闭。默认模式不核对启动参数和控制台收尾。两种模式都不能验证应用签名或专用包开关。
 
 字段名按表头匹配，允许追加其他列。读到已知的 `ls_` 或 `slot_` 实验字段后，必须具备该组完整列与 `use_rate`。仅接受下表列出的联用方式。AS3 和联用组需按采集顺序完整连接，不能混入 AQ 等其他实验字段。缺列、单位不符、条件不符或异常值会标为 `/unknown`，保留可用的核心时钟，不能用于实验回执统计。条件切换、计数不连续或发布矛盾会切段。有完整呈现间隔且发现这些问题时状态为 `partial`，核查 `audit.experiment_issues` 及 `events.csv` 中的 `experiment_issue`、`issue`、`attempt`。如无完整间隔，状态仍为 `insufficient`。
 
@@ -177,6 +180,10 @@ python3 -B -S -m unittest discover -s tests -v
 `band` 和 `uniform` 只在升档旧票处附明细。其余各类保留全部明细。每条以右端 `right` 和 `attempt` 定位，`previous_p_ms`、`p_ms`、`next_p_ms` 依次为前、本、后 P。当前 P 同时比前后 P 短至少 4 ms 时 `short_squeeze` 为真，缺任一侧则留空。挤压与上述分类可以重叠。明细数、两侧可测数及满足数分别见 `short_detail_n`、`short_squeeze_checked_n` 与 `short_squeeze_n`。
 
 `s_ms` 是同一对提交的仿真时刻差，`g_ms` 是 GPU 完成间隔。若两端等待 `previous_delivery_ms` 与 `delivery_ms` 以及 G 可用，`delta_delivery_ms` 取本票等待减前票等待。即使上一间隔缺失，本间隔左端仍可有实测等待。前 P、G、等待变化各自的可测明细数为 `short_previous_n`、`short_g_n`、`short_delta_delivery_n`。P = G + ΔD 是时间分解。首升、再升、段首已在高档及未观察到连续升档的区分见[原生回执协议](PROTOCOL.md#短帧与升档边界)。
+
+## 每隔三帧出现的峰值
+
+[三拍间隔复核](TRIPLETS.md)提供独立的离线入口。先检查 372、373 普通包的整趟凭据，再在各连续段统计显示间隔峰值的间距、最长连续次数和对应的 GPU 完成节奏。它与上面的固定四拍、短帧统计分别报告。
 
 ## 同现与证据边界
 
