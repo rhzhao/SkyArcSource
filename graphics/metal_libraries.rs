@@ -88,6 +88,9 @@ pub(super) fn build(temporal: bool) {
     let study = match env::var("SKYARC_A1_DUSK_STUDY").as_deref() {
         Ok("1") => {
             assert!(_dusk_leaf_ab && target == "aarch64-apple-ios");
+            assert!(env::var("SKYARC_A1_DUSK_GRID").as_deref()==Ok("1"),
+                "A05 study requires the complete set of Dusk arms");
+            assert!(cfg!(any()),"A05 trial suite uses the fleet MSL");
             for key in ["SKYARC_A1_DUSK_TOWN", "SKYARC_A1_DUSK_RAYS"] {
                 assert!(env::var_os(key).is_none(), "diagnostic dispatch expects the original base");
             }

@@ -582,6 +582,8 @@ impl Programs {
     ) -> Result<Box<Self>, String> {
         #[cfg(skyarc_dusk_study)]
         let mut shade_id=0u8;
+        #[cfg(skyarc_dusk_study)]
+        let mut uses_index=false;
         let (main, reflection) = match period {
             TimeOfDay::Day => (library!(d, "day_primary")?, {
                 permit()?;
@@ -591,6 +593,19 @@ impl Programs {
                 #[cfg(skyarc_dusk_study)]
                 {
                     let key = std::env::var("SKYARC_DUSK_STUDY").unwrap_or_else(|_| "default".into());
+                    let required=matches!(key.as_str(),"grid"|"glive"|"gsun"|"gslive");
+                    if required != (std::env::var("SKYARC_DUSK_GRID").as_deref()==Ok("1")) {
+                        return Err("diagnostic shadow index selection disagrees with program".into());
+                    }
+                    let key=if required && !self.dusk_index {
+                        eprintln!("SkyArc DuskGrid disabled: no accepted index for {key}");
+                        String::from(match key.as_str() {
+                            "glive"=>"live", "gsun"=>"sun", "gslive"=>"slive", _=>"default",
+                        })
+                    } else {
+                        uses_index=required;
+                        key
+                    };
                     let library = match key.as_str() {
                         "default" => library!(d, "dusk_primary")?,
                         "tree" => library!(d, "ds_tree")?,
@@ -671,6 +686,8 @@ impl Programs {
         }
         let mut pair = Box::new(self.clone());
         let p = pair.t2b.as_deref_mut().ok_or("no temporal primary")?;
+        #[cfg(skyarc_dusk_study)]
+        {p.dusk_index=uses_index;}
         let opaque = |vs: &str, fs: &str| {
             permit()?;
             #[cfg(feature = "jitter-lab")]

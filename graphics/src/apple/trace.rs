@@ -537,6 +537,8 @@ impl TraceBuilder {
     // No additions are allowed between these steps. The second fit is idempotent.
     #[cfg(skyarc_dusk_grid)]
     pub(super) fn dusk_grid(&mut self) -> Vec<u32> {
+        let key=std::env::var("SKYARC_DUSK_STUDY").unwrap_or_default();
+        if !matches!(key.as_str(),"grid"|"glive"|"gslive"|"gsun") { return Vec::new(); }
         match std::env::var("SKYARC_DUSK_GRID").as_deref() {
             Ok("1") => (),
             Err(std::env::VarError::NotPresent) | Ok("0") => return Vec::new(),

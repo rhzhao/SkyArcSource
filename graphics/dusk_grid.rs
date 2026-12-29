@@ -2,19 +2,29 @@
 //! All potentially nonempty queries still use unchanged hardware rays.
 const HELPER: &str = r#"inline bool dusk_grid_empty(metal::float3 o, float reach, constant Globals& g,
                             device const metal::float4* blocks, constant _mslBufferSizes& sizes) {
+    // Bit tests stay defined under fast math. Bound both casts before use.
+    if (metal::any((as_type<metal::uint3>(o) & 0x7fffffffu) > 0x47800000u) ||
+        as_type<uint>(reach) > 0x448fc000u) return false;
+    if (as_type<uint>(g.canopy_origin.x) >= 0x4b800000u) return false;
     uint base = uint(g.canopy_origin.x);
-    if (sizes.size14 < base * 16u + 524288u) return false;
+    if (base < 606217u || float(base) != g.canopy_origin.x) return false;
+    uint prefix = base * 16u;
+    uint bytes = sizes.size14;
+    if (bytes < prefix + 524288u || bytes > prefix + 8388608u ||
+        ((bytes - prefix) & 1023u) != 0u) return false;
     metal::float2 uv = (o.xy + o.z * metal::float2(-0.46f, 0.162f)
                         + metal::float2(16384.0f, 4096.0f)) * 0.5f;
-    if (!metal::all(uv >= metal::float2(0.0f)) ||
-        !metal::all(uv < metal::float2(16384.0f, 4096.0f))) return false;
+    // Unsigned IEEE bits reject negative, nonfinite and out-of-range UVs.
+    if (metal::any(as_type<metal::uint2>(uv) >= metal::uint2(0x46800000u, 0x45800000u))) return false;
     metal::uint2 c = metal::uint2(uv);
-    device const uint* grid = reinterpret_cast<device const uint*>(blocks + base);
+    if (c.x >= 16384u || c.y >= 4096u) return false;
     uint k = (c.x >> 4u) + ((c.y >> 4u) << 10u);
+    if (k >= 262144u) return false;
+    device const uint* grid = reinterpret_cast<device const uint*>(blocks + base);
     uint page = (grid[k >> 1u] >> ((k & 1u) * 16u)) & 65535u;
     if (page == 0u) return true;
     uint i = 131072u + ((page - 1u) << 8u) + ((c.y & 15u) << 4u) + (c.x & 15u);
-    if (i >= ((sizes.size14 >> 2u) - (base << 2u))) return false;
+    if (i >= ((bytes - prefix) >> 2u)) return false;
     uint span = grid[i];
     float lo = float(span >> 16u) - 32768.0f;
     float hi = float(span & 65535u) - 32768.0f;
@@ -38,8 +48,24 @@ pub(super) fn specialize(mut s: String) -> String {
             && !s.contains("dusk_empty_corridor")
             && !s.contains("dusk_ray_")
     );
+    // Naga names the byte lengths by resource index. Only the first word
+    // is supplied for blocks. Never guess its name from the product variant.
+    let header = "struct _mslBufferSizes {";
+    assert_eq!(s.matches(header).count(), 1, "Dusk grid size declaration");
+    let fields = s
+        .split_once(header)
+        .unwrap()
+        .1
+        .split_once("\n};")
+        .unwrap()
+        .0;
+    let first = match fields {
+        "\n    uint size13;\n    uint size16;\n    uint size18;" => "size13",
+        "\n    uint size14;\n    uint size17;\n    uint size19;" => "size14",
+        _ => panic!("unexpected Dusk grid buffer layout: {fields}"),
+    };
+    let helper = HELPER.replace("sizes.size14", &format!("sizes.{first}"));
     for key in [
-        "struct _mslBufferSizes {\n    uint size14;\n    uint size17;\n    uint size19;",
         "float _e39 = 0.24f;\n    uint packed_2 = (_e39 > 0.5) ? (limits & 4095u) : (limits >> 12u);",
         "float _e30 = blocks[cell_2.x + (768u * cell_2.y)].z;",
         "metal::float4 _e57 = g.sun;\n    CityHit _e60 = city_query(p_30 +",
@@ -64,7 +90,7 @@ pub(super) fn specialize(mut s: String) -> String {
     change(
         &mut s,
         "float town_sun(\n",
-        &format!("{HELPER}float town_sun(\n"),
+        &format!("{helper}float town_sun(\n"),
         1,
     );
     let town = "    CityHit _e60 = city_query(p_30 + metal::float3(0.0, 0.12, 0.0), _e57.xyz, 1150.0, true, g, nativeScene, surfaceColors, _buffer_sizes);";

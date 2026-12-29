@@ -759,7 +759,7 @@ impl Scene {
         e.set_scissor_rect(rect);
 
         e.set_depth_stencil_state(&self.opaque);
-        self.bind(e, &u, t);
+        self.bind(e, &u, t, false);
         e.set_fragment_texture(8, Some(&t.mirror));
         for m in &self.city {
             let which = if m.facade && self.flight294.is_some() { &pipes.k14 } else if m.facade { &pipes.facade } else { &pipes.town };
@@ -1106,6 +1106,10 @@ impl Scene {
                 assert!(std::env::var_os("SKYARC_ASYNC_PIPES").is_some());
                 gate.set_active(false);
             }
+            #[cfg(skyarc_dusk_study)]
+            if let Some(prog)=scene.clear_dusk.as_mut() {
+                prog.dusk_index=scene.inputs.dusk_bytes>scene.block_count as u32*16;
+            }
             Programs::prepare_clear(d, gate, [
                 (TimeOfDay::Day, scene.daylight.as_mut()),
                 (TimeOfDay::Dusk, scene.clear_dusk.as_mut()),
@@ -1211,7 +1215,7 @@ impl Scene {
         }
         &self.shadow
     }
-    fn bind(&self, e: &Encoder, u: &Uniforms, targets: &Targets) -> u32 {
+    fn bind(&self, e: &Encoder, u: &Uniforms, targets: &Targets, allow_index: bool) -> u32 {
         send(e, u);
         self.inputs.bind(e);
         for (slot, t) in [
@@ -1224,9 +1228,9 @@ impl Scene {
         ] {
             e.set_fragment_texture(slot, Some(t));
         }
-        self.bind_rays(e, u)
+        self.bind_rays(e, u, allow_index)
     }
-    fn bind_rays(&self, e: &Encoder, u: &Uniforms) -> u32 {
+    fn bind_rays(&self, e: &Encoder, u: &Uniforms, _allow_index: bool) -> u32 {
         let mut sizes = [self.block_count as u32 * 16, 0, 0];
         if let Some((_, accel)) = self.rt.as_ref().filter(|_| u.optics[0] > 0.5) {
             let quad = u.flap[3] > 0.5;
@@ -1236,7 +1240,7 @@ impl Scene {
             // Publish the optional suffix only for the exact, checked solar
             // direction of this frame, including the history-enabled primary.
             #[cfg(skyarc_dusk_grid)]
-            if self.inputs.dusk_bytes > sizes[0] && u.optics[0] == 1.
+            if _allow_index && self.inputs.dusk_bytes > sizes[0] && u.optics[0] == 1.
                 && !quad && !arc49 && u.origin[3] == 0. && u.canopy_origin[2] == 0.
                 && u.canopy_origin[0] == self.block_count as f32
                 && u.climate[0] == 0. && u.atmosphere[..2] == [0., 0.]
@@ -1686,7 +1690,7 @@ impl Scene {
             e.set_depth_stencil_state(&self.shade);
             send(e, &u);
             if let Some(solar) = &pipes.solar {
-                self.bind_rays(e, &u);
+                self.bind_rays(e, &u, false);
                 triangle(e, solar, 3);
             } else {
                 e.set_render_pipeline_state(&pipes.shadow);
@@ -1996,7 +2000,7 @@ impl Scene {
                 Some(&t.mirror),
                 Some(&t.mirror_depth),
             );
-            self.bind(e, &rev, t);
+            self.bind(e, &rev, t, false);
             e.set_depth_stencil_state(&self.opaque);
             if !self.full_mirror && !map && absolute.y >= 64. {
                 self.cover.mask(
@@ -2121,10 +2125,16 @@ impl Scene {
         let pipes = if t2_active { pair.unwrap_or(pipes).t2b.as_deref().expect("validated T2b primary") } else { pipes };
         let e = begin_with_depth(cmd, "Survey and flight", Some(&t.image), Some(&t.depth),
                                  measured, keep_depth);
-        let _bound_bytes=self.bind(e, &u, t);
+        #[cfg(skyarc_dusk_study)]
+        let index_ok=t2_active && flight07 && library==3 && v.camera==0 && v.quality==1
+            && time==TimeOfDay::Dusk && clear_contract && pipes.dusk_index
+            && pair.and_then(|p| p.t2b.as_deref()).is_some_and(|p| std::ptr::eq(p, pipes));
+        #[cfg(not(skyarc_dusk_study))]
+        let index_ok=false;
+        let _bound_bytes=self.bind(e, &u, t, index_ok);
         #[cfg(skyarc_dusk_study)]
         if measured {
-            self.experiment218.dusk_grid_id=(_bound_bytes>self.block_count as u32 * 16) as u8;
+            self.experiment218.dusk_grid_id=(index_ok && _bound_bytes>self.block_count as u32 * 16) as u8;
         }
         e.set_fragment_texture(8, Some(&t.mirror));
         e.set_depth_stencil_state(&self.opaque);

@@ -43,9 +43,7 @@ pub(super) fn build<'a>(
         }
         for t in points.chunks_exact(3) {
             let [a, b, c] = [project(t[0]), project(t[1]), project(t[2])];
-            if !(a.is_finite() && b.is_finite() && c.is_finite())
-                || a.abs().max(b.abs()).max(c.abs()).max_element() > 32760.
-            {
+            if !(a.is_finite() && b.is_finite() && c.is_finite()) {
                 return Err("coordinate domain");
             }
             // Affine projection: the entire footprint lies inside the three
@@ -55,6 +53,16 @@ pub(super) fn build<'a>(
             let high = a.max(b).max(c) + Vec3::splat(PAD);
             if low.x >= 16384. || high.x < -16384. || low.y >= 4096. || high.y < -4096. {
                 continue;
+            }
+            // World diagonals can project beyond 32768 m. Disjoint
+            // triangles consume no cells. Only Z is packed into 16 bits.
+            if low.z < -32768. || high.z > 32767. {
+                return Err("depth domain");
+            }
+            // Preserve the projection error budget even for a triangle
+            // entering from outside the normal world coordinate range.
+            if low.x < -65536. || high.x > 65536. || low.y < -65536. || high.y > 65536. {
+                return Err("coordinate domain");
             }
             let x0 = ((low.x + 16384.) * 0.5) as usize;
             let y0 = ((low.y + 4096.) * 0.5) as usize;

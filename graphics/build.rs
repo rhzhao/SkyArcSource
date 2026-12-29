@@ -88,6 +88,8 @@ fn check_dusk_grid() {
             && var("TARGET").as_deref() == Ok("aarch64-apple-ios"),
         "Dusk Grid requires ordinary iOS A1"
     );
+    assert!(var("SKYARC_A1_DUSK_STUDY").as_deref()==Ok("1"),
+        "This revision only enables the shadow index in the paired experiment");
     println!("cargo:rustc-cfg=skyarc_dusk_grid");
 }
 
