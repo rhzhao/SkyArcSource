@@ -1,15 +1,49 @@
 //! Apple client. The host only forwards events and lends its Metal layer.
 #![allow(unexpected_cfgs)]
 mod camera;
+mod city294;
+mod rim294;
+mod trees294;
+mod glass294;
+#[cfg(all(feature="a1-bake",target_os="macos"))]
+pub fn bake294(dst: &std::path::Path) -> Result<(),String> { city294::bake(dst) }
 mod effects;
 mod frame;
 mod fx;
 mod geometry;
+#[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+mod ga3;
 mod host;
 mod inputs;
 mod instruments;
 mod mirror_crop;
+// One source with Dev. It has no wgpu types, and its tests expect the
+// renderer's plain `runs` in the parent module.
+#[path = "../gpu/mixsets.rs"]
+mod mixsets;
+#[cfg(test)]
+use scene::runs;
 mod notes;
+#[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+mod aq;
+#[cfg(all(skyarc_autolink, not(all(target_os = "ios", feature = "a1-flight",
+                                  skyarc_t2, not(feature = "jitter-lab")))))]
+compile_error!("AutoLink is restricted to the separate iOS A1 flight build");
+#[cfg(any(test, skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+#[cfg_attr(any(not(target_os = "ios"), skyarc_autolink), allow(dead_code))]
+mod slot305;
+#[cfg(any(test, skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+mod slot_auto;
+mod pacing;
+mod cadence;
+mod motion_clock;
+mod rate340;
+#[cfg(feature="jitter-lab")]
+mod live305;
+#[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+mod launch305;
+mod reflight;
 mod lab218;
 mod pipeline;
 mod ray;
@@ -19,9 +53,30 @@ mod proxy_metal_check;
 pub(crate) mod render;
 #[cfg(all(test, target_os = "macos"))]
 mod review;
+#[cfg(all(test,target_os="macos",not(feature="a1-bake")))]
+mod review294;
+#[cfg(all(test, target_os="macos", not(feature = "a1-bake")))]
+#[cfg_attr(feature = "moire-dev", path = "review303.rs")]
+mod review299;
+#[cfg(skyarc_t2)]
+mod t2;
 mod route;
 mod scene;
 mod stages;
+#[cfg(feature = "jitter-lab")]
+mod j_stages;
+#[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+mod j_leaf;
+#[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+mod j_still;
+#[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+mod j_al7;
+#[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+mod j_still_pass;
+#[cfg(all(feature = "jitter-lab", skyarc_t2))]
+mod j_leaf_snap;
+#[cfg(feature = "facade-history")]
+mod windows;
 mod trace;
 mod trial;
 mod ui;
@@ -257,6 +312,37 @@ fn first_finger_owns_its_axis() {
     assert!(!same_axis(None, None)); // two-finger map zoom
 }
 
+// Reject an unstartable script before it can disable ordinary flight logging.
+// Trial::new may reserve a fresh run directory, so consume its result exactly once.
+#[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+use launch305::Checked as CheckedLaunch;
+
+#[cfg(not(all(skyarc_t2, feature = "jitter-lab")))]
+struct CheckedLaunch {
+    trial: Option<trial::Trial>,
+    #[cfg(feature = "jitter-lab")]
+    live305: Option<live305::Run>,
+}
+#[cfg(not(all(skyarc_t2, feature = "jitter-lab")))]
+impl CheckedLaunch {
+    fn prepare(args: &[String]) -> Result<Self, &'static str> {
+        let duo = args.iter().any(|a| a == "--duo");
+        let live = args.iter().any(|a| a == "--j-live");
+        if live && (duo || !cfg!(feature = "jitter-lab")) { return Err("j-live"); }
+        #[cfg(feature = "jitter-lab")]
+        let live305 = live305::Run::new(args);
+        #[cfg(feature = "jitter-lab")]
+        if live != live305.is_some() { return Err("j-live"); }
+        let trial = trial::Trial::new(args);
+        if duo != trial.is_some() { return Err("duo"); }
+        Ok(Self {
+            trial,
+            #[cfg(feature = "jitter-lab")]
+            live305,
+        })
+    }
+}
+
 struct Client {
     gpu: Renderer,
     ui: Ui,
@@ -280,8 +366,14 @@ struct Client {
     verify: bool,
     tour: Option<usize>,
     trial: Option<trial::Trial>,
+    reflight: Option<reflight::Check>,
     start: Instant,
     last: Instant,
+    timeline: pacing::Timeline,
+    cadence: cadence::Recorder,
+    options: motion_clock::Options,
+    #[cfg(feature="jitter-lab")]
+    live305: Option<live305::Run>,
     last_hud: Instant,
     last_fps: Instant,
     frames: u32,
@@ -289,7 +381,14 @@ struct Client {
     toast: Option<Instant>,
 }
 impl Client {
+    #[cfg(test)]
     fn new(layer: metal::MetalLayer, scale: f32) -> Self {
+        Self::open(layer, scale,
+            CheckedLaunch::prepare(&std::env::args().collect::<Vec<_>>()).expect("test launch"),
+        )
+    }
+
+    fn open(layer: metal::MetalLayer, scale: f32, checked: CheckedLaunch) -> Self {
         let now = Instant::now();
         let args: Vec<_> = std::env::args().collect();
         let arg = |name: &str| {
@@ -297,18 +396,42 @@ impl Client {
                 .find(|a| a[0] == name)
                 .and_then(|a| a[1].parse::<u8>().ok())
         };
-        let trial = trial::Trial::new(&args);
+        let CheckedLaunch {
+            trial,
+            #[cfg(feature = "jitter-lab")]
+            live305,
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            ga3,
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            leaf_snap,
+        } = checked;
+        #[cfg(not(all(skyarc_t2, feature = "jitter-lab")))]
         lab218::init(&args, trial.is_some());
         let drone = trial.is_none() && args.iter().any(|s| s == "--drone");
         let arc49 = cfg!(any()) && !drone && trial.as_ref().map_or_else(
             || args.iter().any(|s| s == "--arc49"), |t| t.inspecting_arc49());
+        let reflight = reflight::Check::new(&args);
+        let period = arg("--period").unwrap_or(0).min(3);
+        #[cfg(feature="jitter-lab")]
+        let period = live305.as_ref().map_or(period, |r| r.period);
+        let label=trial.as_ref().and_then(trial::Trial::sample_label);
+        #[cfg(feature="jitter-lab")]
+        let label=label.or_else(||live305.as_ref().map(|r|r.label.as_str()));
         let mut c = Self {
-            gpu: Renderer::new(layer).expect("Apple Metal renderer"),
+            options: motion_clock::Options::for_run(&args, label.is_some(), true),
+            cadence: cadence::Recorder::new(&args,label),
+            #[cfg(feature="jitter-lab")]
+            live305,
+            gpu: Renderer::new(
+                layer, reflight.is_some(),
+                #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                ga3,
+            ).expect("Apple Metal renderer"),
             painter: instruments::Painter::default(),
             ui: Ui {
                 loading: true,
                 quality: arg("--quality").unwrap_or(1).min(2),
-                period: arg("--period").unwrap_or(0).min(3),
+                period,
                 drone,
                 arc49,
                 cold: args.iter().any(|s| s == "--cold"),
@@ -330,15 +453,23 @@ impl Client {
             rt: !args.iter().any(|s| s == "--rt-off"),
             verify: args.iter().any(|s| s == "--verify" || s == "--verify-tour"),
             trial,
+            reflight,
             tour: args.iter().any(|s| s == "--verify-tour").then_some(0),
             start: now,
             last: now,
+            timeline: Default::default(),
             last_hud: now,
             last_fps: now,
             frames: 0,
             preview: None,
             toast: None,
         };
+        if c.trial.as_ref().is_some_and(trial::Trial::tour258_timing) {
+            c.options.input_source = 4;
+            eprintln!("SkyArc cadence mode={:?} camera={} source=4", c.options.mode, c.options.camera);
+        }
+        #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+        { c.gpu.pending_leaf_snap = leaf_snap; }
         #[cfg(target_os = "ios")]
         if c.trial.is_none() && !c.verify {
             c.ui.left = host::control_default(true, None);
@@ -352,14 +483,45 @@ impl Client {
         }
         c
     }
+    // Trial launch deliberately skips saved control layout. Recover the
+    // player's choices only after leaving the explicit timed replay. Keep
+    // the renderer's Day job intact so separate flights cannot share proof.
+    fn retire_trial(&mut self) -> bool {
+        let retired = self.trial.take();
+        #[cfg(all(target_os = "ios", feature = "a1-flight", skyarc_t2, not(feature = "jitter-lab")))]
+        if !self.verify && retired.as_ref().is_some_and(trial::Trial::tour258_timing) {
+            self.ui.left = host::control_default(true, None);
+            self.ui.large = host::control_default(false, None);
+        }
+        retired.is_some()
+    }
     fn active(&mut self, on: bool) {
+        let transition=self.active != on;
+        #[cfg(feature="jitter-lab")]
+        if !on { if let Some(r) = self.live305.as_mut() { r.interrupt(); } }
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if !on && transition {
+            self.gpu.abort_labs("suspended");
+        }
         self.active = on;
         self.frames = 0;
         self.last_fps = Instant::now();
         if cfg!(target_os = "ios") {
             self.gpu.foreground(on);
         }
+        // The iOS foreground gate has drained scheduled GPU commands, so
+        // completed times have a chance to arrive before suspension. macOS
+        // can keep drawing after focus loss and must not wait on the disk.
+        if transition {
+            if on {self.cadence.boundary()}
+            else {self.cadence.finish_io(if cfg!(target_os="ios"){80}else{0})}
+        }
+        // Visible, unfocused windows can still draw on macOS. Drop both
+        // histories at both edges, without blocking the host on a drain.
+        #[cfg(all(skyarc_t2, target_os = "macos"))]
+        self.gpu.reset_history();
         self.last = Instant::now();
+        self.timeline.reset();
         self.dirty = true;
         if !on {
             if let Some(t) = self.trial.as_mut() {
@@ -374,14 +536,62 @@ impl Client {
         self.toast = Some(Instant::now());
         self.dirty = true
     }
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    fn abort_diagnostics(&mut self, reason: &str) {
+        if let Some(r) = &mut self.live305 { r.interrupt(); }
+        if let Some(t) = self.trial.as_mut().filter(|t| t.live_timing()) { t.interrupt(); }
+        self.gpu.abort_labs(reason);
+    }
+    fn scripted(&self) -> bool {
+        #[cfg(feature = "jitter-lab")]
+        if self.live305.is_some() { return true; }
+        self.trial.is_some()
+    }
+    // Retire the script in its own segment, even if there is no next drawable.
+    fn fail_detached_run(&mut self, trace: Option<cadence::Frame>, event: &'static str) {
+        if !self.scripted() { return; }
+        let mut trace = trace.or_else(||
+            self.cadence.detached(self.gpu.pending_frames(), self.last.elapsed()));
+        if let Some(f) = &mut trace {
+            f.source = self.options.input_source;
+            f.errors = self.gpu.submission_errors();
+        }
+        self.cadence.finish(trace, event);
+        self.cadence.seal(None);
+        self.options = Default::default();
+        #[cfg(feature = "jitter-lab")]
+        if let Some(r) = self.live305.take() {
+            eprintln!("SkyArc j-live failed {} {event}", r.label);
+        }
+        if self.retire_trial() {
+            stages::reset();
+            eprintln!("Duo aborted interrupted=true reason={event}");
+        }
+    }
     fn action(&mut self, a: Action) {
         use Action::*;
+        if matches!(a, Home | Map) {
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            self.abort_diagnostics("home_or_map");
+            self.fail_detached_run(None, "no_session");
+        }
+        if matches!(a, Home | Map | Aircraft(_) | Station(_) | Instruments | Track | Recenter |
+            View | Pause | ZoomIn | ZoomOut | RT | Period(_) | Weather(_) | Visibility(_) |
+            Quality | SetQuality(_) | Takeover) { self.cadence.boundary(); }
+        #[cfg(skyarc_t2)]
+        if matches!(a, Home | Map | Aircraft(_) | Station(_) | Instruments | Track | Recenter |
+            View | Pause | ZoomIn | ZoomOut | RT | Period(_) | Weather(_) | Visibility(_) |
+            Quality | SetQuality(_) | Takeover) {
+            // Even two changes between consecutive drawables may break history.
+            self.gpu.restart_t2();
+        }
         self.dirty = true;
         self.points.clear();
         match a {
             Home | Map => {
                 self.release_controls();
                 self.session = None;
+                self.timeline = Default::default();
                 self.ui.mode = if a == Home { 0 } else { 1 };
                 self.ui.paused = false;
                 self.ui.flyout = 0;
@@ -453,6 +663,12 @@ impl Client {
                 }
             }
             Period(p) => {
+                // Day and dusk can both select AutoLink. Retire old tickets even
+                // on a round trip between host polls. The driver keeps its budget.
+                #[cfg(skyarc_autolink)]
+                if (self.ui.period == 1) != (p == 1) {
+                    self.cadence.flight_id = self.cadence.flight_id.wrapping_add(1);
+                }
                 self.ui.period = p;
                 self.ui.flyout = 0
             }
@@ -515,10 +731,12 @@ impl Client {
                 }
             }
             Pause => {
+                self.gpu.reset_history();
                 if let Some(s) = self.session.as_mut() {
                     s.paused = !s.paused;
                     self.ui.paused = s.paused;
                     self.last = Instant::now();
+                    self.timeline.reset();
                     if s.paused {
                         self.release_controls()
                     }
@@ -561,6 +779,18 @@ impl Client {
     /// Shared start of every flight: release controls, close menus, keep
     /// weather and visibility across restarts.
     fn enter(&mut self, next: Session) {
+        // Reset, Replay, Route, Fly and Start converge here, including nested actions.
+        if self.session.is_some() {
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            self.abort_diagnostics("changed_flight");
+            self.fail_detached_run(None, "changed_flight");
+        }
+        self.cadence.boundary();
+        // As on a dusk crossing, retire the mailbox. Recenter,
+        // visibility, T2 invalidation and skipped steps are segment changes.
+        #[cfg(skyarc_autolink)]
+        { self.cadence.flight_id = self.cadence.flight_id.wrapping_add(1); }
+        self.gpu.reset_history();
         self.ui.drone = next.is_quad();
         self.ui.arc49 = next.is_arc49();
         eprintln!("SkyArc selected aircraft={}", if next.is_quad() { "Quad" } else if next.is_arc49() { "Arc49" } else { "Arc07" });
@@ -582,6 +812,7 @@ impl Client {
         self.ui.paused = false;
         self.orbit = Vec2::ZERO;
         self.last = Instant::now();
+        self.timeline = Default::default();
         self.preview = None;
         self.ui.message.clear();
     }
@@ -594,6 +825,8 @@ impl Client {
         if self.size == Vec2::new(w, h) {
             return;
         }
+        #[cfg(skyarc_t2)]
+        self.gpu.restart_t2();
         self.release_controls();
         self.hits.clear();
         self.size = Vec2::ZERO;
@@ -626,6 +859,8 @@ impl Client {
         true
     }
     fn motion(&mut self) {
+        #[cfg(skyarc_t2)]
+        self.gpu.restart_t2();
         self.preview = Some(Instant::now());
         self.redraw = true;
     }
@@ -637,6 +872,7 @@ impl Client {
     }
     fn text(&mut self, _text: &str) {}
     fn key(&mut self, k: &str, pressed: bool) {
+        self.cadence.input();
         if self.trial.is_some() {
             return;
         }
@@ -679,6 +915,7 @@ impl Client {
         self.action(a)
     }
     fn pointer(&mut self, id: u64, phase: u8, x: f32, y: f32) {
+        self.cadence.input();
         if self.trial.is_some() {
             return;
         }
@@ -984,25 +1221,144 @@ impl Client {
         }
         i
     }
-    fn tick(&mut self, w: f32, h: f32, scale: f32) {
+    // Keep the timer during bootstrap, maps, paused flight and fixed-frame
+    // diagnostics. A resize first needs to configure the new drawable size.
+    fn can_link(&self) -> bool {
+        self.ui.mode == 2
+            && !self.ui.paused
+            && self.active
+            && self.gpu.ready()
+            && !self.gpu.failed
+            && self.session.is_some()
+            && !self.verify
+            && self.tour.is_none()
+            && self.size.x >= 1.
+            && self.size.y >= 1.
+            && self.trial.as_ref().is_none_or(trial::Trial::can_link)
+    }
+    fn output_size(&self, w: f32, h: f32, scale: f32) -> [u32; 2] {
+        // Cocoa rounds odd dimensions to whole backing points. Keep the test
+        // drawable at the requested phone size even if NSView adds a pixel.
+        #[cfg(target_os = "macos")]
+        if self.trial.is_some() && std::env::var_os("SKYARC_CHECK218_EXACT").is_some() {
+            return [2853, 2007];
+        }
+        [w, h].map(|x| (x * scale).round().clamp(1., 8192.) as u32)
+    }
+    fn tick(&mut self, w: f32, h: f32, scale: f32, update: Option<&pacing::Update>) -> bool {
         if w < 1. || h < 1. {
-            return;
+            return false;
         }
         if cfg!(target_os = "ios") && !self.active {
-            return;
+            return false;
         }
         let now = Instant::now();
-        let dt = (now - self.last).min(Duration::from_millis(100));
-        self.last = now;
+        let before_poll = pacing::seconds();
+        let errors = self.gpu.submission_errors();
+        let pending = self.gpu.pending_frames();
         if self.gpu.poll() {
             self.dirty = true;
             self.ui.loading = !self.gpu.ready();
             self.last_fps = now;
             self.frames = 0;
             if self.gpu.failed {
+                #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+                self.abort_diagnostics("gpu_failed");
                 self.message("场景初始化失败，请重新启动".into())
             }
         }
+        #[cfg(skyarc_t2)]
+        if self.gpu.submission_errors() != errors {
+            // A recoverable Metal error still invalidates this timing run.
+            #[cfg(feature = "jitter-lab")]
+            if let Some(r) = &mut self.live305 { r.interrupt(); }
+            if let Some(t) = self.trial.as_mut().filter(|t| t.live_timing()) { t.interrupt(); }
+        }
+        let polled = pacing::seconds();
+        let detached = if !self.scripted() { None }
+            else if self.gpu.access_revoked() { Some("revoked") }
+            else if self.gpu.failed { Some("gpu_failed") }
+            else if self.session.is_none() { Some("no_session") }
+            else { None };
+        if detached.is_none()
+            && (self.gpu.submission_errors()!=errors || self.size!=Vec2::new(w,h) || scale!=self.scale)
+        {
+            self.cadence.boundary();
+        }
+        let mut trace = if self.session.is_some() && self.active && !self.ui.paused && self.gpu.ready() &&
+            self.trial.as_ref().is_none_or(trial::Trial::recording) {
+            self.cadence.begin(update, self.gpu.pending_frames(), now-self.last, 0)
+        } else { None };
+        if let Some(f) = &mut trace {
+            f.begin=before_poll; f.polled=polled; f.before=pending;
+            f.source=self.options.input_source;
+            f.errors=self.gpu.submission_errors();
+        }
+        if let Some(event) = detached {
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            self.abort_diagnostics(event);
+            self.fail_detached_run(trace, event);
+            self.action(Action::Home);
+            return false;
+        }
+        if self.gpu.access_revoked() {
+            if let Some(mut f) = trace { f.event = "revoked"; self.cadence.push(f); }
+            self.cadence.boundary();
+            return false;
+        }
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        if update.and_then(|u| u.aq.as_ref()).is_some_and(|d| d.epoch != self.cadence.segment) {
+            // gpu.poll or a size change just cut the segment after host admission.
+            self.cadence.finish(trace, "aq_changed_before_step");
+            if let Some(run) = &mut self.live305 { run.interrupt(); }
+            return false;
+        }
+        // Admit display ticks before advancing the simulation. Reap completed
+        // work before admission, then let the next accepted frame cover any
+        // skipped time once, subject to the usual 100 ms simulation cap.
+        if update.is_some() && !self.gpu.has_frame_slot() {
+            if let Some(mut f) = trace { f.event = "slot_before_step"; self.cadence.push(f); }
+            if let Some(t) = &mut self.trial {
+                t.rejected();
+            }
+            return false;
+        }
+        // Skip only a first link ticket that would resubmit the timer pose.
+        // Keep the link, both clocks and the first successful submission intact.
+        #[cfg(all(target_os = "ios", feature = "a1-flight", skyarc_t2, not(feature = "jitter-lab")))]
+        if let Some(t) = self.trial.as_mut() {
+            if update.is_some() && t.tour258_lead_early(now) {
+                t.rejected();
+                self.cadence.finish(trace, "tour_lead_early");
+                return false;
+            }
+        }
+        // Rejected ticks must not take ownership. Clear stale touch grips
+        // before sampling, then use this same input for the admitted step.
+        self.resized(w, h);
+        let ordinary = self.trial.is_none() && self.tour.is_none() && !self.verify;
+        let replay_input = (cfg!(target_os = "ios") && ordinary && self.options.input_source == 0
+            && self.active && !self.ui.paused
+            && self.session.as_ref().is_some_and(|s| !s.live && !s.is_arc49() && !s.is_quad())
+            && self.gpu.ready()).then(|| self.controls());
+        if let (Some(s), Some(input)) = (&mut self.session, replay_input) {
+            take_over_if_held(s, input);
+        }
+        let timing = self.options.for_frame(
+            cfg!(target_os = "ios"),
+            ordinary,
+            self.session.as_ref().is_some_and(|s| s.live && !s.is_arc49() && !s.is_quad()),
+        );
+        #[cfg(all(target_os = "ios", feature = "jitter-lab", skyarc_t2))]
+        let (dt, motion) = self.timeline.admit(now, now - self.last, update, timing.mode);
+        #[cfg(not(all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+        let (dt, motion) = self.timeline.follow(now, now - self.last, update.map(|u| u.presentation),timing.mode);
+        if let Some(f) = &mut trace {
+            f.step = dt.as_secs_f64() * 1e3;
+            f.raw=self.timeline.raw_ms; f.phase_ms=self.timeline.offset(); f.clock=timing.mode as u8;
+            f.use_rate = self.timeline.use_rate;
+        }
+        self.last = now;
         if self.toast.is_some_and(|t| t.elapsed().as_secs() > 3) {
             self.ui.message.clear();
             self.toast = None;
@@ -1011,7 +1367,6 @@ impl Client {
         if let Some(m) = self.notes.poll() {
             self.message(m)
         }
-        self.resized(w, h);
         if self.size != Vec2::new(w, h) || scale != self.scale {
             self.size = Vec2::new(w, h);
             self.scale = scale;
@@ -1075,30 +1430,85 @@ impl Client {
             && (self.active || self.tour.is_some())
             && self.gpu.ready();
         if !self.dirty && !self.redraw && !fly && !self.gpu.pump() {
-            return;
+            self.cadence.finish(trace,"idle");
+            return false;
         }
         if let Some(t) = self.trial.as_mut().filter(|_| self.gpu.ready()) {
             let Some(s) = self.session.as_mut() else {
-                self.trial = None;
-                return;
+                #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+                self.gpu.abort_labs("no_session");
+                self.fail_detached_run(trace, "no_session");
+                return false;
             };
-            if !t.advance(s, now) {
-                if t.finished(now) {
-                    self.trial = None;
+            let ready = t.advance(s, motion);
+            // Trial flight follows the same clock as live flight. CPU
+            // accounting, UI refresh, FPS and timeouts stay on wall time.
+            t.cpu = now;
+            if !ready {
+                #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                let event = if t.interrupted_timing() {
+                    self.gpu.abort_labs("nora_interrupted");
+                    "nora_interrupted"
+                } else {
+                    self.gpu.finish_leaf_snap("trial_end");
+                    self.gpu.finish_leaf_lab();
+                    self.gpu.finish_ga3("nora_end");
+                    "trial_end"
+                };
+                #[cfg(all(skyarc_t2, not(feature = "jitter-lab")))]
+                let event = if t.interrupted_timing() { "trial_interrupted" } else { "trial_end" };
+                #[cfg(not(skyarc_t2))]
+                let event = "trial_end";
+                self.cadence.finish(trace,event);
+                if let Some(result) = t.finished(now) {
+                    self.cadence.seal(match result {
+                        Ok(done) => Some(done),
+                        Err(e) => { eprintln!("Duo save error {e}"); None }
+                    });
+                    self.options = Default::default();
+                    self.retire_trial();
                     self.action(Action::Home);
                 }
-                return;
+                return false;
+            }
+            if let (Some(f), Some(id)) = (&mut trace, t.tour258_marker()) {
+                self.cadence.mark(f, id);
             }
             self.ui.period = t.period;
         }
-        let input = self.controls();
-        let out = [w, h].map(|x| (x * scale).round().clamp(1., 8192.) as u32);
-        // Cocoa rounds odd dimensions to whole backing points. Keep the test
-        // drawable at the requested phone size even if NSView adds a pixel.
-        #[cfg(target_os = "macos")]
-        let out = if self.trial.is_some() && std::env::var_os("SKYARC_CHECK218_EXACT").is_some() {
-            [2853, 2007]
-        } else { out };
+        #[cfg(feature="jitter-lab")]
+        if let Some(mut r) = self.live305.take() {
+            use live305::Event;
+            match r.step(self, fly) {
+                Event::End => {
+                    #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+                    { self.gpu.finish_leaf_snap("live_end"); self.gpu.finish_leaf_lab(); }
+                    self.cadence.finish(trace,"live_end");
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    self.gpu.finish_ga3("live_end");
+                    self.cadence.seal(Some(format!("SkyArc j-live done {}", r.label)));
+                    self.options = Default::default();
+                    self.action(Action::Home);
+                    return false;
+                }
+                Event::Fail(why) => {
+                    #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+                    self.gpu.abort_labs("live_fail");
+                    self.cadence.finish(trace,"live_fail");
+                    self.cadence.seal(None);
+                    self.options = Default::default();
+                    eprintln!("SkyArc j-live failed {} {why}", r.label);
+                    self.action(Action::Home);
+                    return false;
+                }
+                _ => {
+                    if let Some(f) = &mut trace { self.cadence.mark(f, r.marker()); }
+                    self.live305 = Some(r);
+                }
+            }
+        }
+        let input = replay_input.unwrap_or_else(|| self.controls());
+        let out = self.output_size(w, h, scale);
         let elapsed = self.start.elapsed().as_secs_f32();
         let mut v = View {
             pose: crate::session::Sample::map(self.cam.eye, elapsed),
@@ -1125,11 +1535,8 @@ impl Client {
         }
         if let Some(s) = &mut self.session {
             if fly {
-                // Keyboard flying takes over a replay like the touch controls.
-                if self.trial.is_none()
-                    && (input.keys != [0; 3] || input.throttle_rate != 0. || input.wheel_brake)
-                {
-                    take_over(s);
+                if replay_input.is_none() && self.trial.is_none() {
+                    take_over_if_held(s, input);
                 }
                 if input.throttle_rate != 0. {
                     s.throttle_target = None;
@@ -1139,6 +1546,7 @@ impl Client {
                 }
                 if self.ui.paused != s.paused {
                     self.ui.paused = s.paused;
+                    self.timeline.reset();
                     self.dirty = true;
                 }
             }
@@ -1152,18 +1560,38 @@ impl Client {
                 self.ui.view = 1;
                 self.dirty = true;
             }
-            let f = s.sample();
+            let f;
             // While shaders load there is a Session but no active trial frame yet.
             let (eye, local, view) = if let Some(t) = self.trial.as_ref().filter(|_| fly) {
+                f = s.sample();
                 t.camera(&f, w / h)
             } else {
-                let (eye, vp) = camera::flight(&f, self.ui.view, self.orbit, w / h);
-                (eye, vp, self.ui.view)
+                // Preserve the chase camera on paused redraws and across
+                // quality changes. A scripted trial owns its camera.
+                if timing.camera != 0 && self.trial.is_none() && s.live
+                    && !s.is_arc49() && !s.is_quad() && self.ui.view == 0
+                {
+                    if let Some(t) = &mut trace { t.camera = timing.camera; }
+                    let (pose, (eye, vp)) = s.arc07_initial_camera(
+                        self.orbit, w / h, timing.camera & 1 != 0, timing.camera & 2 != 0,
+                    );
+                    f = pose;
+                    (eye, vp, 0)
+                } else {
+                    f = s.sample();
+                    let (eye, vp) = camera::flight(&f, self.ui.view, self.orbit, w / h);
+                    (eye, vp, self.ui.view)
+                }
             };
             v.eye = eye;
             v.vp = local;
             v.pose = f;
             v.camera = view;
+            if let Some(t) = &mut trace {
+                t.pose(&v, s, input);
+                #[cfg(feature = "jitter-lab")]
+                self.cadence.stage_at_pose(t);
+            }
             self.ui.flight_values(s.cur());
             self.ui.weather = s.weather;
             self.ui.range = s.visibility;
@@ -1189,6 +1617,7 @@ impl Client {
             self.ui.rt = v.rays;
             self.dirty = true
         }
+        if let Some(f) = &mut trace { f.dirty = self.dirty; }
         if self.dirty || !fly {
             self.painter.invalidate();
         }
@@ -1196,6 +1625,7 @@ impl Client {
             let before = Instant::now();
             self.hits = bitmap.hits;
             self.gpu.overlay(bitmap.size, &bitmap.data);
+            if let Some(f) = &mut trace { f.hud |= 1; f.hud_ms += before.elapsed().as_secs_f64() * 1e3; }
             if let Some(t) = self.trial.as_mut() {
                 t.hud = before.elapsed().as_secs_f64() * 1e3;
             }
@@ -1230,11 +1660,15 @@ impl Client {
             }
             let sc = scale.min(2.);
             let dim = [w, h].map(|x| (x * sc).round().max(1.) as u32);
+            if let Some(f) = &mut trace {
+                if !self.dirty && fly && !self.verify { f.hud |= if self.painter.busy() { 4 } else { 2 }; }
+            }
             if self.dirty || !fly || self.verify || !self.painter.request(&self.ui, dim, sc) {
                 let before = Instant::now();
                 let (data, hits) = ui::paint(&self.ui, dim[0] as usize, dim[1] as usize, sc);
                 self.hits = hits;
                 self.gpu.overlay(dim, &data);
+                if let Some(f) = &mut trace { f.hud |= 8; f.hud_ms += before.elapsed().as_secs_f64() * 1e3; }
                 if let Some(t) = self.trial.as_mut() {
                     t.hud = before.elapsed().as_secs_f64() * 1e3;
                 }
@@ -1242,13 +1676,55 @@ impl Client {
             self.last_hud = now;
         }
         self.dirty = false;
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let lab_marker = if fly && (self.gpu.ga3.is_some() || self.gpu.townleaf.is_some()
+            || j_leaf::enabled() || j_still::enabled()) {
+            self.live305.as_ref().map(live305::Run::marker)
+                .or_else(|| self.trial.as_ref().filter(|t| t.live_timing()).map(|_| 0))
+        } else { None };
+        #[cfg(skyarc_day_proof)]
+        let day_view = {
+            use lab218::DayView;
+            // Decide from this tick's input and selected camera. A replay can
+            // display camera zero, and a cold start can itself be live.
+            if !fly || self.verify || self.tour.is_some() {
+                DayView::Off
+            } else if self.ui.view != 0 || self.orbit != Vec2::ZERO {
+                DayView::Outside
+            } else if ordinary && timing.input_source == 0 && timing.camera == 1
+                && timing.mode == motion_clock::Mode::Conserved
+                && self.session.as_ref().is_some_and(|s| s.live && s.demo == 0)
+            {
+                DayView::Hand
+            } else if timing.input_source == 4 && timing.mode == motion_clock::Mode::Target
+                && timing.camera == 0 && self.session.as_ref().is_some_and(|s| s.live && s.demo == 10)
+                && self.trial.as_ref().is_some_and(|t| t.tour258_timing() && t.live_timing())
+            {
+                DayView::Tour258
+            } else if timing.input_source == 1 && timing.mode == motion_clock::Mode::Target
+                && timing.camera == 0 && self.session.as_ref().is_some_and(|s| s.live && s.demo == 10)
+                && self.trial.as_ref().is_some_and(|t| !t.tour258_timing() && t.live_timing())
+            {
+                DayView::Nora
+            } else {
+                DayView::Outside
+            }
+        };
         self.redraw = !self.gpu.draw(
             out,
             v,
             self.session.as_ref(),
             self.verify,
             self.trial.as_mut().filter(|_| fly),
+            update.and_then(|u| u.drawable.as_deref()),
+            trace.as_mut(),
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            lab_marker,
+            #[cfg(skyarc_day_proof)]
+            day_view,
         );
+        if let Some(f) = trace { self.cadence.push(f); }
+        if fly && self.ui.paused { self.cadence.boundary(); }
         if self.redraw && fly {
             if let Some(t) = self.trial.as_mut() {
                 t.rejected();
@@ -1257,6 +1733,7 @@ impl Client {
         if !self.redraw {
             self.frames += 1
         }
+        !self.redraw
     }
 }
 
@@ -1333,6 +1810,12 @@ fn take_over(s: &mut Session) -> bool {
     }
     s.control(sky_sim::Event::None);
     s.live
+}
+
+fn take_over_if_held(s: &mut Session, input: PilotInput) {
+    if input.keys != [0; 3] || input.throttle_rate != 0. || input.wheel_brake {
+        take_over(s);
+    }
 }
 
 /// A flight key pressed on a paused replay takes it over at once, as a touch
@@ -1528,6 +2011,23 @@ fn ended_recordings_resume_but_a_crash_refuses_every_control() {
     assert!(!set_throttle(&mut scene_session(0, true, true), 0.5));
 }
 
+#[cfg(test)]
+#[test]
+fn held_replay_input_selects_live_timing_on_the_first_step() {
+    let mut s = scene_session(0, false, true);
+    let options = motion_clock::Options::default();
+    let mut input = PilotInput::default();
+    take_over_if_held(&mut s, input);
+    assert!(!s.live);
+    let tick = s.cur().tick;
+    input.keys[0] = 1;
+    take_over_if_held(&mut s, input);
+    let timing = options.for_frame(true, true, s.live);
+    assert_eq!((timing.mode, timing.camera), (motion_clock::Mode::Conserved, 1));
+    assert_eq!(s.cur().tick, tick);
+    assert!(s.events.is_empty());
+}
+
 /// Hardware flight keys on a paused replay: the same hand-over as a touch,
 /// without starting the clock.
 #[cfg(test)]
@@ -1625,7 +2125,7 @@ fn a_resize_drops_touches_and_old_buttons_at_once() {
             assert!(!s.paused && s.events.is_empty() && s.throttle_target == Some(0.7));
         }
         // The next frame lays out again and takes presses.
-        c.tick(800., 400., 1.);
+        c.tick(800., 400., 1., None);
         assert_eq!(c.size, Vec2::new(800., 400.));
         layout(&mut c);
         c.pointer(3, 0, 40., 40.);
@@ -1716,4 +2216,17 @@ fn mobile_profile() -> bool {
         return true;
     }
     cfg!(target_os = "ios")
+}
+
+// Explicit Mac Dev A/B replay. The packaged A1 renderer does not read this.
+#[cfg(any(test, all(feature = "moire-dev", target_os = "macos")))]
+fn reference_304() -> bool {
+    static REFERENCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REFERENCE.get_or_init(|| std::env::var("SKYARC_REFERENCE_BASE").as_deref() == Ok("1"))
+}
+
+#[cfg(any(test, all(feature = "moire-dev", target_os = "macos")))]
+fn reference_houses() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| std::env::var("SKYARC_BASE_HOUSES").as_deref() == Ok("1"))
 }

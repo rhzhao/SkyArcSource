@@ -1,12 +1,13 @@
 [package]
 name = "sky-arc"
-version = "0.10.40"
+version = "0.10.93"
 edition = "2021"
+rust-version = "1.89"
 publish = false
 
 [package.metadata.skyarc]
-dev_build = 235
-apple_build = 236
+dev_build = 373
+apple_build = 373
 
 [dependencies]
 serde_json={version="1", optional=true}
@@ -40,12 +41,23 @@ metal = "0.31"
 core-graphics-types = "0.1"
 foreign-types = "0.5"
 
+[build-dependencies]
+naga={version="24",features=["wgsl-in","msl-out"],optional=true}
+
 [dev-dependencies]
 naga={version="24",features=["wgsl-in","spv-out"]}
 
 [features]
+# Diagnostic flight inputs only. Production pacing and logs do not require this.
+jitter-lab=["apple-native"]
 default=["dev"]
 dev=["dep:wgpu","dep:pollster"]
+a1-bake=["apple-native"]
+facade-history=["apple-native"]
+# Native A1 and Mac Dev share the temporal renderer, with separate controls.
+a1-flight=["facade-history"]
+# Standalone Mac development client with native rendering and a separate bundle ID.
+moire-dev=["facade-history"]
 apple-native=["dep:naga","dep:block2","dep:serde_json","dep:serde"]
 # Tooling only. Rebuild the airport and outlying geometry against the
 # ungraded regional survey, without linking either city into the other.
@@ -61,6 +73,7 @@ name="sky-arc"
 path="src/main.rs"
 required-features=["dev"]
 
-[build-dependencies]
-# Host-only shader compiler. No WebGPU library is linked into Apple builds.
-naga = {version="24",features=["wgsl-in","msl-out"],optional=true}
+[[bin]]
+name="a1-bake"
+path="src/bake_main.rs"
+required-features=["a1-bake"]

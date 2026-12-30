@@ -1,0 +1,116 @@
+--- a/graphics/clear305.rs
++++ b/graphics/clear305.rs
+@@ -2,10 +2,10 @@
+ //! the T2b reactive outputs. No separate material definitions or data caches.
+ //! Only fold frame constants checked by Scene before either encoder starts.
+ use std::{fs, path::Path};
+-#[cfg(any(feature = "jitter-lab", all(feature = "a1-flight", not(feature = "a1-bake"))))]
++#[cfg(any(feature = "jitter-lab", all(feature = "moire-dev", not(feature = "a1-bake"))))]
+ #[path = "town305.rs"]
+ mod town305;
+-#[cfg(any(feature = "jitter-lab", all(feature = "a1-flight", not(feature = "a1-bake"))))]
++#[cfg(any(feature = "jitter-lab", all(feature = "moire-dev", not(feature = "a1-bake"))))]
+ #[path = "leaf305.rs"]
+ mod leaf305;
+ #[cfg(feature = "jitter-lab")]
+@@ -178,7 +178,7 @@
+     code
+ }
+ 
+-#[cfg(all(feature = "a1-flight", not(any(feature = "jitter-lab", feature = "a1-bake"))))]
++#[cfg(all(feature = "moire-dev", not(any(feature = "jitter-lab", feature = "a1-bake"))))]
+ pub(super) fn day_crowns_requested() -> bool {
+     match std::env::var("SKYARC_A1_DAY_TOWNLEAF").as_deref() {
+         Ok("1") => true,
+@@ -260,8 +260,8 @@
+     assert!(!code.contains("g.canopy_origin.y"), "history in {name}");
+     // Build scripts run on macOS. Match the device target, never the host.
+     // Only the Day T2 primary consumes this. The lab keeps its original A/B.
+-    #[cfg(all(feature = "a1-flight", not(any(feature = "jitter-lab", feature = "a1-bake"))))]
+-    if name == "day_primary" && std::env::var("TARGET").as_deref() == Ok("aarch64-apple-ios") {
++    #[cfg(all(feature = "moire-dev", not(any(feature = "jitter-lab", feature = "a1-bake"))))]
++    if name == "day_primary" && std::env::var("TARGET").as_deref() == Ok("aarch64-apple-darwin") {
+         println!("cargo:rerun-if-env-changed=SKYARC_A1_DAY_TOWN");
+         match std::env::var("SKYARC_A1_DAY_TOWN").as_deref() {
+             Ok("0") => assert!(!day_crowns_requested(), "Day crowns require Town"),
+--- a/graphics/leaf305.rs
++++ b/graphics/leaf305.rs
+@@ -50,7 +50,7 @@
+ 
+ // Preserve the entire T program. Only the initial camera binds the extra
+ // invariant vertex entry. Both its draws use the original instance layout.
+-#[cfg(all(feature = "a1-flight", not(any(feature = "jitter-lab", feature = "a1-bake"))))]
++#[cfg(all(feature = "moire-dev", not(any(feature = "jitter-lab", feature = "a1-bake"))))]
+ pub(super) fn append_day(town: &str) -> String {
+     assert!(!town.contains("grove_pre_vs"));
+     assert_eq!(town.matches("= o3_landscape(").count(), 2);
+--- a/graphics/metal_libraries.rs
++++ b/graphics/metal_libraries.rs
+@@ -62,7 +62,7 @@
+         #[cfg(feature = "jitter-lab")]
+         "foam305.rs",
+         "town305.rs",
+-        #[cfg(any(feature = "jitter-lab", all(feature = "a1-flight", not(feature = "a1-bake"))))]
++        #[cfg(any(feature = "jitter-lab", all(feature = "moire-dev", not(feature = "a1-bake"))))]
+         "leaf305.rs",
+         "glass_shader294.rs",
+     ] {
+@@ -154,8 +154,8 @@
+         let code=code+&extra;
+         // Label the generated program that actually goes to Metal. Keep
+         // rollback and non-device builds separate. Unknown mixes fail closed.
+-        #[cfg(all(feature = "a1-flight", not(any(feature = "a1-bake", feature = "jitter-lab"))))]
+-        if name == "day_primary" && target == "aarch64-apple-ios" {
++        #[cfg(all(feature = "moire-dev", not(any(feature = "a1-bake", feature = "jitter-lab"))))]
++        if name == "day_primary" && target == "aarch64-apple-darwin" {
+             let variant = match (
+                 code.matches("= o3_landscape(").count(),
+                 code.contains("inline O3Town o3_forward("),
+--- a/graphics/src/apple/review303.rs
++++ b/graphics/src/apple/review303.rs
+@@ -451,6 +451,11 @@
+         let q = d.new_command_queue();
+         let mut scene = Scene::build(&d, &q, Default::default()).unwrap();
+         assert!(scene.supports_rt() && scene.flight294.is_some());
++        #[cfg(not(skyarc_day_proof))]
++        compile_error!("no Day variant in this diagnostics copy");
++        scene.day_view=super::lab218::DayView::Tour258;
++        let mut counts = [0u64;6];
++        eprintln!("Mac diagnostic Day variant {}",env!("SKYARC_DAY_PROGRAM"));
+         let mut targets = Targets::new(&d, INPUT).unwrap();
+         let fx = Scaler::new(&d, INPUT, OUTPUT);
+         if super::t2::requested() {
+@@ -532,6 +537,22 @@
+                     let start = Instant::now();
+                     let cmd = q.new_command_buffer();
+                     scene.encode(&d, cmd, &targets, &v, Some(&s), false);
++                    if tick>=0 && period==0 {
++                        let a=scene.experiment218.day;
++                        assert!(targets.t2.is_some() && a.job>0 && a.main && a.owners==3 && a.pair && (!a.planar || a.mirror),"{tick}: {a:?}");
++                        counts[0]+=1;
++                        counts[1]+=a.planar as u64;
++                        #[cfg(skyarc_day_townleaf)]
++                        {
++                            let c=a.crowns;
++                            assert!(c.pre!=0 && c.pre==c.shaded && c.mask_tiles==c.shade_tiles && c.mask_instances==c.shade_instances &&
++                                c.mask_instances>=c.mask_tiles as u64 && (c.mask_instances==0)==(c.mask_tiles==0),"{tick}: {a:?}");
++                            counts[2]+=(c.mask_tiles>0) as u64;
++                            counts[3]+=c.mask_tiles as u64;
++                            counts[4]+=c.mask_instances;
++                        }
++                        counts[5]+=a.resolved as u64;
++                    }
+                     let base = scene.t2_output(cmd, &targets, fx.as_ref());
+                     let pass = RenderPassDescriptor::new();
+                     let out = pass.color_attachments().object_at(0).unwrap();
+@@ -570,6 +591,10 @@
+             for item in in_flight.drain(..) {
+                 finish(item);
+             }
++            if period==0 {
++                assert_eq!(counts[0],count as u64);
++                eprintln!("Mac diagnostic primary/planar/crown_frames/tiles/instances/resolved_before_scale {counts:?}");
++            }
+             if let Some(t) = &targets.t2 {
+                 t.report(&format!("period={period}"));
+             }

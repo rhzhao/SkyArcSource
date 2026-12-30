@@ -5,10 +5,11 @@ use super::{
     frame::{self, Uniforms},
     geometry::{self, Geometry, Stream},
     inputs::Inputs,
+    mixsets,
     pipeline::{Programs, CLOUD, COLOR, DEPTH},
     ray,
     render::{buffer, texture, Gate, View},
-    trace::{Trace, TraceBuilder},
+    trace::Trace,
 };
 use crate::{
     period::TimeOfDay,
@@ -21,6 +22,43 @@ use std::{ops::Range, time::Instant};
 
 type Encoder = RenderCommandEncoderRef;
 const TRI: MTLPrimitiveType = MTLPrimitiveType::Triangle;
+
+// In the city mesh 3.52 encodes the actual low-rise shells on page zero.
+// There is no lower LOD behind them. Keep this band in the normal Arc07
+// view, including the direct fallback when the district cut is unavailable.
+// Frustum and weather culling are always independent of the range test.
+fn city_range(page: usize, reach: f32, flight07: bool, in_range: bool) -> bool {
+    in_range || (page == 0 && flight07 && reach == world::RESIDENTIAL_REACH)
+}
+
+// Some page-zero glazing is backed only by the 3.53 band. Keep its
+// source triangles under the same main-view policy as the extended Rim.
+// Other pages and mirrored views have independent range policies.
+fn page0_backing(page: usize, reach: f32, continuous_rim: bool) -> bool {
+    page == 0 && continuous_rim && reach == 10000.
+}
+
+#[test]
+fn page_zero_backing_follows_the_main_rim_switch_only() {
+    for page in [0, 1, 4, 12, 19, 22] {
+        for reach in [2500., 5000., 10000., f32::INFINITY] {
+            assert!(!page0_backing(page, reach, false));
+            assert_eq!(page0_backing(page, reach, true), page == 0 && reach == 10000.);
+        }
+    }
+}
+
+#[test]
+fn flight_keeps_only_the_residential_shell_band_beyond_its_old_edge() {
+    for reach in [2500., 5000., 10000., f32::INFINITY] {
+        for flight in [true, false] {
+            for page in 0..=22 {
+                assert!(city_range(page, reach, flight, true));
+                assert_eq!(city_range(page, reach, flight, false), page == 0 && reach == 5000. && flight);
+            }
+        }
+    }
+}
 
 // Build 189 D, ported as a complete hardware library. Select once, before
 // projection and reflection, so the entire command buffer uses one snapshot.
@@ -39,6 +77,69 @@ fn use_daylight(time: TimeOfDay, v: &View, flight: bool, hw: bool, u: &Uniforms)
 
 fn use_clear_dusk(daylight: bool, time: TimeOfDay, u: &Uniforms) -> bool {
     daylight && time == TimeOfDay::Dusk && u.climate[0] == 0. && u.atmosphere[0] == 0.
+}
+
+// Keep in step with graphics/clear305.rs. The daylight eclipse term,
+// wind, weather animation, lights and all receiver coordinates stay live.
+#[cfg(skyarc_t2)]
+fn clear_frame(time: TimeOfDay, daylight: bool, dusk: bool, u: &Uniforms) -> bool {
+    let (intensity, bits, purple) = match time {
+        TimeOfDay::Day if daylight && !dusk => (1., 0., 0.),
+        TimeOfDay::Dusk if daylight && dusk => (0.24, 0., 0.),
+        TimeOfDay::Sunset if !daylight && !dusk && u.atmosphere[2] == 0. => (0., 23., 1.),
+        _ => return false,
+    };
+    u.origin[3] == 0. && u.optics[0] == 1. && u.canopy_origin[1..] == [0., 0., bits]
+        && u.climate[0] == 0. && u.atmosphere[..2] == [0., purple]
+        && u.sun == time.sun().extend(intensity).to_array()
+}
+
+#[cfg(all(test, skyarc_t2))]
+#[test]
+fn clear_pair_requires_every_folded_input() {
+    use bytemuck::Zeroable;
+    for time in [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset, TimeOfDay::Night] {
+        let daylight = time.direct_sun();
+        let dusk = time == TimeOfDay::Dusk;
+        let mut u = Uniforms::zeroed();
+        u.optics[0] = 1.;
+        u.sun = time.sun().extend(time.look().intensity).to_array();
+        u.canopy_origin[3] = time.look().bits() as f32;
+        u.atmosphere[1] = time.look().purple_sky;
+        let allowed = |u: &Uniforms| clear_frame(time, daylight, dusk, u);
+        if time == TimeOfDay::Night {
+            assert!(!allowed(&u));
+            continue;
+        }
+        assert!(allowed(&u));
+        assert!(!allowed(&u.mirror()));
+        assert!(!clear_frame(time, !daylight, dusk, &u));
+        assert!(!clear_frame(time, daylight, !dusk, &u));
+        let mut eclipse = u;
+        eclipse.atmosphere[2] = 0.45;
+        assert_eq!(allowed(&eclipse), daylight);
+        // Dynamic wind, water reflection mix and live city input stay live.
+        let mut wind = u;
+        wind.climate[1..].copy_from_slice(&[1., -2., 3.]);
+        wind.atmosphere[3] = 0.72;
+        wind.canopy_origin[0] = 40.;
+        assert!(allowed(&wind));
+        for i in 0..12 {
+            let mut bad = u;
+            let field = match i {
+                0..=3 => &mut bad.sun[i],
+                4 => &mut bad.origin[3],
+                5 => &mut bad.optics[0],
+                6..=8 => &mut bad.canopy_origin[i - 5],
+                9 => &mut bad.climate[0],
+                _ => &mut bad.atmosphere[i - 10],
+            };
+            *field += 1.;
+            assert!(!allowed(&bad), "{time:?} field={i}");
+        }
+        u.atmosphere[0] = f32::NAN;
+        assert!(!allowed(&u));
+    }
 }
 
 #[test]
@@ -160,15 +261,121 @@ impl LeafKey {
         self.tiles[id / 64] & (1 << (id % 64)) != 0
     }
 }
+// GA4 receipts are local to one attempted flight frame. No readback,
+// extra geometry traversal, or assumption that each indirect draw is nonempty.
+#[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+#[derive(Default)]
+pub(super) struct TownLeafFrame {
+    foam: bool,
+    wet: bool,
+    eligible: bool,
+    owners: u8,
+    mixed: bool,
+    pre: u64,
+    shaded: u64,
+    mask_tiles: usize,
+    shade_tiles: usize,
+}
+
+#[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+#[derive(Default)]
+pub(super) struct TownLeafRun {
+    foam: u64,
+    wet: u64,
+    submitted: u64,
+    complete: u64,
+    owners: u64,
+    mixed: u64,
+    mask: u64,
+    shade: u64,
+    tiles: u64,
+}
+#[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+impl TownLeafRun {
+    pub(super) fn submit(&mut self, frame: Option<TownLeafFrame>, temporal: bool) {
+        self.submitted += 1;
+        // Count every committed flight frame, including fallback. Only the
+        // actual Town + Leaf primary and a temporal resolve can prove work.
+        let Some(f) = frame.filter(|f| temporal && f.eligible) else { return };
+        self.foam += u64::from(f.foam);
+        self.wet += u64::from(f.wet);
+        self.owners += u64::from(f.owners == 3);
+        self.mixed += u64::from(f.mixed);
+        self.mask += u64::from(f.pre > 0);
+        self.shade += u64::from(f.shaded > 0);
+        self.tiles += f.shade_tiles as u64;
+        // A view without a mixed run is legal. The route must still
+        // independently prove at least one real mixed dispatch.
+        self.complete += u64::from(f.owners == 3
+            && f.pre > 0 && f.pre == f.shaded && f.mask_tiles == f.shade_tiles);
+    }
+    pub(super) fn finish(self, reason: &str) {
+        eprintln!("Arc07 townleaf305 encoded end={reason} submitted={} complete={} owners={} mixed={} pre={} shade={} fine_tiles={}",
+                  self.submitted, self.complete, self.owners, self.mixed, self.mask, self.shade, self.tiles);
+        if Programs::foam_trial().is_some() {
+            eprintln!("Arc07 foam305 encoded end={reason} submitted={} bound={} drawn={}",
+                      self.submitted, self.foam, self.wet);
+        }
+    }
+}
+
+#[cfg(all(test, skyarc_t2, feature = "jitter-lab"))]
+#[test]
+fn townleaf_counts_submissions_without_crediting_fallback_draws() {
+    let mut run = TownLeafRun::default();
+    let frame = || TownLeafFrame { eligible: true, owners: 3, mixed: true, pre: 9, shaded: 9,
+                                  mask_tiles: 7, shade_tiles: 7, ..Default::default() };
+    run.submit(None, true);
+    run.submit(Some(TownLeafFrame { eligible: false, ..frame() }), true);
+    run.submit(Some(frame()), false);
+    assert_eq!((run.submitted, run.complete, run.owners, run.mixed, run.mask, run.shade, run.tiles),
+               (3, 0, 0, 0, 0, 0, 0));
+    run.submit(Some(TownLeafFrame { mixed: false, ..frame() }), true);
+    assert_eq!((run.complete, run.mixed), (1, 0));
+    run.submit(Some(frame()), true);
+    assert_eq!((run.submitted, run.complete, run.owners, run.mixed, run.mask, run.shade, run.tiles),
+               (5, 2, 2, 1, 2, 2, 14));
+}
+
 pub(super) struct Scene {
+    #[cfg(skyarc_t2)]
+    t2_epoch: u64,
     pub(super) mist_test: MistTest,
     pub(super) full_mirror: bool,
+    #[cfg(skyarc_day_proof)]
+    pub(super) day_view: super::lab218::DayView,
     proof218: Option<sea_proof::Relief>,
     pub(super) experiment218: super::lab218::Stats,
     pub(super) planar_encoded: bool,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) ga3: Option<super::ga3::Frame>,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) townleaf: Option<TownLeafFrame>,
+    #[cfg(all(test, skyarc_t2))]
+    pub(super) clear_pair: bool,
+    // Count page-zero residential sectors at the real visibility callback.
+    // No GPU readback, extra traversal or branch in a shipped build.
+    #[cfg(all(test, skyarc_t2))]
+    pub(super) housing: [usize; 5],
+    #[cfg(all(test, skyarc_t2))]
+    pub(super) force_standard: bool,
+    #[cfg(all(test, skyarc_t2))]
+    pub(super) invalid_rim_extent: bool,
     cover: super::mirror_crop::Cover,
     rects: Vec<[f32; 4]>,
     leaves: Option<LeafKey>,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    leaf_lab: Option<super::j_leaf::Cache<{ world::TILE_COUNT.div_ceil(64) }>>,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    still: Option<super::j_still_pass::Still>,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    al7: Option<super::j_al7::Tracker>,
+    #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+    pub(super) leaf_snap: Option<super::j_leaf_snap::Run>,
+    #[cfg(test)]
+    pub(super) rebuilt_foliage: bool,
+    #[cfg(test)]
+    pub(super) selected_city: bool,
     // Held only until the first draw. iOS uses its presentation queue.
     first_city: Option<CommandQueue>,
     raster: Programs,
@@ -182,10 +389,12 @@ pub(super) struct Scene {
     inputs: Inputs,
     block_count: usize,
     city: Vec<Geometry>,
+    pub(super) flight294: Option<super::city294::City>,
     land: Geometry,
     stream: Stream,
     settle_at: Option<(Vec3, Vec3)>,
     avenues: Option<Buffer>,
+    trees294:super::trees294::Trees,
     beacons: Option<Buffer>,
     // JET03: Arc07 at 0, Arc49 at 1 (feature builds only). Each frame
     // selects one set for shadow, mirror, RT, main image and cockpit.
@@ -198,8 +407,12 @@ pub(super) struct Scene {
     water: Vec<world::water::Patch>,
     grid: Buffer,
     opaque: DepthStencilState,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    settled: DepthStencilState,
     alpha: DepthStencilState,
     shade: DepthStencilState,
+    #[cfg(feature = "facade-history")]
+    pub(super) windows: super::windows::History,
     linear: SamplerState,
     shadow: Texture,
     landing_depth: Option<Texture>,
@@ -218,6 +431,8 @@ pub(super) enum MistTest {
     Clear,
 }
 pub(super) struct Targets {
+    #[cfg(skyarc_t2)]
+    pub(super) t2: Option<super::t2::Trial>,
     image: Texture,
     depth: Texture,
     mirror: Texture,
@@ -234,6 +449,14 @@ fn mirror_size(size: [u32; 2]) -> [u32; 2] {
     size.map(|n| (n * 1536).div_ceil(longest).max(1))
 }
 impl Targets {
+    #[cfg(skyarc_t2)]
+    pub(super) fn t2_composite<'a>(&'a self,base:&TextureRef,original:&'a RenderPipelineStateRef)->&'a RenderPipelineStateRef {
+        self.t2.as_ref().map_or(original,|t| t.composite(base,original))
+    }
+    #[cfg(skyarc_t2)]
+    pub(super) fn install_t2(&mut self, d: &DeviceRef, output: [u32;2]) {
+        self.t2 = super::t2::Trial::install(d,self.size,output,&self.depth);
+    }
     pub fn new(d: &DeviceRef, size: [u32; 2]) -> Option<Self> {
         let mirror = mirror_size(size);
         let weather = size.map(|n| {
@@ -244,6 +467,8 @@ impl Targets {
             }
         });
         Some(Self {
+            #[cfg(skyarc_t2)]
+            t2: None,
             image: texture(d, size, COLOR, false)?,
             depth: texture(d, size, DEPTH, false)?,
             mirror: texture(d, mirror, COLOR, false)?,
@@ -262,6 +487,16 @@ fn begin_pass<'a>(
     depth: Option<&TextureRef>,
     measured: bool,
 ) -> &'a Encoder {
+    begin_with_depth(cmd, name, color, depth, measured, false)
+}
+fn begin_with_depth<'a>(
+    cmd: &'a CommandBufferRef,
+    name: &str,
+    color: Option<&TextureRef>,
+    depth: Option<&TextureRef>,
+    measured: bool,
+    keep_depth: bool,
+) -> &'a Encoder {
     let pass = RenderPassDescriptor::new();
     if let Some(t) = color {
         let c = pass.color_attachments().object_at(0).unwrap();
@@ -278,7 +513,7 @@ fn begin_pass<'a>(
         z.set_texture(Some(t));
         z.set_clear_depth(if color.is_some() { 0. } else { 1. });
         z.set_load_action(MTLLoadAction::Clear);
-        z.set_store_action(if color.is_some() {
+        z.set_store_action(if color.is_some() && !keep_depth {
             MTLStoreAction::DontCare
         } else {
             MTLStoreAction::Store
@@ -288,6 +523,8 @@ fn begin_pass<'a>(
         #[cfg(all(test, target_os = "macos"))]
         super::review::observe(pass, name);
         super::stages::attach(pass, name);
+        #[cfg(feature = "jitter-lab")]
+        super::j_stages::attach(cmd, pass, name);
     }
     let e = cmd.new_render_command_encoder(pass);
     e.set_label(name);
@@ -312,26 +549,68 @@ fn send(e: &Encoder, u: &Uniforms) {
     e.set_vertex_bytes(1, data.len() as u64, data.as_ptr().cast());
     e.set_fragment_bytes(1, data.len() as u64, data.as_ptr().cast());
 }
-fn subset<'a>(
-    m: &Geometry,
-    e: &Encoder,
+pub(super) fn runs<'a>(
     tiles: &'a [Tile],
-    mut visible: impl FnMut(&'a Tile) -> bool,
+    mut accept: impl FnMut(&'a Tile) -> bool,
+    mut draw: impl FnMut(Range<u32>),
 ) {
     let mut ix: Range<u32> = 0..0;
-    for t in tiles.iter().filter(|t| visible(t)) {
+    for t in tiles.iter().filter(|t| accept(t)) {
         if ix.end != t.far.start {
-            m.draw(e, ix);
+            if !ix.is_empty() {
+                draw(ix);
+            }
             ix = t.far.clone()
         } else {
             ix.end = t.far.end;
         }
     }
-    m.draw(e, ix);
+    if !ix.is_empty() {
+        draw(ix);
+    }
+}
+fn subset<'a>(
+    m: &Geometry,
+    e: &Encoder,
+    tiles: &'a [Tile],
+    visible: impl FnMut(&'a Tile) -> bool,
+) {
+    runs(tiles, visible, |ix| m.draw(e, ix));
+}
+// The ranges and order of `subset` on a mixed city page. A run takes the
+// fixed 3.5 pipeline only if every tile already merged into it qualifies.
+fn mixed_subset<'a>(
+    m: &'a Geometry,
+    e: &Encoder,
+    town: &RenderPipelineStateRef,
+    fixed: &RenderPipelineStateRef,
+    visible: impl FnMut(&'a Tile) -> bool,
+    #[cfg(any(skyarc_day_proof, all(skyarc_t2, feature = "jitter-lab")))]
+    mut mixed: Option<&mut bool>,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))] pure_draws: &mut u32,
+) {
+    e.set_render_pipeline_state(town);
+    let mut bound = false;
+    mixsets::runs(&m.scenery, &m.pure35, visible, |pure, ix| {
+        if pure != bound {
+            e.set_render_pipeline_state(if pure { fixed } else { town });
+            bound = pure;
+        }
+        #[cfg(all(test, target_os = "macos"))]
+        FIXED_RUNS[0].fetch_add(u32::from(pure), std::sync::atomic::Ordering::Relaxed);
+        #[cfg(any(skyarc_day_proof, all(skyarc_t2, feature = "jitter-lab")))]
+        if bound && !ix.is_empty() {
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            { *pure_draws += 1; }
+            if let Some(m) = mixed.as_deref_mut() { *m = true; }
+        }
+        m.draw(e, ix);
+    });
 }
 // Same uniforms, material functions, depth state and triangle order as
 // the clipped pass. Only use the no-discard entry when every primitive
 // in the run has been proved to survive both mirror clip conditions.
+// `fixed` holds the same two entries for part 3.5, on mixed city pages only.
 fn reflected_runs(
     m: &Geometry,
     e: &Encoder,
@@ -339,13 +618,33 @@ fn reflected_runs(
     flags: &[bool],
     opaque: &RenderPipelineStateRef,
     clipped: &RenderPipelineStateRef,
+    fixed: Option<[&RenderPipelineStateRef; 2]>,
+    #[cfg(skyarc_day_proof)] mut mixed: Option<&mut bool>,
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    mut ga3: Option<&mut super::ga3::Filter>,
     visible: impl FnMut(&Tile) -> bool,
 ) {
     let mut mode = None;
-    crate::world::survey::mirror_runs(tiles, flags, visible, |dry, ix| {
-        if mode != Some(dry) {
+    // Without a pair this is exactly `survey::mirror_runs`.
+    let pure35: &[bool] = if fixed.is_some() { &m.pure35 } else { &[] };
+    mixsets::mirror_runs(tiles, flags, pure35, visible, |dry, pure, ix| {
+        // Trim after grouping, never split or merge a draw or change its PSO.
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let ix = if let Some(filter) = ga3.as_deref_mut() {
+            let kept = filter.trim(m.ga3.as_ref().map_or(&[], |p| p.blocks.as_slice()), ix);
+            if kept.is_empty() { return; }
+            kept
+        } else { ix };
+        if mode != Some((dry, pure)) {
+            let [opaque, clipped] = fixed.filter(|_| pure).unwrap_or([opaque, clipped]);
             e.set_render_pipeline_state(if dry { opaque } else { clipped });
-            mode = Some(dry);
+            mode = Some((dry, pure));
+        }
+        #[cfg(all(test, target_os = "macos"))]
+        FIXED_RUNS[1].fetch_add(u32::from(pure), std::sync::atomic::Ordering::Relaxed);
+        #[cfg(skyarc_day_proof)]
+        if pure && fixed.is_some() && !ix.is_empty() {
+            if let Some(m) = mixed.as_deref_mut() { *m = true; }
         }
         m.draw(e, ix);
     });
@@ -449,7 +748,7 @@ impl Scene {
         self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));
         for m in &self.city {
-            let which = if m.facade { &pipes.facade } else { &pipes.town };
+            let which = if m.facade && self.flight294.is_some() { &pipes.k14 } else if m.facade { &pipes.facade } else { &pipes.town };
             e.set_render_pipeline_state(which);
 
             for tile in &m.scenery {
@@ -468,6 +767,8 @@ impl Scene {
     }
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn use_reference(&mut self) {
+        #[cfg(skyarc_t2)]
+        if let Some((p, _)) = self.rt.as_mut() { p.clear = None; }
         self.daylight = None;
         self.clear_dusk = None;
         self.nocturnal = None;
@@ -493,36 +794,67 @@ impl Scene {
         std::mem::swap(&mut self.night_town, &mut other.1);
         self.invalidate_shadows();
     }
+    // Legacy non-temporal diagnostic. Never use it for a temporal comparison.
+    // Take the fixed 3.5 pairs out, or put them back. Shadows do not use them.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn swap_pure35(&mut self, held: &mut [Option<super::pipeline::Pure35>; 2]) {
+        #[cfg(skyarc_t2)]
+        assert!(!super::t2::requested(), "use the dedicated temporal replay");
+        for (set, held) in [&mut self.daylight, &mut self.clear_dusk].into_iter().zip(held) {
+            if let Some(p) = set {
+                std::mem::swap(&mut p.pure35, held);
+            }
+        }
+    }
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn swap_experiment(&mut self, programs: &mut Programs) {
         std::mem::swap(&mut self.rt.as_mut().expect("hardware RT").0, programs);
+        self.invalidate_shadows();
     }
 
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) fn ga3_pages(&self) -> impl Iterator<Item=&super::ga3::Page> {
+        self.city.iter().filter_map(|m| m.ga3.as_ref())
+    }
+    #[cfg(test)]
     pub fn build(d: &DeviceRef, q: &CommandQueueRef, gate: Gate) -> Result<Self, String> {
+        Self::build_for_renderer(d, q, gate, #[cfg(all(skyarc_t2, feature = "jitter-lab"))] false)
+    }
+    pub(super) fn build_for_renderer(
+        d: &DeviceRef, q: &CommandQueueRef, gate: Gate,
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        capture: bool,
+    ) -> Result<Self, String> {
         let start = Instant::now();
         let bake = Bake::Survey;
         let can_trace = ray::supported(d);
-        let mut builder = can_trace.then(|| TraceBuilder::new(d));
-        let mut city = world::map_settlements(true, bake, Some(127));
-        let mut pages = vec![];
-        world::kovik::districts(&mut city, |m| {
-            if let Some(b) = builder.as_mut() {
-                b.add(&m, false)
-            }
-            pages.push(Geometry::district(d, m));
-        });
-        let mut pages = pages.into_iter().collect::<Result<Vec<_>, _>>()?;
-        if let Some(b) = builder.as_mut() {
-            b.add(&city, false)
-        }
+        let super::city294::Prepared{flight:flight294,base:mut city,mut pages,mut builder,terrain,heights} =
+            super::city294::Prepared::load(
+                d, can_trace,
+                #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                (capture && can_trace),
+            )?;
         let beacons = buffer(d, bytemuck::cast_slice(&city.lights));
         let avenues = buffer(d, bytemuck::cast_slice(&city.street_trees));
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let leaf_lab = if super::j_leaf::enabled() {
+            super::j_leaf::Cache::create(super::j_leaf::Bounds::scan(
+                city.street_trees.iter().map(|v| (v.p, v.n, v.paint[0], v.part))
+            ))
+        } else { None };
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let still = super::j_still_pass::Still::create(
+            d, TimeOfDay::Day.sun().into(), &city.street_trees);
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if still.is_none() && super::j_still::enabled() {
+            eprintln!("SkyArc j-still invalid run reason=allocation_or_pipeline");
+            super::j_still::stop();
+        }
         let mut blocks = city.reflection_grid();
         let block_count = blocks.len();
         let vessels = std::mem::take(&mut city.vessels);
         let vessel_side = world::vessels::side(vessels.len());
-        pages.insert(0, Geometry::upload(d, city)?);
-        let (terrain, heights) = world::terrain_for(bake);
+        pages.insert(0, Geometry::city_base(d, city)?);
         if let Some(b) = builder.as_mut() {
             b.add(&terrain, true);
             b.sun_bounds(&mut blocks);
@@ -569,7 +901,14 @@ impl Scene {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        #[cfg(feature = "moire-dev")]
+        let super::pipeline::DevPrograms { raster, hardware, daylight, clear_dusk } =
+            super::pipeline::DevPrograms::load(d, trace.is_some())?;
+        #[cfg(feature = "moire-dev")]
+        let rt = hardware.zip(trace);
+        #[cfg(not(feature = "moire-dev"))]
         let raster = Programs::new(d, false)?;
+        #[cfg(not(feature = "moire-dev"))]
         let rt = trace
             .map(|trace| Programs::new(d, true).map(|pipes| (pipes, trace)))
             .transpose()
@@ -598,6 +937,7 @@ impl Scene {
         } else {
             (None, None)
         };
+        #[cfg(not(feature = "moire-dev"))]
         let daylight = rt.as_ref().and_then(|_| {
             let start = Instant::now();
             let before = d.current_allocated_size();
@@ -614,6 +954,7 @@ impl Scene {
                 }
             }
         });
+        #[cfg(not(feature = "moire-dev"))]
         let clear_dusk = daylight.as_ref().and_then(|_| {
             let start = Instant::now();
             let before = d.current_allocated_size();
@@ -639,12 +980,29 @@ impl Scene {
             land.len / 3,
             start.elapsed()
         );
-        Ok(Self {
+        #[allow(unused_mut)]
+        let mut scene = Self {
             mist_test: MistTest::Normal,
             full_mirror: false,
+            #[cfg(skyarc_day_proof)]
+            day_view: Default::default(),
             proof218: super::lab218::arm().sea().then(||sea_proof::Relief::new(heights)),
             experiment218: Default::default(),
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            ga3: None,
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            townleaf: None,
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            al7: super::j_al7::arm().map(|_| super::j_al7::Tracker::new(world::TILE_COUNT)),
             planar_encoded: false,
+            #[cfg(all(test, skyarc_t2))]
+            clear_pair: false,
+            #[cfg(all(test, skyarc_t2))]
+            housing: [0; 5],
+            #[cfg(all(test, skyarc_t2))]
+            force_standard: false,
+            #[cfg(all(test, skyarc_t2))]
+            invalid_rim_extent: false,
             cover: super::mirror_crop::Cover::new(heights),
             rects: Vec::new(),
             raster,
@@ -657,9 +1015,11 @@ impl Scene {
             night_town,
             inputs,
             block_count,
+            trees294:super::trees294::Trees::new(d)?,
             city: pages,
+            flight294,
             land,
-            stream: Stream::new(bake),
+            stream: geometry::stream(d, bake),
             settle_at: None,
             avenues,
             beacons,
@@ -676,8 +1036,17 @@ impl Scene {
             water,
             grid,
             opaque: depth(d, true, true),
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            settled: {
+                let z = DepthStencilDescriptor::new();
+                z.set_depth_compare_function(MTLCompareFunction::Equal);
+                z.set_depth_write_enabled(false);
+                d.new_depth_stencil_state(&z)
+            },
             alpha: depth(d, false, true),
             shade: depth(d, true, false),
+            #[cfg(feature = "facade-history")]
+            windows: super::windows::History::new(d),
             linear: d.new_sampler(&sampler),
             foliage: texture(d, [3072; 2], DEPTH, false).ok_or("foliage depth")?,
             shadow: texture(d, [512; 2], DEPTH, false).ok_or("jet depth")?,
@@ -689,26 +1058,111 @@ impl Scene {
             vessel_depth: texture(d, [vessel_side; 2], DEPTH, false).ok_or("vessel depth")?,
             cell: None,
             leaves: None,
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            leaf_lab,
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            still,
+            #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+            leaf_snap: None,
+            #[cfg(test)]
+            rebuilt_foliage: false,
+            #[cfg(test)]
+            selected_city: false,
+            #[cfg(skyarc_t2)]
+            t2_epoch: 0,
             first_city: Some(q.to_owned()),
-        })
+        };
+        #[cfg(skyarc_day_proof)]
+        if scene.flight294.is_none() { Programs::day_log(0, "no_city", false, false); }
+        #[cfg(skyarc_t2)]
+        if scene.flight294.is_some() {
+            #[cfg(test)]
+            if std::env::var_os("SKYARC_HOLD_CLEAR").is_some() {
+                assert!(std::env::var_os("SKYARC_ASYNC_PIPES").is_some());
+                gate.set_active(false);
+            }
+            Programs::prepare_clear(d, gate, [
+                (TimeOfDay::Day, scene.daylight.as_mut()),
+                (TimeOfDay::Dusk, scene.clear_dusk.as_mut()),
+                (TimeOfDay::Sunset, scene.rt.as_mut().map(|p| &mut p.0)),
+            ]);
+        }
+        Ok(scene)
     }
+    #[cfg(all(test, skyarc_t2))]
+    pub(super) fn clear_probes(&self) -> impl Fn() -> bool {
+        let jobs: Vec<_> = [
+            (TimeOfDay::Day, self.daylight.as_ref()),
+            (TimeOfDay::Dusk, self.clear_dusk.as_ref()),
+            (TimeOfDay::Sunset, self.rt.as_ref().map(|p| &p.0)),
+        ].into_iter().filter_map(|(t,p)| p.map(|p| (t,p.clone()))).collect();
+        assert_eq!(jobs.len(), 3);
+        move || jobs.iter().all(|(time, p)| p.optimized(*time).is_some())
+    }
+
     pub fn cancel_uploads(&mut self, cmd: &CommandBufferRef) {
         self.car_upload.cancel(cmd);
         self.effects.cancel_uploads(cmd);
     }
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) fn submit_leaf_lab(&mut self, marker: Option<u8>, temporal: bool) {
+        if let Some(lab) = self.leaf_lab.as_mut() { lab.submit(marker, temporal); }
+        if let Some(run) = self.leaf_snap.as_mut() { run.submit(); }
+        if let Some(still) = self.still.as_mut() { still.planner.submit(marker, temporal); }
+    }
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) fn finish_leaf_lab(&mut self) {
+        if let Some(lab) = self.leaf_lab.take() {
+            lab.report();
+            self.leaves = None;
+        }
+    }
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) fn finish_still(&mut self) {
+        if let Some(still) = self.still.take() {
+            still.planner.report();
+            self.leaves = None;
+            self.t2_epoch = self.t2_epoch.wrapping_add(1);
+        }
+    }
     pub fn invalidate_shadows(&mut self) {
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if let Some(run) = &mut self.leaf_snap { run.invalidate(); }
+        self.clear_shadow_keys();
+    }
+    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+    pub(super) fn missed_drawable(&mut self) {
+        if let Some(run) = &mut self.leaf_snap { run.dropped(); }
+        self.clear_shadow_keys();
+    }
+    #[inline]
+    fn clear_shadow_keys(&mut self) {
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if let Some(still) = &mut self.still { still.planner.invalidate(); }
+        #[cfg(skyarc_t2)]
+        { self.t2_epoch = self.t2_epoch.wrapping_add(1); }
+        #[cfg(feature = "facade-history")]
+        self.windows.clear();
         self.cell = None;
         self.leaves = None;
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if let Some(lab) = self.leaf_lab.as_mut() { lab.invalidate(); }
     }
     pub fn supports_rt(&self) -> bool {
         self.rt.is_some()
     }
-    // While the camera is stationary, accept completed uploads without
-    // submitting frames. Present once when the new terrain set has settled.
+    // The first fill is optional. On resume any remaining meshes are
+    // transferred by the render thread under its normal per-frame budget.
+    pub(super) fn stop_early_uploads(&self) {
+        self.stream.close_early();
+    }
+    // Admissions and their pre-compaction charge, including worker uploads.
     pub(super) fn uploaded(&self) -> (u32, u64) { self.stream.uploaded }
     pub fn streaming(&self) -> bool {
         self.stream.pending()
     }
+    // While the camera is stationary, accept completed uploads without
+    // submitting frames. Present once when the new terrain set has settled.
     pub fn pump(&mut self, d: &DeviceRef) -> bool {
         let Some((focus, drift)) = self.settle_at else {
             return false;
@@ -751,7 +1205,7 @@ impl Scene {
         let mut sizes = [self.block_count as u32 * 16, 0, 0];
         if let Some((_, accel)) = self.rt.as_ref().filter(|_| u.optics[0] > 0.5) {
             let quad = u.flap[3] > 0.5;
-            let arc49 = u.seat[2] < -5.0;
+            let arc49 = false;
             accel.bind_for(e, quad, arc49);
             sizes = accel.sizes_for(self.block_count, quad, arc49);
         }
@@ -777,16 +1231,13 @@ impl Scene {
         poses.clear();
         poses.reserve(f.count);
         let mut groups = vec![];
+        let limit = cut.min(1350.).powi(2);
         for (model, geo) in f.models.iter().zip(cars) {
             let start = poses.len();
             for car in &model.cars {
-                let (pos, q) = f.pose(car, time);
-                if crate::world::kovik::zone(pos.x, pos.z) & 127 != 0
-                    || pos.distance_squared(eye) > cut.min(1350.).powi(2)
-                    || clip.iter().any(|p| p.truncate().dot(pos - eye) < -8.)
-                {
+                let Some((pos, q)) = f.visible_pose(car, time, Some(127), eye, limit, clip) else {
                     continue;
-                }
+                };
                 let [r, g, b] = car.tint;
                 poses.push([pos.x, pos.y, pos.z, q.x, q.y, q.z, q.w, r, g, b, geo.nose]);
             }
@@ -816,6 +1267,42 @@ impl Scene {
         self.stream.advance(d, &self.land.tiles, p, drift, true);
         assert!(!self.stream.pending());
     }
+    #[cfg(skyarc_t2)]
+    pub(super) fn t2_ready(&self)->bool {
+        // A non-test Mac has no night-only fields. In the mobile-budget
+        // test the old town fallback lacks a temporal alpha contract.
+        #[cfg(any(target_os = "ios", test))]
+        let night = (self.nocturnal.as_ref().map(|p| p.t2b.is_some()), self.night_town.is_some());
+        #[cfg(not(any(target_os = "ios", test)))]
+        let night = (None, false);
+        super::t2::libraries_ready(
+            self.rt.as_ref().is_some_and(|(p,_)| p.t2b.is_some()),
+            self.daylight.as_ref().map(|p| p.t2b.is_some()),
+            self.clear_dusk.as_ref().map(|p| p.t2b.is_some()),
+            night,
+        )
+    }
+    #[cfg(skyarc_t2)]
+    pub(super) fn t2_output<'a>(
+        &self, cmd: &CommandBufferRef, t: &'a Targets, spatial: Option<&'a super::fx::Scaler>,
+    ) -> &'a TextureRef {
+        if let Some(trial) = &t.t2 {
+            if let Some(rgb) = trial.resolve(cmd,&t.image,&t.depth,&self.linear) {
+                return rgb;
+            }
+        }
+        spatial.map_or(&*t.color, |scaler| scaler.encode(cmd,&t.color))
+    }
+    // Reuse one existing initialization submission. A menu has no flight
+    // projection, so prime the scaler only with explicitly initialized inputs.
+    #[cfg(skyarc_t2)]
+    fn prime_temporal(&self, cmd: &CommandBufferRef, t: &Targets, trial: &super::t2::Trial) {
+        if trial.resolve(cmd, &t.image, &t.depth, &self.linear).is_none() {
+            begin_with_depth(cmd, "Prime Temporal on reset", Some(&t.image),
+                Some(&t.depth), false, true).end_encoding();
+            trial.prime_centered(cmd, &t.image, &t.depth);
+        }
+    }
     pub fn encode(
         &mut self,
         d: &DeviceRef,
@@ -834,6 +1321,8 @@ impl Scene {
             let started = Instant::now();
             let before = queue.new_command_buffer();
             before.set_label("Initialize scene");
+            #[cfg(all(skyarc_t2, target_os = "ios"))]
+            let warm = t.t2.as_ref().filter(|tr| tr.start_warmup());
             // A scissored raster draw leaves first-use differences on A20 Pro.
             // Use exactly the upcoming frame's pipelines, including D/N.
             #[cfg(target_os = "ios")]
@@ -859,9 +1348,21 @@ impl Scene {
                 // snapshot. The clipped raster draws alone miss RT first use.
                 self.encode_snapshot(d, before, t, v, session, false);
             }
+            #[cfg(all(skyarc_t2, target_os = "ios"))]
+            if let Some(trial) = warm {
+                self.prime_temporal(before, t, trial);
+            }
             before.commit();
             before.wait_until_completed();
             let status = before.status();
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            if status == MTLCommandBufferStatus::Completed {
+                if let Some(run) = &mut self.leaf_snap { run.warm_completed(); }
+            }
+            #[cfg(all(skyarc_t2, target_os = "ios"))]
+            if let Some(trial) = warm {
+                trial.finish_warmup(status == MTLCommandBufferStatus::Completed);
+            }
             #[cfg(target_os = "macos")]
             let status = if status == MTLCommandBufferStatus::Completed {
                 // On M5 Pro a single pass can shift the transient to the
@@ -870,9 +1371,25 @@ impl Scene {
                 self.invalidate_shadows();
                 let settle = queue.new_command_buffer();
                 settle.set_label("Stabilize first Mac scene");
+                // Reuse the existing synchronous stabilization submission.
+                // No new scene draw, tick, history phase or command buffer.
+                #[cfg(skyarc_t2)]
+                let warm = t.t2.as_ref().filter(|tr| tr.start_warmup());
                 self.encode_snapshot(d, settle, t, v, session, false);
+                #[cfg(skyarc_t2)]
+                if let Some(trial) = warm {
+                    self.prime_temporal(settle, t, trial);
+                }
                 settle.commit();
                 settle.wait_until_completed();
+                #[cfg(skyarc_t2)]
+                if let Some(trial) = warm {
+                    trial.finish_warmup(settle.status() == MTLCommandBufferStatus::Completed);
+                }
+                #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                if settle.status() == MTLCommandBufferStatus::Completed {
+                    if let Some(run) = &mut self.leaf_snap { run.warm_completed(); }
+                }
                 settle.status()
             } else {
                 status
@@ -880,6 +1397,12 @@ impl Scene {
             eprintln!("Scene initialization {status:?} {:?}", started.elapsed());
             if status != MTLCommandBufferStatus::Completed {
                 self.invalidate_shadows();
+                #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                if self.still.is_some() {
+                    eprintln!("SkyArc j-still invalid run reason=warmup_error");
+                    super::j_still::stop();
+                    self.finish_still();
+                }
                 eprintln!("Scene initialization failed, rebuilding shadows");
             }
         }
@@ -961,6 +1484,118 @@ impl Scene {
         let range = |tile: &Tile, ratio: f32| {
             tile.center.distance_squared(absolute) <= (tile.reach * ratio + tile.radius).powi(2)
         };
+        let flight07 = !map && !v.map && !v.preview && !quad && !arc49 && !v.pose.arc49 && v.quality != 0;
+        #[cfg(any(test, all(feature = "moire-dev", target_os = "macos")))]
+        let flight07 = flight07 && !super::reference_304() && !super::reference_houses();
+        let flight = self.flight294.as_ref().filter(|_| {
+            !map && !v.map && !v.preview && !quad && !arc49 && v.quality != 0
+        });
+        #[cfg(all(test, skyarc_t2))]
+        let flight = flight.filter(|_| std::env::var_os("SKYARC_CITY_FALLBACK").is_none());
+        let prepare_city = |sides| flight.filter(|c| c.prepare(cmd, v.vp, t.size, sides, s.p, absolute, cutoff));
+        // Validate the center K14 cut before any jittered raster. None is
+        // a real fallback, never a request to re-dispatch this frame.
+        #[cfg(skyarc_t2)]
+        let t2 = t.t2.as_ref().filter(|tr| measured || tr.warming());
+        #[cfg(skyarc_t2)]
+        let ready = t2.is_some_and(|tr|tr.accepts(v,&u)) && pipes.t2b.is_some()
+            && hardware.is_some() && flight.is_some() && !cabin;
+        #[cfg(skyarc_t2)]
+        #[cfg(any(target_os="ios",test))]
+        let ready = ready && !(eligible_night && self.night_town.is_some());
+        #[cfg(skyarc_t2)]
+        let padded = if ready { super::t2::guard(v.vp,t.size) } else { v.vp };
+        #[cfg(skyarc_t2)]
+        let early = ready.then(|| prepare_city(planes(padded)));
+        let library = if hardware.is_none() { 0 } else if clear { 3 }
+            else if specialized { 2 } else { 1 };
+        #[cfg(any(target_os = "ios", test))]
+        let library = if eligible_night && self.nocturnal.is_some() { 4 } else { library };
+        // The two programs are compiled from this exact library with the
+        // same material, motion, jitter, exposure and reactive-mask contract.
+        // Only the *decision* to use that contract enters temporal history.
+        // A late compiler publication is not a change to the scene or lighting.
+        #[cfg(skyarc_t2)]
+        let clear_contract = !self.full_mirror && clear_frame(time, specialized, clear, &u);
+        #[cfg(skyarc_t2)]
+        let t2_uniforms = t2.and_then(|trial| {
+            let enabled = early.flatten().is_some() && hardware.is_some()
+                && !cabin && !v.pose.arc49 && !quad && !arc49 && !map;
+            let program = super::t2::Program { library, clear_contract };
+            trial.begin(v, &u, t.size, enabled, program, self.t2_epoch, session)
+        });
+        // Sample the pair once for both passes, after validating eligibility.
+        #[cfg(skyarc_t2)]
+        let pair = if t2_uniforms.is_some() && clear_contract { pipes.optimized(time) } else { None };
+        // LS uses both halves of this precise snapshot or neither. Do not
+        // reread a PSO slot after a late publication on the loader thread.
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let al7_arm = super::j_al7::arm();
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let joint = al7_arm == Some(super::j_al7::Arm::LS);
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let pair = pair.filter(|p| !joint || {
+            self.townleaf.is_some() && super::j_still::enabled() && flight07
+                && session.is_some() && library == 2 && specialized && time == TimeOfDay::Day
+                && v.camera == 0 && v.quality == 1 && hardware.is_some()
+                && u.climate[0] == 0. && u.atmosphere[0] == 0.
+                && self.foliage.width() == 3072 && self.foliage.height() == 3072
+                && super::j_still::window(u.leaf_center).is_some()
+                && self.still.as_ref().is_some_and(|s| u.sun[..3] == s.sun())
+                && p.t2b.as_deref().is_some_and(|q| q.town_twin && q.pure35.is_some()
+                    && matches!(q.leaf305.as_ref(), Some((_, true))))
+        });
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let mut al7 = super::j_al7::Receipt::default();
+        // A Day job identifies this scene even while a frame uses raster or
+        // another RT library. Observe that exit without enabling its program.
+        // Read immutable job IDs only, never poll the ready slot a second time.
+        #[cfg(skyarc_day_proof)]
+        let day_job = if time == TimeOfDay::Day {
+            self.daylight.as_ref().map_or(0, Programs::day_job)
+        } else { 0 };
+        #[cfg(skyarc_day_proof)]
+        let day_bound = day_job != 0 && pipes.day_job() == day_job;
+        #[cfg(skyarc_t2)]
+        let t2_active = t2_uniforms.is_some();
+        // T2 has confirmed this frame. Publish one center to the depth pass,
+        // temporal receiver copy and mirror before any encoder reads either.
+        #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+        let (leaf_plan, t2_uniforms, leaf_scope) = {
+            let mut temporal = t2_uniforms;
+            // Keep caster membership canonical on a transient T2, camera or
+            // program bypass. Outside the opted-in Day profile use the stock key.
+            let scope = self.leaf_snap.is_some() && flight07 && v.quality == 1
+                && time == TimeOfDay::Day && hardware.is_some()
+                && super::t2::mode() == super::t2::Mode::T2;
+            let plan = self.leaf_snap.as_mut().and_then(|run| {
+                let eligible = scope && v.camera == 0 && clear_contract && t2_active;
+                let plan = run.plan(eligible, time.sun(), absolute, u.leaf_center);
+                if measured && plan.is_none() {
+                    run.bypass_reason(scope, v.camera == 0, clear_contract, t2_active);
+                }
+                plan
+            });
+            if let (Some(plan), Some(jittered)) = (&plan, &mut temporal) {
+                u.leaf_center = plan.center;
+                jittered.leaf_center = plan.center;
+            }
+            (plan, temporal, scope)
+        };
+        #[cfg(all(test, skyarc_t2))]
+        { self.clear_pair = t2_active && pair.is_some(); }
+        #[cfg(skyarc_t2)]
+        let clip = if t2_active { planes(padded) } else { clip };
+        let rim_view = v.vp;
+        #[cfg(skyarc_t2)]
+        let rim_view = if t2_active { padded } else { rim_view };
+        #[cfg(skyarc_t2)]
+        let mut leaf_event = 0u8;
+        #[cfg(skyarc_t2)]
+        let mut terrain = super::t2::Terrain::new();
+        let screen = &u;
+        #[cfg(skyarc_t2)]
+        let screen = t2_uniforms.as_ref().unwrap_or(screen);
         let proxy = if quad { &self.drone } else { &plane.proxy };
         let end = if s.act[3] > 0.01 {
             proxy.len
@@ -972,7 +1607,7 @@ impl Scene {
         // The w flag is set only after foliage bookkeeping (xyz is its origin).
         let mist = if u.pulse[0].max(u.pulse[1]).max(u.aero[0]) > 0.007 {
             mist_crop(
-                v.vp * Mat4::from_quat(s.q),
+                Mat4::from_cols_array(&screen.vp) * Mat4::from_quat(s.q),
                 t.size,
                 u.pulse[0] + u.pulse[1] <= 0.005,
             )
@@ -988,7 +1623,7 @@ impl Scene {
         });
         if let (Some(layer), Some(bounds)) = (shock, mist) {
             let e = pass("Condensation", Some(layer), None);
-            send(e, &u);
+            send(e, screen);
             self.inputs.bind(e);
             let [x, y, w, h] = layer_crop(bounds, t.size);
             e.set_scissor_rect(MTLScissorRect {
@@ -1001,7 +1636,7 @@ impl Scene {
             e.end_encoding();
         }
         let e = pass("Cloud volume", Some(&t.cloud), None);
-        send(e, &u);
+        send(e, screen);
         self.inputs.bind(e);
         triangle(e, &pipes.cloud, 3);
         e.end_encoding();
@@ -1066,6 +1701,8 @@ impl Scene {
             e.end_encoding();
             self.cell = Some(cell);
         }
+        #[cfg(test)]
+        { self.rebuilt_foliage = false; }
         if direct && quality >= 0 {
             let mut key = LeafKey {
                 center: u.leaf_center,
@@ -1074,15 +1711,144 @@ impl Scene {
                 time,
                 tiles: [0; world::TILE_COUNT.div_ceil(64)],
             };
-            for tile in &self.land.tiles {
-                if tile.center.distance_squared(absolute) <= (tile.radius + 2060.).powi(2)
-                    && self.stream.active.get(&tile.id).is_some_and(|g| !clear || g.has_trees())
+            let trees_only = clear;
+            #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+            let trees_only = trees_only || leaf_scope;
+            let original = |key: &mut LeafKey| {
+                for tile in &self.land.tiles {
+                    if tile.center.distance_squared(absolute) <= (tile.radius + 2060.).powi(2)
+                        && self.stream.active.get(&tile.id).is_some_and(|g| !trees_only || g.has_trees())
+                    {
+                        key.mark(tile.id);
+                    }
+                }
+            };
+            #[cfg(not(all(feature = "jitter-lab", skyarc_t2)))]
+            original(&mut key);
+            #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+            let audit = if let Some(plan) = leaf_plan {
+                let selection = plan.select(&self.land.tiles, |id|
+                    self.stream.active.get(&id).map(|g| g.has_trees()));
+                key.tiles = selection.tiles;
+                Some(selection)
+            } else {
+                original(&mut key);
+                None
+            };
+            let raw_changed = self.leaves.as_ref() != Some(&key);
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            let plan = self.leaf_lab.as_mut().map(|lab| {
+                let same = self.leaves.as_ref().is_some_and(|old| old.center == key.center
+                    && old.specialized == specialized && old.clear == clear && old.time == time);
+                // Use the same published primary as the color pass. Never
+                // scissor a joint frame on a missing, late or fallback pair.
+                let ready = !Programs::townleaf_requested() || (self.townleaf.is_some()
+                    && pair.and_then(|p| p.t2b.as_deref()).is_some_and(|p|
+                        p.town_twin && p.pure35.is_some() && matches!(p.leaf305.as_ref(), Some((_, true)))));
+                let view = (ready && measured && super::j_leaf::enabled() && flight07 && v.camera == 0 && v.quality == 1 && hardware.is_some()
+                    && t2_active && time == TimeOfDay::Day && specialized && clear_contract
+                    && Vec3::from_slice(&u.sun) == Vec3::new(0.63, 0.92, 0.42).normalize()
+                    && self.foliage.width() == 3072 && self.foliage.height() == 3072)
+                    .then(|| super::j_leaf::View {
+                        eye: eye.to_array(), absolute: absolute.to_array(), center: key.center,
+                        sun: Vec3::from_slice(&u.sun).to_array(), sides: clip.map(|p| p.to_array()),
+                    });
+                // Receivers include visible groves outside the caster scheduler.
+                let verified = self.stream.active.values().all(|g| g.leaf_bounds.known());
+                lab.plan(measured, u.sun, view, verified, same, &key.tiles, |id|
+                    self.stream.active.get(&id).map(|g| g.leaf_bounds).unwrap_or_default())
+            });
+            let draw_foliage = raw_changed;
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            let draw_foliage = plan.as_ref().map_or(draw_foliage, |p| p.redraw);
+            // Publish only the actual caster set. A skipped raw transition changes
+            // neither the depth attachment nor the leaf confidence of this frame.
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            if let Some(p) = &plan { key.tiles = p.pages; }
+            // A same-ID upload may change the depth attachment without changing
+            // the raw mask. Check it before publishing a hit or a T2 event.
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            let still_decision = self.still.as_mut().map(|still| {
+                let eligible = measured && super::j_still::enabled() && t2_active && flight07
+                    && (!joint || pair.is_some())
+                    && v.camera == 0 && v.quality == 1 && time == TimeOfDay::Day
+                    && specialized && clear_contract && hardware.is_some() && u.sun[..3] == still.sun()
+                    && self.foliage.width() == 3072 && self.foliage.height() == 3072;
+                let stream = &self.stream.active;
+                let tiles = self.land.tiles.iter().filter(|t| key.contains(t.id))
+                    .map(|t| (t.id, stream[&t.id].still));
+                still.begin(measured, eligible, draw_foliage, u.sun, key.center, tiles)
+            });
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            let draw_foliage = still_decision.as_ref().map_or(draw_foliage, |d| d.redraw);
+            if draw_foliage {
+                #[cfg(skyarc_t2)]
                 {
-                    key.mark(tile.id);
+                    // A snapped center changes filtering. A caster-set change
+                    // can reveal a new full-strength shadow within the reach.
+                    // Keep 2060 m scheduling churn from discarding all nearby
+                    // history. Include a 120 m center snap and a conservative
+                    // 48 m tree shadow along the current directional light.
+                    let reach = (1240. + 120. + 48. / u.sun[1].max(0.01)).min(2060.);
+                    let changed = self.leaves.as_ref().is_none_or(|old| {
+                        old.tiles != key.tiles && self.land.tiles.iter().any(|tile|
+                            old.contains(tile.id) != key.contains(tile.id)
+                            && tile.center.distance_squared(absolute) <= (reach + tile.radius).powi(2))
+                    });
+                    leaf_event = if changed { 4 } else { 1 };
+                    #[cfg(feature = "jitter-lab")]
+                    if plan.as_ref().is_some_and(|p| p.strong)
+                        || still_decision.as_ref().is_some_and(|d| d.strong) { leaf_event = 4; }
                 }
             }
-            if self.leaves.as_ref() != Some(&key) {
+            #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+            if let Some(run) = self.leaf_snap.as_mut().filter(|_| measured) {
+                let delta = self.leaves.as_ref().map(|old|
+                    (old.center != key.center, old.tiles != key.tiles));
+                run.decision(audit.is_some(), t2_active, leaf_event, delta);
+            }
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            let still = still_decision.and_then(|d| d.work);
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            let original = still.is_none();
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            if let (Some(work), Some(still)) = (still, &mut self.still) {
+                let stream = &self.stream.active;
+                still.strips(cmd, measured, &work, &self.inputs, |id| &stream[&id]);
+                #[cfg(test)]
+                { self.rebuilt_foliage = true; }
+                let e = still.resolve_pass(cmd, &self.foliage, measured);
+                still.resolve(e, &work, key.center);
+                // Shrubs still thin from the moving hub, exactly as before.
+                e.set_depth_stencil_state(&self.shade);
+                send(e, &u);
+                self.inputs.bind(e);
+                e.set_render_pipeline_state(&pipes.foliage);
+                still.direct_streets(e, &work);
+                for tile in self.land.tiles.iter().filter(|t| key.contains(t.id)) {
+                    let page = &self.stream.active[&tile.id];
+                    if work.direct.binary_search(&tile.id).is_ok() {
+                        page.shadow_grove(e);
+                    } else {
+                        page.shadow_stems(e, false);
+                    }
+                }
+                e.end_encoding();
+                still.planner.recycle(work);
+            }
+            #[cfg(not(all(skyarc_t2, feature = "jitter-lab")))]
+            let original = true;
+            // draw_foliage itself also decides whether the key is recorded.
+            if draw_foliage && original {
+                #[cfg(test)]
+                { self.rebuilt_foliage = true; }
                 let e = pass("Foliage sunlight", None, Some(&self.foliage));
+                #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                if let Some([x, y, w, h]) = plan.as_ref().and_then(|p| p.scissor) {
+                    e.set_scissor_rect(MTLScissorRect {
+                        x: x.into(), y: y.into(), width: w.into(), height: h.into(),
+                    });
+                }
                 e.set_depth_stencil_state(&self.shade);
                 send(e, &u);
                 self.inputs.bind(e);
@@ -1097,7 +1863,35 @@ impl Scene {
                     }
                 }
                 e.end_encoding();
+                #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                if !measured && self.foliage.width() == 3072 && self.foliage.height() == 3072 {
+                    if let Some(still) = self.still.as_ref() {
+                        still.prime(cmd, &self.inputs, &self.foliage);
+                    }
+                }
+            }
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            if let (Some(tracker), Some(arm)) = (self.al7.as_mut(), al7_arm) {
+                // Include the synchronous warm-up generation. Only measured
+                // submissions get a row in cadence.
+                al7.arm = arm as u8;
+                let stream = &self.stream.active;
+                tracker.observe(&mut al7, self.leaves.as_ref().map(|k| k.tiles.as_slice()),
+                    &key.tiles, key.center, u.sun, raw_changed, draw_foliage, leaf_event, self.t2_epoch,
+                    |id| stream[&id].still.serial());
+                if measured {
+                    if let Some(still) = &self.still { still.planner.receipt(&mut al7); }
+                    al7.valid &= arm.still() == self.still.is_some()
+                        && key.center == screen.leaf_center && u.sun == screen.sun;
+                }
+            }
+            // Either path has filled the map for exactly this key.
+            if draw_foliage {
                 self.leaves = Some(key);
+            }
+            #[cfg(all(feature = "jitter-lab", skyarc_t2))]
+            if let (Some(run), Some(selection)) = (&mut self.leaf_snap, audit) {
+                run.record(selection, leaf_event, measured);
             }
         }
         let mut sea =
@@ -1105,11 +1899,9 @@ impl Scene {
                 .peekable();
         // Match the tested 217 SEA guard. Never infer lake visibility from the planar pass.
         self.experiment218 = super::lab218::Stats::default();
-        self.experiment218.library = if self.rt.as_ref().is_some_and(|(p,_)|std::ptr::eq(p,pipes)) {1}
-            else if self.daylight.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) {2}
-            else if self.clear_dusk.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) {3} else {0};
-        #[cfg(any(target_os = "ios", test))]
-        if self.nocturnal.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) { self.experiment218.library=4; }
+        #[cfg(skyarc_t2)]
+        { self.experiment218.clear_pair = pair.is_some(); }
+        self.experiment218.library = library;
         self.experiment218.hidden_sea = self.proof218.is_some()
             && !self.full_mirror
             && !map && !v.map && !v.preview && !quad && !cabin && v.camera == 0
@@ -1118,9 +1910,33 @@ impl Scene {
             && sea.peek().is_some()
             && self.proof218.as_ref().is_some_and(|r|r.hidden(v.vp, eye, absolute, cutoff));
         self.planar_encoded = u.atmosphere[3] > 0. && sea.peek().is_some() && !self.experiment218.hidden_sea;
+        #[cfg(skyarc_day_proof)]
+        let (mut day_mirror, mut day_reflected) = (false, false);
         if self.planar_encoded {
-            let rev = u.mirror();
+            let rev = screen.mirror();
+            #[cfg(skyarc_t2)]
+            let pipes = if t2_active && rev.origin[3] == 1. && rev.canopy_origin[1] == 0. {
+                pair.unwrap_or(pipes)
+            } else { pipes };
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            if measured && al7_arm.is_some() {
+                al7.mirror = pair.is_some_and(|p| std::ptr::eq(p, pipes));
+                al7.valid &= rev.leaf_center == screen.leaf_center && rev.sun == screen.sun;
+            }
+            #[cfg(skyarc_day_proof)]
+            {
+                day_mirror = measured && day_bound && pipes.pure35.is_some()
+                    && pair.is_some_and(|p| std::ptr::eq(p, pipes));
+            }
             let sides = planes(Mat4::from_cols_array(&rev.vp));
+            #[cfg(skyarc_t2)]
+            let sides = if t2_active {
+                // Mirrored jitter is defined in primary-input units. Pad by
+                // at least half a sample in both primary and mirror units.
+                let mirror = mirror_size(t.size);
+                let dim = [mirror[0].min(t.size[0]), mirror[1].min(t.size[1])];
+                planes(super::t2::guard(Mat4::from_cols_array(&u.mirror().vp),dim))
+            } else { sides };
             let e = pass(
                 "Planar reflection",
                 Some(&t.mirror),
@@ -1153,8 +1969,19 @@ impl Scene {
                 proxy.draw(e, 0..end);
             }
 
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            let mut ga3 = if measured && self.ga3.is_some() {
+                let eligible = t2_active && flight07 && flight.is_some() && hardware.is_some()
+                    && v.quality == 1 && v.camera == 0 && !self.full_mirror;
+                if let Some(f) = &mut self.ga3 { f.planar = true; f.eligible = eligible; }
+                if eligible && v.vp.is_finite() && screen.inv.iter().chain(&rev.inv).all(|x| x.is_finite()) {
+                    super::ga3::Filter::new(&rev.vp, rev.origin)
+                } else { None }
+            } else { None };
             for m in &self.city {
-                let (opaque, clipped) = if m.facade {
+                let (opaque, clipped) = if m.facade && self.flight294.is_some() {
+                    (&pipes.k14, &pipes.k14_clip)
+                } else if m.facade {
                     (&pipes.facade, &pipes.facade_mirror)
                 } else {
                     (&pipes.town, &pipes.mirror_land)
@@ -1166,10 +1993,21 @@ impl Scene {
                     &m.above_water.scenery,
                     opaque,
                     clipped,
+                    pipes
+                        .pure35
+                        .as_ref()
+                        .filter(|_| !m.facade)
+                        .map(|p| [&*p.main, &*p.mirror]),
+                    #[cfg(skyarc_day_proof)]
+                    day_mirror.then_some(&mut day_reflected),
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    if m.facade { ga3.as_mut() } else { None },
                     |t| visible(&sides, t) && range(t, 0.18),
                 );
             }
 
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            if let (Some(f), Some(filter)) = (&mut self.ga3, ga3) { f.stats = Some(filter.stats); }
             for (tiles, flags) in [
                 (&self.land.scenery, &self.land.above_water.scenery),
                 (&self.land.tiles, &self.land.above_water.tiles),
@@ -1181,6 +2019,10 @@ impl Scene {
                     flags,
                     &pipes.ridge,
                     &pipes.mirror_ridge,
+                    None,
+                    #[cfg(skyarc_day_proof)] None,
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    None,
                     |t| visible(&sides, t),
                 );
             }
@@ -1188,10 +2030,136 @@ impl Scene {
             triangle(e, &pipes.sky, 3);
             e.end_encoding();
         }
-        let e = pass("Survey and flight", Some(&t.image), Some(&t.depth));
+        #[cfg(skyarc_t2)]
+        let selected = early.unwrap_or_else(||prepare_city(clip));
+        #[cfg(not(skyarc_t2))]
+        let selected = prepare_city(clip);
+        #[cfg(skyarc_t2)]
+        if let Some(j) = t2_uniforms {
+            u.vp = j.vp;
+            u.inv = j.inv;
+        }
+        #[cfg(test)]
+        { self.selected_city = selected.is_some(); }
+        let window = flight.filter(|_| matches!(time, TimeOfDay::Dusk | TimeOfDay::Sunset)).map(|c|&c.glass);
+        // Primary flight view only. xyzw = block count, opaque facade mask,
+        // survey flag, lighting switches. The mirror has already been encoded.
+        #[cfg(feature = "facade-history")]
+        let history = selected.is_some() && !cabin && hardware.is_some()
+            && v.quality == 1 && self.windows.active() && u.size[3] == 0.;
+        #[cfg(skyarc_t2)]
+        let history = if t2_active {
+            // A temporal frame cannot feed the centered W4 history. Keep its
+            // storage and PSO ready for the next ineligible or fallback frame.
+            self.windows.clear();
+            false
+        } else {
+            history
+        };
+        #[cfg(feature = "facade-history")]
+        if history { u.canopy_origin[1] = 1.; }
+        #[cfg(not(feature = "facade-history"))]
+        let history = false;
+        let keep_depth = history;
+        #[cfg(skyarc_t2)]
+        let keep_depth = keep_depth || t2_active;
+        #[cfg(skyarc_t2)]
+        let pipes = if t2_active { pair.unwrap_or(pipes).t2b.as_deref().expect("validated T2b primary") } else { pipes };
+        let e = begin_with_depth(cmd, "Survey and flight", Some(&t.image), Some(&t.depth),
+                                 measured, keep_depth);
         self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));
         e.set_depth_stencil_state(&self.opaque);
+        #[cfg(skyarc_t2)]
+        if t2_active {
+            // Read only by translucent PSOs. Opaque output never blends.
+            e.set_blend_color(0.,0.,0.,128./255.);
+        }
+        #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf, all(skyarc_t2, feature = "jitter-lab")))]
+        let trees294 = flight.map(|_| &self.trees294);
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let leaf = pipes.leaf305.as_ref(); // only ever set on the T2 primary
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let foam_trial = Programs::foam_trial().filter(|_| self.townleaf.is_some());
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let mut receipt = self.townleaf.as_mut().filter(|_| measured);
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let mut mask_ids = (measured && al7_arm.is_some_and(|a| a.town()))
+            .then(|| [0u64; world::TILE_COUNT.div_ceil(64)]);
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if measured && al7_arm.is_some() {
+            al7.primary = pair.and_then(|p| p.t2b.as_deref()).is_some_and(|p| std::ptr::eq(p, pipes));
+            al7.crowns = matches!(leaf, Some((_, true)));
+            al7.same = true;
+        }
+        #[cfg(skyarc_day_proof)]
+        let day_scope = self.day_view.enabled() && day_bound && flight07 && selected.is_some()
+            && session.is_some() && t2_active && clear_contract && library == 2 && v.camera == 0
+            && v.quality == 1 && hardware.is_some() && window.is_none();
+        #[cfg(skyarc_day_proof)]
+        let mut day_mixed = false;
+        #[cfg(skyarc_day_proof)]
+        let day_primary = day_scope && measured && pipes.pure35.is_some()
+            && pair.and_then(|p| p.t2b.as_deref()).is_some_and(|p| std::ptr::eq(p, pipes));
+        #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
+        let crowns = pipes.primary_crowns.as_ref().filter(|_| {
+            #[cfg(skyarc_day_townleaf)]
+            if time == TimeOfDay::Day { return day_scope && pair.is_some(); }
+            // Clear Dusk always keeps the A3T window overlay. Its explicit
+            // presence is required here, unlike the Day-only receipt above.
+            #[cfg(skyarc_dusk_leaf)]
+            if time == TimeOfDay::Dusk {
+                return flight07 && selected.is_some() && window.is_some() && v.camera == 0
+                    && v.quality == 1 && hardware.is_some() && t2_active && clear_contract
+                    && library == 3 && pipes.pure35.is_some()
+                    && pair.and_then(|p| p.t2b.as_deref()).is_some_and(|p| std::ptr::eq(p, pipes));
+            }
+            false
+        });
+        #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
+        let leaf = crowns.map(|p| (&p.mask, true));
+        #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
+        let mut crown_draws = super::lab218::CrownDraws::default();
+        #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
+        let mut receipt = (measured && crowns.is_some()).then_some(&mut crown_draws);
+        #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf, all(skyarc_t2, feature = "jitter-lab")))]
+        let street_mask = |mask: &RenderPipelineStateRef| {
+            e.set_render_pipeline_state(mask);
+            if let Some(a) = &self.avenues {
+                e.set_vertex_buffer(0, Some(a), 0);
+                if let Some(trees)=trees294 {trees.draw(e,0..24,a.length()/44)}
+                else {e.draw_primitives_instanced(TRI, 0, 24, a.length() / 44)}
+            }
+        };
+        // Mask first: crowns settle depth before anything opaque is shaded.
+        // Same tiles, buffers and order as the shading draw further down.
+        #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf, all(skyarc_t2, feature = "jitter-lab")))]
+        if let Some((mask, true)) = leaf {
+            street_mask(mask);
+            if let Some(f) = receipt.as_deref_mut() {
+                f.pre = self.avenues.as_ref().map_or(0, |a| a.length() / 44);
+            }
+            for t in &self.land.tiles {
+                if visible(&clip, t) && t.center.distance_squared(focus) < geometry::DETAIL.powi(2) {
+                    if let Some(m) = self.stream.active.get(&t.id) {
+                        let _instances = m.grove(e, t, absolute, trees294);
+                        #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
+                        if let Some(f) = receipt.as_deref_mut() {
+                            f.mask_tiles += usize::from(_instances != 0);
+                            f.mask_instances += _instances;
+                        }
+                        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                        if let Some(f) = receipt.as_deref_mut() { f.mask_tiles += 1; }
+                        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                        if let Some(ids) = mask_ids.as_mut() {
+                            let bit = 1u64 << (t.id % 64);
+                            al7.same &= ids[t.id / 64] & bit == 0;
+                            ids[t.id / 64] |= bit;
+                        }
+                    }
+                }
+            }
+        }
         let aircraft = !map && !(quad && v.camera == 0) && clip.iter().all(|a| a.w >= -15.);
         let body = if quad {
             proxy
@@ -1234,6 +2202,31 @@ impl Scene {
         } else {
             1.
         };
+        #[cfg(all(test, skyarc_t2))]
+        let counts = std::cell::Cell::new([0usize; 5]);
+        let continuous_rim = flight07 && cutoff > world::RESIDENTIAL_REACH
+            && flight.is_some_and(|city| city.rim.has_pairs());
+        // Only the validated Rim draw has far windows that need the long
+        // wall band. A declined encoder falls through to the regular list.
+        let primary = |page, t: &Tile, paired: bool| {
+            let near = range(t, detail);
+            let keep = city_range(page, t.reach, flight07, near)
+                || page0_backing(page, t.reach, paired);
+            #[cfg(all(test, skyarc_t2))]
+            if page == 0 {
+                let mut stats = counts.get();
+                if t.reach == world::RESIDENTIAL_REACH {
+                    stats[0] += 1;
+                    stats[1] += usize::from(near);
+                    stats[2] += usize::from(keep);
+                    if keep && !near { stats[3] += t.far.len() / 3; }
+                } else if keep && !near && t.reach == 10000. {
+                    stats[4] += 1;
+                }
+                counts.set(stats);
+            }
+            keep
+        };
         let town = &pipes.town;
         #[cfg(any(target_os = "ios", test))]
         let town = if eligible_night {
@@ -1247,9 +2240,9 @@ impl Scene {
             let stats=&mut self.experiment218;
             // Count conservative candidates only. All drawing, including
             // index bundling and primitive order, uses the baseline loop.
-            for m in &self.city {
+            for (id, m) in self.city.iter().enumerate() {
                 for (i,tile) in m.scenery.iter().enumerate() {
-                    if !visible(&clip,tile) || !range(tile,detail) { continue; }
+                    if !visible(&clip,tile) || !primary(id, tile, continuous_rim) { continue; }
                     stats.batches+=1;
                     stats.selected+=tile.far.len() as u64 / 3;
                     if m.occ.len()==m.scenery.len() && super::lab218::reject(&m.occ[i],s.p,&p6) {
@@ -1259,9 +2252,82 @@ impl Scene {
                 }
             }
         }
-        for m in &self.city {
-            e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
-            subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let mut audit = super::lab218::Town::default();
+        #[cfg(skyarc_day_proof)]
+        let mut day_owners = 0u8;
+        for (id,m) in self.city.iter().enumerate() {
+            if id==0 {
+                #[cfg(all(test, skyarc_t2))]
+                let use_rim = !self.force_standard;
+                #[cfg(not(all(test, skyarc_t2)))]
+                let use_rim = true;
+                #[cfg(all(test, skyarc_t2))]
+                counts.set([0; 5]); // exclude optional lab counters
+                let rim_size = t.size;
+                #[cfg(all(test, skyarc_t2))]
+                let rim_size = if self.invalid_rim_extent { [0, rim_size[1]] } else { rim_size };
+                if use_rim && flight.is_some_and(|c| c.rim.draw(
+                    e,m,town,pipes.pure35.as_ref().map(|p| &*p.main),rim_view,rim_size,s.p,eye,continuous_rim,
+                    |t| visible(&clip,t),|t| primary(id, t, continuous_rim),
+                    #[cfg(skyarc_day_proof)] day_primary.then_some(&mut day_mixed),
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    receipt.as_deref_mut().map(|f| &mut f.mixed),
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))] &mut audit.pure,
+                )) {continue}
+            } else if let Some(selected)=selected {
+                if matches!(id,1|12) {
+                    e.set_render_pipeline_state(&pipes.k14);
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    let mut masked = false;
+                    if let Some(window) = window {
+                        window.district(e, &pipes.a3t, id,
+                            #[cfg(all(skyarc_t2, feature = "jitter-lab"))] &mut masked,
+                        );
+                    }
+                    selected.draw(e,id);
+                    #[cfg(skyarc_day_proof)]
+                    { day_owners |= if id == 1 { 1 } else { 2 }; }
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    {
+                        let bit = if id == 1 { 1 } else { 2 };
+                        audit.owners |= bit;
+                        if masked { audit.masked |= bit; }
+                    }
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    if let Some(f) = receipt.as_deref_mut() {
+                        f.owners |= if id == 1 { 1 } else { 2 };
+                    }
+                }
+                continue
+            }
+            let shown = |t: &Tile| visible(&clip, t) && primary(id, t, false);
+            if let Some(p) = pipes.pure35.as_ref().filter(|_| !m.facade) {
+                mixed_subset(m, e, town, &p.main, shown,
+                    #[cfg(skyarc_day_proof)] day_primary.then_some(&mut day_mixed),
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+                    receipt.as_deref_mut().map(|f| &mut f.mixed),
+                    #[cfg(all(skyarc_t2, feature = "jitter-lab"))] &mut audit.pure,
+                );
+                continue;
+            }
+            e.set_render_pipeline_state(if m.facade && self.flight294.is_some() { &pipes.k14 }
+                else if m.facade { &pipes.facade } else { town });
+            subset(m, e, &m.scenery, shown);
+        }
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if measured && session.is_some() && (Programs::town_columns() || al7_arm.is_some()) {
+            audit.eligible = t2_active && flight07 && selected.is_some() && clear_contract
+                && v.camera == 0 && v.quality == 1 && hardware.is_some() && !self.full_mirror;
+            audit.library = library;
+            audit.twin = pipes.town_twin;
+            audit.mixed = pipes.pure35.is_some();
+            self.experiment218.town = audit;
+        }
+        #[cfg(all(test, skyarc_t2))]
+        { self.housing = counts.get(); }
+        if let Some(window) = window {
+            window.draw(e,&pipes.a3t,&pipes.facade,&self.opaque,selected.is_some(),|t| visible(&clip,t),range);
         }
         let traffic = if map {
             None
@@ -1289,17 +2355,38 @@ impl Scene {
             }
             if t.center.distance_squared(focus) < geometry::DETAIL.powi(2) {
                 if let Some(m) = self.stream.active.get(&t.id) {
+                    #[cfg(skyarc_t2)]
+                    if t2_active { terrain.mark(t.id,true); }
                     fine.push((t, m));
                     return false;
                 }
             }
+            #[cfg(skyarc_t2)]
+            if t2_active { terrain.mark(t.id,false); }
             true
         });
         e.set_render_pipeline_state(&pipes.land);
         for (_, m) in &fine {
             m.draw(e, 0..m.cut);
         }
-        e.set_render_pipeline_state(&pipes.sea);
+        // One immutable clear-pair snapshot for primary and reflection.
+        // Use the same guarded path for a matching warm encoder.
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let sea_pipe = pipes.foam305.as_ref().filter(|_| {
+            al7_arm == Some(super::j_al7::Arm::L) && foam_trial == Some(true)
+                && time == TimeOfDay::Day && library == 2 && clear_contract && t2_active
+                && hardware.is_some() && flight07 && selected.is_some() && window.is_none()
+                && v.camera == 0 && v.quality == 1 && pipes.town_twin && pipes.pure35.is_some()
+                && matches!(leaf, Some((_, true))) && u.climate[0] == 0. && u.atmosphere[0] == 0.
+                && pair.and_then(|p| p.t2b.as_deref()).is_some_and(|p| std::ptr::eq(p, pipes))
+        });
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let bound_sea = sea_pipe.unwrap_or(&pipes.sea);
+        #[cfg(not(all(skyarc_t2, feature = "jitter-lab")))]
+        let bound_sea = &pipes.sea;
+        e.set_render_pipeline_state(bound_sea);
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        let first_range = foam_trial.is_some() && sea.peek().is_some_and(|i| !i.is_empty());
         for i in sea {
             e.draw_indexed_primitives(
                 TRI,
@@ -1309,6 +2396,11 @@ impl Scene {
                 i.start as u64 * 4,
             );
         }
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if let Some(f) = receipt.as_deref_mut() {
+            f.foam = sea_pipe.is_some();
+            f.wet = first_range;
+        }
         if let Some((batch, n)) = traffic.filter(|_| night) {
             e.set_render_pipeline_state(&pipes.headlights);
             e.set_depth_stencil_state(&self.alpha);
@@ -1316,13 +2408,128 @@ impl Scene {
             e.draw_primitives_instanced(TRI, 0, 30, n);
             e.set_depth_stencil_state(&self.opaque);
         }
+        #[cfg(not(any(skyarc_day_townleaf, skyarc_dusk_leaf, all(skyarc_t2, feature = "jitter-lab"))))]
+        let trees294=flight.map(|_|&self.trees294);
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if let Some((mask, first)) = leaf {
+            if !first {
+                street_mask(mask);
+                for (tile, m) in &fine {
+                    m.grove(e, tile, absolute, trees294);
+                }
+            }
+            e.set_depth_stencil_state(&self.settled);
+            if measured {
+                // Exclude warm-up. This proves encoder selection, not RT hit count.
+                static FIRST_MASK: std::sync::Once = std::sync::Once::new();
+                FIRST_MASK.call_once(|| {
+                    let name = if *first && pipes.town_twin { "townleaf305" }
+                        else if *first { "leafpre305" } else { "leaf305" };
+                    let avenues = self.avenues.as_ref().map_or(0, |a| a.length() / 44);
+                    eprintln!("Arc07 {name} mask_encoded avenues={avenues} fine_tiles={}", fine.len());
+                });
+            }
+        }
+        #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
+        if let Some(p) = crowns {
+            e.set_depth_stencil_state(&p.settled);
+            e.set_render_pipeline_state(&p.shade);
+        } else {
+            e.set_render_pipeline_state(&pipes.grove);
+        }
+        #[cfg(not(any(skyarc_day_townleaf, skyarc_dusk_leaf)))]
         e.set_render_pipeline_state(&pipes.grove);
         if let Some(a) = &self.avenues {
             e.set_vertex_buffer(0, Some(a), 0);
-            e.draw_primitives_instanced(TRI, 0, 24, a.length() / 44);
+            if let Some(trees)=trees294 {trees.draw(e,0..24,a.length()/44)}
+            else {e.draw_primitives_instanced(TRI, 0, 24, a.length() / 44)}
+        }
+        #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf, all(skyarc_t2, feature = "jitter-lab")))]
+        if let Some(f) = receipt.as_deref_mut() {
+            f.shaded = self.avenues.as_ref().map_or(0, |a| a.length() / 44);
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            { f.shade_tiles = fine.len(); }
+        }
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if measured && al7_arm.is_some() {
+            al7.shaded = self.avenues.as_ref().map_or(0, |a| a.length() / 44);
+            al7.shade_tiles = fine.len();
         }
         for (tile, m) in fine {
-            m.grove(e, tile, absolute);
+            #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+            if let Some(ids) = mask_ids.as_mut() {
+                let bit = 1u64 << (tile.id % 64);
+                al7.same &= ids[tile.id / 64] & bit != 0;
+                ids[tile.id / 64] &= !bit;
+            }
+            let _instances = m.grove(e, tile, absolute,trees294);
+            #[cfg(any(skyarc_day_townleaf, skyarc_dusk_leaf))]
+            if let Some(f) = receipt.as_deref_mut() {
+                f.shade_tiles += usize::from(_instances != 0);
+                f.shade_instances += _instances;
+            }
+        }
+        #[cfg(skyarc_dusk_leaf)]
+        if measured && time == TimeOfDay::Dusk && crowns.is_some() && crown_draws.mask_tiles != 0 {
+            // Wait for the first streamed grove. A street-only frame at
+            // flight entry cannot certify the fine-tile pass.
+            static FIRST_GROVE: std::sync::Once = std::sync::Once::new();
+            FIRST_GROVE.call_once(|| {
+                let line = format!("Arc07 Dusk T2 crowns {crown_draws:?}\n");
+                let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), line.as_bytes());
+            });
+        }
+        #[cfg(skyarc_day_proof)]
+        if measured && day_job != 0 && session.is_some() {
+            self.experiment218.day = super::lab218::DayReceipt {
+                job: day_job,
+                view: if day_scope || !self.day_view.enabled() { self.day_view }
+                    else { super::lab218::DayView::Outside },
+                owners: day_owners, main: day_primary, mirror: day_mirror,
+                pair: pair.is_some(), resolved: false, planar: self.planar_encoded,
+                mixed: day_mixed, reflected: day_reflected,
+                #[cfg(skyarc_day_townleaf)]
+                crowns: crown_draws,
+            };
+        }
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if let Some(f) = receipt {
+            f.eligible = time == TimeOfDay::Day && library == 2 && clear_contract
+                && pair.is_some() && t2_active && hardware.is_some() && flight07
+                && selected.is_some() && window.is_none() && v.camera == 0 && v.quality == 1
+                && pipes.town_twin && pipes.pure35.is_some() && matches!(leaf, Some((_, true)))
+                && u.climate[0] == 0. && u.atmosphere[0] == 0.;
+            f.eligible &= f.foam == (foam_trial == Some(true));
+            // Both arms must use the captured primary. Planar implies a nonempty
+            // range on this same water iterator, but not conversely.
+            if foam_trial.is_some() {
+                f.eligible &= al7.primary && (!self.planar_encoded || f.wet);
+                #[cfg(target_os = "ios")]
+                {
+                    al7.foam_bound = f.eligible && f.foam;
+                    al7.foam_drawn = f.eligible && f.wet;
+                }
+            }
+            al7.pre = f.pre;
+            al7.mask_tiles = f.mask_tiles;
+            al7.mixed_draw = f.mixed;
+            al7.valid &= f.eligible && f.owners == audit.owners && f.shaded == al7.shaded
+                && f.shade_tiles == al7.shade_tiles;
+        }
+        #[cfg(all(skyarc_t2, feature = "jitter-lab"))]
+        if measured && session.is_some() {
+            if let Some(arm) = al7_arm {
+                al7.same &= mask_ids.is_none_or(|ids| ids.iter().all(|v| *v == 0));
+                al7.valid &= audit.eligible && library == 2 && window.is_none()
+                    && u.climate[0] == 0. && u.atmosphere[0] == 0.
+                    && arm.town() == audit.twin && arm.town() == al7.crowns
+                    && arm.still() == al7.ready && al7.primary
+                    && (!self.planar_encoded || al7.mirror)
+                    && audit.owners == 3 && audit.masked == 0 && al7.shaded > 0
+                    && al7.same && (!arm.town() || al7.pre == al7.shaded
+                        && al7.mask_tiles == al7.shade_tiles);
+                self.experiment218.town.al7 = al7;
+            }
         }
         e.set_depth_stencil_state(&self.alpha);
         triangle(e, &pipes.sky, 3);
@@ -1371,6 +2578,21 @@ impl Scene {
             triangle(e, &pipes.glass, 6);
         }
         e.end_encoding();
+        // The paired t2_output prepares Temporal. Composition applies the grade.
+        // Ineligible frames stay centered and use the unmodified post pass.
+        #[cfg(skyarc_t2)]
+        if t2_active {
+            t2.unwrap().world(leaf_event,terrain,&self.land.tiles);
+            return;
+        }
+        #[cfg(feature = "facade-history")]
+        {
+            if history && self.windows.resolve(d, cmd, v, &u, t.size, &t.image, &t.depth,
+                                                &t.color, &self.linear, measured) {
+                return;
+            }
+            self.windows.clear();
+        }
         let e = pass("Edge AA and grade", Some(&t.color), None);
         e.set_fragment_texture(0, Some(&t.image));
         e.set_fragment_sampler_state(0, Some(&self.linear));
@@ -1378,6 +2600,150 @@ impl Scene {
         e.end_encoding();
     }
 }
+// Whole runs drawn with the fixed 3.5 pair: main image, planar reflection.
+#[cfg(all(test, target_os = "macos"))]
+static FIXED_RUNS: [std::sync::atomic::AtomicU32; 2] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+
+// Raw main image and reflection, before edge AA. Off, off again, on. Needs
+// entries that keep the interpolated part for position and normal. Compact
+// facade pages are the same on both sides and are not judged here.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "requires a Metal device with hardware RT"]
+fn mixed_city_runs_keep_the_picture() {
+    use super::route;
+    use std::sync::atomic::Ordering::Relaxed;
+    // Alarm for these fixed shots at 1536 x 1081 only, per image. The clear
+    // groups measured at most 2 pixels, all one step apart, on 2026-12-24.
+    // It is no general picture rule: look at the frame before raising it.
+    const MAX_PIXELS: usize = 16;
+    const MAX_STEP: u8 = 1;
+    fn copy(d: &DeviceRef, cmd: &CommandBufferRef, tex: &TextureRef) -> Buffer {
+        let (w, h) = (tex.width(), tex.height());
+        let out = super::render::shared(d, w * h * 4).unwrap();
+        let blit = cmd.new_blit_command_encoder();
+        blit.copy_from_texture_to_buffer(
+            tex,
+            0,
+            0,
+            MTLOrigin { x: 0, y: 0, z: 0 },
+            MTLSize { width: w, height: h, depth: 1 },
+            &out,
+            0,
+            w * 4,
+            w * h * 4,
+            MTLBlitOption::None,
+        );
+        blit.end_encoding();
+        out
+    }
+    fn bytes(b: &Buffer) -> &[u8] {
+        // SAFETY: shared storage, and its command buffer has completed.
+        unsafe { std::slice::from_raw_parts(b.contents().cast::<u8>(), b.length() as usize) }
+    }
+    // Differing pixels and the largest channel difference.
+    fn compare(a: &Buffer, b: &Buffer) -> (usize, u8) {
+        let mut result = (0, 0);
+        for (a, b) in bytes(a).chunks_exact(4).zip(bytes(b).chunks_exact(4)) {
+            let peak = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            result.0 += usize::from(peak > 0);
+            result.1 = result.1.max(peak);
+        }
+        result
+    }
+    objc::rc::autoreleasepool(|| {
+        let d = Device::system_default().unwrap();
+        let q = d.new_command_queue();
+        let mut scene = Scene::build(&d, &q, Default::default()).unwrap();
+        for p in [&scene.daylight, &scene.clear_dusk] {
+            assert!(p.as_ref().unwrap().pure35.is_some());
+        }
+        let t = Targets::new(&d, [1536, 1081]).unwrap();
+        let mut failed = Vec::new();
+        // Weather, visibility and whether the clear dusk library is loaded.
+        // Real sea fog and haze must leave it by themselves. The last group
+        // stands for a clear dusk whose library failed to load.
+        for (group, period, library, weather, visibility, loaded) in [
+            ("day", 0, 2, 0, 0, true),
+            ("clear dusk", 1, 3, 0, 0, true),
+            ("foggy dusk", 1, 2, 1, 2, true),
+            ("dusk fallback", 1, 2, 0, 0, false),
+        ] {
+            if !loaded {
+                scene.clear_dusk = None;
+            }
+            assert_eq!(scene.clear_dusk.is_some(), loaded);
+            let mut drawn = [0; 2];
+            for leg in [1, 2, 3, 4, 5, 6, 11, 12] {
+                let local = route::LEGS[leg].photo;
+                let mut flight = Session::new(10, true);
+                flight.set_weather(weather);
+                flight.visibility = visibility;
+                route::fly(&mut flight, leg, local);
+                let (eye, vp) = route::at(leg, local).camera(1536. / 1081.);
+                let v = View {
+                    eye,
+                    vp,
+                    pose: flight.sample(),
+                    camera: 0,
+                    period,
+                    quality: 1,
+                    preview: false,
+                    map: false,
+                    rays: true,
+                };
+                let frame = |scene: &mut Scene| {
+                    objc::rc::autoreleasepool(|| {
+                        let cmd = q.new_command_buffer();
+                        scene.encode(&d, cmd, &t, &v, Some(&flight), true);
+                        let read = [&t.image, &t.mirror].map(|tex| copy(&d, cmd, tex));
+                        cmd.commit();
+                        cmd.wait_until_completed();
+                        assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+                        assert_eq!(scene.experiment218.library, library);
+                        read
+                    })
+                };
+                let count = || [0, 1].map(|i| FIXED_RUNS[i].swap(0, Relaxed));
+                let mut held = [None, None];
+                scene.swap_pure35(&mut held);
+                frame(&mut scene);
+                let off = frame(&mut scene);
+                let again = frame(&mut scene);
+                assert_eq!(count(), [0; 2]);
+                scene.swap_pure35(&mut held);
+                let on = frame(&mut scene);
+                let runs = count();
+                for (i, name) in ["main", "mirror"].into_iter().enumerate() {
+                    // Without the pass the target still holds an older shot.
+                    if i == 1 && !scene.planar_encoded {
+                        assert_eq!(runs[1], 0);
+                        eprintln!("{group} leg={leg} mirror not encoded, not counted");
+                        continue;
+                    }
+                    let noise = compare(&off[i], &again[i]);
+                    let change = compare(&off[i], &on[i]);
+                    eprintln!(
+                        "{group} library={library} leg={leg} {name} runs={} repeat={noise:?} change={change:?}",
+                        runs[i]
+                    );
+                    assert_eq!(noise.0, 0, "the reference itself is not repeatable");
+                    drawn[i] += runs[i];
+                    if change.0 > MAX_PIXELS || change.1 > MAX_STEP {
+                        failed.push(format!("{group} leg={leg} {name} {change:?}"));
+                    }
+                }
+            }
+            eprintln!("{group} fixed runs main={} mirror={}", drawn[0], drawn[1]);
+            if drawn.contains(&0) {
+                failed.push(format!("{group} compared nothing: {drawn:?}"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    });
+}
+
 // Map the main scissor to ceil-half dimensions, rounding outward even
 // for odd input heights (1081 -> 541). Reserve two texels for filtering.
 fn layer_crop([x, y, w, h]: [u32; 4], size: [u32; 2]) -> [u32; 4] {
@@ -1953,4 +3319,53 @@ pub(super) mod sea_proof {
             assert!(r.lowest(Vec2::ZERO, Vec2::splat(5000.)) <= 50.);
         }
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "requires a Mac with hardware ray tracing"]
+fn stationary_map_requests_one_final_draw_after_the_last_cut() {
+    use std::time::Duration;
+    objc::rc::autoreleasepool(|| {
+        let d = Device::system_default().unwrap();
+        let q = d.new_command_queue();
+        let mut scene = Scene::build(&d, &q, Gate::default()).unwrap();
+        assert!(scene.supports_rt());
+        let targets = Targets::new(&d, [1024, 640]).unwrap();
+        let mut view = View {
+            pose: crate::session::Sample::map(Vec3::new(2830., 151., -2930.), 1.),
+            vp: Mat4::perspective_infinite_reverse_rh(60_f32.to_radians(), 1.6, 0.15)
+                * Mat4::from_rotation_x(18_f32.to_radians())
+                * Mat4::from_rotation_y(10_f32.to_radians()),
+            eye: Vec3::ZERO, camera: 0, map: true, preview: false,
+            quality: 1, period: 0, rays: true,
+        };
+        let draw = |scene: &mut Scene, v: &View| {
+            let cmd = q.new_command_buffer();
+            scene.encode(&d, cmd, &targets, v, None, false);
+            cmd.commit();
+            cmd.wait_until_completed();
+            assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+        };
+        draw(&mut scene, &view);
+        assert!(scene.streaming());
+        scene.stop_early_uploads();
+        view.pose.p = Vec3::new(1160., 67., 5477.);
+        view.period = 1;
+        draw(&mut scene, &view);
+        assert!(scene.streaming());
+        let start = Instant::now();
+        while !scene.pump(&d) {
+            assert!(scene.streaming() && start.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!scene.streaming() && !scene.stream.active.is_empty());
+        let (charge, accounted, limit, stopped) = scene.stream.accounting();
+        assert!(!stopped && charge == accounted && charge <= limit);
+        draw(&mut scene, &view);
+        assert_eq!(scene.uploaded(), (0, 0));
+        for _ in 0..16 {
+            assert!(!scene.pump(&d) && !scene.streaming());
+        }
+    });
 }

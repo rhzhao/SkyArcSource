@@ -74,6 +74,28 @@ fn transport(prev: Quat, front: Vec3) -> Quat {
     basis
 }
 
+#[cfg(feature = "apple-native")]
+// Remove only the tiny pointing errors left on the two fixed-step frames.
+// Keep the original transport history, its horizon-recovery decision and
+// the original slerp hemisphere, even on a nearly antiparallel step.
+fn display_track(raw: [Quat; 2], a: Quat, b: Quat, t: f32) -> Quat {
+    let residual = |track: Quat, body: Quat| {
+        let from = track * Vec3::NEG_Z;
+        let to = body * Vec3::NEG_Z;
+        let d = from.dot(to);
+        // Allow f32 roundoff around the much smaller glam cutoff.
+        if d > 0.99999 {
+            let c = from.cross(to);
+            Quat::from_xyzw(c.x, c.y, c.z, 1. + d)
+        } else {
+            // Do not steer a deliberately offset basis toward the nose.
+            Quat::IDENTITY * 2.
+        }
+    };
+    let correction = (residual(raw[0], a) * (1. - t) + residual(raw[1], b) * t).normalize();
+    (correction * raw[0].slerp(raw[1], t)).normalize()
+}
+
 // Integrate at the fixed 120 Hz flight rate. Work in the aircraft frame so
 // rolls, inverted flight and vertical loops never encounter a horizon clamp.
 fn follow_body(previous: Quat, body: Quat) -> Quat {
@@ -107,6 +129,9 @@ fn surface_animation_has_full_authority_and_bounded_mix() {
 pub struct Session {
     quad: Option<quad::Quad>,
     visual_stick: [[f32; 2]; 2],
+    #[cfg(any(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos"),
+        all(target_os = "ios", feature = "a1-flight", not(feature = "jitter-lab"))))]
+    puppet: bool,
     chase: [Quat; 2],
     tracking: [Quat; 2],
     pulse: crate::vapour::Pulse,
@@ -194,6 +219,9 @@ impl Session {
             throttle_target: None,
             flight,
             visual_stick: [[0.; 2]; 2],
+            #[cfg(any(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos"),
+        all(target_os = "ios", feature = "a1-flight", not(feature = "jitter-lab"))))]
+            puppet: false,
             chase: [Quat::IDENTITY; 2],
             tracking: [Quat::from_rotation_y(-scenario.start.launch.heading_deg.to_radians()); 2],
             scenario,
@@ -306,6 +334,17 @@ impl Session {
     pub fn tick(&mut self, input: PilotInput) {
         self.step_frame(input, |_| {});
     }
+    // The recorded tour supplies the aircraft state, including the control surfaces.
+    #[cfg(any(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos"),
+        all(target_os = "ios", feature = "a1-flight", not(feature = "jitter-lab"))))]
+    pub(crate) fn puppet(&mut self) {
+        self.puppet = true;
+    }
+    #[cfg(any(all(feature = "apple-native", test, target_os = "macos"),
+        all(target_os = "ios", feature = "a1-flight", not(feature = "jitter-lab"))))]
+    pub(crate) fn show_stick(&mut self, stick: [f32; 2]) {
+        self.visual_stick = [stick; 2];
+    }
     // Only the opt-in flight survey overrides the rendered trajectory. Run
     // the normal fixed-step integrator, and apply the pose before recording
     // chase, vapour and frame history. No changes to the simulation state.
@@ -342,7 +381,19 @@ impl Session {
             let goal = (input.axes[axis] as f32 + input.keys[axis] as f32).clamp(-1.,1.);
             *value += (goal - *value).clamp(-0.085,0.085);
         }
+        #[cfg(not(any(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos"),
+        all(target_os = "ios", feature = "a1-flight", not(feature = "jitter-lab")))))]
         let mut f = self.flight.step(input).expect("flight integration");
+        #[cfg(any(all(feature = "apple-native", any(test, feature = "moire-dev"), target_os = "macos"),
+        all(target_os = "ios", feature = "a1-flight", not(feature = "jitter-lab"))))]
+        let mut f = if self.puppet {
+            // Keep fixed-step camera and vapour history without flying a hidden jet.
+            let mut frame = *self.cur();
+            frame.tick += 1;
+            frame
+        } else {
+            self.flight.step(input).expect("flight integration")
+        };
         render_pose(&mut f);
         if f.state[27] > 0.5 && !self.flight.parked() {
             self.wheel += f.extra[6] as f32 / 120.;
@@ -451,6 +502,37 @@ impl Session {
             power: [velocity(b).length(), mix(14), mix(15), b.extra[7] as f32],
             wheel: [mix(28), mix(29), mix(30), self.wheel],
         }
+    }
+}
+
+#[cfg(feature = "apple-native")]
+impl Session {
+    /// Sample once for the initial chase view. Return the untouched pose and
+    /// camera from this same session, tick and blend, including on rewind.
+    pub(crate) fn arc07_initial_camera(
+        &self,
+        orbit: glam::Vec2,
+        aspect: f32,
+        h329: bool,
+        interpolate_agl: bool,
+    ) -> (Sample, (Vec3, Mat4)) {
+        let sample = self.sample();
+        if (!h329 && !interpolate_agl) || !self.live || sample.quad || sample.arc49 {
+            return (sample, sample.camera_at(0, orbit.x, orbit.y, aspect));
+        }
+        let b = self.cur();
+        let a = &self.frames[self.frames.len().saturating_sub(2)];
+        let t = self.blend;
+        let mut camera = sample;
+        if h329 {
+            camera.track = display_track(self.tracking, attitude(a), attitude(b), t);
+        }
+        // This copy never leaves the camera. Use the same phase as the
+        // fuselage and gear, preserving exact current-step samples at t=1.
+        if interpolate_agl && t < 1. {
+            camera.power[3] = (a.extra[7] + f64::from(t) * (b.extra[7] - a.extra[7])) as f32;
+        }
+        (sample, camera.camera_at(0, orbit.x, orbit.y, aspect))
     }
 }
 
@@ -791,6 +873,128 @@ mod tests {
         assert!(s.streaming_focus(8, eye).0.distance(station.0) < 0.01);
         assert_eq!(s.streaming_focus(3, eye), (s.p, s.v));
     }
+    #[cfg(feature = "apple-native")]
+    #[test]
+    fn initial_camera_tracks_small_turns_through_a_stop() {
+        for axis in [Vec3::X, Vec3::Y] {
+            let mut body = Quat::IDENTITY;
+            let mut raw = Quat::IDENTITY;
+            for k in 1..=1260 {
+                let angle = (k.min(1204) as f32 * 0.005).to_radians();
+                let q = Quat::from_axis_angle(axis, angle).normalize();
+                let next = transport(raw, q * Vec3::NEG_Z);
+                for t in [0., 0.25, 0.5, 0.75, 1.] {
+                    let sample = display_track([raw, next], body, -q, t);
+                    let front = body.slerp(q, t).normalize() * Vec3::NEG_Z;
+                    assert!(sample.is_normalized());
+                    assert!((sample * Vec3::NEG_Z).distance(front) < 2e-6);
+                }
+                raw = next;
+                body = q;
+            }
+        }
+    }
+
+    #[cfg(feature = "apple-native")]
+    #[test]
+    fn initial_camera_keeps_the_raw_half_turn_path() {
+        let a = Quat::from_rotation_x(0.02_f32.to_radians());
+        let b = Quat::from_rotation_x(std::f32::consts::PI);
+        let first = transport(Quat::IDENTITY, a * Vec3::NEG_Z);
+        let last = transport(first, b * Vec3::NEG_Z);
+        for t in [0., 0.25, 0.5, 0.75, 1.] {
+            let original = first.slerp(last, t).normalize();
+            let sample = display_track([first, last], a, b, t);
+            for axis in [Vec3::NEG_Z, Vec3::Y] {
+                assert!((original * axis).distance(sample * axis) < 0.002);
+            }
+        }
+    }
+
+    #[cfg(feature = "apple-native")]
+    #[test]
+    fn initial_camera_agl_is_local_to_the_camera_and_independent_of_tracking() {
+        let mut s = Session::new(0, true);
+        let orbit = glam::Vec2::new(0.03, 0.01);
+        let f = s.sample();
+        assert_eq!(s.arc07_initial_camera(orbit, 1.42, false, true).1,
+            f.camera_at(0, orbit.x, orbit.y, 1.42));
+        s.tick(Default::default());
+        s.frames[0].extra[7] = 18.;
+        s.frames[1].extra[7] = 41.;
+        for t in [0., 0.25, 0.5, 0.75, 1.] {
+            s.blend = t;
+            let f = s.sample();
+            let gear = f.visual_gear(Some(&s));
+            for h in [false, true] {
+                for agl in [false, true] {
+                    let mut expected = f;
+                    if h {
+                        expected.track = display_track(s.tracking,
+                            attitude(&s.frames[0]), attitude(&s.frames[1]), t);
+                    }
+                    if agl {
+                        expected.power[3] = 18. + 23. * t;
+                    }
+                    assert_eq!(s.arc07_initial_camera(orbit, 1.42, h, agl).1,
+                        expected.camera_at(0, orbit.x, orbit.y, 1.42));
+                    assert_eq!(s.sample().power[3], 41.);
+                    assert_eq!(s.sample().visual_gear(Some(&s)), gear);
+                }
+            }
+        }
+        let replay = Session::new(0, false);
+        let f = replay.sample();
+        assert_eq!(replay.arc07_initial_camera(orbit, 1.42, true, true).1,
+            f.camera_at(0, orbit.x, orbit.y, 1.42));
+    }
+
+    #[cfg(feature = "apple-native")]
+    #[test]
+    fn initial_camera_pairs_pose_and_view_even_when_the_time_repeats() {
+        let orbit = glam::Vec2::ZERO;
+        let mut s = Session::new(0, true);
+        s.tick(Default::default());
+        s.frames[1].extra[7] = 18.;
+        s.blend = 1.;
+        let old = s.sample();
+        s.tick(Default::default());
+        s.frames[2].extra[7] = 41.;
+        s.blend = 0.;
+        let (pose, view) = s.arc07_initial_camera(orbit, 1.42, false, true);
+        // The prior right end and current left end share a time, but only
+        // the new pose carries the current tick's non-interpolated AGL.
+        assert_eq!(old.time, pose.time);
+        assert_eq!(old.power[3], 18.);
+        assert_eq!(pose.power[3], 41.);
+        assert_eq!(pose.power, s.sample().power);
+        let mut expected = pose;
+        expected.power[3] = 18.;
+        assert_eq!(view, expected.camera_at(0, 0., 0., 1.42));
+        assert_ne!(view.0, pose.camera_at(0, 0., 0., 1.42).0);
+    }
+
+    #[cfg(feature = "apple-native")]
+    #[test]
+    fn initial_camera_retains_the_recovery_history() {
+        let mut s = Session::new(11, true);
+        let mut previous = s.tracking[1];
+        for k in 1..=4320 {
+            let axes = match k {
+                1..=802 | 907..=1368 => [1., 0., 0.],
+                803..=906 => [0., 1., 0.],
+                _ => [0.; 3],
+            };
+            s.tick(PilotInput { axes, ..Default::default() });
+            let next = transport(previous, attitude(s.cur()) * Vec3::NEG_Z);
+            let (f, (eye, vp)) = s.arc07_initial_camera(glam::Vec2::ZERO, 1.42, true, true);
+            assert!(eye.is_finite() && vp.is_finite());
+            assert_eq!(s.tracking, [previous, next]);
+            assert_eq!(s.sample().track, f.track);
+            previous = next;
+        }
+    }
+
     #[test]
     fn camera_crosses_vertical_four_times_without_a_flip() {
         let mut p = Session::new(0, false).sample();

@@ -48,6 +48,7 @@ pub(crate) mod kit;
 mod landmark_detail;
 mod lodge;
 mod mainland;
+pub(crate) mod stream;
 mod reflection;
 pub(crate) mod vessels;
 mod street_shadows;
@@ -65,6 +66,9 @@ pub mod lighting;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use std::ops::Range;
+
+/// Stable page metadata shared with pre-encoded low-rise shells (tag 3.52).
+pub(crate) const RESIDENTIAL_REACH: f32 = 5000.;
 
 #[repr(C)]
 #[derive(Pod, Zeroable, Clone, Copy)]
@@ -267,10 +271,19 @@ pub mod water;
 fn bed(x: f32, z: f32) -> f32 {
     sky_world::relief::surface(x.into(), z.into()) as f32
 }
-fn terrain_vertex(bake: lighting::Bake, x: f32, z: f32) -> Vertex {
+fn terrain_vertex(shade: &mut lighting::Shade, x: f32, z: f32) -> Vertex {
+    terrain_vertex_with(shade, x, z, sky_world::relief::coast_post)
+}
+/// `shore` must return exactly what coast_post() returns for the same post.
+fn terrain_vertex_with(
+    shade: &mut lighting::Shade,
+    x: f32,
+    z: f32,
+    mut shore: impl FnMut(f32, f32) -> f32,
+) -> Vertex {
     let coast = x as i32 % 16 != 0 || z as i32 % 16 != 0;
     let y = if coast {
-        sky_world::relief::coast_post(x, z)
+        shore(x, z)
     } else {
         sky_world::relief::post(x, z)
     };
@@ -279,10 +292,10 @@ fn terrain_vertex(bake: lighting::Bake, x: f32, z: f32) -> Vertex {
     } else {
         16.
     };
-    let get = |a: f32, b: f32| {
+    let mut get = |a: f32, b: f32| {
         let (a, b) = (a.clamp(-SPAN, SPAN), b.clamp(-SPAN, SPAN));
         if r == 2. {
-            sky_world::relief::coast_post(a, b)
+            shore(a, b)
         } else if coast {
             sky_world::relief::coarse(a.into(), b.into())
         } else {
@@ -298,7 +311,7 @@ fn terrain_vertex(bake: lighting::Bake, x: f32, z: f32) -> Vertex {
     Vertex {
         p: [x, y, z],
         n: n.to_array(),
-        paint: bake.mask(Vec3::new(x, y, z)),
+        paint: shade.mask(Vec3::new(x, y, z)),
         part: 0.,
     }
 }
@@ -370,7 +383,7 @@ impl Mesh {
             let start = self.indices.len();
             self.indices.extend(indices);
             self.sector(start, None, 0.);
-            self.scenery.last_mut().unwrap().reach = [f32::INFINITY, 2500., 5000., 10000.][detail];
+            self.scenery.last_mut().unwrap().reach = [f32::INFINITY, 2500., RESIDENTIAL_REACH, 10000.][detail];
         }
         for v in &mut self.vertices {
             if tag(v.part) > 0 {
@@ -429,12 +442,31 @@ pub(crate) fn detailed_for(id: usize, bake: lighting::Bake) -> Mesh {
 pub(crate) fn detailed_map(id:usize,bake:lighting::Bake,atlas:Option<u8>)->Mesh{
     let (i, j) = (id % SIDE, id / SIDE);
     let mut m = Mesh { bake,atlas, ..Default::default() };
+    let mut shade = lighting::Shade::new(bake);
     let x = i as f32 * 1024. - SPAN;
     let z = j as f32 * 1024. - SPAN;
+    // Neighbouring 2 m normals read the same posts, and coast_post() is the
+    // costliest part of a tile. Evaluate each post once, one step past every
+    // edge included. The table lives for this call only (1 MB, shores only).
+    let mut posts = Vec::<f32>::new();
+    let mut shore = |a: f32, b: f32| {
+        if posts.is_empty() {
+            posts.resize(515 * 515, f32::NAN);
+        }
+        let h = &mut posts[(b - z + 2.) as usize / 2 * 515 + (a - x + 2.) as usize / 2];
+        if h.is_nan() {
+            *h = sky_world::relief::coast_post(a, b);
+        }
+        *h
+    };
     for a in 0..=64 {
         for b in 0..=64 {
-            m.vertices
-                .push(terrain_vertex(bake, x + b as f32 * 16., z + a as f32 * 16.));
+            m.vertices.push(terrain_vertex_with(
+                &mut shade,
+                x + b as f32 * 16.,
+                z + a as f32 * 16.,
+                &mut shore,
+            ));
         }
     }
     let height: Vec<_> = m.vertices.iter().map(|p| p.p[1]).collect();
@@ -446,8 +478,12 @@ pub(crate) fn detailed_map(id:usize,bake:lighting::Bake,atlas:Option<u8>)->Mesh{
         )
     };
     let mut fans = vec![];
+    // First vertex of the latest patch in each column, 0 without one.
+    let mut firsts = [0usize; 64];
     for n in 0..64 {
         for k in 0..64 {
+            let above = std::mem::take(&mut firsts[k]);
+            let left = if k > 0 { firsts[k - 1] } else { 0 };
             let a = n * 65 + k;
             let h = [height[a], height[a + 1], height[a + 65], height[a + 66]];
             let max = h.into_iter().fold(f32::MIN, f32::max);
@@ -457,13 +493,27 @@ pub(crate) fn detailed_map(id:usize,bake:lighting::Bake,atlas:Option<u8>)->Mesh{
             }
             if refine(a) {
                 let first = m.vertices.len() as u32;
+                firsts[k] = first as usize;
                 for v in 0..=8 {
                     for u in 0..=8 {
-                        m.vertices.push(terrain_vertex(
-                            bake,
-                            x + k as f32 * 16. + u as f32 * 2.,
-                            z + n as f32 * 16. + v as f32 * 2.,
-                        ));
+                        // Corners and shared edges already exist at the same
+                        // x and z. Keep the duplicates, skip the shading.
+                        let same = match (u, v) {
+                            (0 | 8, 0 | 8) => Some(a + u / 8 + v / 8 * 65),
+                            (_, 0) if above > 0 => Some(above + 72 + u),
+                            (0, _) if left > 0 => Some(left + v * 9 + 8),
+                            _ => None,
+                        };
+                        let vertex = match same {
+                            Some(i) => m.vertices[i],
+                            None => terrain_vertex_with(
+                                &mut shade,
+                                x + k as f32 * 16. + u as f32 * 2.,
+                                z + n as f32 * 16. + v as f32 * 2.,
+                                &mut shore,
+                            ),
+                        };
+                        m.vertices.push(vertex);
                     }
                 }
                 let m0 = usize::from(n == 0 || !refine(a - 65));
@@ -593,10 +643,11 @@ pub(crate) fn terrain_for(bake: lighting::Bake) -> (Mesh, &'static [f32]) {
     std::thread::scope(|scope| {
         for (chunk, ids) in m.vertices.chunks_mut(count).zip(nodes.chunks(count)) {
             scope.spawn(move || {
+                let mut shade = lighting::Shade::new(bake);
                 for (v, &id) in chunk.iter_mut().zip(ids) {
                     let q = id as usize;
                     *v = terrain_vertex(
-                            bake,
+                        &mut shade,
                         (q % NODES) as f32 * 16. - SPAN,
                         (q / NODES) as f32 * 16. - SPAN,
                     );
@@ -960,6 +1011,77 @@ mod tests {
             }
         }
         assert!(samples > 1500 && coast_faces > 100);
+    }
+    #[test]
+    fn shared_coast_samples_equal_direct_ones() {
+        use lighting::Bake::*;
+        let bits = |v: &Vertex| {
+            let ([x, y, z], [i, j, k]) = (v.p, v.n);
+            [x, y, z, i, j, k, v.paint[0], v.paint[1]].map(f32::to_bits)
+        };
+        let mut varied = 0;
+        // Kovik west shore, city lakes and harbour, airport quay, both
+        // mountain lakes, and a shore on the clamped map border.
+        for (col, row) in [(0, -2), (2, -3), (1, -1), (1, 6), (-7, 3), (8, -8), (-24, 20)] {
+            let id = (row + 24) as usize * SIDE + (col + 24) as usize;
+            let mut masks = std::collections::HashSet::new();
+            for bake in [Sun(true), Sun(false), Sunset, Night, Survey] {
+                let m = detailed_map(id, bake, Some(127));
+                let (grid, coast) = m.vertices[..m.glass_start as usize].split_at(65 * 65);
+                assert!(coast.len() > 81 && coast.len() % 81 == 0, "{col} {row}");
+                // Independent shoreline samples, with no copied vertices.
+                let mut direct_shade = lighting::Shade::new(bake);
+                let mut check = |part: &[Vertex], side: usize, step: f32, x: f32, z: f32| {
+                    for (i, v) in part.iter().enumerate() {
+                        let (a, b) = ((i % side) as f32 * step, (i / side) as f32 * step);
+                        let direct = terrain_vertex(&mut direct_shade, x + a, z + b);
+                        assert_eq!(bits(v), bits(&direct), "{col} {row} {bake:?} {i}");
+                    }
+                };
+                check(grid, 65, 16., col as f32 * 1024., row as f32 * 1024.);
+                for patch in coast.chunks_exact(81) {
+                    check(patch, 9, 2., patch[0].p[0], patch[0].p[2]);
+                }
+                masks.insert(grid.iter().map(|v| [bits(v)[6], bits(v)[7]]).collect::<Vec<_>>());
+            }
+            varied += usize::from(masks.len() == 5);
+        }
+        // The comparison must be able to tell every period apart.
+        assert!(varied > 0);
+    }
+    /// Whole meshes, trees and canopy included. Run on two revisions and
+    /// compare the `tile` lines.
+    #[test]
+    #[ignore = "full map digest, run --release -- --ignored --nocapture"]
+    fn detailed_map_digest() {
+        use lighting::Bake::*;
+        let logs = std::thread::scope(|scope| {
+            [Sun(true), Sun(false), Sunset, Night, Survey]
+                .map(|bake| {
+                    scope.spawn(move || {
+                        let start = std::time::Instant::now();
+                        let mut log = String::new();
+                        for id in 0..TILE_COUNT {
+                            let m = detailed_map(id, bake, Some(127));
+                            let ends = [m.cut, m.glass_start, m.casters.start, m.casters.end];
+                            let parts: [&[u8]; 3] = [
+                                bytemuck::cast_slice(&m.vertices),
+                                bytemuck::cast_slice(&m.indices),
+                                bytemuck::cast_slice(&ends),
+                            ];
+                            let mut hash = 0xcbf29ce484222325u64;
+                            for &byte in parts.into_iter().flatten() {
+                                hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+                            }
+                            log += &format!("tile {bake:?} {id} {} {hash:016x}\n", m.vertices.len());
+                        }
+                        eprintln!("{bake:?} {:?}", start.elapsed());
+                        log
+                    })
+                })
+                .map(|job| job.join().unwrap())
+        });
+        print!("\n{}", logs.concat());
     }
     #[test]
     fn every_shore_transition_is_closed_and_has_the_correct_winding() {

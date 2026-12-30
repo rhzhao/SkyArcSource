@@ -1,0 +1,105 @@
+--- a/graphics/src/apple/inputs.rs
++++ b/graphics/src/apple/inputs.rs
+@@ -28,7 +28,13 @@
+ pub(super) fn cast1_alpha(d: &DeviceRef) -> Result<Texture, String> {
+     let source: &[u8] = std::hint::black_box(&GROVE_BYTES[..]);
+     let mut alpha = Vec::new();
+-    alpha.try_reserve_exact(GROVE_BYTES.len() / 4).map_err(|e| e.to_string())?;
++    // Only this extra atlas is subject to a bounded test failure. Never induce real OOM.
++    let probe = std::env::var_os("SKYARC_CAST3_FAULT");
++    let count = match probe.as_deref().and_then(|v| v.to_str()) {
++        Some("reserve") => usize::MAX, // try_reserve_exact rejects capacity overflow
++        _ => GROVE_BYTES.len() / 4,
++    };
++    alpha.try_reserve_exact(count).map_err(|e| format!("CAST3 reserve failed: {e}"))?;
+     alpha.extend(source.chunks_exact(4).map(|rgba| rgba[3]));
+     upload(d, "CAST1 grove alpha", [GROVE_SIDE; 2], MTLPixelFormat::A8Unorm, 1, &alpha)
+ }
+@@ -69,7 +75,16 @@
+     td.set_mipmap_level_count(1);
+     td.set_storage_mode(MTLStorageMode::Shared);
+     td.set_usage(MTLTextureUsage::ShaderRead);
+-    let tex = allocate_texture(d, &td).ok_or_else(|| format!("{name}: allocation failed"))?;
++    #[cfg(all(test, target_os = "macos", skyarc_t2, skyarc_day_townleaf))]
++    let allocated = if name == "CAST1 grove alpha" && std::env::var_os("SKYARC_CAST3_FAULT").as_deref() == Some(std::ffi::OsStr::new("texture")) {
++        eprintln!("CAST3 injected nil for {name}");
++        None
++    } else {
++        allocate_texture(d, &td)
++    };
++    #[cfg(not(all(test, target_os = "macos", skyarc_t2, skyarc_day_townleaf)))]
++    let allocated = allocate_texture(d, &td);
++    let tex = allocated.ok_or_else(|| format!("{name}: allocation failed"))?;
+     tex.set_label(name);
+     tex.replace_region(
+         MTLRegion::new_2d(0, 0, w.into(), h.into()),
+--- a/graphics/src/apple/review303.rs
++++ b/graphics/src/apple/review303.rs
+@@ -458,20 +458,23 @@
+         #[cfg(skyarc_day_townleaf)]
+         let mut cast1_counts = [0u64; 2];
+         #[cfg(skyarc_day_townleaf)]
++        let mut warm = [0u64; 3];
++        #[cfg(skyarc_day_townleaf)]
+         let use_cast = {
+             assert!(!cfg!(feature="jitter-lab") && !coast && !nora_leg);
+             assert!(periods == "0" && super::t2::mode() == super::t2::Mode::T2);
+             let arm = env::var_os("SKYARC_CAST1");
+             let mode = arm.as_deref().map(|v| v.to_str().expect("non-UTF8 CAST2 arm"));
++            let fault = env::var_os("SKYARC_CAST3_FAULT");
++            match fault.as_deref().map(|v| v.to_str().expect("non-UTF8 fault")) {
++                Some("reserve" | "texture") => assert!(matches!(mode, Some("fail" | "a8"))),
++                None => assert_ne!(mode, Some("fail")),
++                _ => panic!("invalid CAST3 fault"),
++            }
+             let enabled = match mode {
+                 None => false,
+                 Some("a8") | Some("fail") => {
+-                    let result = if mode == Some("fail") {
+-                        Err("injected allocation failure".to_owned())
+-                    } else {
+-                        super::inputs::cast1_alpha(&d)
+-                    };
+-                    match result {
++                    match super::inputs::cast1_alpha(&d) {
+                         Ok(alpha) => scene.cast1 = Some((alpha, false)),
+                         Err(why) => eprintln!("CAST2 fallback RGBA8 {why}"),
+                     }
+@@ -565,14 +568,20 @@
+                     let start = Instant::now();
+                     let cmd = q.new_command_buffer();
+                     scene.encode(&d, cmd, &targets, &v, Some(&s), false);
+-                    if tick>=0 && period==0 {
+-                        #[cfg(skyarc_day_townleaf)]
+-                        {
+-                            let bound = scene.cast1.as_ref().is_some_and(|(_, v)| *v);
+-                            assert_eq!(bound, use_cast && scene.rebuilt_foliage, "CAST2 binding tick {tick}");
++                    #[cfg(skyarc_day_townleaf)]
++                    {
++                        let bound = scene.cast1.as_ref().is_some_and(|(_, v)| *v);
++                        assert_eq!(bound, use_cast && scene.rebuilt_foliage, "CAST3 binding tick {tick}");
++                        if tick < 0 {
++                            warm[0] += 1;
++                            warm[1] += scene.rebuilt_foliage as u64;
++                            warm[2] += bound as u64;
++                        } else {
+                             cast1_counts[0] += scene.rebuilt_foliage as u64;
+                             cast1_counts[1] += bound as u64;
+                         }
++                    }
++                    if tick>=0 && period==0 {
+                         let a=scene.experiment218.day;
+                         assert!(targets.t2.is_some() && a.job>0 && a.main && a.owners==3 && a.pair && (!a.planar || a.mirror),"{tick}: {a:?}");
+                         counts[0]+=1;
+@@ -629,6 +638,11 @@
+             if period==0 {
+                 assert_eq!(counts[0],count as u64);
+                 #[cfg(skyarc_day_townleaf)]
++                {
++                    assert_eq!(warm[0], 2*rate as u64);
++                    eprintln!("CAST3 warm={} rebuild={} bound={}", warm[0], warm[1], warm[2]);
++                }
++                #[cfg(skyarc_day_townleaf)]
+                 assert!(cast1_counts[0] > 0 && cast1_counts[1] == if use_cast { cast1_counts[0] } else { 0 });
+                 #[cfg(skyarc_day_townleaf)]
+                 eprintln!("CAST1 loaded={} day rebuilds={} A8 binds={}",

@@ -1,0 +1,139 @@
+--- a/graphics/src/apple/inputs.rs
++++ b/graphics/src/apple/inputs.rs
+@@ -20,6 +20,18 @@
+ }
+ 
+ const GROVE_SIDE: u32 = 1024;
++static GROVE_BYTES: &[u8; GROVE_SIDE as usize * GROVE_SIDE as usize * 4] = include_bytes!("../../assets/grove.rgba8");
++
++// CAST1. The full immutable atlas has already passed upload() in this Scene.
++// Copy just its fourth channel in order. No resampling or new asset on disk.
++#[cfg(all(test, target_os = "macos", skyarc_t2, skyarc_day_townleaf))]
++pub(super) fn cast1_alpha(d: &DeviceRef) -> Result<Texture, String> {
++    let source: &[u8] = std::hint::black_box(&GROVE_BYTES[..]);
++    let mut alpha = Vec::new();
++    alpha.try_reserve_exact(GROVE_BYTES.len() / 4).map_err(|e| e.to_string())?;
++    alpha.extend(source.chunks_exact(4).map(|rgba| rgba[3]));
++    upload(d, "CAST1 grove alpha", [GROVE_SIDE; 2], MTLPixelFormat::A8Unorm, 1, &alpha)
++}
+ const LETTERS_SIZE: [u32; 2] = [512, 288];
+ const NOISE_SIDE: u32 = 256;
+ 
+@@ -184,7 +196,7 @@
+             [GROVE_SIDE; 2],
+             MTLPixelFormat::RGBA8Unorm,
+             4,
+-            include_bytes!("../../assets/grove.rgba8"),
++            GROVE_BYTES,
+         )?;
+         let s = side("ridge mask", ridge.len())?;
+         let ridge_mask = upload(
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -374,6 +374,8 @@
+     pub(super) leaf_snap: Option<super::j_leaf_snap::Run>,
+     #[cfg(test)]
+     pub(super) rebuilt_foliage: bool,
++    #[cfg(all(test, target_os = "macos", skyarc_t2, skyarc_day_townleaf))]
++    pub(super) cast1: Option<(Texture, bool)>,
+     #[cfg(test)]
+     pub(super) selected_city: bool,
+     // Held only until the first draw. iOS uses its presentation queue.
+@@ -1066,6 +1068,8 @@
+             leaf_snap: None,
+             #[cfg(test)]
+             rebuilt_foliage: false,
++            #[cfg(all(test, target_os = "macos", skyarc_t2, skyarc_day_townleaf))]
++            cast1: None,
+             #[cfg(test)]
+             selected_city: false,
+             #[cfg(skyarc_t2)]
+@@ -1705,6 +1709,8 @@
+         }
+         #[cfg(test)]
+         { self.rebuilt_foliage = false; }
++        #[cfg(all(test, target_os = "macos", skyarc_t2, skyarc_day_townleaf))]
++        if let Some((_, bound)) = &mut self.cast1 { *bound = false; }
+         if direct && quality >= 0 {
+             let mut key = LeafKey {
+                 center: u.leaf_center,
+@@ -1855,6 +1861,16 @@
+                 send(e, &u);
+                 self.inputs.bind(e);
+                 e.set_render_pipeline_state(&pipes.foliage);
++                #[cfg(all(test, target_os = "macos", skyarc_t2, skyarc_day_townleaf))]
++                if flight07 && time == TimeOfDay::Day && v.camera == 0 && v.quality == 1
++                    && hardware.is_some() && clear_contract && t2_active && pair.is_some()
++                    && super::t2::mode() == super::t2::Mode::T2
++                {
++                    if let Some((alpha, bound)) = &mut self.cast1 {
++                        e.set_fragment_texture(super::inputs::slot::GROVE, Some(&*alpha));
++                        *bound = true;
++                    }
++                }
+                 if let Some(a) = &self.avenues {
+                     e.set_vertex_buffer(0, Some(a), 0);
+                     e.draw_primitives_instanced(TRI, 0, 12, a.length() / 44);
+--- a/graphics/src/apple/review303.rs
++++ b/graphics/src/apple/review303.rs
+@@ -455,6 +455,34 @@
+         compile_error!("no Day variant in this diagnostics copy");
+         scene.day_view=super::lab218::DayView::Tour258;
+         let mut counts = [0u64;6];
++        #[cfg(skyarc_day_townleaf)]
++        let mut cast1_counts = [0u64; 2];
++        #[cfg(skyarc_day_townleaf)]
++        let use_cast = {
++            assert!(!cfg!(feature="jitter-lab") && !coast && !nora_leg);
++            assert!(periods == "0" && super::t2::mode() == super::t2::Mode::T2);
++            let arm = env::var_os("SKYARC_CAST1");
++            let mode = arm.as_deref().map(|v| v.to_str().expect("non-UTF8 CAST2 arm"));
++            let enabled = match mode {
++                None => false,
++                Some("a8") | Some("fail") => {
++                    let result = if mode == Some("fail") {
++                        Err("injected allocation failure".to_owned())
++                    } else {
++                        super::inputs::cast1_alpha(&d)
++                    };
++                    match result {
++                        Ok(alpha) => scene.cast1 = Some((alpha, false)),
++                        Err(why) => eprintln!("CAST2 fallback RGBA8 {why}"),
++                    }
++                    mode == Some("a8")
++                }
++                _ => panic!("invalid CAST2 arm"),
++            };
++            assert_eq!(scene.cast1.is_some(), enabled, "invalid CAST2 setup");
++            eprintln!("CAST2 arm={} enabled={enabled}", mode.unwrap_or("plain"));
++            enabled
++        };
+         eprintln!("Mac diagnostic Day variant {}",env!("SKYARC_DAY_PROGRAM"));
+         let mut targets = Targets::new(&d, INPUT).unwrap();
+         let fx = Scaler::new(&d, INPUT, OUTPUT);
+@@ -538,6 +566,13 @@
+                     let cmd = q.new_command_buffer();
+                     scene.encode(&d, cmd, &targets, &v, Some(&s), false);
+                     if tick>=0 && period==0 {
++                        #[cfg(skyarc_day_townleaf)]
++                        {
++                            let bound = scene.cast1.as_ref().is_some_and(|(_, v)| *v);
++                            assert_eq!(bound, use_cast && scene.rebuilt_foliage, "CAST2 binding tick {tick}");
++                            cast1_counts[0] += scene.rebuilt_foliage as u64;
++                            cast1_counts[1] += bound as u64;
++                        }
+                         let a=scene.experiment218.day;
+                         assert!(targets.t2.is_some() && a.job>0 && a.main && a.owners==3 && a.pair && (!a.planar || a.mirror),"{tick}: {a:?}");
+                         counts[0]+=1;
+@@ -593,6 +628,11 @@
+             }
+             if period==0 {
+                 assert_eq!(counts[0],count as u64);
++                #[cfg(skyarc_day_townleaf)]
++                assert!(cast1_counts[0] > 0 && cast1_counts[1] == if use_cast { cast1_counts[0] } else { 0 });
++                #[cfg(skyarc_day_townleaf)]
++                eprintln!("CAST1 loaded={} day rebuilds={} A8 binds={}",
++                    scene.cast1.is_some(), cast1_counts[0], cast1_counts[1]);
+                 eprintln!("Mac diagnostic primary/planar/crown_frames/tiles/instances/resolved_before_scale {counts:?}");
+             }
+             if let Some(t) = &targets.t2 {

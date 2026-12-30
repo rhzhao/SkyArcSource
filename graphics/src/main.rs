@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
 use sky_arc::{capture, gpu, hud, session};
 mod window_test;
-use gpu::{Gpu, Renderer, Settings};
+mod flight_limit;
+mod direct;
+#[cfg(not(feature = "apple-native"))]
+mod dev_cadence;
+use gpu::{FlightRenderer, Gpu, Settings};
 use session::Session;
 use sky_sim::{Event, PilotInput, Profile};
 use std::{collections::HashSet, sync::Arc, time::Instant};
@@ -23,16 +27,66 @@ use winit::event_loop::EventLoopProxy;
 enum Notice {
     Show,
     Resize(LogicalSize<u32>),
-    Finished(std::thread::Result<()>),
+    Finished,
 }
 struct Host {
     args: Vec<String>,
     window: Option<Arc<Window>>,
     output: EventLoopProxy<Notice>,
     input: Option<Sender<WindowEvent>>,
+    flight: Option<direct::Flight>,
+    surface: std::sync::Weak<wgpu::Surface<'static>>,
+    failed: bool,
     visible: bool,
+    #[cfg(not(feature = "apple-native"))]
+    cadence_monitor: Option<dev_cadence::Monitor>,
+}
+impl Host {
+    // Query only a visible window, on the event thread. This supplies a
+    // nominal reference, not a per-present display timestamp or VRR sample.
+    #[cfg(not(feature = "apple-native"))]
+    fn refresh_cadence_reference(&self) {
+        if let (Some(reference), Some(window)) = (&self.cadence_monitor, &self.window) {
+            reference.update(window.current_monitor().and_then(|m| m.refresh_rate_millihertz()));
+        }
+    }
+
+    fn stop_input(&mut self) {
+        if let Some(flight) = &self.flight {
+            flight.request();
+        }
+        if let Some(tx) = self.input.take() {
+            // Wake an idle, paused or occluded flight too.
+            let _ = tx.send(WindowEvent::CloseRequested);
+        }
+    }
+    fn request_close(&mut self, el: &ActiveEventLoop) {
+        self.stop_input();
+        // Keep pumping events until the joined worker posts Finished.
+        if self.window.is_none() {
+            el.exit();
+        }
+    }
+    fn retire(&mut self) {
+        self.stop_input();
+        if let Some(flight) = self.flight.take() {
+            let clean = flight.finish(|| {
+                // Fatal timeout only. The worker may still own a drawable.
+                // Do not run the final Window drop on that worker.
+                std::mem::forget(self.window.take());
+                std::mem::forget(self.surface.upgrade());
+            });
+            self.failed = !clean;
+        }
+    }
+}
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.retire();
+    }
 }
 struct Display {
+    limit: flight_limit::Limit,
     dirty: bool,
     destination: Option<(usize, u8)>,
     hidden: bool,
@@ -40,7 +94,7 @@ struct Display {
     #[cfg(not(target_os = "macos"))]
     window: Arc<Window>,
     gpu: Gpu,
-    renderer: Option<Renderer>,
+    renderer: Option<FlightRenderer>,
     period: gpu::TimeOfDay,
     hud: hud::Hud,
     dim: [u32; 2],
@@ -49,7 +103,37 @@ struct Display {
     drawn: u32,
     fps: u32,
 }
+
+// The empty fence remains mandatory even after a failed flight. Its optional
+// payload is allowed only for a healthy, retiring generation. Never submit
+// from a destructor, a second queue, or the event-loop thread.
+fn flight_observation(
+    d: &Display,
+    allowed: bool,
+    stop: &direct::Stop,
+) -> Option<(wgpu::CommandBuffer, gpu::B261Observation)> {
+    if !allowed || stop.abandoned() || std::thread::panicking() {
+        return None;
+    }
+    let renderer = d.renderer.as_ref()?;
+    if !renderer.b261_needs_final_observation() {
+        return None;
+    }
+    let mut e = d.gpu.device.create_command_encoder(&Default::default());
+    let ticket = renderer.b261_observe(&d.gpu.device, &mut e, true);
+    if !ticket.recorded() {
+        return None;
+    }
+    let command = e.finish();
+    if stop.abandoned() {
+        return None;
+    }
+    Some((command, ticket))
+}
+
 struct Game {
+    gpu_stalled: bool,
+    b261_ready: bool,
     d: Option<Display>,
     s: Session,
     // The quad always flies live. Restore the jet lesson/replay when cycling back.
@@ -66,6 +150,8 @@ struct Game {
     soak: Option<window_test::WindowTest>,
     frames: u32,
     intervals: Vec<u128>,
+    #[cfg(not(feature = "apple-native"))]
+    cadence: Option<dev_cadence::Recorder>,
 }
 impl Game {
     fn new(args: &[String]) -> Self {
@@ -116,6 +202,8 @@ impl Game {
                 },
                 ..Default::default()
             },
+            gpu_stalled: false,
+            b261_ready: false,
             keys: HashSet::new(),
             hud: !flags("--clean"),
             fast: !flags("--quality"),
@@ -127,6 +215,8 @@ impl Game {
             soak,
             frames: 0,
             intervals: Vec::new(),
+            #[cfg(not(feature = "apple-native"))]
+            cadence: None,
         }
     }
     fn input(&self) -> PilotInput {
@@ -162,6 +252,10 @@ impl Game {
     }
     fn reload(&mut self, next: Session) {
         self.s.reload(next);
+        #[cfg(not(feature = "apple-native"))]
+        if let Some(log) = &mut self.cadence {
+            log.events.reloaded = true;
+        }
         self.keys.clear();
         self.drag = false;
         // A new vehicle can have a different spawn even at the same preset.
@@ -335,25 +429,90 @@ impl Game {
         &mut self,
         input_rx: &Receiver<WindowEvent>,
         output: &EventLoopProxy<Notice>,
+        stop: &direct::Stop,
     ) -> bool {
         let d = self.d.as_mut().unwrap();
+        if (d.period != self.opt.time_of_day || d.dim != d.wanted)
+            && flight_limit::finish_observing(&d.gpu, "reconfigure", self.smoke, || {
+                flight_observation(
+                    d,
+                    d.period != self.opt.time_of_day && self.b261_ready && !self.gpu_stalled,
+                    stop,
+                )
+            }) != flight_limit::Drain::Complete
+        {
+            self.gpu_stalled = true;
+            return false;
+        }
+        if stop.requested() { return false; }
         if d.period != self.opt.time_of_day {
+            #[cfg(not(feature = "apple-native"))]
+            if let Some(log) = &mut self.cadence {
+                log.events.period_changed = true;
+            }
+            self.b261_ready = false;
             drop(d.renderer.take());
-            let _ = d.gpu.device.poll(wgpu::Maintain::Wait);
             d.period = self.opt.time_of_day;
             d.destination = None;
-            let renderer = Renderer::for_vehicle(&d.gpu, d.dim, if self.fast { 1 } else { 4 }, d.period, self.s.is_quad());
+            let renderer = FlightRenderer::new(&d.gpu, d.dim, if self.fast { 1 } else { 4 }, d.period, self.s.is_quad());
             d.renderer = Some(renderer);
             d.last = Instant::now();
         }
+        if stop.requested() { return false; }
         if d.dim != d.wanted {
+            #[cfg(not(feature = "apple-native"))]
+            if let Some(log) = &mut self.cadence {
+                log.events.resized = true;
+            }
             d.dim = d.wanted;
             d.gpu.resize(d.dim);
             d.renderer.as_mut().unwrap().resize(&d.gpu, d.dim);
         }
+        // Keep the ordinary 1x flight loop free of callbacks. During
+        // high-quality backpressure handle input before acquiring a drawable.
+        if !self.fast && d.limit.full() {
+            let start = Instant::now();
+            loop {
+                for event in input_rx.try_iter() {
+                    if matches!(event, WindowEvent::CloseRequested) {
+                        return false;
+                    }
+                    self.handle(event);
+                }
+                let d = self.d.as_ref().unwrap();
+                if d.period != self.opt.time_of_day || d.dim != d.wanted || d.hidden {
+                    return true;
+                }
+                let _ = d.gpu.device.poll(wgpu::Maintain::Poll);
+                match flight_limit::wait(start, !d.limit.full()) {
+                    Ok(true) => break,
+                    Ok(false) => continue,
+                    Err(()) => {
+                        eprintln!("Flight GPU retirement timed out while waiting for a slot");
+                        self.gpu_stalled = true;
+                        return false;
+                    }
+                }
+            }
+        }
+        let d = self.d.as_ref().unwrap();
+        if stop.requested() { return false; }
         let request = Instant::now();
         let frame = d.gpu.surface.as_ref().unwrap().get_current_texture();
+        // The loop may close before matching a pending surface error.
+        if frame.is_err() { self.b261_ready = false; }
         let acquired = Instant::now();
+        // Count failed acquisitions before any close or reconfigure can
+        // discard the result. Retrying still follows the ordinary path.
+        #[cfg(not(feature = "apple-native"))]
+        if let (Err(error), Some(log)) = (&frame, &mut self.cadence) {
+            match error {
+                wgpu::SurfaceError::Timeout => log.events.timeouts += 1,
+                wgpu::SurfaceError::OutOfMemory => {}
+                _ => log.events.recoveries += 1,
+            }
+        }
+        if stop.requested() { return false; }
         // Consume input received while waiting for VSync. A resize drops
         // this obsolete drawable before reconfiguring the surface.
         for event in input_rx.try_iter() {
@@ -369,11 +528,20 @@ impl Game {
 
         let d = self.d.as_mut().unwrap();
         if d.period != self.opt.time_of_day || d.dim != d.wanted || d.hidden {
+            #[cfg(not(feature = "apple-native"))]
+            if let (Ok(_), Some(log)) = (&frame, &mut self.cadence) {
+                log.events.discarded += 1;
+            }
             return true;
         }
         let destination = (self.s.demo, if self.opt.camera >= 8 { self.opt.camera } else { 0 });
         let loading = d.destination != Some(destination);
         if loading {
+            #[cfg(not(feature = "apple-native"))]
+            if let Some(log) = &mut self.cadence {
+                // Keep this event if the acquired surface turns out invalid.
+                log.events.primed = true;
+            }
             d.renderer.as_ref().unwrap().prime_view(&d.gpu, &self.s, self.opt.camera);
         }
         let frame = match frame {
@@ -381,6 +549,10 @@ impl Game {
             Err(wgpu::SurfaceError::OutOfMemory) => panic!("surface out of memory"),
             Err(wgpu::SurfaceError::Timeout) => return true,
             Err(_) => {
+                if !flight_limit::drain(&d.gpu, "recover", self.smoke) {
+                    self.gpu_stalled = true;
+                    return false;
+                }
                 d.gpu.resize(d.dim);
                 return true;
             }
@@ -392,6 +564,8 @@ impl Game {
         }
         // The first drawable can block while the OS attaches the Metal layer.
         // Show step 1 through that handoff. Start real time at the next present.
+        #[cfg(not(feature = "apple-native"))]
+        let update_elapsed = (self.frames >= 2 && !loading).then(|| now - d.last);
         if self.frames >= 2 && !loading {
             self.s.update(now - d.last, input);
         }
@@ -404,15 +578,57 @@ impl Game {
             .then(|| d.hud.prepare(&d.gpu, &self.s, self.opt, (d.dim, d.fps)));
         d.renderer.as_ref().unwrap()
             .draw(&d.gpu, &mut e, &view, &self.s, self.opt, overlay);
+        if stop.requested() { return false; }
+        let recovery = d.renderer.as_ref().unwrap().b261_observe(&d.gpu.device, &mut e, false);
         d.gpu.queue.submit(Some(e.finish()));
+        recovery.submitted();
+        if !self.fast {
+            d.gpu.queue.on_submitted_work_done(d.limit.mark());
+        }
         let submitted = Instant::now();
         // On macOS winit 0.30 synchronously dispatches even the empty
         // pre-present hook to AppKit. Only other backends need this hook.
         #[cfg(not(target_os = "macos"))]
         d.window.pre_present_notify();
         frame.present();
+        #[cfg(not(feature = "apple-native"))]
+        let returned = self.cadence.as_ref().map(|_| Instant::now());
+        self.b261_ready = true;
         if self.frames < 2 {
             d.last = Instant::now();
+        }
+        #[cfg(not(feature = "apple-native"))]
+        if let (Some(log), Some(returned)) = (&mut self.cadence, returned) {
+            let scene = dev_cadence::Scene {
+                update_elapsed,
+                tick: self.s.cur().tick,
+                blend: self.s.blend,
+                paused: self.s.paused,
+                live: self.s.live,
+                aircraft: if self.s.is_quad() { "Quad" } else if self.s.is_arc49() { "Arc49" } else { "Arc07" },
+                preset: self.s.demo + 1,
+                route: self.s.route(),
+                profile: match self.s.profile() {
+                    Profile::Legacy => "Legacy",
+                    Profile::Arcade => "Arcade",
+                    Profile::Sim => "Sim",
+                },
+                camera: self.opt.camera,
+                period: match d.period {
+                    gpu::TimeOfDay::Day => "day",
+                    gpu::TimeOfDay::Dusk => "dusk",
+                    gpu::TimeOfDay::Sunset => "sunset",
+                    gpu::TimeOfDay::Night => "night",
+                },
+                weather: self.s.weather,
+                visibility: self.s.visibility,
+                rays: self.s.rays,
+                hud: self.hud,
+                msaa: if self.fast { 1 } else { 4 },
+                dim: d.dim,
+                prime: loading,
+            };
+            log.frame([request, acquired, now, submitted, returned], scene);
         }
         if let Some(test) = &mut self.soak {
             if test.submitted(
@@ -473,30 +689,12 @@ impl Game {
 
         true
     }
-    fn open(&mut self, _window: Arc<Window>, gpu: Gpu, dim: [u32; 2], start: Instant) {
-        let renderer = Renderer::for_vehicle(&gpu, dim, if self.fast { 1 } else { 4 }, self.opt.time_of_day, self.s.is_quad());
-        renderer.prime_view(&gpu, &self.s, self.opt.camera);
+    fn open(&mut self, _window: Arc<Window>, gpu: Gpu, dim: [u32; 2], start: Instant, stop: &direct::Stop) {
+        let renderer = FlightRenderer::new(&gpu, dim, if self.fast { 1 } else { 4 }, self.opt.time_of_day, self.s.is_quad());
         let hud = hud::Hud::new(&gpu);
-        {
-            let target = gpu::attachment(
-                &gpu.device,
-                dim,
-                gpu.format,
-                1,
-                wgpu::TextureUsages::empty(),
-            );
-            let view = target.create_view(&Default::default());
-            let mut e = gpu.device.create_command_encoder(&Default::default());
-            let overlay = Some(hud.prepare(&gpu, &self.s, self.opt, (dim, 0)));
-            renderer.draw(&gpu, &mut e, &view, &self.s, self.opt, overlay);
-            gpu.queue.submit(Some(e.finish()));
-            let _ = gpu.device.poll(wgpu::Maintain::Wait);
-        }
-        eprintln!(
-            "hidden initialization + offscreen warmup {:.2} ms",
-            start.elapsed().as_secs_f64() * 1000.
-        );
+        // Own the device and renderer before warmup can submit to the queue.
         self.d = Some(Display {
+            limit: flight_limit::Limit::default(),
             dirty: true,
             destination: Some((self.s.demo, if self.opt.camera >= 8 { self.opt.camera } else { 0 })),
             hidden: false,
@@ -513,9 +711,38 @@ impl Game {
             drawn: 0,
             fps: 0,
         });
+        let d = self.d.as_ref().unwrap();
+        let gpu = &d.gpu;
+        let renderer = d.renderer.as_ref().unwrap();
+        // Display now owns all uploads and the normal drain remains authoritative.
+        if stop.requested() { return; }
+        renderer.prime_view(gpu, &self.s, self.opt.camera);
+        if stop.requested() { return; }
+        {
+            let target = gpu::attachment(
+                &gpu.device,
+                dim,
+                gpu.format,
+                1,
+                wgpu::TextureUsages::empty(),
+            );
+            let view = target.create_view(&Default::default());
+            let mut e = gpu.device.create_command_encoder(&Default::default());
+            let overlay = Some(d.hud.prepare(gpu, &self.s, self.opt, (dim, 0)));
+            renderer.draw(gpu, &mut e, &view, &self.s, self.opt, overlay);
+            if stop.requested() { return; }
+            gpu.queue.submit(Some(e.finish()));
+            renderer.b261_warmup_submitted();
+            self.gpu_stalled = !flight_limit::drain(gpu, "warmup", self.smoke);
+            self.b261_ready = !self.gpu_stalled;
+        }
+        eprintln!(
+            "hidden initialization + offscreen warmup {:.2} ms",
+            start.elapsed().as_secs_f64() * 1000.
+        );
     }
 
-    fn run(&mut self, input_rx: &Receiver<WindowEvent>, output: &EventLoopProxy<Notice>) {
+    fn run(&mut self, input_rx: &Receiver<WindowEvent>, output: &EventLoopProxy<Notice>, stop: &direct::Stop) {
         while let Ok(event) = input_rx.recv() {
             if matches!(event, WindowEvent::CloseRequested) {
                 return;
@@ -533,9 +760,19 @@ impl Game {
                     || d.wanted.contains(&0)
                     || (self.s.paused && !self.smoke && self.soak.is_none() && !d.dirty)
                 {
+                    #[cfg(not(feature = "apple-native"))]
+                    if let Some(log) = &mut self.cadence {
+                        log.events.idle = if d.hidden {
+                            "occluded"
+                        } else if d.wanted.contains(&0) {
+                            "zero_size"
+                        } else {
+                            "paused"
+                        };
+                    }
                     break;
                 }
-                if !frame_scope(|| self.draw_frame(input_rx, output)) {
+                if !frame_scope(|| self.draw_frame(input_rx, output, stop)) {
                     return;
                 }
             }
@@ -556,6 +793,14 @@ impl Game {
             d.dirty = true;
             if self.s.paused {
                 d.last = Instant::now();
+            }
+        }
+        #[cfg(not(feature = "apple-native"))]
+        if let Some(log) = &mut self.cadence {
+            match &e {
+                WindowEvent::Focused(focused) => log.events.focus(*focused),
+                WindowEvent::Occluded(hidden) => log.events.occlude(*hidden),
+                _ => {}
             }
         }
         match e {
@@ -667,6 +912,9 @@ impl ApplicationHandler<Notice> for Host {
         let window = Arc::new(el.create_window(attrs).unwrap());
         let sz = window.inner_size();
         let dim = [sz.width.max(1), sz.height.max(1)];
+        #[cfg(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native"))))]
+        let gpu = pollster::block_on(Gpu::open_flight(Some(window.clone()), dim));
+        #[cfg(not(all(feature="dev", target_os="macos", not(any(feature="survey143",feature="apple-native")))))]
         let gpu = pollster::block_on(Gpu::open(Some(window.clone()), dim));
 
         self.window = Some(window.clone());
@@ -674,29 +922,142 @@ impl ApplicationHandler<Notice> for Host {
         let (tx, rx) = channel();
         self.input = Some(tx);
         let args = std::mem::take(&mut self.args);
+        #[cfg(not(feature = "apple-native"))]
+        let monitor = {
+            self.cadence_monitor = dev_cadence::Monitor::for_args(&args);
+            self.cadence_monitor.clone()
+        };
         let output = self.output.clone();
-        std::thread::Builder::new()
-            .name("skyarc-flight".into())
-            .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        self.surface = Arc::downgrade(gpu.surface.as_ref().expect("window surface"));
+        let notify = self.output.clone();
+        self.flight = Some(direct::Flight::start(
+                move |stop| {
+                    if stop.requested() { return true; }
                     let mut game = Game::new(&args);
-                    frame_scope(|| game.open(window, gpu, dim, start));
-                    if output.send_event(Notice::Show).is_ok() {
-                        game.run(&rx, &output);
+                    if stop.requested() { return true; }
+                    // Complete GPU shutdown outside stack unwinding, even if a
+                    // surface or the render loop failed. Preserve the failure.
+                    let flight = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        #[cfg(not(feature = "apple-native"))]
+                        if let Some(monitor) = monitor {
+                            let mode = gpu.config.as_ref()
+                                .map(|cfg| format!("{:?}", cfg.present_mode))
+                                .unwrap_or_default();
+                            game.cadence = dev_cadence::Recorder::start(
+                                env!("CARGO_PKG_VERSION"),
+                                env!("SKYARC_DEV_BUILD"),
+                                monitor,
+                                &gpu.name,
+                                &mode,
+                            );
+                        }
+                        frame_scope(|| game.open(window, gpu, dim, start, &stop));
+                        if !stop.requested() && !game.gpu_stalled && output.send_event(Notice::Show).is_ok() {
+                            game.run(&rx, &output, &stop);
+                        }
+                    }));
+                    // The renderer may have to be retained. Keep the logger
+                    // outside ManuallyDrop so its bounded drain still runs.
+                    #[cfg(not(feature = "apple-native"))]
+                    let mut cadence_tail = game.cadence.take().map(|mut log| {
+                        let aircraft = if game.s.is_quad() { "Quad" }
+                            else if game.s.is_arc49() { "Arc49" } else { "Arc07" };
+                        // Seal a known failure before drain. A normal exit
+                        // needs the outcome of shutdown before it can be named.
+                        let stats = if flight.is_ok() && !game.gpu_stalled && !stop.abandoned() {
+                            game.d.as_ref().and_then(|d| d.renderer.as_ref())
+                                .map(|renderer| renderer.stats()).unwrap_or_default()
+                        } else {
+                            let reason = if flight.is_err() { "flight_panic" }
+                                else if game.gpu_stalled { "gpu_stalled" }
+                                else { "abandoned" };
+                            log.finish(reason, aircraft, String::new());
+                            String::new()
+                        };
+                        (log, aircraft, stats)
+                    });
+                    // No display existed yet if renderer creation itself failed.
+                    if game.d.is_none() {
+                        if let Err(payload) = flight {
+                            std::panic::resume_unwind(payload);
+                        }
+                        return false;
                     }
-                }));
-                let _ = output.send_event(Notice::Finished(result));
-            })
-            .expect("flight worker");
+                    // Keep the session alive if the final poll itself panics.
+                    // Metal draw commands can use unretained resource references.
+                    let game = std::mem::ManuallyDrop::new(game);
+                    if stop.abandoned() {
+                        #[cfg(not(feature = "apple-native"))]
+                        if let Some((log, aircraft, _)) = &mut cadence_tail {
+                            log.finish("abandoned", *aircraft, String::new());
+                        }
+                        return false;
+                    }
+                    let clean = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        frame_scope(|| {
+                            let d = game.d.as_ref().unwrap();
+                            // Always drain, including after an earlier timeout. Late
+                            // retirement permits destruction but never counts as success.
+                            use flight_limit::Drain;
+                            let end = flight_limit::finish_observing(&d.gpu, "shutdown", game.smoke, || {
+                                flight_observation(
+                                    d,
+                                    flight.is_ok() && !game.gpu_stalled && game.b261_ready,
+                                    &stop,
+                                )
+                            });
+                            if end == Drain::Pending || stop.abandoned() {
+                                // Fatal, not a recoverable scene switch. Keep the device
+                                // and its resources alive until this process exits.
+                                eprintln!("Flight shutdown: pending GPU work, retaining session");
+                                return false;
+                            }
+                            let ok = !game.gpu_stalled && end == Drain::Complete && d.limit.done();
+                            let trace = game.smoke && ok && flight.is_ok();
+                            let limited = !game.fast;
+                            // Drop without unwinding. A device failure in Queue::drop
+                            // is caught independently from the render loop.
+                            drop(std::mem::ManuallyDrop::into_inner(game));
+                            if trace {
+                                eprintln!("Flight queue drained cap_active={limited} pending=0");
+                            }
+                            ok
+                        })
+                    }));
+                    #[cfg(not(feature = "apple-native"))]
+                    if let Some((mut log, aircraft, stats)) = cadence_tail {
+                        let reason = match &clean {
+                            Ok(true) => "loop_end",
+                            Ok(false) => "shutdown_incomplete",
+                            Err(_) => "shutdown_panic",
+                        };
+                        log.finish(reason, aircraft, stats);
+                    }
+                    // Preserve the original failure even if cleanup also failed.
+                    match (flight, clean) {
+                        (Err(first), Err(secondary)) => {
+                            // Panic payloads can panic themselves when dropped.
+                            std::mem::forget(secondary);
+                            std::panic::resume_unwind(first)
+                        }
+                        (Err(first), _) | (_, Err(first)) => std::panic::resume_unwind(first),
+                        (Ok(()), Ok(complete)) => complete,
+                    }
+                },
+                move || { let _ = notify.send_event(Notice::Finished); },
+        ));
     }
     fn user_event(&mut self, el: &ActiveEventLoop, event: Notice) {
         let Some(window) = &self.window else {
             return;
         };
         match event {
+            Notice::Show | Notice::Resize(_) if self.input.is_none() => return,
             Notice::Show => {
                 self.visible = true;
                 window.set_visible(true);
+                #[cfg(not(feature = "apple-native"))]
+                self.refresh_cadence_reference();
                 if let Some(tx) = &self.input {
                     let _ = tx.send(WindowEvent::Resized(window.inner_size()));
                 }
@@ -704,16 +1065,19 @@ impl ApplicationHandler<Notice> for Host {
             Notice::Resize(size) => {
                 let _ = window.request_inner_size(size);
             }
-            Notice::Finished(Ok(())) => el.exit(),
-            Notice::Finished(Err(payload)) => std::panic::resume_unwind(payload),
+            Notice::Finished => el.exit(),
         }
     }
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, e: WindowEvent) {
+        if matches!(e, WindowEvent::CloseRequested | WindowEvent::Destroyed) {
+            self.request_close(el);
+            return;
+        }
         if let WindowEvent::KeyboardInput { event, .. } = &e {
             if event.state == ElementState::Pressed && !event.repeat {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     if key == Key::Escape {
-                        el.exit();
+                        self.request_close(el);
                         return;
                     }
                     if key == Key::F11 {
@@ -729,8 +1093,14 @@ impl ApplicationHandler<Notice> for Host {
                 }
             }
         }
-        if !self.visible && !matches!(e, WindowEvent::CloseRequested) {
+        if !self.visible {
             return;
+        }
+        #[cfg(not(feature = "apple-native"))]
+        if matches!(&e, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::Focused(true) | WindowEvent::Occluded(false) | WindowEvent::Resized(_))
+        {
+            self.refresh_cadence_reference();
         }
         if let Some(tx) = &self.input {
             // The worker sends Finished after teardown, including on panic.
@@ -738,9 +1108,7 @@ impl ApplicationHandler<Notice> for Host {
         }
     }
     fn exiting(&mut self, _: &ActiveEventLoop) {
-        if let Some(tx) = self.input.take() {
-            let _ = tx.send(WindowEvent::CloseRequested);
-        }
+        self.retire();
     }
 }
 fn launch_args(mut args: Vec<String>) -> Result<Vec<String>, &'static str> {
@@ -758,17 +1126,26 @@ fn launch_args(mut args: Vec<String>) -> Result<Vec<String>, &'static str> {
     }
     Ok(args)
 }
-fn main() {
-    let args = launch_args(std::env::args().skip(1).collect()).unwrap_or_else(|message| {
-        eprintln!("SkyArc: {message}");
-        std::process::exit(2)
-    });
+fn main() -> std::process::ExitCode {
+    use std::process::ExitCode;
+    let exe = std::env::current_exe().ok();
+    let (args, bundled) = direct::args(exe.as_deref(), std::env::args().skip(1).collect());
+    if bundled {
+        eprintln!("SkyArc Dev: starting bundled chase flight");
+    }
+    let args = match launch_args(args) {
+        Ok(args) => args,
+        Err(message) => {
+            eprintln!("SkyArc: {message}");
+            return ExitCode::from(2);
+        }
+    };
     #[cfg(target_os = "macos")]
     if let Some(i) = args.iter().position(|x| x == "--studio") {
         let path = args.get(i + 1).expect("missing studio plan");
         if let Err(e) = sky_arc::studio::load(path) {
             eprintln!("Studio: {e}");
-            std::process::exit(2)
+            return ExitCode::from(2);
         }
         if let Some(i) = args.iter().position(|x| x == "--studio-shot") {
             let arc49 = args.iter().any(|v| v == "--arc49");
@@ -793,7 +1170,7 @@ fn main() {
                 s.cur().tick,
                 s.sample().p
             );
-            return;
+            return ExitCode::SUCCESS;
         }
     }
     if args
@@ -801,18 +1178,29 @@ fn main() {
         .is_some_and(|x| x == "--shots" || x == "--video")
     {
         capture::run(&args);
-        return;
+        return ExitCode::SUCCESS;
     }
 
     let events = EventLoop::<Notice>::with_user_event().build().unwrap();
     let mut app = Host {
         window: None,
         input: None,
+        flight: None,
+        surface: std::sync::Weak::new(),
+        failed: false,
         visible: false,
+        #[cfg(not(feature = "apple-native"))]
+        cadence_monitor: None,
         output: events.create_proxy(),
         args,
     };
-    events.run_app(&mut app).unwrap();
+    let result = events.run_app(&mut app);
+    app.retire();
+    if let Err(error) = result {
+        eprintln!("SkyArc Dev: event loop failed: {error}");
+        return ExitCode::FAILURE;
+    }
+    if app.failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 #[cfg(test)]
 mod tests {

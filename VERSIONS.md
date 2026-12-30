@@ -1,10 +1,12 @@
 # 版本与实验索引
 
-[主工程](https://github.com/rhzhao/SkyArcSource) · 202 个标签 · 53 个分支
+[主工程](https://github.com/rhzhao/SkyArcSource) · 280 个标签 · 58 个分支
 
 同一行中的多个标签指向同一份源码。文件数按该快照的公开文件统计，包含依赖和资源。Build 编号有间隔，缺号不代表另有可用源码。开发中的片段、实验与故障注入不代表正式交付。
 
 ## 常用入口
+
+[Arc07 研发记录](docs/arc07/) · [逐项实验快照](docs/arc07/EXPERIMENTS.md) · [a1-373](https://github.com/rhzhao/SkyArcSource/tree/a1-373) · [experiment-374](https://github.com/rhzhao/SkyArcSource/tree/experiment-374) · [a1-364](https://github.com/rhzhao/SkyArcSource/tree/a1-364) · [a1-305](https://github.com/rhzhao/SkyArcSource/tree/a1-305)
 
 [a1-236](https://github.com/rhzhao/SkyArcSource/tree/a1-236) · [dev-235](https://github.com/rhzhao/SkyArcSource/tree/dev-235) · [dev-238](https://github.com/rhzhao/SkyArcSource/tree/dev-238) · [dev-237](https://github.com/rhzhao/SkyArcSource/tree/dev-237) · [a1-234](https://github.com/rhzhao/SkyArcSource/tree/a1-234) · [dev-233](https://github.com/rhzhao/SkyArcSource/tree/dev-233) · [studio](https://github.com/rhzhao/SkyArcSource/tree/studio) · [web](https://github.com/rhzhao/SkyArcSource/tree/web) · [client](https://github.com/rhzhao/SkyArcSource/tree/client)
 
@@ -12,8 +14,8 @@
 
 | 入口 | 内容 | 文件数 |
 | --- | --- | ---: |
-| [main](https://github.com/rhzhao/SkyArcSource/tree/main) | 主工程及本索引 | 1,702 |
-| [engine](https://github.com/rhzhao/SkyArcSource/tree/engine) | 主工程源码快照 | 1,700 |
+| [main](https://github.com/rhzhao/SkyArcSource/tree/main) | 飞行 373、工具及文档 | 1,965 |
+| [engine](https://github.com/rhzhao/SkyArcSource/tree/engine) | 主工程源码快照 373 | 1,891 |
 | [battle](https://github.com/rhzhao/SkyArcSource/tree/battle) | 空战 Mac Dev 238 | 798 |
 | [base](https://github.com/rhzhao/SkyArcSource/tree/base) | 空战起点 | 765 |
 | [wave1](https://github.com/rhzhao/SkyArcSource/tree/wave1) | 空战第一轮汇合点 | 787 |
@@ -26,6 +28,11 @@
 
 | 入口 | 内容 | 文件数 |
 | --- | --- | ---: |
+| [lab-realtime239](https://github.com/rhzhao/SkyArcSource/tree/lab-realtime239) | 实时渲染、移动端和地形 | 689 |
+| [lab-geometry261](https://github.com/rhzhao/SkyArcSource/tree/lab-geometry261) | 城市射线、几何分簇、窗框与远景 | 790 |
+| [lab-duo305](https://github.com/rhzhao/SkyArcSource/tree/lab-duo305) | 移动端多版本对照与控制实验 | 808 |
+| [lab-dusk-365-372](https://github.com/rhzhao/SkyArcSource/tree/lab-dusk-365-372) | 黄昏诊断、回放、重飞与后续复算工具 | 873 |
+| [lab-umbra374](https://github.com/rhzhao/SkyArcSource/tree/lab-umbra374) | Mac 独立山影实验与生成器，未合入 373 | 878 |
 | [lab-battle](https://github.com/rhzhao/SkyArcSource/tree/lab-battle) | 空战 · 1-1 至 2-13、2-0 及核心实验 | 1,577 |
 | [lab-battledrafts](https://github.com/rhzhao/SkyArcSource/tree/lab-battledrafts) | 空战 · 两轮分组工作区、第一轮中间稿 | 20,695 |
 | [lab-gpu219](https://github.com/rhzhao/SkyArcSource/tree/lab-gpu219) | 玻璃、水、建筑、动态世界及太阳投影表 31 轮 | 27,264 |
@@ -52,6 +59,75 @@
 第 2 轮　[team-2-1](https://github.com/rhzhao/SkyArcSource/tree/team-2-1) · [team-2-2](https://github.com/rhzhao/SkyArcSource/tree/team-2-2) · [team-2-3](https://github.com/rhzhao/SkyArcSource/tree/team-2-3) · [team-2-4](https://github.com/rhzhao/SkyArcSource/tree/team-2-4) · [team-2-5](https://github.com/rhzhao/SkyArcSource/tree/team-2-5) · [team-2-6](https://github.com/rhzhao/SkyArcSource/tree/team-2-6) · [team-2-7](https://github.com/rhzhao/SkyArcSource/tree/team-2-7) · [team-2-8](https://github.com/rhzhao/SkyArcSource/tree/team-2-8) · [team-2-9](https://github.com/rhzhao/SkyArcSource/tree/team-2-9) · [team-2-10](https://github.com/rhzhao/SkyArcSource/tree/team-2-10) · [team-2-11](https://github.com/rhzhao/SkyArcSource/tree/team-2-11) · [team-2-12](https://github.com/rhzhao/SkyArcSource/tree/team-2-12) · [team-2-13](https://github.com/rhzhao/SkyArcSource/tree/team-2-13)
 
 材质对照 211 沿用 Build 210。第 227 轮沿用 225，见 [modules-gpu227](https://github.com/rhzhao/SkyArcSource/tree/modules-gpu227)。Web 0.7.5 保留了[试玩入口](https://github.com/rhzhao/SkyArcSource/blob/source-supplements/imports/SkyArcWeb-0.7.5-Play/SkyArcWeb-0.7.5/dist/index.html)。
+
+## Arc07 新增构建与试验
+
+标签代表对应的公开源码。338、339 补入了原构建清单中的文件。365 与 367 各有两套独立输入。中间几何实验可在[快照索引](docs/arc07/EXPERIMENTS.md)按实验名称查找。
+
+| 入口 | 内容 | 文件数 |
+| --- | --- | ---: |
+| [experiment-374](https://github.com/rhzhao/SkyArcSource/tree/experiment-374) | Mac 独立试验，未采用 | 878 |
+| [build-373](https://github.com/rhzhao/SkyArcSource/tree/build-373) · [a1-373](https://github.com/rhzhao/SkyArcSource/tree/a1-373) | A1 0.10.93，黄昏树冠深度、材质分流与刷新调度 | 1,891 |
+| [build-372](https://github.com/rhzhao/SkyArcSource/tree/build-372) | 普通版候选，时段切换与重飞 | 863 |
+| [build-371](https://github.com/rhzhao/SkyArcSource/tree/build-371) | 定步画面与航线复核 | 873 |
+| [build-370](https://github.com/rhzhao/SkyArcSource/tree/build-370) | 住宅区直接黄昏与白天切入 | 873 |
+| [build-369](https://github.com/rhzhao/SkyArcSource/tree/build-369) | 持续负载、山坡与桥区 | 873 |
+| [build-368](https://github.com/rhzhao/SkyArcSource/tree/build-368) | 树冠、材质、受光、回调及跨时段对照 | 873 |
+| [build-367](https://github.com/rhzhao/SkyArcSource/tree/build-367) | 低角度光照分项测试 | 871 |
+| [lab-367a](https://github.com/rhzhao/SkyArcSource/tree/lab-367a) | 低角度光照分项测试，第一组 | 871 |
+| [build-366](https://github.com/rhzhao/SkyArcSource/tree/build-366) | 黄昏各项开销定位 | 868 |
+| [build-365](https://github.com/rhzhao/SkyArcSource/tree/build-365) | 黄昏树冠深度实验 | 866 |
+| [lab-365-geometry](https://github.com/rhzhao/SkyArcSource/tree/lab-365-geometry) | 几何与回放基线 | 863 |
+| [build-364](https://github.com/rhzhao/SkyArcSource/tree/build-364) · [a1-364](https://github.com/rhzhao/SkyArcSource/tree/a1-364) | 白天材质、树冠与刷新调度，含对应时序工具 | 1,886 |
+| [build-363](https://github.com/rhzhao/SkyArcSource/tree/build-363) | 刷新保护、回执与普通飞行对照 | 1,882 |
+| [build-362](https://github.com/rhzhao/SkyArcSource/tree/build-362) | 刷新保护、回执与普通飞行对照 | 1,882 |
+| [build-361](https://github.com/rhzhao/SkyArcSource/tree/build-361) | 刷新保护、回执与普通飞行对照 | 1,880 |
+| [build-360](https://github.com/rhzhao/SkyArcSource/tree/build-360) | 刷新保护、回执与普通飞行对照 | 1,880 |
+| [build-359](https://github.com/rhzhao/SkyArcSource/tree/build-359) | 刷新保护、回执与普通飞行对照 | 1,880 |
+| [build-358](https://github.com/rhzhao/SkyArcSource/tree/build-358) | 刷新保护、回执与普通飞行对照 | 1,878 |
+| [build-357](https://github.com/rhzhao/SkyArcSource/tree/build-357) | 刷新保护、回执与普通飞行对照 | 1,876 |
+| [build-356](https://github.com/rhzhao/SkyArcSource/tree/build-356) | 刷新保护、回执与普通飞行对照 | 1,874 |
+| [build-355](https://github.com/rhzhao/SkyArcSource/tree/build-355) | 刷新保护、回执与普通飞行对照 | 1,873 |
+| [build-354](https://github.com/rhzhao/SkyArcSource/tree/build-354) | 显示调度、受控航线及逐帧测量 | 1,872 |
+| [build-353](https://github.com/rhzhao/SkyArcSource/tree/build-353) | 显示调度、受控航线及逐帧测量 | 1,869 |
+| [build-352](https://github.com/rhzhao/SkyArcSource/tree/build-352) | 显示调度、受控航线及逐帧测量 | 1,864 |
+| [build-351](https://github.com/rhzhao/SkyArcSource/tree/build-351) | 显示调度、受控航线及逐帧测量 | 1,864 |
+| [build-350](https://github.com/rhzhao/SkyArcSource/tree/build-350) | 显示调度、受控航线及逐帧测量 | 1,862 |
+| [build-349](https://github.com/rhzhao/SkyArcSource/tree/build-349) | 显示调度、受控航线及逐帧测量 | 1,861 |
+| [build-348](https://github.com/rhzhao/SkyArcSource/tree/build-348) | 显示调度、受控航线及逐帧测量 | 1,861 |
+| [build-347](https://github.com/rhzhao/SkyArcSource/tree/build-347) | 显示调度、受控航线及逐帧测量 | 1,861 |
+| [build-346](https://github.com/rhzhao/SkyArcSource/tree/build-346) | 显示调度、受控航线及逐帧测量 | 1,858 |
+| [build-345](https://github.com/rhzhao/SkyArcSource/tree/build-345) | 运动与相机、白天着色试验 | 1,858 |
+| [build-344](https://github.com/rhzhao/SkyArcSource/tree/build-344) | 运动与相机、白天着色试验 | 1,842 |
+| [build-343](https://github.com/rhzhao/SkyArcSource/tree/build-343) | 运动与相机、白天着色试验 | 1,841 |
+| [build-342](https://github.com/rhzhao/SkyArcSource/tree/build-342) | 运动与相机、白天着色试验 | 1,838 |
+| [build-341](https://github.com/rhzhao/SkyArcSource/tree/build-341) | 运动与相机、白天着色试验 | 1,836 |
+| [build-340](https://github.com/rhzhao/SkyArcSource/tree/build-340) | 运动与相机、白天着色试验 | 1,834 |
+| [build-339](https://github.com/rhzhao/SkyArcSource/tree/build-339) | 运动、相机与时序记录诊断 | 1,833 |
+| [build-338](https://github.com/rhzhao/SkyArcSource/tree/build-338) | 首轮原生逐帧与操纵回放诊断 | 1,832 |
+| [a1-305](https://github.com/rhzhao/SkyArcSource/tree/a1-305) | 远处低密度住宅及晴空路径，Apple 安装输入版本 | 1,829 |
+| [dev-305](https://github.com/rhzhao/SkyArcSource/tree/dev-305) · [build-305](https://github.com/rhzhao/SkyArcSource/tree/build-305) | 远处低密度住宅及晴空路径 | 1,828 |
+| [a1-304](https://github.com/rhzhao/SkyArcSource/tree/a1-304) · [build-304](https://github.com/rhzhao/SkyArcSource/tree/build-304) | MetalFX 时间重建进入原生飞行 | 1,824 |
+| [dev-303](https://github.com/rhzhao/SkyArcSource/tree/dev-303) · [build-303](https://github.com/rhzhao/SkyArcSource/tree/build-303) | Mac 远楼窗格与时间重建 | 1,824 |
+| [a1-302](https://github.com/rhzhao/SkyArcSource/tree/a1-302) · [build-302](https://github.com/rhzhao/SkyArcSource/tree/build-302) | 统一 iOS 显示表面与队列归属 | 1,819 |
+| [a1-301](https://github.com/rhzhao/SkyArcSource/tree/a1-301) · [build-301](https://github.com/rhzhao/SkyArcSource/tree/build-301) | 立面、地面车辆与显示调度。重飞有冻结记录，已停用 | 1,818 |
+| [lab-windows-299](https://github.com/rhzhao/SkyArcSource/tree/lab-windows-299) | 基于 298 的窗格稳定性实验，沿用 298 版本号 | 1,818 |
+| [a1-298](https://github.com/rhzhao/SkyArcSource/tree/a1-298) · [build-298](https://github.com/rhzhao/SkyArcSource/tree/build-298) | 城市几何预编码与原生 Metal | 1,810 |
+| [dev-296](https://github.com/rhzhao/SkyArcSource/tree/dev-296) | 几何分簇候选 | 766 |
+| [dev-295](https://github.com/rhzhao/SkyArcSource/tree/dev-295) | 几何分簇候选 | 766 |
+| [dev-294](https://github.com/rhzhao/SkyArcSource/tree/dev-294) · [build-294](https://github.com/rhzhao/SkyArcSource/tree/build-294) | 城市分簇与窗墙保护 | 1,784 |
+| [a1-260](https://github.com/rhzhao/SkyArcSource/tree/a1-260) · [build-260](https://github.com/rhzhao/SkyArcSource/tree/build-260) | 从 Dev 259 派生的 Apple 原生版 | 1,714 |
+| [dev-259](https://github.com/rhzhao/SkyArcSource/tree/dev-259) · [build-259](https://github.com/rhzhao/SkyArcSource/tree/build-259) | 城市射线提前结束 | 1,714 |
+| [dev-257](https://github.com/rhzhao/SkyArcSource/tree/dev-257) · [build-257](https://github.com/rhzhao/SkyArcSource/tree/build-257) · [a1-258](https://github.com/rhzhao/SkyArcSource/tree/a1-258) · [build-258](https://github.com/rhzhao/SkyArcSource/tree/build-258) | 地形采样与首批资源准备 | 1,711 |
+| [a1-254](https://github.com/rhzhao/SkyArcSource/tree/a1-254) · [build-254](https://github.com/rhzhao/SkyArcSource/tree/build-254) | 原生 Metal 管线 | 1,710 |
+| [lab-252](https://github.com/rhzhao/SkyArcSource/tree/lab-252) | 移动端分项实验 | 685 |
+| [lab-250](https://github.com/rhzhao/SkyArcSource/tree/lab-250) | 移动端对照实验 | 685 |
+| [dev-249](https://github.com/rhzhao/SkyArcSource/tree/dev-249) · [build-249](https://github.com/rhzhao/SkyArcSource/tree/build-249) | 冻结 Apple 原生版输入 | 1,703 |
+| [lab-248](https://github.com/rhzhao/SkyArcSource/tree/lab-248) | 移动端渲染对照 | 685 |
+| [lab-246](https://github.com/rhzhao/SkyArcSource/tree/lab-246) | 移动端渲染对照 | 683 |
+| [lab-244](https://github.com/rhzhao/SkyArcSource/tree/lab-244) | 镜像场景筛选实验 | 682 |
+| [lab-242](https://github.com/rhzhao/SkyArcSource/tree/lab-242) | 树木与实时光照实验 | 682 |
+| [lab-240](https://github.com/rhzhao/SkyArcSource/tree/lab-240) | 移动端早期实时管线 | 680 |
 
 ## 开发版与固定构建
 

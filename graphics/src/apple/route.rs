@@ -7,6 +7,15 @@ use std::f32::consts::TAU;
 #[path = "route/nora.rs"]
 pub mod nora;
 
+#[cfg(all(feature = "moire-dev", target_os = "macos"))]
+#[path = "route/coast305.rs"]
+pub mod coast305;
+
+#[cfg(any(all(feature = "apple-native", test, target_os = "macos"),
+    all(target_os = "ios", feature = "a1-flight", skyarc_t2, not(feature = "jitter-lab"))))]
+#[path = "route/tour258.rs"]
+pub mod tour258;
+
 pub struct Leg {
     pub name: &'static str,
     pub seconds: f32,

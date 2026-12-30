@@ -1,0 +1,506 @@
+diff --git a/graphics/Cargo.toml b/graphics/Cargo.toml
+--- a/graphics/Cargo.toml
++++ b/graphics/Cargo.toml
+@@ -56,6 +56,8 @@
+ facade-history=["apple-native"]
+ # Native A1 and Mac Dev share the temporal renderer, with separate controls.
+ a1-flight=["facade-history"]
++# Optional receipt audit. Inert without the separate native AutoLink cfg.
++autolink-receipts=[]
+ # Standalone Mac development client with native rendering and a separate bundle ID.
+ moire-dev=["facade-history"]
+ apple-native=["dep:naga","dep:block2","dep:serde_json","dep:serde"]
+diff --git a/graphics/src/apple/slot_auto.rs b/graphics/src/apple/slot_auto.rs
+--- a/graphics/src/apple/slot_auto.rs
++++ b/graphics/src/apple/slot_auto.rs
+@@ -3,7 +3,13 @@
+ //! tell us how regularly completed frames were actually displayed.
+ use std::collections::VecDeque;
+ 
++#[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++#[path = "receipt_proof.rs"]
++pub(super) mod proof;
++
+ pub(super) trait Receipt {
++    #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++    fn submission(&self) -> u64 { 0 } // Test doubles may have no recorded ID.
+     // None means not ready. Invalid or cancelled displays return zeroes.
+     fn times(&self) -> Option<(f64, f64)>;
+ }
+@@ -136,6 +142,8 @@
+     band: LoadBand,
+     #[cfg(skyarc_autolink)]
+     budget: Budget,
++    #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++    audit: proof::Observer,
+ }
+ 
+ impl<T: Receipt> Control<T> {
+@@ -155,6 +163,8 @@
+             band: LoadBand::Original,
+             #[cfg(skyarc_autolink)]
+             budget: Budget::default(),
++            #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++            audit: proof::Observer::new(),
+         }
+     }
+ 
+@@ -168,6 +178,8 @@
+     }
+ 
+     fn clear_samples(&mut self) {
++        #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++        { self.audit.row.cleared = true; }
+         self.window = Window::default();
+         self.pending.clear();
+     }
+@@ -270,7 +282,13 @@
+             self.settling = 0;
+         }
+         while let Some(stamp) = self.pending.front() {
+-            let Some((p, g)) = stamp.times() else { break };
++            let Some((p, g)) = stamp.times() else {
++                #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++                { self.audit.row.blocked = stamp.submission(); }
++                break;
++            };
++            #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++            { self.audit.row.read = self.audit.row.read.saturating_add(1); }
+             self.pending.pop_front();
+             if self.window.add(p, g).is_err() {
+                 return self.change(7);
+@@ -308,6 +326,8 @@
+             return self.change(7);
+         }
+         self.pending.push_back(frame.receipt);
++        #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++        { self.audit.row.pushed = true; }
+     }
+ }
+ 
+@@ -349,6 +369,8 @@
+         tick_ms: f64,
+         frame: Option<Feedback<T>>,
+     ) {
++        #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++        self.begin_receipts(at, submitted, frame.as_ref());
+         if !(at.is_finite() && at > 0.) {
+             self.budget.callback = None;
+             self.budget.submitted = None;
+diff --git a/graphics/src/apple/pacing.rs b/graphics/src/apple/pacing.rs
+--- a/graphics/src/apple/pacing.rs
++++ b/graphics/src/apple/pacing.rs
+@@ -597,6 +597,8 @@
+         #[cfg(skyarc_autolink)]
+         {
+             state.flight(ticket.callback, submitted, ticket.slot.tick_ms, feedback);
++            #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++            state.end_receipts(ticket.slot.callbacks, ticket.slot.tick_ms);
+             self.flight_debt = state.debt();
+         }
+         #[cfg(not(skyarc_autolink))]
+@@ -615,7 +617,11 @@
+             let rate = if m.preferred == 120 { RATE_FINE } else { RATE };
+             // SAFETY: main run loop, live CADisplayLink retained by this Driver.
+             // No invalidation, timeline reset, callback work or synchronous wait.
++            #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++            state.receipt_request();
+             unsafe { let _: () = msg_send![*link.raw, setPreferredFrameRateRange: rate]; }
++            #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++            state.receipt_return();
+             #[cfg(not(skyarc_autolink))]
+             eprintln!("SkyArc j-slot switch preferred={} changes={} reason={} arm={:?}",
+                       m.preferred, m.changes, m.reason, self.slot_arm);
+@@ -623,6 +629,12 @@
+             eprintln!("SkyArc A1 AutoLink switch preferred={} changes={} reason={} arm={:?}",
+                       m.preferred, m.changes, m.reason, self.slot_arm);
+         }
++    }
++
++    #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++    pub(super) fn receipt_row(&self) -> Option<&super::slot_auto::proof::Row> {
++        self.link.as_ref()?;
++        Some(self.adaptive.as_ref()?.receipt_row())
+     }
+ 
+     #[cfg(skyarc_autolink)]
+diff --git a/graphics/src/apple/host.rs b/graphics/src/apple/host.rs
+--- a/graphics/src/apple/host.rs
++++ b/graphics/src/apple/host.rs
+@@ -822,6 +822,8 @@
+                 let open = c.cadence.link_open();
+                 let feedback = c.cadence.slot_feedback.take().filter(|_| open);
+                 self.display.as_mut()?.adapt(&frame, feedback, outcome == Frame::Submitted);
++                #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++                c.cadence.publish_receipt(self.display.as_ref().and_then(|d| d.receipt_row()));
+                 if !open {
+                     eprintln!("SkyArc A1 AutoLink inactive reason=recorder");
+                     drop(frame);
+diff --git a/graphics/src/apple/cadence.rs b/graphics/src/apple/cadence.rs
+--- a/graphics/src/apple/cadence.rs
++++ b/graphics/src/apple/cadence.rs
+@@ -2,6 +2,8 @@
+ //! seconds, except for the simulator clock. No images, motion history surfaces,
+ //! command buffers or drawables are retained. Never wait on the render thread.
+ //! The HUD is still submission FPS. Only a positive presentedTime is a display.
++#[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++use super::slot_auto::proof;
+ use super::{pacing, render::View};
+ use crate::session::Session;
+ use block2::RcBlock;
+@@ -72,8 +74,13 @@
+ }
+ #[cfg(all(target_os = "ios", not(skyarc_autolink)))]
+ const HEADER: &str = cadence_header!(",use_rate");
+-#[cfg(skyarc_autolink)]
++#[cfg(all(skyarc_autolink, not(feature = "autolink-receipts")))]
+ const HEADER: &str = cadence_header!(",flight_mode,flight_tick_ms,flight_callbacks,flight_skipped,flight_hold_ms,flight_pref_hz,flight_changes,flight_reason,use_rate");
++#[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++const HEADER: &str = cadence_header!(concat!(
++    ",flight_mode,flight_tick_ms,flight_callbacks,flight_skipped,flight_hold_ms,flight_pref_hz,flight_changes,flight_reason,use_rate",
++    ",proof_state,proof_link,proof_seq,proof_flight,proof_callbacks,proof_prior_epoch,proof_submitted,proof_feedback,proof_read,proof_blocked,proof_clear,proof_retired,proof_kept,proof_pushed,proof_pref_hz,proof_changes,proof_reason,proof_pairs,proof_short,proof_guard,proof_cooldown,proof_settling,proof_debt_s,proof_streak,proof_cycle,proof_age_ms,proof_begin_s,proof_end_s,proof_request_s,proof_return_s"
++));
+ #[cfg(not(target_os = "ios"))]
+ const HEADER: &str = cadence_header!("");
+ #[derive(Default)]
+@@ -86,10 +93,13 @@
+     shown: AtomicU64,
+ }
+ #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+-pub(super) struct SlotReceipt(Arc<Stamp>);
++pub(super) struct SlotReceipt(Arc<Stamp>, #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))] u64);
+ 
+ #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+ impl super::slot_auto::Receipt for SlotReceipt {
++    #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++    fn submission(&self) -> u64 { self.1 }
++
+     fn times(&self) -> Option<(f64, f64)> {
+         let s = &self.0;
+         // Acquire the publication words before reading either payload.
+@@ -198,6 +208,8 @@
+     aq: super::aq::Times,
+     #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+     pub(super) slot: super::slot305::Sample,
++    #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++    receipt_ticket: proof::Ticket,
+     stamp: Option<Arc<Stamp>>,
+     #[cfg(feature = "jitter-lab")]
+     pub(super) probe: Option<Arc<super::j_stages::Probe>>,
+@@ -320,6 +332,10 @@
+     pub(super) segment: u64,
+     #[cfg(skyarc_autolink)]
+     pub(super) flight_id: u64,
++    // A full/terminal/due page has its normal capacity reservation, but the
++    // writer cannot see its tail until the host has finished adaptation.
++    #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++    held_page: Option<Vec<Frame>>,
+     #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+     pub(super) slot_feedback: Option<super::slot_auto::Feedback<SlotReceipt>>,
+     #[cfg(any(skyarc_autolink, all(target_os = "ios", feature = "jitter-lab", skyarc_t2)))]
+@@ -454,6 +470,8 @@
+             slot_feedback: None,
+             #[cfg(feature = "jitter-lab")]
+             stage_run,
++            #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++            held_page: None,
+             page: Vec::with_capacity(PAGE),
+             ..Self::default()
+         }
+@@ -618,8 +636,21 @@
+                     epoch: self.segment,
+                     reset: frame.history || frame.reset || !frame.temporal || !frame.rt,
+                     power_ok: matches!(frame.thermal, 0 | 1) && frame.low == 0,
+-                    receipt: SlotReceipt(s.clone()),
++                    receipt: SlotReceipt(s.clone(), #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))] frame.submit),
+                 }));
++            }
++        }
++        #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++        {
++            // Normally a no-op. A previous attempt that bypassed the host
++            // must never inherit this ticket or cross its FIFO boundary.
++            self.publish_receipt(None);
++            if frame.slot.arm == super::slot305::Arm::AutoLink {
++                frame.receipt_ticket = if frame.event == "layout_drawable" {
++                    proof::Ticket::Layout
++                } else {
++                    proof::Ticket::Pending(self.flight_id)
++                };
+             }
+         }
+         self.enqueue(frame);
+@@ -693,13 +724,39 @@
+             return false;
+         }
+         let rows = std::mem::replace(&mut self.page, Vec::with_capacity(PAGE));
++        self.backlog.pages.fetch_add(1, Ordering::Relaxed);
++        #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++        if ack.is_none() && rows.last().is_some_and(|f| f.receipt_ticket.pending()) {
++            // Admission, queue-full drops and slot_faults still occur at the
++            // original call. Only handoff to the worker waits for the host.
++            self.held_page = Some(rows);
++            return true;
++        }
++        self.dispatch(rows, ack)
++    }
++
++    #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++    pub(super) fn publish_receipt(&mut self, row: Option<&proof::Row>) {
++        let page = self.held_page.as_mut().unwrap_or(&mut self.page);
++        if let Some(f) = page.last_mut() {
++            f.receipt_ticket.finish(f.callback, f.slot.callbacks, row);
++        }
++        if let Some(rows) = self.held_page.take() {
++            self.dispatch(rows, None);
++        }
++    }
++
++    fn dispatch(&mut self, rows: Vec<Frame>, ack: Option<SyncSender<()>>) -> bool {
+         let n = rows.len() as u64;
+         let msg = match ack {
+             Some(ack) => Msg::Flush(rows, ack),
+             None => Msg::Page(rows),
+         };
+-        self.backlog.pages.fetch_add(1, Ordering::Relaxed);
+-        match self.tx.as_ref().unwrap().try_send(msg) {
++        let result = match &self.tx {
++            Some(tx) => tx.try_send(msg),
++            None => Err(TrySendError::Disconnected(msg)),
++        };
++        match result {
+             Ok(()) => true,
+             Err(err) => {
+                 self.backlog.pages.fetch_sub(1, Ordering::Relaxed);
+@@ -731,6 +788,8 @@
+     // The launch owns at most one named run. Seal is the boundary between
+     // that run and ordinary play. Never wait on the frame thread.
+     pub fn seal(&mut self, done: Option<String>) {
++        #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++        self.publish_receipt(None);
+         if !self.named {
+             // Photos, stage captures and explicit no-trace runs have no CSV.
+             if let Some(done) = done {
+@@ -775,6 +834,8 @@
+     // Zero is a nonblocking split (including macOS focus loss). Only a
+     // drained suspension or exit may waive receipts through this attempt.
+     pub fn finish_io(&mut self, ms: u64) {
++        #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++        self.publish_receipt(None);
+         if !std::mem::take(&mut self.stopping) {
+             self.advance();
+         }
+@@ -831,6 +892,8 @@
+ }
+ impl Drop for Recorder {
+     fn drop(&mut self) {
++        #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++        self.publish_receipt(None);
+         self.send(CAPACITY, None);
+     }
+ }
+@@ -1041,6 +1104,15 @@
+             let root = {
+                 #[cfg(not(skyarc_autolink))]
+                 let dir = root.join("rate-v2");
++                #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++                let root = {
++                    let audit = root.join("receipt-v1");
++                    fs::create_dir_all(&audit)?;
++                    if !audit.symlink_metadata()?.is_dir() {
++                        return Err(io::Error::other("receipt directory"));
++                    }
++                    audit
++                };
+                 #[cfg(skyarc_autolink)]
+                 let dir = root.join("flight-v2");
+                 fs::create_dir_all(&dir)?;
+@@ -1348,7 +1420,15 @@
+                 time!(s.hold_ms);
+                 emit!(s.pref_hz, s.changes, s.reason);
+             }
+-            #[cfg(target_os = "ios")]
++            #[cfg(all(skyarc_autolink, feature = "autolink-receipts"))]
++            {
++                write!(x, "{}", f.use_rate as u8)?;
++                if self.flight_columns {
++                    proof::append(x, &f.receipt_ticket)?;
++                }
++                writeln!(x)?;
++            }
++            #[cfg(all(target_os = "ios", not(all(skyarc_autolink, feature = "autolink-receipts"))))]
+             writeln!(x, "{}", f.use_rate as u8)?;
+             #[cfg(not(target_os = "ios"))]
+             writeln!(x, "{}", f.source)?;
+diff --git a/graphics/src/apple/receipt_proof.rs b/graphics/src/apple/receipt_proof.rs
+new file mode 100644
+--- /dev/null
++++ b/graphics/src/apple/receipt_proof.rs
+@@ -0,0 +1,167 @@
++//! Optional A1 AutoLink audit. No clock, receipt or candidate feeds the policy.
++//! This module is nested under slot_auto so it can read the final window.
++use super::{Control, Feedback, Mode, Receipt, FINE, PENDING, WINDOW};
++use std::{
++    io::{self, Write},
++    sync::atomic::{AtomicU64, Ordering},
++};
++
++#[derive(Clone, Copy, Default)]
++pub struct Row {
++    link: u64,
++    seq: u64,
++    flight: u64,
++    callback: f64,
++    callbacks: u64,
++    epoch: Option<u64>,
++    // One snapshot of the original FIFO. Exactly the leading 'read' entries
++    // returned Some, including a possible invalid last pair. Clear drops the
++    // suffix. 'blocked' only means times() actually returned None there.
++    ids: [u64; PENDING],
++    count: u8,
++    pub(super) read: u8,
++    pub(super) blocked: u64,
++    pub(super) cleared: bool,
++    pub(super) pushed: bool,
++    submitted: bool,
++    feedback: u8,
++    mode: Mode,
++    pairs: u8,
++    short: u8,
++    guarded: u16,
++    cooldown: u16,
++    settling: u8,
++    debt: f64,
++    streak: u8,
++    cycle: u8,
++    age_ms: f64,
++    start: f64,
++    end: f64,
++    pub request: f64,
++    pub returned: f64,
++}
++
++pub(super) struct Observer {
++    pub row: Row,
++    pub streak: u8,
++    selected: bool,
++}
++
++impl Observer {
++    pub fn new() -> Self {
++        static NEXT: AtomicU64 = AtomicU64::new(1);
++        let link = NEXT.fetch_add(1, Ordering::Relaxed);
++        Self { row: Row { link, ..Row::default() }, streak: 0, selected: false }
++    }
++}
++
++impl<T: Receipt> Control<T> {
++    pub(super) fn begin_receipts(&mut self, at: f64, submitted: bool, frame: Option<&Feedback<T>>) {
++        let old = &self.audit.row;
++        let mut row = Row {
++            link: old.link, seq: old.seq.wrapping_add(1), callback: at, submitted,
++            epoch: self.epoch, count: self.pending.len() as u8,
++            feedback: frame.map_or(0, |f| 1 | ((f.reset as u8) << 1) | ((!f.power_ok as u8) << 2)),
++            age_ms: f64::NAN,
++            ..Row::default()
++        };
++        for (id, stamp) in row.ids.iter_mut().zip(&self.pending) {
++            *id = stamp.submission();
++        }
++        row.start = super::super::pacing::seconds();
++        self.audit.row = row;
++    }
++
++    // Called once after flight() returns, including early returns, before
++    // any state/switch output. No extra times() calls, even on a blocked head.
++    pub fn end_receipts(&mut self, callbacks: u64, tick_ms: f64) {
++        let end = super::super::pacing::seconds();
++        let a = &mut self.audit;
++        let row = &mut a.row;
++        row.end = end;
++        row.callbacks = callbacks;
++        row.mode = self.mode;
++        // Post-decision values, including any window clear. Streak counts
++        // granted enqueues, saturates at 255 and resets even on a non-submit
++        // that retained the window. Selection is sticky for this link only.
++        row.pairs = self.window.count as u8;
++        row.short = self.window.short;
++        row.guarded = self.guarded;
++        row.cooldown = self.cooldown;
++        row.settling = self.settling;
++        row.debt = self.budget.used;
++        a.streak = if row.pushed && self.mode.preferred == FINE {
++            a.streak.saturating_add(1)
++        } else { 0 };
++        row.streak = a.streak;
++        let w = &self.window;
++        let long = |back: usize| w.intervals[(w.next + WINDOW - back) % WINDOW].0 >= 22.;
++        if row.streak > 0 && row.read != 0 && w.count == WINDOW
++            && w.short & 15 == 10 && long(1) && long(3)
++        {
++            row.age_ms = w.last.map_or(f64::NAN, |(p, _)| (end - p) * 1e3);
++            let eligible = row.streak >= WINDOW as u8 && self.pending.len() == 2
++                && row.age_ms >= 0. && row.age_ms + tick_ms < 14.5;
++            row.cycle = if !eligible { 1 } else if a.selected { 2 } else { 3 };
++            a.selected |= eligible;
++        }
++    }
++
++    pub fn receipt_row(&self) -> &Row { &self.audit.row }
++    pub fn receipt_request(&mut self) { self.audit.row.request = super::super::pacing::seconds(); }
++    pub fn receipt_return(&mut self) { self.audit.row.returned = super::super::pacing::seconds(); }
++}
++
++// Owned inline by the existing Frame. No shared slots, reuse, atomics
++// or per-ticket allocation. Only the recorder seals a pending ticket.
++#[derive(Default)]
++pub enum Ticket {
++    #[default]
++    Inactive,
++    Pending(u64),
++    Complete(Row),
++    Missing,
++    Layout,
++}
++
++impl Ticket {
++    pub fn pending(&self) -> bool { matches!(self, Self::Pending(_)) }
++
++    pub fn finish(&mut self, at: f64, callbacks: u64, row: Option<&Row>) {
++        let Self::Pending(flight) = *self else { return };
++        *self = match row {
++            Some(r) if r.callback.to_bits() == at.to_bits() && r.callbacks == callbacks =>
++                Self::Complete(Row { flight, ..*r }),
++            _ => Self::Missing,
++        };
++    }
++}
++
++// Written after use_rate on the existing asynchronous worker. Layout is
++// Host::WrongSize: an explicit bypass, never a skipped adapt() receipt.
++pub fn append(out: &mut impl Write, ticket: &Ticket) -> io::Result<()> {
++    let Ticket::Complete(r) = ticket else {
++        let status = match ticket { Ticket::Inactive => 0, Ticket::Layout => 4, _ => 3 };
++        return write!(out, ",{status},,,,,,,,,,,,,,,,,,,,,,,,,,,,,");
++    };
++    write!(out, ",1,{},{},{},{},", r.link, r.seq, r.flight, r.callbacks)?;
++    if let Some(epoch) = r.epoch { write!(out, "{epoch}")?; }
++    write!(out, ",{},{},", r.submitted as u8, r.feedback)?;
++    let (read, suffix) = r.ids[..r.count as usize].split_at(r.read as usize);
++    fn ids(out: &mut impl Write, list: &[u64]) -> io::Result<()> {
++        for (i, id) in list.iter().enumerate() {
++            if i != 0 { out.write_all(b"+")?; }
++            write!(out, "{id}")?;
++        }
++        Ok(())
++    }
++    ids(out, read)?;
++    write!(out, ",{},{},", r.blocked, r.cleared as u8)?;
++    if r.cleared { ids(out, suffix)?; }
++    out.write_all(b",")?;
++    if !r.cleared { ids(out, suffix)?; }
++    write!(out, ",{},{},{},{},{},{},{},{},{},{:.8},{},{},{:.8},{:.8},{:.8},{:.8},{:.8}",
++        r.pushed as u8, r.mode.preferred, r.mode.changes, r.mode.reason,
++        r.pairs, r.short, r.guarded, r.cooldown, r.settling, r.debt, r.streak,
++        r.cycle, r.age_ms, r.start, r.end, r.request, r.returned)
++}

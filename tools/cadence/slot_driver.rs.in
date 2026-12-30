@@ -1,0 +1,182 @@
+// Host-only boundary test. The driver, timeline, control and atomic receipt
+// reader come from the checkout. The platform link and callbacks are mocks.
+#![allow(dead_code, unused_imports, unused_unsafe, unexpected_cfgs)]
+// MODULES
+
+mod aq {
+    pub(super) struct Delivery { pub(super) plan: Option<super::pacing::Plan> }
+}
+
+mod cadence {
+    use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+    // RECEIPT
+
+    pub(super) fn ready(present: f64, gpu: f64) -> SlotReceipt {
+        let s = Arc::new(Stamp::default());
+        s.status.store(4, Ordering::Relaxed);
+        s.gpu_end.store(gpu.to_bits(), Ordering::Relaxed);
+        s.complete.store(1, Ordering::Release);
+        s.present.store(present.to_bits(), Ordering::Relaxed);
+        s.shown.store(1, Ordering::Release);
+        SlotReceipt(s)
+    }
+}
+
+mod pacing {
+    use super::{motion_clock::Mode, slot305::{Arm, Sample}, slot_auto::Feedback};
+    use std::{cell::Cell, rc::Rc, time::{Duration, Instant}};
+
+    type Id = usize;
+    type EventLoopProxy<T> = Option<T>;
+    type MetalDrawable = ();
+    type MetalLayer = ();
+    #[allow(non_snake_case)]
+    unsafe fn CACurrentMediaTime() -> f64 { 100. }
+
+    // TIMELINE
+
+    struct Link {
+        slot: Mailbox,
+        clock_only: bool,
+        hz: Cell<u8>,
+        writes: Cell<u32>,
+    }
+    impl Link {
+        fn install(_: &MetalLayer, _: Id, wake: Rc<EventLoopProxy<()>>, _: f32, arm: Arm) -> Option<Self> {
+            Some(Self {
+                slot: Mailbox {
+                    arm: Cell::new(arm), link: 0, wake, pending: Cell::new(None),
+                    callbacks: Cell::new(0), replaced: Cell::new(0),
+                },
+                clock_only: true,
+                hz: Cell::new(60),
+                writes: Cell::new(0),
+            })
+        }
+    }
+
+    macro_rules! msg_send {
+        (*$link:ident.raw, setPreferredFrameRateRange: $rate:ident) => {{
+            $link.hz.set($rate.preferred as u8);
+            $link.writes.set($link.writes.get() + 1);
+        }}
+    }
+
+    // DRIVER
+
+    struct Flight {
+        driver: Driver,
+        timeline: Timeline,
+        now: Instant,
+        target: f64,
+        present: f64,
+        gpu: f64,
+    }
+    impl Flight {
+        fn start(arm: Arm) -> Self {
+            let mut driver = Driver::new(None);
+            driver.slot_arm = arm;
+            let now = Instant::now();
+            let timeline = Timeline::default();
+            assert!(driver.poll(&(), 0, now, &timeline).unwrap().1.is_none());
+            Self { driver, timeline, now, target: 100., present: 100., gpu: 99.99 }
+        }
+
+        fn state(&self) -> (u8, u32) {
+            let link = self.driver.link.as_ref().unwrap();
+            (link.hz.get(), link.writes.get())
+        }
+
+        fn deliver(&mut self, tick_ms: f64) -> Option<Update> {
+            self.target += tick_ms * 0.001;
+            let slot = &self.driver.link.as_ref().unwrap().slot;
+            slot.callbacks.set(slot.callbacks.get() + 1);
+            slot.pending.set(Some(Update {
+                callback: self.target - tick_ms * 0.001,
+                presentation: self.target, deadline: self.target,
+                slot: Sample { arm: slot.arm.get(), tick_ms, ..Default::default() },
+                drawable: None, aq: None, replaced: 0, stale: 0, late: 0,
+            }));
+            self.driver.poll(&(), 0, self.now, &self.timeline).unwrap().1
+        }
+
+        fn step(&mut self, p: f64, g: f64) -> Sample {
+            let before = self.state();
+            let tick = if before.0 == 120 {
+                let anchor = self.timeline.target;
+                assert!(self.deliver(8.334).is_none());
+                assert_eq!(self.timeline.target, anchor);
+                self.deliver(8.334).unwrap()
+            } else {
+                self.deliver(16.668).unwrap()
+            };
+            assert_eq!(tick.slot.arm, self.driver.slot_arm);
+            assert_eq!((tick.slot.pref_hz, tick.slot.changes), before);
+            assert!(!tick.slot.hold());
+            self.timeline.admit(self.now, Duration::from_millis(17), Some(&tick), Mode::Conserved);
+            self.present += p * 0.001;
+            self.gpu += g * 0.001;
+            self.driver.finished(&tick, true, Some(self.target));
+            self.driver.adapt(&tick, Some(Feedback {
+                epoch: 1, power_ok: true, reset: false,
+                receipt: super::cadence::ready(self.present, self.gpu),
+            }));
+            assert_eq!(self.timeline.target, Some(self.target));
+            assert_eq!((tick.slot.pref_hz, tick.slot.changes), before);
+            tick.slot
+        }
+    }
+
+    #[test]
+    fn lab_driver_applies_load_exit_and_reentry_on_the_next_ticket() {
+        for arm in [Arm::AutoLoad, Arm::AutoLink] {
+            let mut f = Flight::start(arm);
+            for i in 0..26 {
+                f.step(if i % 2 == 0 { 21.5 } else { 29.5 }, 25.5);
+            }
+            assert_eq!(f.state(), (120, 1));
+            for _ in 0..25 {
+                let row = f.step(26.125, 26.125);
+                assert_eq!(row.reason, 1);
+                assert_eq!(f.state(), (120, 1));
+            }
+            // Interval 24 can now be consumed. The outgoing ticket still
+            // describes the original request, including its change count.
+            let row = f.step(26.125, 26.125);
+            assert_eq!((row.pref_hz, row.changes, row.reason), (120, 1, 1));
+            if arm == Arm::AutoLink {
+                assert_eq!(f.state(), (120, 1));
+                // Original AutoLink exits later and retains its 26 ms ceiling.
+                for _ in 0..26 {
+                    f.step(29.25, 29.25);
+                    if f.state().0 == 60 { break; }
+                }
+                assert_eq!(f.state(), (60, 2));
+                assert_eq!(f.step(25., 25.).reason, 4);
+                for i in 0..40 {
+                    f.step(if i % 2 == 0 { 21. } else { 29. }, 25.);
+                    if f.state().0 == 120 { break; }
+                }
+                assert_eq!(f.state(), (120, 3));
+                continue;
+            }
+            assert_eq!(f.state(), (60, 2));
+            let row = f.step(25., 25.);
+            assert_eq!((row.pref_hz, row.changes, row.reason), (60, 2, 4));
+            // Stay above the recovery ceiling well past cooldown. A driver
+            // accidentally wired to Control::new fails this sequence.
+            for i in 0..120 {
+                f.step(if i % 2 == 0 { 21. } else { 29. }, 25.);
+                assert_eq!(f.state(), (60, 2));
+            }
+            for i in 0..30 {
+                f.step(if i % 2 == 0 { 19.5 } else { 27.5 }, 23.5);
+                if f.state().0 == 120 { break; }
+            }
+            assert_eq!(f.state(), (120, 3));
+            let row = f.step(23.5, 23.5);
+            assert_eq!((row.pref_hz, row.changes, row.reason), (120, 3, 1));
+            assert!(row.skipped > 0);
+        }
+    }
+}
